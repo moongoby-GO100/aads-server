@@ -88,7 +88,7 @@ class FakeConn:
 
     async def fetchrow(self, query, *args):
         if "SELECT instruction FROM pipeline_jobs" in query:
-            text = self.job_instructions.get(args[0])
+            text = self.job_instructions.get(args[0], f"TASK_ID: {args[0]}\n원 작업 지시서")
             return {"instruction": text} if text is not None else None
         if "FROM chat_deferred_reactions q" in query:
             return self.queues.get(args[0])

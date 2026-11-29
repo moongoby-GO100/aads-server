@@ -1371,10 +1371,12 @@ def _next_step_decision_prompt(rows: list[dict]) -> str:
     lines = ["[시스템] 대표님이 다음 단계 제안 묶음을 결정했습니다."]
     if approved:
         lines.extend(["", "승인되어 실행할 항목:"])
-        lines.extend(
-            f"{i}. {str(r['action_summary'])[:1000]}"
-            for i, r in enumerate(approved, 1)
-        )
+        for i, row in enumerate(approved, 1):
+            summary = str(row["action_summary"])
+            # Retry scope must survive the approval-to-execution boundary intact.
+            if not re.search(r"^REMEDIATION_PURPOSE: failed_link_retry[ \t\r]*$", summary, re.MULTILINE):
+                summary = summary[:1000]
+            lines.append(f"{i}. {summary}")
         lines.extend([
             "", "위 승인 항목을 모두 수행하고 항목별 결과를 보고하세요. "
             "이미 끝난 항목은 다시 실행하지 말고 완료 근거를 확인하세요. "

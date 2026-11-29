@@ -45,6 +45,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from app.services import live_trading_guard
 from typing import Any, Dict, List, Optional
 
@@ -69,9 +70,12 @@ def is_operational_change(title: str, detail: str = "", tool: str = "") -> bool:
     """
     text = "\n".join((title, detail, tool)).lower()
     markers = (
-        "재기동", "restart", "systemctl", "drop-in", "daemon-reload",
+        "재기동", "재시작", "restart", "systemctl", "systemd", "journald", "drop-in", "daemon-reload",
+        "삭제", "delete", "worktree remove",
         "배포", "deploy", "릴리스 교체", "실매매", "card310", "card119", "live_engine",
     )
+    if re.search(r"\b(?:rm|truncate|drop)\b", text):
+        return True
     if any(marker in text for marker in markers):
         return True
     if "주문" in text and tool.strip().lower() != "query_database":
@@ -195,6 +199,7 @@ async def _covered_by_existing_grant(
 
 async def _goal_policy_covers(
     conn, session_id: str, risk: str, project: Optional[str],
+    step: Optional[Dict[str, str]] = None,
 ) -> Optional[str]:
     """목표에 걸어 둔 승인 설정이 이 제안을 덮는가. 덮으면 목표 id.
 
@@ -215,6 +220,8 @@ async def _goal_policy_covers(
     실행 게이트와 같은 프로젝트 기준을 적용한다(2026-10-16 CEO 세션에서 발견).
     프로젝트를 모르면 목표 설정으로 통과시키지 않고 카드로 묻는다.
     """
+    if step is not None and _requires_explicit_card(step):
+        return None
     if not session_id or not (project or "").strip():
         return None
     field = "auto_approve_critical" if risk == "critical" else "auto_approve_high"
@@ -311,7 +318,7 @@ async def _current_bubble_id(conn, session_id: str) -> Optional[str]:
     return row or None
 
 
-def _normalize(step: Any, index: int) -> Optional[Dict[str, str]]:
+def _normalize(step: Any, index: int, *, preserve_detail: bool = False) -> Optional[Dict[str, str]]:
     """제안 하나를 정리한다. 제목이 없으면 버린다."""
     if not isinstance(step, dict):
         return None
@@ -329,12 +336,14 @@ def _normalize(step: Any, index: int) -> Optional[Dict[str, str]]:
         risk = "high"
     return {
         "title": title[:200],
-        "detail": str(step.get("detail") or "").strip()[:800],
+        "detail": (str(step.get("detail") or "") if preserve_detail
+                   else str(step.get("detail") or "").strip()[:800]),
         "tool": str(step.get("tool") or "").strip()[:64],
         "rollback": str(step.get("rollback") or "").strip()[:300],
         "risk": risk,
         "index": str(index + 1),
         "explicit_card": "1" if explicit_card else "0",
+        "preserve_detail": "1" if preserve_detail else "0",
     }
 
 
@@ -350,7 +359,8 @@ def _summary_of(step: Dict[str, str], context: str) -> str:
     lines.append(f"· 되돌리는 법: {step['rollback'] or fallback}")
     if context:
         lines.append(f"· 배경: {context[:200]}")
-    return "\n".join(lines)[:1000]
+    summary = "\n".join(lines)
+    return summary if step.get("preserve_detail") == "1" else summary[:1000]
 
 
 async def propose(
@@ -360,6 +370,7 @@ async def propose(
     tenant_id: str = "",
     *,
     require_card: bool = False,
+    preserve_detail: bool = False,
 ) -> Dict[str, Any]:
     """제안을 카드로 올린다. require_card=True 면 기존 grant·목표 정책을 보지 않고 반드시 카드로 올린다.
 
@@ -375,7 +386,7 @@ async def propose(
         return {"error": "세션을 알 수 없어 제안을 올리지 못했습니다"}
 
     normalized = [
-        s for s in (_normalize(raw, i) for i, raw in enumerate(steps or []))
+        s for s in (_normalize(raw, i, preserve_detail=preserve_detail) for i, raw in enumerate(steps or []))
         if s is not None
     ]
     skipped = len(steps or []) - len(normalized)
@@ -424,7 +435,7 @@ async def propose(
                 goal_id = None
             elif risk not in goal_cache:
                 goal_cache[risk] = await _goal_policy_covers(
-                    conn, session_id, risk, project,
+                    conn, session_id, risk, project, step,
                 )
                 goal_id = goal_cache[risk]
             else:

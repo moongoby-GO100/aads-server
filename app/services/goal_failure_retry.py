@@ -151,7 +151,7 @@ async def count_lineage_executions(conn, tenant_id: str, milestone_id: str, line
 
 
 async def find_valid_successor(conn, tenant_id: str, milestone_id: str, failed_task_id: str) -> dict | None:
-    """같은 마일스톤에서 failed_task_id 를 RETRY_OF_LINK·AUTO_REWORK_OF·REWORK_OF·SUPERSEDES 로 가리키는 활성·완료 후속 job.
+    """같은 테넌트에서 마일스톤 연결 여부와 관계없이 failed_task_id 를 RETRY_OF_LINK·AUTO_REWORK_OF·REWORK_OF·SUPERSEDES 로 가리키는 활성·완료 후속 job.
 
     승계 표식 판정은 완료 시 승계 처리(parse_supersede_markers)와 같은 파서를 쓴다.
 
@@ -159,12 +159,11 @@ async def find_valid_successor(conn, tenant_id: str, milestone_id: str, failed_t
     """
     rows = await conn.fetch(
         """SELECT p.job_id, p.status, p.phase, p.project, p.instruction
-           FROM goal_task_links l
-           JOIN pipeline_jobs p ON p.job_id = l.task_id AND p.tenant_id = l.tenant_id
-           WHERE l.milestone_id = $1::uuid AND l.tenant_id = $2::uuid
-             AND l.task_type = 'pipeline_job' AND p.job_id <> $3
+           FROM pipeline_jobs p
+           WHERE p.tenant_id = $2::uuid AND p.job_id <> $3
+             AND ($1::uuid IS NOT NULL)
              AND position($3 in p.instruction) > 0
-           ORDER BY p.created_at DESC LIMIT 20""",
+           ORDER BY p.created_at DESC""",
         milestone_id, tenant_id, failed_task_id,
     )
     completed = None
@@ -375,6 +374,20 @@ async def archive_exhaustion_note(conn, milestone_id: str) -> bool:
     return True
 
 
+async def _retry_event(conn, tenant_id: str, job_id: str, outcome: str, metadata: dict) -> None:
+    """Use the existing runner event ledger; audit failures cannot abort the caller transaction."""
+    try:
+        async with conn.transaction():
+            await conn.execute(
+                "INSERT INTO pipeline_runner_events(job_id,tenant_id,project,event_type,metadata) "
+                "SELECT job_id,tenant_id,project,'failed_link_retry', $3::jsonb "
+                "FROM pipeline_jobs WHERE job_id=$1 AND tenant_id=$2::uuid",
+                job_id, tenant_id, json.dumps({"outcome": outcome, **metadata}),
+            )
+    except Exception as exc:  # audit is best effort, with savepoint rollback
+        logger.warning("failed_link_retry_audit_failed job=%s error=%s", job_id, str(exc)[:160])
+
+
 async def ensure_retry_candidate(
     conn, *, milestone_id: str, goal_id: str, failed_task_id: str, reason: str,
 ) -> dict:
@@ -446,14 +459,19 @@ async def ensure_retry_candidate(
             # 승계 처리 전이어도 같은 일을 또 제출하면 실행 한도만 낭비한다.
             successor = await find_valid_successor(conn, tenant_id, milestone_id, failed_task_id)
             if successor:
+                await _retry_event(conn, tenant_id, failed_task_id, "skipped", {"reason": "successor_exists", **successor})
                 return {"created": False, "why": f"successor_{successor['kind']}",
                         "successor": successor["job_id"]}
             matching = [item for item in candidates
                         if str(item.get("failed_task_id")) == failed_task_id]
             if any(item.get("card_id") and not item.get("failed") for item in matching):
+                await _retry_event(conn, tenant_id, failed_task_id, "skipped",
+                                   {"reason": "already_proposed"})
                 return {"created": False, "why": "already_proposed",
                         "candidate_alive": True}
             if any(not item.get("failed") for item in matching):
+                await _retry_event(conn, tenant_id, failed_task_id, "skipped",
+                                   {"reason": "already_proposed"})
                 return {"created": False, "why": "already_proposed",
                         "candidate_alive": False}
             lineage = await lineage_root(conn, tenant_id, failed_task_id)
@@ -471,6 +489,8 @@ async def ensure_retry_candidate(
                 triage = await record_exhaustion_request(
                     conn, tenant_id=tenant_id, goal_id=goal_id, milestone_id=milestone_id,
                     lineage=lineage, milestone_status=row.get("milestone_status"), executions=used)
+                await _retry_event(conn, tenant_id, failed_task_id, "skipped",
+                                   {"reason": "retry_exhausted", "executions": used})
                 return {"created": False, "why": "retry_exhausted",
                         "executions": used, "lineage": lineage, "triage_request": triage}
             failed = [item for item in matching if item.get("failed")]
@@ -478,6 +498,8 @@ async def ensure_retry_candidate(
                                for item in failed if item.get("failed_at")),
                               default=None)
             if len(failed) >= 3 or (last_failed and now - _aware(last_failed) < timedelta(minutes=10)):
+                await _retry_event(conn, tenant_id, failed_task_id, "skipped",
+                                   {"reason": "propose_backoff"})
                 return {"created": False, "why": "propose_backoff"}
             session_id = row["milestone_owner"] or row["goal_owner"]
             if not session_id and row["owner_role_key"]:
@@ -494,6 +516,15 @@ async def ensure_retry_candidate(
             )
             if not session_id:
                 return {"created": False, "why": "no_owner_session"}
+            original = await conn.fetchrow(
+                "SELECT instruction FROM pipeline_jobs WHERE job_id = $1 AND tenant_id = $2::uuid",
+                failed_task_id, tenant_id,
+            )
+            original_instruction = original["instruction"] if original else ""
+            if not original_instruction or not original_instruction.strip():
+                await _retry_event(conn, tenant_id, failed_task_id, "skipped",
+                                   {"reason": "missing_original_instruction"})
+                return {"created": False, "why": "missing_original_instruction"}
             candidates.append({
                 "reservation_id": reservation_id, "at": datetime.now(UTC).isoformat(),
                 "failed_task_id": failed_task_id, "retry_of_link": failed_task_id,
@@ -508,25 +539,30 @@ async def ensure_retry_candidate(
             reserved = True
 
         from app.services.next_step_proposals import propose
+        original_title = re.search(r"^TITLE:[ \t]*(.+)$", original_instruction, re.MULTILINE)
         step = {
-            "title": f"[재작업 {failed_task_id}] {row['title']} — {reason}"[:200],
+            "title": f"[재작업 {failed_task_id}] {original_title.group(1) if original_title else '실패 작업 원범위 재시도'} — {reason}"[:200],
             "tool": "pipeline_runner_submit", "risk": "medium", "rollback": "커밋 revert",
             "detail": (
                 f"실패한 job id: {failed_task_id}\n사유: {reason}\n"
                 f"GOAL_ID: {goal_id}\nMILESTONE_ID: {milestone_id}\n"
                 f"RETRY_OF_LINK: {failed_task_id}\n"
                 "REMEDIATION_PURPOSE: failed_link_retry\n"
-                "담당자는 위 메타데이터 줄을 러너 지시서에 그대로 포함하세요."
+                "아래 원 지시서의 TASK_ID·허용 파일·검증 명령과 범위를 그대로 유지하세요.\n\n"
+                + original_instruction
             ),
         }
         proposal = await propose(
             session_id=str(session_id), steps=[step],
-            context="실패 링크 재작업 후보", tenant_id=tenant_id,
+            context="실패 링크 재작업 후보", tenant_id=tenant_id, preserve_detail=True,
         )
         cards = proposal.get("cards") or []
         auto = [item for item in proposal.get("auto") or [] if item.get("queued")]
         card_id = cards[0]["id"] if cards else auto[0].get("queue_id") if auto else None
         card_kind = "approval" if cards else "auto_queue" if auto else None
+        await _retry_event(conn, tenant_id, failed_task_id, "created" if card_id else "skipped",
+                           {"reason": reason if card_id else "proposal_not_queued",
+                            "reservation_id": reservation_id, "card_id": card_id})
         queue_reused = bool(not cards and auto and auto[0].get("queue_reused"))
     except Exception as exc:  # noqa: BLE001 — blocked transition must continue
         logger.warning("goal_retry_candidate_failed milestone=%s error=%s",

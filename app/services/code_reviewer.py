@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import hashlib
+import fnmatch
 import json
 import logging
 import math
@@ -82,16 +83,16 @@ _PATH_TOKEN_RE = re.compile(
     r"[A-Za-z0-9._/\-]+)"
 )
 _SCOPE_DECLARATION_RE = re.compile(
-    r"^\s*(?:[-*]\s*)?"
+    r"^\s*(?:[\#>*-]+\s*)?"
     r"(?:exact\s+authorized\s+(?:files?|paths?)|authorized\s+(?:files?|paths?)|"
     r"allowed(?:\s+(?:files?|paths?|scope))?|file\s+scope|path\s+scope|"
-    r"허용\s*(?:파일|경로|범위)|수정\s*허용\s*(?:파일|경로))"
-    r"\s*:\s*(.*)$",
+    r"허용\s*(?:파일|경로|범위)|(?:수정|변경)\s*허용(?:\s*(?:파일|경로))?)"
+    r"(?:\s*:\s*(.*)|\s*)$",
     re.IGNORECASE,
 )
 _SCOPE_PATH_RE = re.compile(
     r"(?:^|[\s,`'\"(])"
-    r"((?:/?[\w.-]+/)+[\w.-]+|"
+    r"((?:/?[\w.*?\[\]-]+/)+[\w.*?\[\]-]+|"
     r"[\w.-]+\.(?:py|pyi|js|jsx|ts|tsx|sql|md|json|ya?ml|toml|sh|html|css))"
 )
 _EXCLUDED_REVIEW_MODELS_RE = re.compile(
@@ -790,25 +791,48 @@ def _normalize_scope_path(path: str) -> str:
     return normalized
 
 
+def _scope_path_matches(path: str, allowed: str) -> bool:
+    """Match anchored path globs: only ** crosses directory boundaries."""
+    path = unicodedata.normalize("NFC", path)
+    if path == allowed or path.startswith(f"{allowed}/"):
+        return True
+    parts = path.split("/")
+    positions = {0}
+    for token in allowed.split("/"):
+        if token == "**":
+            positions = set(range(min(positions), len(parts) + 1)) if positions else set()
+        else:
+            positions = {i + 1 for i in positions
+                         if i < len(parts) and fnmatch.fnmatchcase(parts[i], token)}
+    return len(parts) in positions
+
+
 def _extract_explicit_scope_paths(instruction: str) -> set[str]:
     """Return paths only from a labelled file/path allowlist declaration."""
     paths: set[str] = set()
     in_scope_block = False
+    block_has_paths = False
 
     for line in unicodedata.normalize("NFC", instruction or "").splitlines():
         declaration = _SCOPE_DECLARATION_RE.match(line)
         if declaration:
             in_scope_block = True
-            candidate_text = declaration.group(1)
+            block_has_paths = False
+            candidate_text = declaration.group(1) or ""
         elif in_scope_block:
             candidate_text = line.strip()
             if not candidate_text:
+                if block_has_paths:
+                    in_scope_block = False
+                continue
+            if re.match(r"^#{1,6}\s", candidate_text):
                 in_scope_block = False
                 continue
         else:
             continue
 
         matches = list(_SCOPE_PATH_RE.finditer(candidate_text))
+        block_has_paths = block_has_paths or bool(matches)
         if in_scope_block and not declaration and not matches:
             in_scope_block = False
             continue
@@ -2217,11 +2241,14 @@ def _precheck_preservation_gate(
         if str(extra_path) not in changed_paths:
             changed_paths.append(str(extra_path))
     if allowed_paths and changed_paths:
+        mentioned_paths = {
+            _normalize_scope_path(match.group(1))
+            for match in _SCOPE_PATH_RE.finditer(unicodedata.normalize("NFC", instruction or ""))
+        }
         out_of_scope = [
             path for path in changed_paths
-            if not any(
-                unicodedata.normalize("NFC", path) == allowed
-                or unicodedata.normalize("NFC", path).startswith(f"{allowed}/")
+            if _normalize_scope_path(path) not in mentioned_paths and not any(
+                _scope_path_matches(path, allowed)
                 for allowed in allowed_paths
             )
         ]
