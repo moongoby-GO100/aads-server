@@ -18,6 +18,15 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TESTDEPS_DIR="${AADS_TESTDEPS_DIR:-/root/aads/.testdeps}"
 ACTIVE_CONTAINER_FILE="${AADS_ACTIVE_CONTAINER_FILE:-/root/aads/aads-server/.active_container}"
 
+if [[ "${1:-}" == "--review-evidence-isolated" ]]; then
+    [[ $# == 1 ]] || exit 2
+    bash "$REPO_ROOT/scripts/verify_review_evidence_isolated.sh"
+    isolated_rc=$?
+    # 현재 실행 중인 구버전 runner에서도 필수 DB 미검증을 통과시키지 않는다.
+    [[ "$isolated_rc" == 2 ]] && exit 1
+    exit "$isolated_rc"
+fi
+
 targets=("$@")
 if [ ${#targets[@]} -eq 0 ]; then
     targets=("tests/unit")
@@ -373,8 +382,22 @@ fi
 
 # 원격 파일 도구 테스트는 host.docker.internal 로 SSH 를 건다.
 # 운영 컨테이너가 가진 것과 같은 조건을 임시 컨테이너에도 준다.
+test_network_args=(--add-host host.docker.internal:host-gateway)
+if [[ -n "${REVIEW_EVIDENCE_NETWORK:-}" ]]; then
+    # --network container:... 와 --add-host 는 Docker에서 동시 사용 불가.
+    test_network_args=(--network "$REVIEW_EVIDENCE_NETWORK")
+fi
+# 호스트의 실제 gitleaks(정적 바이너리)를 읽기 전용으로 얹는다. 없으면 얹지 않으며,
+# 필요한 시험(test_review_evidence_isolated_candidate)이 skip 이 아니라 실패로 알린다.
+gitleaks_mount=()
+host_gitleaks="$(readlink -f "$(command -v gitleaks 2>/dev/null)" 2>/dev/null || true)"
+if [ -n "$host_gitleaks" ] && [ -f "$host_gitleaks" ] && [ -x "$host_gitleaks" ]; then
+    gitleaks_mount=(-v "$host_gitleaks":/usr/local/bin/gitleaks:ro)
+fi
 ut_docker_run \
-    --add-host host.docker.internal:host-gateway \
+    "${test_network_args[@]}" \
+    ${gitleaks_mount[@]+"${gitleaks_mount[@]}"} \
+    -e REVIEW_EVIDENCE_TEST_DB_URL \
     -v /root/.ssh:/root/.ssh:ro \
     -v "$REPO_ROOT":/app \
     "${dashboard_mount[@]}" \

@@ -4377,7 +4377,7 @@ async def retry_review(
         row = await conn.fetchrow(
             """
             SELECT job_id, project, status, git_diff, instruction,
-                   chat_session_id, review_flag_category, error_detail
+                   chat_session_id, review_flag_category, error_detail, result_output, commit_hash
             FROM pipeline_jobs
             WHERE job_id = $1 AND tenant_id = $2::uuid
             """,
@@ -4396,11 +4396,26 @@ async def retry_review(
         if not git_diff.strip():
             raise HTTPException(status_code=409, detail="재검수 차단: 저장된 git diff가 없습니다")
 
+        # Existing storage has no RESULT-to-diff/attempt digest binding. A commit
+        # mentioned in RESULT alone cannot establish that binding after rebase.
+        stored_sha = str(row["commit_hash"] or "")
+        sha_mentioned = bool(re.fullmatch(r"[0-9a-fA-F]{40}", stored_sha)
+                             and stored_sha in (row["result_output"] or ""))
+        result_origin = (
+            "[출처 미확인: 동일 작업 행; 시도/diff SHA 결합 없음; "
+            f"저장 commit 언급={sha_mentioned}]\n"
+        )
         verdict = await review_code_diff(
             project=row["project"],
             job_id=job_id,
             diff=git_diff,
             instruction=row["instruction"] or "",
+            # Stored diff/RESULT share this tenant-scoped row, but legacy rows do
+            # not attest an attempt/diff hash. Never claim SHA verification.
+            result_output=(
+                result_origin + row["result_output"]
+                if row["result_output"] else None
+            ),
         )
 
         if verdict.verdict == "APPROVE":

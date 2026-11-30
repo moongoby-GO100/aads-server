@@ -1,0 +1,337 @@
+# 리뷰 증거 복구 및 격리검증 기록
+ document_key: review-evidence-isolated-verification
+ source_task_id: runner-1aa2fb72
+ RESULT: 구현 복원, 호스트 필수 DB 검증 미완료로 승인대기 자격 미충족. 자동 반복 없음.
+ 정본 등록: WORKER_SCOPE_EXEMPT canonical_registration. 열람 링크 미제공.
+
+STEP 0 조사/분류 (코드 수정 전 기존 구현 목록 조사 수행)
+유지: code_review.py 요청/응답 모델, deadline, payload hash, scheduler,
+_execute_review_request, _resume_stored_request, revert attestation,
+동기 review_code_diff / 비동기 create / resume / poll 엔드포인트.
+수정: 요청 모델의 optional RESULT 입력 및 PrivateAttr 정제, payload hash,
+executor의 durable evidence 읽기, async insert. result_evidence 없는 legacy hash/NULL 유지.
+유지: pipeline_runner.py 기존 모델/설정/작업/승인/의존성/보관 엔드포인트 및 DB 접점.
+수정: retry_review 인증 의존성/tenant SQL 범위와 해당 row의 RESULT 전달.
+유지: code_reviewer.py 모델 라우팅, call 경계, preservation gate, 기존 리뷰 저장.
+신규(원본 복원): prepare_result_evidence / format_result_evidence.
+수정: review_code_diff optional unverified self-report 프롬프트 전달.
+유지: 두 셸 작업/리뷰/재작업 계보/cap/승인/DB 이벤트 흐름.
+신규(원본 복원): review_body_with_current_result 최초 RESULT 전달.
+수정: self_verify_extract wrapper/pytest 대상 필수 검사(명시 섹션 포함),
+self_verify_classify 전용 모드 nonzero fail. .sh/.local 함수 동일.
+유지: run_unit_tests.sh 일반 인자/기본 전체시험/UT flock/timeout/cleanup,
+034aaab9의 기존 DB 환경변수 전달. 수정: 전용 모드 및 pytest 컨테이너 전용 DSN/network 전달.
+신규: 격리 adapter, idempotent migration, 원본 4개 evidence 시험 복원.
+수정: DB 시험의 DROP SCHEMA 대신 transaction rollback, extractor 회귀 및 fixture 갱신.
+신규: 이 허용 .txt 원시 검증 기록. 삭제 없음. 허용 외 파일 변경 없음.
+마운트/테이블은 제공된 AAG 기준을 따랐으며 새 공개 조회 경로 없음.
+
+복원 원본: ec8af58027169e3c745b1b9f4a05472cb294b6b6 (로컬 cat-file=commit).
+원본 기능 diff git apply --check rc=0 후 허용 파일만 선별 복원.
+기존 main의 unrelated 코드와 재작업 cap을 교체하지 않음.
+완료 commit SHA 없음: worker commit/stage/push 수행 안 함.
+롤백: 승인 전 후보 폐기, push 후 선별 revert 검수. 운영 변경 없음.
+
+격리 설계: postgres:16 disposable 컨테이너, network none, 호스트 포트/볼륨 없음.
+시험 컨테이너가 해당 loopback network에 합류. 운영 DSN 추론/사용 없음.
+준비 120초, readiness 최대 30회 x (3초 + 1초), 시험 wrapper 780초.
+일반 wrapper 한 번만 호출하므로 UT flock 중첩 없음. 일반 모드 동작 유지.
+전용 모드는 정확히 단독 토큰만 허용, 내부 unavailable=2를 외부 1로 바꿔
+현재 실행 중인 구버전 runner도 unavailable 성공 처리하지 못하게 함.
+DB 미구성/skip/수집0/준비실패/시험실패 nonzero.
+호스트 adapter stdout/stderr는 공통 secret_redact로 가린 뒤 /tmp/aads_pipeline_artifacts/*.txt
+영구 보존. stdout에 artifact 경로 및 HEAD/source hashes/status/rc/pass/skip 기록.
+기존 runner 게이트의 DB review_feedback/runner event 로그로 경로 조회 가능.
+commit 후 worktree에는 영구 로그/보고서를 새로 쓰지 않음(XML은 임시 생성 후 cleanup).
+호스트 실제 결과와 commit SHA 연결은 Runner 후처리/검수 책임. 미리 성공 주장 안 함.
+
+차단: Docker 데몬 접근 불가로 실제 격리 PostgreSQL 미실행.
+정상 commit hook은 Runner 후처리 책임이며 worker가 통과 주장하지 않음.
+runner-5f292b80 원 instruction DB 대조: timeout 5 psql -X -w -d aads -Atc
+SELECT instruction FROM pipeline_jobs WHERE job_id='runner-5f292b80'
+rc=2, stderr='psql: error:' (연결 불가). 원시 stdout 파일도 이 호스트에서 없음.
+직전 실패를 성공으로 바꾸지 않음. 보안 인수조건 DB 대조 미완료.
+
+원시 검증 기록 (아래 stdout/stderr는 합성 fixture 이외 비밀값 없음):
+
+호스트 명령: bash scripts/run_unit_tests.sh --review-evidence-isolated (rc=1; 내부 docker unavailable=2)
+[review-evidence] artifact=/tmp/aads_pipeline_artifacts/review-evidence-20261130T120059Z-oTWw4A.txt
+리뷰 증거 격리 검증 / review-evidence-isolated-verification
+hostname=vmi3725547
+be7a8df317f11127b99ec41181476ab946274214
+ M app/api/code_review.py
+ M app/api/pipeline_runner.py
+ M app/services/code_reviewer.py
+ M scripts/pipeline-runner.sh
+ M scripts/pipeline-runner.sh.local
+ M scripts/run_unit_tests.sh
+ M tests/unit/test_runner_pre_review_self_verify.py
+?? migrations/20261130_code_review_result_evidence.sql
+?? scripts/verify_review_evidence_isolated.sh
+?? tests/unit/test_code_reviewer_result_evidence.py
+?? tests/unit/test_review_evidence_access.py
+?? tests/unit/test_review_evidence_persistence.py
+?? tests/unit/test_runner_review_evidence_lifecycle.py
+7d519b974523ab988fa99cd9f4cd35927662bae20349d121d8278a4ae7aa0ccf  /tmp/aads-wt-runner-1aa2fb72/app/api/code_review.py
+2b4d054663fde1698998a3accf9d54efe121eb950b1397a1987a05d5cf0e76e6  /tmp/aads-wt-runner-1aa2fb72/app/api/pipeline_runner.py
+a6b5218d30a628670bd57ce750aa0a3223e2dbbc77782018e0e44db5f1b72441  /tmp/aads-wt-runner-1aa2fb72/app/services/code_reviewer.py
+aa795053d81957d32234596e7d9f42468b5dccffbd7b808fdb3e73f663134f80  /tmp/aads-wt-runner-1aa2fb72/scripts/pipeline-runner.sh
+aa795053d81957d32234596e7d9f42468b5dccffbd7b808fdb3e73f663134f80  /tmp/aads-wt-runner-1aa2fb72/scripts/pipeline-runner.sh.local
+139957940a0f5d0e84d1c9594e5999d4253c2ec33f09623fc9fc31cfe6ab91d9  /tmp/aads-wt-runner-1aa2fb72/scripts/run_unit_tests.sh
+20daa6dfd7740406df1aa5b5953fa53dfe962ee814a622baf67ece474f4e98a5  /tmp/aads-wt-runner-1aa2fb72/scripts/verify_review_evidence_isolated.sh
+1a4bebfc36dc6510a6159daaf6a90b56cb3a022c5548a71497cb188e471855a7  /tmp/aads-wt-runner-1aa2fb72/tests/unit/test_code_reviewer_result_evidence.py
+f9ead647b93669a81ff11b4cf04811d5be24ce7853d64746c2a4a951745962f5  /tmp/aads-wt-runner-1aa2fb72/tests/unit/test_review_evidence_access.py
+0d7a47c9dc9ac8f4572aa7e41ec849036e3fe2c068f5fad7a7e72c9c9f4d2d4b  /tmp/aads-wt-runner-1aa2fb72/tests/unit/test_review_evidence_persistence.py
+c78713316350c8b4c5795936863ef816f5d720b40d3b444c3c0ddbbd4ba53af4  /tmp/aads-wt-runner-1aa2fb72/tests/unit/test_runner_review_evidence_lifecycle.py
+bb094d8330b0ed5f7f428761adfe57fe1c8fa4dbedbae2b9f6d09fd3d2e1f85b  /tmp/aads-wt-runner-1aa2fb72/migrations/20261130_code_review_result_evidence.sql
+docker unavailable; DB verification NOT executed; rc=2
+
+호스트 명령: bash scripts/run_unit_tests.sh tests/unit/test_runner_pre_review_self_verify.py (rc=2)
+[run_unit_tests] docker 데몬 접근 불가(샌드박스 안 실행 의심) — 러너 본체가 샌드박스 밖에서 이 게이트를 다시 실행한다.
+
+샌드박스 안 docker 불가 — 러너 본체 게이트에 위임
+
+최종 로컬 검증 명령:
+JWT_SECRET_KEY=[synthetic test key] PYTHONPATH=/root/aads/.testdeps:/tmp/workitem-r2-deps python3 -m pytest tests/unit/test_code_reviewer_result_evidence.py tests/unit/test_review_evidence_access.py tests/unit/test_review_evidence_persistence.py tests/unit/test_runner_review_evidence_lifecycle.py tests/unit/test_runner_pre_review_self_verify.py -q --tb=short
+...............s........................................................ [ 69%]
+...............................                                          [100%]
+102 passed, 1 skipped in 21.04s
+rc=0; 실제 DB 시험 1 skipped (미검증)
+초기 로컬 시행: python3 -m pytest 는 pytest 모듈 없음(rc=1), 의존성 경로를 추가한 첫 4개 시험은 JWT_SECRET_KEY 미설정으로 수집 오류(rc=2).
+초기 셸 시험: 77 passed / 5 failed (새 대상 검사에 맞는 quoted-path fixture 및 복원된 revert 블록 경계 fixture 수정 후 재검증).
+
+검증: bash -n scripts/pipeline-runner.sh scripts/pipeline-runner.sh.local scripts/verify_review_evidence_isolated.sh scripts/run_unit_tests.sh rc=0
+python3 -m compileall -q [변경 Python 8개] rc=0
+ruff check --select F821,F811 [변경 Python 8개] rc=0: All checks passed!
+git diff --check rc=0
+gitleaks version: 8.30.1
+명령: gitleaks git --pre-commit --staged --redact --no-banner .
+임시 GIT_INDEX_FILE/GIT_OBJECT_DIRECTORY, 원본 object는 read-only alternate. read-tree HEAD + hash-object/update-index; 실제 index 미변경.
+1:02PM INF 0 commits scanned.
+1:02PM INF scanned ~45997 bytes (46 KB) in 500ms
+1:02PM INF no leaks found
+temporary-index staged scan rc=0
+
+최종 source hashes (앞의 호스트 실행 로그는 그 실행 시점 snapshot):
+7d519b974523ab988fa99cd9f4cd35927662bae20349d121d8278a4ae7aa0ccf  app/api/code_review.py
+2b4d054663fde1698998a3accf9d54efe121eb950b1397a1987a05d5cf0e76e6  app/api/pipeline_runner.py
+a6b5218d30a628670bd57ce750aa0a3223e2dbbc77782018e0e44db5f1b72441  app/services/code_reviewer.py
+bb094d8330b0ed5f7f428761adfe57fe1c8fa4dbedbae2b9f6d09fd3d2e1f85b  migrations/20261130_code_review_result_evidence.sql
+aa795053d81957d32234596e7d9f42468b5dccffbd7b808fdb3e73f663134f80  scripts/pipeline-runner.sh
+aa795053d81957d32234596e7d9f42468b5dccffbd7b808fdb3e73f663134f80  scripts/pipeline-runner.sh.local
+987330e0c889788818c1b205ee17aa671d5774ff6b0a6340820a5b5b76f293b5  scripts/run_unit_tests.sh
+d67c33a5ff8aca5c4a4c5b2e51efd2faa2682667f61497a932c4ad2ec1600251  scripts/verify_review_evidence_isolated.sh
+1a4bebfc36dc6510a6159daaf6a90b56cb3a022c5548a71497cb188e471855a7  tests/unit/test_code_reviewer_result_evidence.py
+f9ead647b93669a81ff11b4cf04811d5be24ce7853d64746c2a4a951745962f5  tests/unit/test_review_evidence_access.py
+0d7a47c9dc9ac8f4572aa7e41ec849036e3fe2c068f5fad7a7e72c9c9f4d2d4b  tests/unit/test_review_evidence_persistence.py
+3a15b160349f6a5c122f8cf3b74aba72040a5a4fae64b6fa7bd862f4c73cc629  tests/unit/test_runner_pre_review_self_verify.py
+c78713316350c8b4c5795936863ef816f5d720b40d3b444c3c0ddbbd4ba53af4  tests/unit/test_runner_review_evidence_lifecycle.py
+hostname=vmi3725547
+ M app/api/code_review.py
+ M app/api/pipeline_runner.py
+ M app/services/code_reviewer.py
+ M scripts/pipeline-runner.sh
+ M scripts/pipeline-runner.sh.local
+ M scripts/run_unit_tests.sh
+ M tests/unit/test_runner_pre_review_self_verify.py
+?? docs/reports/evidence/review-evidence-isolated-verification.txt
+?? migrations/20261130_code_review_result_evidence.sql
+?? scripts/verify_review_evidence_isolated.sh
+?? tests/unit/test_code_reviewer_result_evidence.py
+?? tests/unit/test_review_evidence_access.py
+?? tests/unit/test_review_evidence_persistence.py
+?? tests/unit/test_runner_review_evidence_lifecycle.py
+
+완료조건 판정: 원본 기능 복구 diff 및 로컬 회귀 확인. 호스트 두 명령 rc=0/skip=0, 실제 DB 로그, 정상 hook 확인은 미충족. 차단 사유를 유지하고 자동 반복하지 않음.
+
+=====================================================================
+후속 검증 추가 (runner-0e29f4b7, AADS-REVIEW-EVIDENCE-HOOK-VERIFY-20261130)
+RESUBMIT_OF=runner-1aa2fb72. 위 원본 기록은 보존하고 아래만 추가한다.
+=====================================================================
+복구: 원 후보 1c03a45e4b29d30668c36bfef5bb5b7b0cb6810b (로컬 cat-file=commit, 부모=현재 main dacbc826d).
+  git diff --binary HEAD 1c03a45e4 | git apply — 14파일 충돌 없이 복구. 이후 변경은 scripts/verify_review_evidence_isolated.sh 한 개
+  (정식 pre-commit 격리 검증 단계 추가 + 아래 결함 수정). 공유 .git/hooks, global config, runner-live, env/시크릿 변경 없음.
+신규 plumbing: 격리 복제본(mktemp, 종료 시 삭제)에 scripts/hooks/pre-commit 을 cmp 일치 확인 후 그대로 복사,
+  후보와 동일한 staged diff 를 만들어 직접 실행(timeout 900). 빈 staged diff 는 rc=1 로 거부. commit 은 만들지 않는다.
+발견·수정한 결함: 첫 구현은 HEAD~1..HEAD 를 검증했는데 미커밋 작업 트리에서는 직전 커밋(model_registry 3파일)이었다.
+  그 실행(artifact review-evidence-20261130T121758Z-wodrxq.txt)은 후보 검증으로 인정하지 않는다.
+  수정: 미커밋 변경이 있으면 mode=worktree(HEAD 기준 14파일 staged), 없으면 HEAD~1..HEAD.
+
+실행 1: bash scripts/run_unit_tests.sh tests/unit/test_runner_pre_review_self_verify.py -> 83 passed, rc=0
+실행 2: bash scripts/run_unit_tests.sh --review-evidence-isolated
+  DB(disposable postgres:16, network none): pytest_wrapper_rc=0, collected=20 passed=20 skip=0 failed=0
+  정식 pre-commit: mode=worktree base=dacbc826d98a65e74ec4aedcc853dd2c8fe0bb75, staged 14파일
+  hook sha256=5530b74e3288488041c62761562bde1be48d8168ce5fb25533b68bee5b46853b (저장소본=복제본 동일)
+  staged diff sha256=f993cb923aa5503edb29c05c8f7584c99eeb7458db4d758c055e6b3101515c12
+  Python 검수 통과(8파일), [hooks] 89 passed,
+  [runner] 단위 테스트 1 failed: tests/unit/test_pipeline_runner_push_stale_base.py::test_already_present_skips_push_instead_of_failing
+  pre_commit_hook_rc=1, outer rc=1, artifact=/tmp/aads_pipeline_artifacts/review-evidence-20261130T122445Z-GeC6r7.txt
+실패 원인(확인됨): 후보 회귀가 아니다. main(dacbc826d) 의 scripts/pipeline-runner.sh 는 line 23 에
+  AADS_RUNNER_JOB_ID="$job_id" git -C "$worktree_dir" push origin "${current_sha}:refs/heads/main" 를 이미 갖고(커밋 958896271 runner-dac7bbe0),
+  테스트가 기대하는 'PUSH_PRECHECK 가 첫 push 보다 앞' 순서가 base 에서 깨져 있다(index 507800 < 984 == False).
+  후보 적용 후 509958 < 2286 로 같은 이유로 실패. 수정하려면 허용 목록 밖 test_pipeline_runner_push_stale_base.py 변경 또는
+  dac7bbe0 의 함수 이동이 필요하므로 임의 수정하지 않고 차단 사유로 보고한다.
+미도달: 이 실패로 훅이 중단되어 AAG 구조 게이트 이후 단계의 정상 통과는 확인되지 않았다.
+  (직전 wrong-diff 실행에서는 AAG 게이트가 frontend.roots 대상 0개로 "스캔 불가" 를 냈다 — 복제본에 대시보드 소스가 없는 환경 제약 가능성, 미확인.)
+판정: 정상 hook 통과 증거 확보 실패(fail closed). 승인대기 자격 미충족. 최종 commit SHA·정상 커밋 성공을 주장하지 않는다.
+
+=== 2026-11-30 복구 실행 추가 기록 (runner-97a9c531; 위 원문은 보존) ===
+host=vmi3725547 base_sha=9e84ef335a58794229920f3ac62f31e5c55c3733 (patch 원 기준 dacbc826d98a65e74ec4aedcc853dd2c8fe0bb75)
+복구 원본: contabo116(server-116) logs/runner-diff/runner-0e29f4b7.patch 읽기 회수, sha256=35f44d05fb48962cfdbeeee64e65822205314b7f482550d3d20ddf5fb12eecd9 (일치). app/services/code_reviewer.py 마지막 hunk 는 c88009e6 의 _build_runner_commit_notice 와 컨텍스트 충돌 → 해당 한 줄 삽입만 수동 적용, 최신 main 코드는 덮어쓰지 않음. scripts/pipeline-runner.sh.local 은 HEAD 에서 이미 .sh 와 달라(c88009e6) .sh 와 동일하게 동기화.
+원시 artifact: /tmp/aads_pipeline_artifacts/wk/{cmd1,cmd2}.{out,err}, neg-guard/neg-order.{out,err}; 격리 로그 /tmp/aads_pipeline_artifacts/review-evidence-20261130T124709Z-bwNQJL.txt
+cmd1: bash scripts/run_unit_tests.sh tests/unit/test_pipeline_runner_push_stale_base.py tests/unit/test_runner_pre_review_self_verify.py -> rc=0, 92 passed, skip=0
+cmd2: bash scripts/run_unit_tests.sh --review-evidence-isolated -> rc=1. DB 시험 collected=20 passed=20 skip=0 failed=0 (db_verification_rc=0). 정식 scripts/hooks/pre-commit(sha256 5530b74e…8168 = 격리 clone 사본과 동일) 은 rc=1: 이 호스트에 aads-server 컨테이너가 없어(docker inspect: no such object) import 검증이 호스트 python3 로 떨어져 fastapi/structlog ModuleNotFoundError 3건. 훅 규칙은 변경하지 않음. 코드 결함이 아니라 호스트 환경 한계이며 contabo116 에서 재실행 필요 — 통과로 간주하지 않음.
+cmd3 bash -n pipeline-runner.sh rc=0; cmd4 bash -n pipeline-runner.sh.local rc=0; cmd5 git diff --check rc=0
+음성대조(스크립트 임시 변이 후 복원): skip guard 제거 -> 1 failed rc=1; precheck 를 push 호출 뒤로 이동 -> 1 failed rc=1
+소스 sha256:
+7d519b974523ab988fa99cd9f4cd35927662bae20349d121d8278a4ae7aa0ccf  app/api/code_review.py
+2b4d054663fde1698998a3accf9d54efe121eb950b1397a1987a05d5cf0e76e6  app/api/pipeline_runner.py
+9567161026ec7673a0b9af3d9fb247fb70b9012ae58c7fba175697d41f960f4f  app/services/code_reviewer.py
+f89c78cdeb2c333b6febacc62a54954250692beed4e4884e867bf733a3889869  scripts/pipeline-runner.sh
+f89c78cdeb2c333b6febacc62a54954250692beed4e4884e867bf733a3889869  scripts/pipeline-runner.sh.local
+987330e0c889788818c1b205ee17aa671d5774ff6b0a6340820a5b5b76f293b5  scripts/run_unit_tests.sh
+fc476a308dbf9d7bc01da7b5798db7e7e10fde634087b2dfcf1e255d21ef8c2a  scripts/verify_review_evidence_isolated.sh
+bfd48e7aab40f7435cad8e1454ba35cc2c2b560e91f48f745d36dbfb54848809  tests/unit/test_pipeline_runner_push_stale_base.py
+5530b74e3288488041c62761562bde1be48d8168ce5fb25533b68bee5b46853b  scripts/hooks/pre-commit
+git diff --stat(tracked): 8 files, 318 insertions(+), 21 deletions(-); 신규 untracked 6개 포함
+최종 commit SHA: 미생성(러너 후처리/검수 세션 책임). 승인·push·DB 핸드오버·정본 등록 미수행.
+
+======================================================================
+후속 검증 추가 (runner-629b17ea, AADS-REVIEW-EVIDENCE-EXTRACT-GUARD-20261130)
+RESUBMIT_OF=runner-97a9c531. 위 기록(원본 1aa2fb72, 0e29f4b7, 97a9c531)은 그대로 보존하고 아래만 추가한다.
+======================================================================
+[후보 복구]
+후보 ef9c0559c236f9d843530586069881e9326739e5 는 이 호스트(vmi3725547) Git object 로 존재(cat-file=commit), merge-base=현재 HEAD
+9e84ef335a58794229920f3ac62f31e5c55c3733 (최신 base 와 동일 → 충돌 없음). `git diff HEAD ef9c0559` 15파일 patch
+(sha256=36fb900cf257a99c55ae0f797f12ebec54a833cda0de90e7a3324e0c42333a4f, /tmp/cand-629b17ea.patch)를 작업트리에만 git apply.
+원 후보/patch/로그 삭제 없음. 운영 DB/시크릿 복사 없음. 워커는 commit·push·최종 SHA 를 만들지 않았다.
+
+[이번 변경: 기존 verify adapter plumbing 한 파일만 — scripts/verify_review_evidence_isolated.sh]
+정식 hook 이 호스트 python3 로 import 하다 fastapi/structlog 로 실패한 원인: 호스트에 aads-server 컨테이너가 없어
+(docker inspect: no such object) 훅이 PATH 의 python3 로 폴백. 보완(훅 파일·git config·docker 위장 없음, 호스트 전역 pip 없음):
+ 1) 격리 clone 안에 임시 venv 생성, requirements.runtime.lock 설치, 그 python3 가 fastapi/structlog 를 실제 import 하는지 확인.
+    실패 시 "검증 미완료" rc=1.
+ 2) AADS_DASHBOARD_WORKDIR=/root/aads/aads-dashboard (scan_aads.py 가 문서화한 읽기 입력; AAG 게이트가 ../aads-dashboard/src 요구).
+    src 가 없으면 "검증 미완료" rc=1.
+ 3) 훅 docker 분기(.env 없음)와 동일한 import 전용 더미 값(JWT_SECRET_KEY 등 3개)만 주입. 운영 .env 사용 안 함.
+시행 이력(모두 보존, 통과로 간주하지 않음): run1 venv 만 → JWT_SECRET_KEY 미설정 import 실패 rc=1 (/tmp/iso-629b17ea-run1-hook-rc1.out);
+ run2 + 더미 값 → AAG 스캔 불가(대시보드 소스 없음) rc=1 (/tmp/iso-629b17ea-run2-hook-rc1-aag.out); run3(최종) 아래, rc=0.
+
+[실행 중인 runner-live 추출기 격리 실행 — 함수 self_verify_extract 만 정규식으로 잘라 실행, 전체 source 미사용]
+runner-live sha256=72ab837094b9c792b0e6a4bcd2799e76d0f8f6df9462a9c2efa511304dc49162 (/root/aads/runner-live/scripts/pipeline-runner.sh, 2026-11-30 03:33)
+입력: 이 instruction 의 허용 파일 목록 + "## 검증 명령" 섹션. 원시 결과(rc=0):
+command	bash scripts/run_unit_tests.sh tests/unit/test_pipeline_runner_push_stale_base.py tests/unit/test_runner_pre_review_self_verify.py
+command	bash scripts/run_unit_tests.sh --review-evidence-isolated
+(허용 파일 목록의 scripts/run_unit_tests.sh 단독 경로는 명령으로 추출되지 않음.)
+
+[최종 검증, 마지막 변경 후]
+cmd1: bash scripts/run_unit_tests.sh tests/unit/test_pipeline_runner_push_stale_base.py tests/unit/test_runner_pre_review_self_verify.py
+      -> rc=0, 92 passed, skip=0 (image localhost:5000/aads-server:6c676af31e97 = sha256:cf62c48f0e3d23d00d759b5bcf33889c4a06ab7105782e2a38a907f5b202ae61)
+cmd2: bash scripts/run_unit_tests.sh --review-evidence-isolated -> FINAL_RC=0. 실제 DB(postgres:16 disposable, network none)
+      collected=20 passed=20 skip=0 failed=0, migration 최초/반복·접근제어·증거 생명주기 포함. 정식 hook pre_commit_hook_rc=0
+      (runner 516 passed, hooks 89 passed, gitleaks --redact 통과(차단/미설치 경고 없음), AAG 고정선 대비 증가 없음).
+      원시 artifact: /tmp/aads_pipeline_artifacts/review-evidence-20261130T132614Z-z9rimV.txt (호스트 vmi3725547)
+      hook 이 남긴 경고: migrations/20261130_code_review_result_evidence.sql:2 lock_timeout 권장 경고(차단 아님, 기존 후보 내용).
+bash -n pipeline-runner.sh rc=0; bash -n pipeline-runner.sh.local rc=0; bash -n verify_review_evidence_isolated.sh rc=0; git diff --check rc=0
+interpreter(hook import)=/tmp/review-evidence-hook-5Cyv1v/venv/bin/python3 (fastapi/structlog 해당 venv 에서 import 확인); lock sha256=45839458a5638256c49f508373b9367650acc33cf526d2f1b6ba4b65832f558a
+dashboard source: /root/aads/aads-dashboard HEAD=fe118cbf3c1fa80d34a1e1a1cbaaf5ca240c8e1e (dirty 1건, 읽기 전용 사용)
+base=head=9e84ef335a58794229920f3ac62f31e5c55c3733, mode=worktree, staged diff sha256=a041ea948926fda45f07feba06d799061f23274812b3a1e7b43612bc80eef3c2
+ (이 해시는 hook 실행 시점의 15파일 staged diff 이며, 이 증거 txt 를 이어 쓰기 전 상태다. 이 문단 추가로 증거 파일 해시는 달라진다.)
+source sha256: hook=5530b74e3288488041c62761562bde1be48d8168ce5fb25533b68bee5b46853b (저장소본=복제본)
+ app/api/code_review.py 7d519b97…0ccf / app/api/pipeline_runner.py 2b4d0546…76e6 / app/services/code_reviewer.py 95671610…0f4f
+ scripts/pipeline-runner.sh = .local f89c78cd…9869 / scripts/run_unit_tests.sh 987330e0…93b5 / scripts/verify_review_evidence_isolated.sh ab3287f9…1e0
+음성대조(skip guard 삭제 / precheck 를 push 뒤로 이동)는 후보의 기존 시험을 변경 없이 유지했으며 cmd1 92 passed 에 포함된다.
+ 이번 세션에서 별도 변이 재실시는 하지 않았다.
+
+[hook 원시 stdout/stderr (최종 run3, 색상 코드 포함 원문 /tmp/iso-629b17ea.out)]
+command: timeout 900 .git/hooks/pre-commit (cwd=isolated clone, PATH=venv/bin first)
+dashboard_source=/root/aads/aads-dashboard head=fe118cbf3c1fa80d34a1e1a1cbaaf5ca240c8e1e dirty=1
+[pre-commit] Python 코드 검수 시작...
+  [0;32m✅[0m app/api/code_review.py
+  [0;32m✅[0m app/api/pipeline_runner.py
+  [0;32m✅[0m app/services/code_reviewer.py
+  [0;32m✅[0m tests/unit/test_code_reviewer_result_evidence.py
+  [0;32m✅[0m tests/unit/test_pipeline_runner_push_stale_base.py
+  [0;32m✅[0m tests/unit/test_review_evidence_access.py
+  [0;32m✅[0m tests/unit/test_review_evidence_persistence.py
+  [0;32m✅[0m tests/unit/test_runner_pre_review_self_verify.py
+  [0;32m✅[0m tests/unit/test_runner_review_evidence_lifecycle.py
+[0;32m[pre-commit] Python 검수 통과[0m
+[pre-commit] 마이그레이션 내부 트랜잭션·잠금 제한 검사...
+migrations/20261130_code_review_result_evidence.sql:2: [경고] 첫 DDL 앞에 SET LOCAL lock_timeout 이 없습니다 (권장: SET LOCAL lock_timeout = '5s';)
+[pre-commit] 단위 테스트 [runner] 실행: tests/unit/test_pipeline_runner_watchdog_host_scope.py tests/unit/test_pipeline_runner_live_slot_safety.py tests/unit/test_pipeline_runner_done_requires_live_image.py tests/unit/test_pipeline_runner_deploy_queued_finalizer.py tests/unit/test_pipeline_st
+  ✅ [runner] 테스트 통과: 516 passed
+[pre-commit] 단위 테스트 [hooks] 실행: tests/unit/test_dup_guard.py tests/unit/test_pre_commit_test_map.py tests/unit/test_precommit_rauth_check.py
+  ✅ [hooks] 테스트 통과: 89 passed
+[0;32m[커밋 완결성] import 대상 모두 추적됨[0m
+[AAG 구조 게이트] 고정선 대비 증가 없음
+pre_commit_hook_rc=0
+rc=0 artifact=/tmp/aads_pipeline_artifacts/review-evidence-20261130T132614Z-z9rimV.txt
+FINAL_RC=0
+
+[후처리/검수 세션 확인 책임]
+워커는 최종 commit SHA 를 만들지 않았고 push·handover·정본 등록을 하지 않았다. runner 후처리/검수 세션이 commit SHA, push, DB handover,
+정본 등록을 확인한다. 후보 ef9c0559 는 contabo116 에 아직 없고, 코드 guard(무인자 차단)는 실행 중 runner-live host 에 미반영이다.
+이번 self-verify 전체 시험 오실행(허용 파일 목록의 wrapper 경로)은 GO100 프런트 build-verify 1200초 문제와 별개다.
+오류사전 runner.self_verify_allowlist_path_execution 의 기존 원인/예방은 변경하지 않았다(DB 사전은 이번에 수정하지 않음).
+
+
+## 재시도 runner-a4e3895a 추가 기록 (append)
+후보 snapshot 교정(staged/unstaged/untracked 구분, index!=worktree fail-closed, snapshot↔clone 해시 대조, hook 후 index 불변 확인) 및 gitleaks git --staged --no-banner --redact 필수 게이트 추가 후의 최종 실행.
+원시 artifact(repo 밖, 보존): /tmp/aads_pipeline_artifacts/review-evidence-20261130T142515Z-2VRY16.txt
+이 문서 자체를 추가하면 후보 해시가 달라진다. 아래는 문서 추가 전 실행분이며 최종 게이트 artifact 는 repo 밖에 새로 남는다.
+
+리뷰 증거 격리 검증 / review-evidence-isolated-verification
+hostname=vmi3725547
+9e84ef335a58794229920f3ac62f31e5c55c3733
+candidate: mode=worktree head=9e84ef335a58794229920f3ac62f31e5c55c3733 base=9e84ef335a58794229920f3ac62f31e5c55c3733 staged=0 unstaged=8 untracked=8 changed_files=16
+candidate_files_sha256=34a475ffda5dd56e4df5c49da702d9186528cc40a87b58ddfeefc8d4bd21b725
+command: timeout 120 docker run disposable postgres:16 (network=none, no volumes); DSN configured=true
+collected=20 passed=20 skip=0 failed=0
+db_verification_rc=0
+hook verification: clone=/tmp/review-evidence-hook-fiKLzZ
+snapshot_entries=16 snapshot_manifest_sha256=08c8e06b27b23675475109d09ca9a759bac998e10bcadda9503eaa2a69b79d0e
+base_sha=9e84ef335a58794229920f3ac62f31e5c55c3733 head_sha=9e84ef335a58794229920f3ac62f31e5c55c3733 mode=worktree
+staged_diff_sha256_before_hook=05445e96ccf5d56a10f0d980e1811496eb7766d79bf31c1c449934be6018543a
+hook_path=/tmp/review-evidence-hook-fiKLzZ/repo/.git/hooks/pre-commit
+5530b74e3288488041c62761562bde1be48d8168ce5fb25533b68bee5b46853b  /tmp/aads-wt-runner-a4e3895a/scripts/hooks/pre-commit
+5530b74e3288488041c62761562bde1be48d8168ce5fb25533b68bee5b46853b  /tmp/review-evidence-hook-fiKLzZ/repo/.git/hooks/pre-commit
+staged files:
+ 16 files changed, 1563 insertions(+), 21 deletions(-)
+interpreter: python3=/usr/bin/python3 Python 3.12.3 bash=5.2.21(1)-release git=git version 2.43.0 docker=Docker version 29.1.3, build 29.1.3-0ubuntu3~24.04.2
+db_image: sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a ["postgres@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a"]
+gitleaks_path=/usr/local/bin/gitleaks sha256=88f91962aa2f93ac6ab281d553b9e125f5197bbbce38f9f2437f7299c32e5509
+gitleaks_version=8.30.1
+command: cd clone && timeout 120 /usr/local/bin/gitleaks git --staged --no-banner --redact
+[90m3:26PM[0m [32mINF[0m [1m0 commits scanned.[0m
+[90m3:26PM[0m [32mINF[0m [1mscanned ~91408 bytes (91.41 KB) in 494ms[0m
+[90m3:26PM[0m [32mINF[0m [1mno leaks found[0m
+gitleaks_rc=0
+gitleaks_gate: pass
+command: python3 -m venv /tmp/review-evidence-hook-fiKLzZ/venv && pip install -r requirements.runtime.lock (timeout 540)
+venv_interpreter=/tmp/review-evidence-hook-fiKLzZ/venv/bin/python3
+fastapi=/tmp/review-evidence-hook-fiKLzZ/venv/lib/python3.12/site-packages/fastapi/__init__.py
+structlog=/tmp/review-evidence-hook-fiKLzZ/venv/lib/python3.12/site-packages/structlog/__init__.py
+[AAG 구조 게이트] 고정선 대비 증가 없음
+pre_commit_hook_rc=0
+staged_diff_sha256_after_hook=05445e96ccf5d56a10f0d980e1811496eb7766d79bf31c1c449934be6018543a
+snapshot_entries=16 snapshot_manifest_sha256=08c8e06b27b23675475109d09ca9a759bac998e10bcadda9503eaa2a69b79d0e
+git status (final):
+ M app/api/code_review.py
+ M app/api/pipeline_runner.py
+ M app/services/code_reviewer.py
+ M scripts/pipeline-runner.sh
+ M scripts/pipeline-runner.sh.local
+ M scripts/run_unit_tests.sh
+ M tests/unit/test_pipeline_runner_push_stale_base.py
+ M tests/unit/test_runner_pre_review_self_verify.py
+?? .review-evidence-eZ433P.xml
+?? docs/reports/evidence/review-evidence-isolated-verification.txt
+?? migrations/20261130_code_review_result_evidence.sql
+?? scripts/verify_review_evidence_isolated.sh
+?? tests/unit/test_code_reviewer_result_evidence.py
+?? tests/unit/test_review_evidence_access.py
+?? tests/unit/test_review_evidence_isolated_candidate.py
+?? tests/unit/test_review_evidence_persistence.py
+?? tests/unit/test_runner_review_evidence_lifecycle.py
+rc=0 artifact=/tmp/aads_pipeline_artifacts/review-evidence-20261130T142515Z-2VRY16.txt

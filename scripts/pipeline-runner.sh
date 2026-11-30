@@ -1,4 +1,34 @@
 #!/usr/bin/env bash
+
+# Redact complete current-execution output before it crosses the review boundary.
+# No DB lookup, RESULT write, phase transition, or logging of evidence here.
+review_body_with_current_result() {
+    PYTHONPATH="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)${PYTHONPATH:+:$PYTHONPATH}" python3 -c '
+import json, sys
+try:
+    from app.core.secret_redact import redact_text
+except ImportError:
+    # Remote bundles contain scripts only. Preserve COMPLETE input for the
+    # API redaction boundary; never truncate an unredacted fallback.
+    redact_text = None
+body = json.loads(sys.argv[1])
+with open(sys.argv[2], encoding="utf-8", errors="replace") as stream:
+    raw = stream.read()
+    body["result_output_original_chars"] = len(raw)
+    clean = redact_text(raw) if redact_text else raw
+    if redact_text:
+        body["result_output_redacted_chars"] = len(clean)
+    clipped = bool(redact_text and len(clean) > 10000)
+    if clipped:
+        clean = clean[:5000] + "\n[... evidence truncated ...]\n" + clean[-4900:]
+    while redact_text and len(json.dumps(clean, ensure_ascii=False)) > 11000:
+        clean = clean[:len(clean) // 2]
+        clipped = True
+    body["result_output_truncated"] = clipped
+    body["result_output"] = clean
+print(json.dumps(body, ensure_ascii=False))
+' "$1" "$2"
+}
 # ═══════════════════════════════════════════════════════════════════════
 # AADS Pipeline Runner v2.1 — 호스트 독립 실행기
 #
@@ -5559,7 +5589,13 @@ for line in lines:
                 test_args = args[1:]
             elif args[:3] in (["python", "-m", "pytest"], ["python3", "-m", "pytest"]):
                 test_args = args[3:]
-            if test_args is not None and not has_section:
+            elif args[:2] == ["bash", "scripts/run_unit_tests.sh"]:
+                test_args = args[2:]
+            elif args[0] == "scripts/run_unit_tests.sh":
+                test_args = args[1:]
+            if test_args == ["--review-evidence-isolated"]:
+                test_args = None
+            if test_args is not None:
                 options_with_value = {"-k", "--keyword", "-m", "--mark", "-c", "--config", "--config-file", "-o", "--override-ini", "-p", "-r", "--report", "-W", "--warning", "-n", "--numprocesses", "--rootdir", "--ignore", "--ignore-glob", "--deselect", "--import-mode", "--capture", "--tb", "--color", "--maxfail"}
                 targets = []
                 skip = False
@@ -5576,7 +5612,7 @@ for line in lines:
                 if not targets:
                     print("skipped_no_target\t" + shlex.join(args))
                     continue
-                if any(not glob.glob(os.path.join(workdir, target)) for target in targets):
+                if not has_section and any(not glob.glob(os.path.join(workdir, target)) for target in targets):
                     print("skipped_missing_path\t" + shlex.join(args))
                     continue
             if count < 3:
@@ -5724,6 +5760,9 @@ if meta_file:
 self_verify_classify() {
     if [[ "${3:-}" == *"This is not the tsc command you are looking for"* ]] && [[ "$1" =~ ^(npx[[:space:]]+)?tsc([[:space:]]|$) ]]; then
         printf unavailable; return
+    fi
+    if [[ "$1" == *"--review-evidence-isolated"* && "$2" != 0 ]]; then
+        printf fail; return
     fi
     case "$2" in
         0) printf pass ;;
@@ -8515,11 +8554,19 @@ $(printf '%s\n' "$_dirty_status" | head -20)
                     || review_body=$(jq -n --arg rid "$review_request_id" --arg jid "$job_id" --arg proj "$project" --arg diff "$review_diff" --arg inst "$instruction" --arg files "$changed_files" '{request_id: $rid, job_id: $jid, project: $proj, diff: $diff, instruction: $inst, files_changed: ($files | split(","))}')
                 log "  REVERT_OF_VERIFIED job=$job_id sha=$(printf '%s' "$revert_verified" | jq -r '.sha[0:12]' 2>/dev/null) — 리뷰 요청에 revert_of_verified 동봉"
             fi
+            # Read the complete output file: $output was already head-truncated
+            # for legacy RESULT storage and is unsafe as a redaction input.
+            local evidence_body=""
+            if evidence_body=$(review_body_with_current_result "$review_body" "$output_file"); then
+                review_body="$evidence_body"
+            else
+                log "REVIEW_EVIDENCE_UNAVAILABLE job=$job_id"
+            fi
             while [[ $review_attempt -lt $review_max_attempts ]]; do
                 review_attempt=$((review_attempt + 1))
-                review_response=$(curl -4 -s --http1.1 -w "\n%{http_code}" -X POST "${AADS_API_URL}/api/v1/review/code-diff/requests" \
+                review_response=$(printf '%s' "$review_body" | curl -4 -s --http1.1 -w "\n%{http_code}" -X POST "${AADS_API_URL}/api/v1/review/code-diff/requests" \
                     -H "Content-Type: application/json" \
-                    -d "$review_body" \
+                    --data-binary @- \
                     --connect-timeout 10 --max-time 20 2>/dev/null) || true
                 review_http_code=$(echo "$review_response" | tail -1)
                 review_response=$(echo "$review_response" | sed '$d')

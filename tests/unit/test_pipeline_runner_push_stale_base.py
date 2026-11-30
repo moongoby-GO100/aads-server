@@ -45,17 +45,39 @@ def test_push_precheck_contract_present_in_both_runner_scripts():
             assert state in script, f"{script_name}: {state} 미처리"
 
 
+def _deploy_job_flow(script: str) -> str:
+    """deploy_job 본문만 잘라 낸다. 상단 runner_push_release 정의의 git push 는 제외된다."""
+    return _extract_function(script, "deploy_job")
+
+
 def test_already_present_skips_push_instead_of_failing():
-    script = _read_script("pipeline-runner.sh")
+    push_line = 'git -C "$worktree_dir" push origin "${current_sha}:refs/heads/main"'
+    skip_guard = 'if [[ "$push_skipped" != "true" ]]; then'
+    release_call = 'runner_push_release "$job_id" "$worktree_dir" "$current_sha"'
 
-    precheck = script.index("PUSH_PRECHECK job=$job_id")
-    push_cmd = script.index('git -C "$worktree_dir" push origin "${current_sha}:refs/heads/main"')
+    for script_name in SCRIPTS:
+        script = _read_script(script_name)
 
-    # 사전판별은 반드시 실제 push 앞에 온다
-    assert precheck < push_cmd
-    assert 'push_skipped="true"' in script
-    assert "PUSH_ALREADY_PRESENT job=$job_id" in script
-    assert 'if [[ "$push_skipped" != "true" ]]; then' in script
+        # sourceable helper 는 정의돼 있고 실제 git push 는 그 안에서만 일어난다
+        helper = _extract_function(script, "runner_push_release")
+        assert push_line in helper, f"{script_name}: helper 에 git push 없음"
+
+        flow = _deploy_job_flow(script)
+        # 로그/채팅 문구("git push 실패")가 아니라 실제 명령 형태(`push origin`)만 본다
+        # (롤백 push 는 ${rollback_sha} 를 쓰는 별개 경로라 대상이 아니다)
+        assert push_line not in flow, f"{script_name}: deploy_job 이 helper 를 우회해 직접 push"
+
+        precheck = flow.index("PUSH_PRECHECK job=$job_id")
+        already = flow.index("PUSH_ALREADY_PRESENT job=$job_id")
+        mark_skip = flow.index('push_skipped="true"')
+        guard = flow.index(skip_guard)
+        call = flow.index(release_call)
+
+        # precheck → already_present skip → (guard 안의) 실제 push 호출
+        assert precheck < already < guard < call
+        assert precheck < mark_skip < guard
+        # push 호출은 skip guard 안쪽에 있어야 한다 — guard 와 호출 사이에서 guard 블록이 닫히면 안 된다
+        assert "\n    fi\n" not in flow[guard:call]
 
 
 def test_stale_base_is_terminal_and_never_force_pushes():

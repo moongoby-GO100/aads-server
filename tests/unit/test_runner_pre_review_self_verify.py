@@ -134,6 +134,7 @@ def test_unit_script_unavailable_and_quoted_arguments(tmp_path):
     scripts = tmp_path / 'scripts'
     scripts.mkdir()
     (scripts / 'run_unit_tests.sh').write_text('#!/bin/bash\nprintf "arg=%s\\n" "$1"\nexit 2\n')
+    (tmp_path / 'test with spaces').touch()
     result = gate(tmp_path, 'bash scripts/run_unit_tests.sh "test with spaces"')
     assert result.returncode == 0
     assert 'self_verify_unavailable' in result.stdout
@@ -215,7 +216,7 @@ def test_output_and_review_instruction_preserved(tmp_path, enabled, diff_prefix)
     (tmp_path / 'target').touch()
     # Execute the production gate and request construction, with transport/DB stubbed.
     start = SRC.index('            if ! pre_review_self_verify')
-    end = SRC.index('            while [[ $review_attempt', start)
+    end = SRC.index('            # 정확한 되돌리기(REVERT_OF)', start)
     section = SRC[start:end]
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir()
@@ -585,3 +586,44 @@ def test_tsc_wrong_package_message_is_unavailable(rc):
     result = run('self_verify_classify "npx tsc --noEmit" "$RC" "$OUTPUT"',
                  RC=str(rc), OUTPUT='This is not the tsc command you are looking for')
     assert result.stdout == 'unavailable'
+
+
+@pytest.mark.parametrize('command', [
+    'scripts/run_unit_tests.sh', 'bash scripts/run_unit_tests.sh',
+    'bash scripts/run_unit_tests.sh -q', 'pytest -q',
+    'python3 -m pytest -k expression', 'python -m pytest',
+])
+@pytest.mark.parametrize('prefix', ['', '## 검증 명령\n'])
+def test_bare_and_options_only_never_execute(tmp_path, command, prefix):
+    result = run(f'self_verify_extract {tmp_path}', prefix + f'`{command}`')
+    assert 'command\t' not in result.stdout
+    assert 'skipped_no_target\t' in result.stdout
+
+
+def test_isolated_mode_is_explicit_command_and_unavailable_blocks(tmp_path):
+    command = 'bash scripts/run_unit_tests.sh --review-evidence-isolated'
+    result = run(f'self_verify_extract {tmp_path}', command)
+    assert result.stdout.strip() == 'command\t' + command
+    assert run('self_verify_classify "$CMD" 2', CMD=command).stdout == 'fail'
+
+
+def test_file_list_bare_wrapper_does_not_execute(tmp_path):
+    result = run(f'self_verify_extract {tmp_path}',
+                 '허용 변경 파일(실행 명령 아님):\n- `scripts/run_unit_tests.sh`\n')
+    assert 'command\t' not in result.stdout
+
+
+def test_isolated_wrapper_dispatch_before_lock_and_maps_unavailable(tmp_path):
+    scripts = tmp_path / 'scripts'
+    scripts.mkdir()
+    (scripts / 'run_unit_tests.sh').write_text((ROOT / 'scripts/run_unit_tests.sh').read_text())
+    (scripts / 'verify_review_evidence_isolated.sh').write_text(
+        '#!/bin/bash\necho isolated-only\nexit 2\n')
+    result = subprocess.run(['bash', str(scripts / 'run_unit_tests.sh'),
+                             '--review-evidence-isolated'], capture_output=True, text=True)
+    assert result.returncode == 1  # old host runner must fail closed too
+    assert result.stdout.strip() == 'isolated-only'
+    result = subprocess.run(['bash', str(scripts / 'run_unit_tests.sh'),
+                             '--review-evidence-isolated', 'tests/unit'], capture_output=True, text=True)
+    assert result.returncode == 2
+    assert 'isolated-only' not in result.stdout

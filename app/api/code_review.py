@@ -14,7 +14,7 @@ from datetime import datetime
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +28,27 @@ class CodeReviewRequest(BaseModel):
     diff: str = Field(..., description="git diff 내용")
     instruction: str = Field("", description="원본 작업 지시")
     files_changed: list[str] = Field(default_factory=list, description="변경된 파일 목록")
+    result_output: str | None = Field(None, exclude=True, repr=False)
+    result_output_original_chars: int | None = Field(None, ge=0, le=10**18, exclude=True, repr=False)
+    result_output_redacted_chars: int | None = Field(None, ge=0, le=10**18, exclude=True, repr=False)
+    result_output_truncated: bool = Field(False, exclude=True, repr=False)
+    _result_evidence: dict | None = PrivateAttr(default=None)
+
+    def model_post_init(self, __context):
+        from app.services.code_reviewer import prepare_result_evidence
+
+        self._result_evidence = prepare_result_evidence(self.result_output)
+        if self._result_evidence is not None and self.result_output_original_chars is not None:
+            # Runner already redacted in transit. This count remains self-report,
+            # not an attestation; ingress length is independently observable.
+            self._result_evidence["ingress_chars"] = self._result_evidence["original_chars"]
+            self._result_evidence["original_chars"] = self.result_output_original_chars
+            if self.result_output_redacted_chars is not None:
+                self._result_evidence["redacted_chars"] = self.result_output_redacted_chars
+            self._result_evidence["truncated"] |= self.result_output_truncated
+        # Only the bounded redacted payload survives model construction.
+        self.result_output = None
+
     revert_of_verified: dict | None = Field(
         None,
         description="러너가 patch-id 로 검증한 정확한 되돌리기 {sha, patch_id, files}. 없으면 종전 게이트 그대로",
@@ -83,6 +104,8 @@ def _payload_sha256(req: CodeReviewRequest) -> str:
     }
     if req.revert_of_verified:  # 없으면 종전 해시와 같다(재시도 멱등성 유지)
         payload["revert_of_verified"] = req.revert_of_verified
+    if req._result_evidence is not None:
+        payload["result_evidence"] = req._result_evidence
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
@@ -111,6 +134,7 @@ async def _execute_review_request(request_id: UUID) -> None:
                 WHERE request_id=$1 AND status='queued'
                 RETURNING job_id, project, diff, instruction, files_changed,
                           created_at, started_at, attempts,
+                          to_jsonb(code_review_requests)->'result_evidence' AS result_evidence,
                           to_jsonb(code_review_requests)->'revert_of_verified' AS revert_of_verified
                 """,
                 request_id,
@@ -145,6 +169,9 @@ async def _execute_review_request(request_id: UUID) -> None:
                 revert_of_verified = json.loads(revert_of_verified)
             if not isinstance(revert_of_verified, dict):
                 revert_of_verified = None
+            evidence = row["result_evidence"]
+            if isinstance(evidence, str):
+                evidence = json.loads(evidence)
             hard_limit, _ = _review_deadlines()
             result = await asyncio.wait_for(
                 do_review(
@@ -154,6 +181,7 @@ async def _execute_review_request(request_id: UUID) -> None:
                     instruction=row["instruction"] or "",
                     files_changed=list(files_changed or []),
                     deadline_sec=_REVIEW_ASYNC_DEADLINE_SEC,
+                    result_evidence=evidence,
                     revert_of_verified=await _attest_revert_of_verified(
                         row["job_id"],
                         revert_of_verified,
@@ -316,6 +344,7 @@ async def review_code_diff(req: CodeReviewRequest):
             diff=req.diff,
             instruction=req.instruction,
             files_changed=req.files_changed,
+            result_evidence=req._result_evidence,
             revert_of_verified=await _attest_revert_of_verified(
                 req.job_id,
                 req.revert_of_verified,
@@ -352,7 +381,21 @@ async def create_code_review_request(req: AsyncCodeReviewRequest):
     payload_hash = _payload_sha256(req)
     pool = get_pool()
     async with pool.acquire() as conn:
-        if req.revert_of_verified:
+        if req._result_evidence is not None:
+            inserted = await conn.fetchval(
+                """
+                INSERT INTO code_review_requests
+                    (request_id, job_id, project, diff, instruction, files_changed,
+                     payload_sha256, revert_of_verified, result_evidence)
+                VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8::jsonb,$9::jsonb)
+                ON CONFLICT (request_id) DO NOTHING RETURNING request_id
+                """,
+                request_id, req.job_id, req.project, req.diff, req.instruction,
+                json.dumps(req.files_changed, ensure_ascii=False), payload_hash,
+                json.dumps(req.revert_of_verified, ensure_ascii=False),
+                json.dumps(req._result_evidence, ensure_ascii=False),
+            )
+        elif req.revert_of_verified:
             inserted = await conn.fetchval(
                 """
                 INSERT INTO code_review_requests
