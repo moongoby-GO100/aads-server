@@ -2,9 +2,9 @@
 
 - 프로젝트: AADS / kind: spec / document_key: `rdoc-storage-rule-spec`
 - version: 1.6.0 (새 판본 제안) / 작성일: 2026-11-30
-- 개정 대상: `bfdc3d09-94cc-4ff5-a386-72b22d42e45d`
+- 개정 대상: `f705d662-2c37-408d-9426-39834fb0ecc9` (대상 version 1.5.2)
 - 상태: 등록 전 초안. 기존 판본·승인 포인터를 변경하지 않는다.
-- 작성 근거: 저장소 `docs/specs/rdoc-storage-rule/spec.md`의 1.5.0 본문과 결정 카드의 검수 지적. 대상 DB 판본 원문은 조회하지 못했으므로 두 원문의 동일성은 미확인이다. 서버 등록 시 대상 판본과 대조하며, 차이가 있으면 기존 판본의 내용을 누락한 채 승인하지 않는다.
+- 작성 근거: 저장소 `docs/specs/rdoc-storage-rule/spec.md`의 1.5.0 본문과 결정 카드의 검수 지적. 이번 수정은 지시서에 제공된 대상 DB 판본 전문을 기준으로 한다. 작업 전 대상 파일이 제공 본문과 일치함을 확인했으며, DB 직접 조회는 수행하지 않았다. 서버 등록 시 대상 판본과 대조하며, 차이가 있으면 기존 판본의 내용을 누락한 채 승인하지 않는다.
 - 개정 요지: 기존 UI QA 기준과 M5 연속 수집 조건을 보존하고 목표·완료기준/수용기준·리스크를 명시한다. 아래 1~16항의 날짜별 관측·구현 상태는 과거 기록이며 이번 작업에서 재측정한 현재 상태가 아니다.
 
 ## 목표
@@ -20,14 +20,46 @@
 | ID | 수용기준 | 확인 근거와 판정 |
 |---|---|---|
 | AC-DOC-1 | 한글 화면 제목·H1·파일명 제목과 영문 kebab-case document_key를 사용하고 같은 키에 새 판본을 만든다. 기존 키·경로·판본은 보존한다. | 새 파일의 제목·키·기준 revision 식별자와 기존 파일 불변을 확인한다. |
-| AC-DOC-2 | 목표, 완료기준/수용기준, 리스크 절이 있고 기존 1~16항의 계약을 보존한다. | 문서 절 검사와 기존 본문 대조로 확인한다. |
+| AC-DOC-2 | 목표, 완료기준/수용기준, 리스크 절이 있고 기존 1~16항의 계약을 보존한다. | 아래 재현 명령으로 기존 파일 불변과 보존 구간 해시를 확인하고, 본문 수정은 검수 지적에 대응하는 1·4·8·11·15.1·15.2·16.4항에 한정해 diff로 대조한다. |
 | AC-UI-1 | UI 대상은 6항 필수 항목 5개, 10항 설계 패키지와 8항 추적 정보를 갖춘다. | 누락은 미확인 또는 해당 없음과 사유를 기록한다. 이번 문서 보완은 화면 변경이 없어 UI 실행 검수 대상이 아니다. |
-| AC-UI-2 | 11항에 따라 기능·시각·접근성·성능을 각각 통과/불합격/평가불가로 판정한다. 하나라도 평가불가이면 전체 통과로 쓰지 않는다. | 실제 브라우저의 주요 행동·복구 흐름과 승인 시안 비교 증거가 있어야 한다. 목표값 미정은 통과 근거가 아니다. |
+| AC-UI-2 | 11항에 따라 기능·시각·접근성·성능을 각각 통과/불합격/평가불가로 판정한다. 하나라도 평가불가이면 전체 통과로 쓰지 않는다. | 실제 브라우저의 주요 행동·복구 흐름과 승인 시안 비교 증거가 있어야 한다. 시각 임계값이 승인 대기인 동안 시각 축은 평가불가이며 전체 통과를 금지한다. 기능별 승인권자가 임계값을 문서 revision에 확정한 뒤 동일 viewport·fixture로 재검수한다. 목표값 부재는 통과 근거가 아니다. |
 | AC-M5-1 | M5는 실제 수집된 7일 연속 `on_time` 측정으로만 완료 판정한다. | 16.3~16.4항에 따라 `report`의 날짜별 품질·연속일수 근거를 확인한다. `not_collected`, `late_backfill`, `partial_day`, `unverified_source`는 연속을 끊는다. 단위 테스트 통과만으로 M5 완료를 선언하지 않는다. |
 | AC-METRIC-1 | A/B 분리, 분모 0의 N/A, 전체 이력의 최초추가·중복 제외, tenant 검증을 유지한다. | 16.1~16.6항의 분모·분자·품질·tenant 조건과 수집/조회 증거를 대조한다. |
 | AC-REGISTER-1 | 서버가 push 이후 `source_task_id=job_id`로 같은 키의 새 revision을 등록한다. | 작업자는 RESULT의 DOC_REVISION_FILE/DOC_CHANGE_SUMMARY를 제공한다. 등록 결과의 view/report_line을 받기 전에는 정본 미등록(미완료)으로 보고한다. |
 
 문서 작성 완료와 정본 등록 완료, 운영 목표 M5 완료는 각각 별도로 판정한다. 이번 작업은 AC-DOC-1~2의 파일 검증만 수행하며 나머지 기준의 운영 달성을 주장하지 않는다. 등록·검수 통과도 새 판본의 승인을 대신하지 않는다.
+
+
+### 보존 검증 재현 방법
+
+기준 커밋은 `ceb661c759afa0a07d1fc77d1c22f2f7d7c3bc18`이다. 기존 1.5.0 원본 파일 전체 sha256은 `25a4ab794f39cdc5687a1332e4cabb93b273960c7733c4c64993a011fa11aca6`이다. 다음 명령이 exit 0이어야 AC-DOC-1의 원본 불변을 충족한다.
+
+```bash
+git diff --exit-code ceb661c759afa0a07d1fc77d1c22f2f7d7c3bc18 -- docs/specs/rdoc-storage-rule/spec.md
+```
+
+AC-DOC-2는 다음 보존 구간 검증과 수정 구간 diff 검토를 함께 요구한다. 수정 대상은 1·4·8·11·15.1·15.2·16.4항이며, 나머지 2·3·5·6·7·9·10·12·13·14항을 순서대로 연결한 UTF-8 본문 sha256은 `3d14692538ea4e44ca9456f6c67be34255c700207003c8754cee0641e599c339`이다. 필수 1~16항을 모두 유지하고, 수정 구간은 이번 지적의 경로·판정·SQL 보완으로 제한한다.
+
+```bash
+python3 - <<'PYVERIFY'
+from pathlib import Path
+import hashlib, re
+root = Path('docs/specs/rdoc-storage-rule')
+a = (root / 'spec.md').read_text()
+b = (root / '문서 저장 규칙 명세 보완판_rdoc-storage-rule-spec.md').read_text()
+def sections(s):
+    return {m.group(1): m.group(0) for m in re.finditer(
+        r'^## (\d+)\..*?(?=^## \d+\.|\Z)', s, re.M | re.S)}
+x, y = sections(a), sections(b)
+assert set(x) == set(y) == {str(i) for i in range(1, 17)}
+keep = ['2', '3', '5', '6', '7', '9', '10', '12', '13', '14']
+left = ''.join(x[k] for k in keep).encode()
+right = ''.join(y[k] for k in keep).encode()
+assert left == right
+print(hashlib.sha256(right).hexdigest())
+PYVERIFY
+git diff -- 'docs/specs/rdoc-storage-rule/문서 저장 규칙 명세 보완판_rdoc-storage-rule-spec.md'
+```
 
 ## 리스크
 
@@ -37,13 +69,15 @@
 | 과거 관측을 현재 상태로 오인 | 게이트·수집 설치·M5 완료 오판 | 본문 날짜와 출처를 보존하고 현재 판단에는 별도 실측 증거를 요구한다. |
 | 기존 ASCII 권장안·직접 등록 절차와 최신 지시의 충돌 | 파일명·등록 경로 혼선 | 이번 새 판본에는 아래 적용 우선순위를 적용하며 기존 파일은 개명하지 않는다. |
 | QA 목표값·추적 필드 지원 미확인 | 증거 없이 전체 통과 선언 | 11·13항의 평가불가·미구현 구분을 유지하고 기능별 승인 기준과 실제 증거를 확보한다. |
+| 롤백 산출물·운영 적용 근거 혼동 | 잘못된 경로로 복구 불가 | DDL·down SQL은 16.4의 실제 경로·SHA로 대조한다. 파일 부재는 해소됐으나 운영 설치·백업·복구 검증 증거는 별도 확보해야 하며 확인 전 설치 승인을 완료로 쓰지 않는다. |
+| 새 판본 반려·철회 | 초안이 실행 기준으로 오인됨 | 반려 시 새 revision은 latest 초안으로만 남고 approved 포인터는 유지한다. 철회 사유를 검수 기록에 남기고 후속 수정은 같은 키의 새 revision으로 제출한다. 기존 revision 수정·삭제·archive는 하지 않는다. 등록 전에는 제출을 철회하고 기존 파일을 유지한다. |
 | 늦은 수집·누락 또는 다른 tenant 자료 혼입 | 등록률·연속일수 왜곡 | 16.3·16.6항의 품질·tenant 조건을 유지한다. 이번 작업은 수집이나 DB 쓰기를 실행하지 않는다. |
 
 ## 이번 판본의 적용 우선순위
 
 아래 기존 본문 2항·15.3항의 ASCII 파일명 권장안은 역사적 제안이다. 신규 문서는 한글 화면 제목·H1·파일명 제목에 영문 kebab-case document_key를 붙인다. 기존 파일 경로는 변경하지 않는다.
 
-3항의 일반 API 설명은 보존하되 이번 개정은 새 파일을 제출하고 서버가 같은 키에 새 revision을 등록하는 경로를 따른다. 3항 4번·5항·15.5항의 과거 수동 등록 설명으로 서버 등록을 대신하지 않는다. 정본 테이블에 직접 쓰지 않으며 기존 revision 수정·승인·archive를 실행하지 않는다.
+3항의 일반 API 설명은 보존하되 이번 개정은 새 파일을 제출하고 서버가 같은 키에 새 revision을 등록하는 경로를 따른다. 3항 4번·5항·15.5항의 과거 수동 등록 설명 및 15.3 표의 갱신 행(새 파일을 만들지 않고 같은 문서를 수정)으로 서버 등록을 대신하지 않는다. 정본 테이블에 직접 쓰지 않으며 기존 revision 수정·승인·archive를 실행하지 않는다.
 
 ## 기존 명세 본문 (1.5.0 보존)
 
@@ -65,7 +99,7 @@
 | report (결과 보고) | `docs/reports/` | 같음 |
 | spec, tasks | `docs/specs/<슬라이스>/` | L1 초안. 이 문서가 그 첫 사례다 |
 | contract | `docs/contracts/` | L1 초안에는 없다. 디렉터리가 있고 커밋 훅 후보 경로에 들어 있어 제안한다 [코드 확인] |
-| reference | 미정 | L1 초안에 없다. CEO 결정 필요 |
+| reference | CEO 저장 위치 결정 대기 | L1 초안에 없다. 정본관리자가 위치 결정을 요청하고 승인 전 신규 reference 파일 등록은 보류한다. |
 
 - 저장소 루트 `reports/` 와 `uploads/chat` 에는 신규 정본 문서를 두지 않는다(L1 초안 1항) [코드 확인: migrations/20261003_l1_doc_storage_rule_draft.sql].
 - 다른 저장소: `aads-dashboard/docs` 와 `aads-docs` 는 현재 평탄(flat) 구조이고 `aads-docs` 에만 `plans/`·`contracts/` 가 있다 [코드 확인: 2026-10-03 `ls`]. 같은 kind 별 디렉터리 규칙을 적용할지는 CEO 결정이다. 그 밖의 저장소(KIS·GO100·SF·NTV2·NAS 등)의 현황은 [미측정].
@@ -104,7 +138,7 @@ ASCII 권장 근거(한 줄): 2026-10-03 셸 러너가 한글 파일명 때문�
 - 단계: **off** — DB 쿼리 0건. **shadow** — 경고·기록만 하며 판정+기록 합산 300ms 상한이고, 모든 오류에서 fail-open 이다. 환경변수 `CANONICAL_GATE_MODE` 를 비워 두면 shadow 다 [코드 확인: get_mode]. 값 `enforce` 는 파싱만 되고 shadow 와 똑같이 통과시킨다: enforce 는 미구현이며 기록에 `enforce_not_implemented` 표시만 남는다 [코드 확인]. 구현·활성화는 shadow 실측 뒤 CEO 별도 승인이다.
 - 진입점은 4곳이다. 목표 문서 API(`app/routers/goals.py`), 커밋 훅(`scripts/hooks/pre-commit` → `scripts/canonical_gate_commit.py`, `|| true`), 러너 제출(`app/api/pipeline_runner.py`)은 6fd5b531 에서 들어왔고, 채팅 도구 `canonical_document_register`·`canonical_document_lookup`(`app/services/canonical_document_tools.py`)은 9c2214d2 에서 들어왔다. 채팅 도구는 초안 등록까지만 하고 approve 를 부르지 않는다 [코드 확인].
 - 커밋 훅의 정본 경고 블록은 저장소본 `scripts/hooks/pre-commit` 590행에 있다(`git blame`: 6fd5b531). 설치본 `/root/aads/aads-server/.git/hooks/pre-commit` 은 2026-09-29 18:19 판이라 이 블록이 없어서, 실제 커밋에서는 경고가 동작하지 않는다. 저장소본을 설치본으로 복사하는 동기화는 별도 조치다 [코드 확인: diff].
-- 커밋 훅 후보 경로는 `^docs/(prd|plans|design|contracts)/` 이다 [코드 확인]. 따라서 `docs/specs/` 와 `docs/reports/` 는 후보 경로가 아니라서 훅이 경고하지 않는다. 이 범위를 넓힐지는 별도 작업·승인 사항이다.
+- 커밋 훅 후보 경로는 `^docs/(prd|plans|design|contracts)/` 이다 [코드 확인]. 따라서 `docs/specs/` 와 `docs/reports/` 는 후보 경로가 아니라서 훅이 경고하지 않는다. 이는 2026-10-14 관측이다. 2026-10-20의 16.5항에서 docs/reports 확장을 기록했으며, 두 기록은 시점이 다르다. 저장소본 확장과 운영 설치본 동기화·동작 확인은 별개다.
 - shadow 실측: 최근 7일 `canonical_gate_events` 153건 중 등록 확인(`ok`) 136건(88.9%), 미등록(`missing_canonical`) 17건(11.1%). 누적 206건, 모두 mode=shadow. 미등록 17건은 전부 `runner_submit` 이고 NTV2 8건·GO100 9건이다 [DB 조회, 2026-10-14]. 이벤트 수이며 문서 수가 아니므로 합격선·기간은 여전히 [미측정] 이다.
 - 목업 승인 게이트(`app/services/mockup_gate_rules.py`)도 기본값이 shadow 이고 `MOCKUP_GATE_MODE` 는 설정돼 있지 않다. `mockup_review_*` 5개 테이블은 0행이다 [코드 확인] [DB 조회].
 - 이 게이트는 지금 아무것도 막지 않는다. 문서나 훅이 "막는다"고 읽히면 그것은 현재 동작이 아니다.
@@ -159,7 +193,7 @@ ASCII 권장 근거(한 줄): 2026-10-03 셸 러너가 한글 파일명 때문�
 | `requirement_id` | 요구사항 ID (`RDOC-UI-n` 또는 기능 요구 ID) | 문서 안의 ID |
 | `screen_id` / `route` | 대상 화면 | [코드 확인: design_context_pack_service.py `_screen_from_request_row` — `id`, `route`] |
 | `document_key` / `revision_id` | 근거 문서와 revision | 정본 API (3항) |
-| mockup asset / version | 시안 파일과 버전 | [미확인] 저장 위치 미정 |
+| mockup asset / version | 시안 파일과 버전 | [미확인] 시안 저장 위치는 디자인 담당 제안·승인권자 결정 대기. 승인 전 asset 저장 지원을 주장하지 않는다 |
 | design-system version | 적용한 디자인 시스템 버전 | [미확인] |
 | context-pack reference | 설계 컨텍스트 팩 참조 | [코드 확인: design_modifications.py 가 `design_context_packs` 를 조회] |
 | task / job | 작업·러너 job ID | [미확인] |
@@ -207,7 +241,7 @@ ASCII 권장 근거(한 줄): 2026-10-03 셸 러너가 한글 파일명 때문�
 
 - 기능, 시각, 접근성, 성능을 각각 따로 판정한다. 값은 통과/불합격/평가불가 셋이다. 하나라도 평가불가이면 전체 통과로 쓰지 않는다.
 - 접근성은 WCAG 2.2 AA 기준으로 본다: 키보드 조작, 포커스 표시와 가림 없음, 대비, 클릭 영역, 모션 감소 설정, 모바일 가로 넘침(overflow). 클릭 영역은 [목표 크기 최소](https://www.w3.org/WAI/WCAG22/Understanding/target-size-minimum) 와 예외 조건을, 포커스는 [포커스 가림 없음(최소)](https://www.w3.org/WAI/WCAG22/Understanding/focus-not-obscured-minimum) 를 QA 시점에 원문과 다시 대조한다 [지시서 인용].
-- 시각은 승인 시안과 같은 viewport·fixture 로 Playwright 캡처를 비교하고, 사람이 판단한다. 캡처 차이 허용 임계값은 [미정] 이다.
+- 시각은 승인 시안과 같은 viewport·fixture 로 Playwright 캡처를 비교하고, 사람이 판단한다. 캡처 차이 허용 임계값은 기능별 승인권자 결정 대기다. 확정 전에는 시각 축을 평가불가로 판정하고 전체 통과를 금지한다. 승인된 임계값을 근거 revision에 기록한 뒤 같은 조건으로 재검수한다.
 - 주요 행동과 복구 흐름(오류·권한 없음·세션 만료)을 실제로 실행해 본다.
 - 채점기 장애나 인증 실패는 평가불가이며 디자인 불합격으로 쓰지 않는다.
 - API 가 200 이라는 사실로 시각 검수 성공을 선언하지 않는다. 브라우저가 실패하면 HTTP, API health, 프로세스 확인 결과를 각각 따로 기록하고 시각 검수는 미완료로 둔다.
@@ -248,7 +282,7 @@ OHVIS 권장 방향(제안): 정보 가독성, 작업 상태, 핵심 행동이 �
 
 - 형식은 `{주제}-{kind}` 이다. 소문자 `a-z`·숫자·하이픈만 쓰고 128자 이하다. 검사 정규식: `^[a-z0-9]+(?:-[a-z0-9]+)*-(plan|prd|spec|design|architecture|contract|tasks|report|reference)$`.
 - 끝 토큰은 그 head 의 `kind` 와 같다. 같은 키에 다른 kind 를 보내면 409 인 것은 3항 3번 그대로다.
-- 넣지 않는다: 슬래시·역슬래시, 날짜(`YYYYMM`, `YYYYMMDD`, `YYYY-MM[-DD]`), 버전 토큰(`v1` 등), 대문자, 밑줄, `.`, `:`, 해시형 접미. 날짜와 버전은 revision 의 `created_at`·`version` 이 기록한다.
+- 넣지 않는다: 슬래시·역슬래시, 날짜(`YYYYMM`, `YYYYMMDD`, `YYYY-MM[-DD]`), 버전 토큰(하이픈 경계의 `v`+숫자, 예: `v1`, `v1-2`), 대문자, 밑줄, `.`, `:`, 해시형 접미(종류 접미 바로 앞의 7~64자리 hex 토큰). 날짜와 버전은 revision 의 `created_at`·`version` 이 기록한다.
 - 프로젝트 접두사는 `project_key` 가 맡는다. 주제어 자체가 제품명이면(`go100-…`) 써도 되고 의무는 아니다.
 - 예: `rdoc-storage-rule-spec` 는 맞다. `20261003_AADS_RDOC_STORAGE_RULE_PLAN`(날짜·대문자·밑줄), `prd:848c81d57565`(콜론·kind 접미 없음), `go100-data-engine-optimization`(kind 접미 없음)은 새 키로는 맞지 않는다.
 - 갱신은 같은 키의 새 revision 이다(3항 4번). 키를 바꿔 새 head 를 만드는 것은 갱신이 아니다.
@@ -267,6 +301,9 @@ FROM project_document_heads
 WHERE document_key !~ '^[a-z0-9]+(-[a-z0-9]+)*-(plan|prd|spec|design|architecture|contract|tasks|report|reference)$'
    OR document_key !~ ('-' || kind || '$')
    OR document_key ~ '(^|[^0-9])(19|20)[0-9]{2}-?(0[1-9]|1[0-2])'
+   OR char_length(document_key) > 128
+   OR document_key ~ '(^|-)v[0-9]+(-|$)'
+   OR document_key ~ ('(^|-)[0-9a-f]{7,64}-' || kind || '$')
 ORDER BY 1, 2, 3;
 ```
 
@@ -337,8 +374,8 @@ ORDER BY 1, 2, 3;
 - M5 는 실제 수집된 7일 연속 `on_time` 측정이 쌓여야 완료로 본다. 이 조건 없이 구현·테스트 통과만으로 완료를 주장하지 않는다.
 - 구분 1 — 계측 미실행/첫 수집 준비: 코드·수집기·롤백 문서와 단위 테스트가 있고, 운영 테이블(`rdoc_registration_daily`)과 타이머가 설치되지 않은 상태. 저장된 측정 행은 0건이다.
 - 구분 2 — 운영 수집 실행: 승인 후 테이블과 타이머를 설치하고 `collect --fetch --apply` 가 실제로 일자 행을 쌓은 상태. 이때부터 `report` 로 연속일수를 센다.
-- 2026-10-20 현재는 구분 1 이다(재작업 후에도 같다: 운영 수집·테이블·타이머 미설치, 저장 행 0건, M5 미완료). 테이블 DDL 과 롤백은 `scripts/pending_migrations/`, 타이머 단위는 `scripts/pending_units/` 에 두었고 `migrations/` 자동 적용 경로에 넣지 않았다. 설치는 별도 승인 사항이다. 타이머는 `Persistent=false` 라 꺼져 있던 날을 몰아서 수집해 on_time 으로 위장하지 않는다.
-- 롤백: 수집기를 멈추고(타이머 미설치면 해당 없음) `.down.sql` 로 인덱스·테이블을 제거한다. 코드 변경은 커밋 되돌리기로 끝나며 기존 정본 테이블은 건드리지 않는다.
+- 2026-10-20 현재는 구분 1 이다(재작업 후에도 같다: 운영 수집·테이블·타이머 미설치, 저장 행 0건, M5 미완료). 당시 pending 경로 설명은 현재 저장소와 다르다. 기준 SHA `ceb661c759afa0a07d1fc77d1c22f2f7d7c3bc18`에서 DDL은 `migrations/20261020_rdoc_registration_daily.sql`, 롤백은 `migrations/rollback/20261020_rdoc_registration_daily.down.sql`이며 두 파일의 최종 변경 SHA는 `a86e7ea4d834ded3b174021fb2789a6d1a1e8452`다. 두 파일은 해당 기준 이력에 포함돼 있으며 미병합 산출물이 아니다. 타이머 템플릿은 `scripts/pending_units/aads-rdoc-registration-daily.timer`, 서비스는 `scripts/pending_units/aads-rdoc-registration-daily.service`다. DDL이 migrations에 존재하므로 자동 적용 경로 밖이라는 종전 주장은 철회한다. 파일 존재는 운영 적용 증거가 아니며 현재 설치 여부는 별도 확인해야 한다. 설치는 별도 승인 사항이다. 타이머는 `Persistent=false` 라 꺼져 있던 날을 몰아서 수집해 on_time 으로 위장하지 않는다.
+- 롤백: 수집기를 멈추고(타이머 미설치면 해당 없음) `migrations/rollback/20261020_rdoc_registration_daily.down.sql`로 인덱스·테이블을 제거한다. 제거 전 수집 행을 내보내 보관해야 하며, 실행은 별도 승인된 운영 절차에서 한다. 코드 변경은 커밋 되돌리기로 끝나며 기존 정본 테이블은 건드리지 않는다.
 
 ### 16.5 pre-commit hook 경고 (M3 연결)
 
