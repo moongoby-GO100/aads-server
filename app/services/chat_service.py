@@ -3138,6 +3138,7 @@ async def _get_or_create_turn_execution(
         SET status = 'interrupted',
             interrupt_category = 'superseded',
             interruption_diagnostics = COALESCE(interruption_diagnostics, '{}'::jsonb) || $2::jsonb
+                __TC_MERGE__
                 || jsonb_build_object(
                     'elapsed_sec',
                     ROUND(EXTRACT(EPOCH FROM (NOW() - COALESCE(started_at, created_at)))::numeric, 3)
@@ -3149,7 +3150,7 @@ async def _get_or_create_turn_execution(
             error_message = COALESCE(error_message, 'superseded by newer execution')
         WHERE session_id = $1
           AND status IN ('running', 'retrying')
-        """,
+        """.replace("__TC_MERGE__", _diag_tool_count_merge_sql("$2")),
         session_id,
         json.dumps(_superseded_diag, ensure_ascii=False),
     )
@@ -3168,20 +3169,30 @@ async def _get_or_create_turn_execution(
             _oph_eid = None
         # 도구만 돌고 본문이 없는 턴은 "보존된 내용이 없습니다" 대신 작업 요약을 남긴다.
         _oph_tools, _oph_last_tool = _resolve_turn_tool_work(session_id, _oph_eid, _oph_content)
+        # 위 supersede UPDATE 는 tool_count 를 GREATEST 로 병합하므로 기록값이 보존돼 있다.
+        _oph_rec = await _recorded_turn_work(conn, _oph["id"])
+        _oph_tools = max(int(_oph_tools or 0), int(_oph_rec["tool_count"] or 0))
+        _oph_last_tool = _oph_last_tool or _oph_rec["last_tool"]
         _cleaned = _format_stale_placeholder_content(
             _oph_content,
             superseded=True,
             tool_count=_oph_tools,
             last_tool=_oph_last_tool,
+            work_extra={
+                "recent_tools": _oph_rec["recent_tools"],
+                "elapsed_sec": _oph_rec["elapsed_sec"],
+                "last_result": _oph_rec["last_result"],
+            },
         )
         if _oph_eid:
             await conn.execute(
                 """
                 UPDATE chat_turn_executions
                 SET interruption_diagnostics = COALESCE(interruption_diagnostics, '{}'::jsonb) || $2::jsonb
+                    __TC_MERGE__
                 WHERE id = $1
                   AND interrupt_category = 'superseded'
-                """,
+                """.replace("__TC_MERGE__", _diag_tool_count_merge_sql("$2")),
                 _oph_eid,
                 json.dumps(
                     {"tool_count": int(_oph_tools), "last_tool": _oph_last_tool},
@@ -4321,17 +4332,118 @@ def _resolve_turn_tool_work(
     return tool_count, last_tool
 
 
-def _superseded_work_summary_notice(tool_count: int, last_tool: str = "") -> str:
+def _diag_tool_count_merge_sql(param: str) -> str:
+    """interruption_diagnostics 병합 시 tool_count 를 덮어쓰지 않고 큰 값을 남기는 SQL 조각.
+
+    메모리 상태가 비어(0) 있어도 DB 에 이미 기록된 양수 tool_count 가 0 으로 내려가면 안 된다.
+    ``|| $N::jsonb`` 바로 뒤에 붙인다(앞 병합이 덮은 값 대신 갱신 전 컬럼값을 읽는다).
+    """
+    return (
+        f"|| CASE WHEN {param}::jsonb ? 'tool_count' THEN jsonb_build_object("
+        "'tool_count', GREATEST("
+        "COALESCE((interruption_diagnostics->>'tool_count')::int, 0), "
+        f"COALESCE(({param}::jsonb->>'tool_count')::int, 0))) "
+        "ELSE '{}'::jsonb END"
+    )
+
+
+def _superseded_work_summary_notice(
+    tool_count: int,
+    last_tool: str = "",
+    *,
+    recent_tools: Optional[List[str]] = None,
+    elapsed_sec: Optional[float] = None,
+    last_result: Optional[str] = None,
+) -> str:
     """도구만 돌고 본문이 없는 채로 새 지시에 밀려난 턴의 안내.
 
     2026-09-29 실측: superseded 무본문 37건 중 다수가 100~270초 동안 도구를
     28회씩 돌린 턴이었는데 "보존된 내용이 없습니다" 만 남아 일한 흔적이 사라졌다.
+    키워드 인자(기록 기반 추가 정보)가 없으면 첫 줄만 돌려준다.
     """
     recent = f"(최근: {last_tool})" if last_tool else ""
-    return (
+    text = (
         f"⚠️ _새 지시로 이 턴이 대체되었습니다. 여기까지 도구 {int(tool_count)}회를 "
         f"실행했고{recent}, 생성된 본문은 없습니다._"
     )
+    extra: List[str] = []
+    names = [str(n) for n in (recent_tools or []) if str(n or "").strip()][-5:]
+    if names:
+        extra.append("최근 도구: " + ", ".join(names))
+    if elapsed_sec is not None:
+        try:
+            extra.append(f"경과 시간: {int(float(elapsed_sec))}초")
+        except (TypeError, ValueError):
+            pass
+    if last_result:
+        extra.append("마지막 결과: " + str(last_result))
+    if extra:
+        from app.core.secret_redact import redact_text
+
+        text += "\n" + "\n".join(redact_text(line)[:300] for line in extra)
+    return text
+
+
+async def _recorded_turn_work(conn: Any, message_id: Any) -> Dict[str, Any]:
+    """DB 에 기록된 턴의 도구 작업. chat_messages.tools_called 와 diagnostics.tool_count.
+
+    반환: {tool_count(max(진단, tool_use 수)), last_tool, recent_tools, last_result, elapsed_sec}.
+    조회 실패·행 없음은 0/빈 값으로 돌려 호출부가 메모리값만 쓰게 한다.
+    """
+    out: Dict[str, Any] = {
+        "tool_count": 0, "last_tool": "", "recent_tools": [], "last_result": "", "elapsed_sec": None,
+    }
+    if not message_id:
+        return out
+    try:
+        row = await conn.fetchrow(
+            """
+            SELECT m.tools_called AS tools_called,
+                   te.interruption_diagnostics AS diag
+            FROM chat_messages m
+            LEFT JOIN chat_turn_executions te ON te.id = m.execution_id
+            WHERE m.id = $1
+            """,
+            message_id,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("recorded_turn_work_failed message=%s error=%s", str(message_id)[:8], str(exc)[:160])
+        return out
+    if not row:
+        return out
+    try:
+        diag = row["diag"]
+        raw_tools = row["tools_called"]
+    except (KeyError, IndexError, TypeError):
+        return out
+    if isinstance(diag, (str, bytes)):
+        try:
+            diag = json.loads(diag)
+        except Exception:  # noqa: BLE001
+            diag = {}
+    if not isinstance(diag, dict):
+        diag = {}
+    try:
+        diag_count = int(diag.get("tool_count") or 0)
+    except (TypeError, ValueError):
+        diag_count = 0
+    events = normalize_tool_events(raw_tools)
+    uses = [e for e in events if e.get("type") == "tool_use"]
+    names = [str(e.get("tool_name") or "") for e in uses]
+    results = [e for e in events if e.get("type") == "tool_result"]
+    last_result = ""
+    if results:
+        last = results[-1]
+        last_result = str(last.get("output") or last.get("result") or last.get("content") or "")
+    out["tool_count"] = max(diag_count, len(uses))
+    out["last_tool"] = (names[-1] if names else "") or str(diag.get("last_tool") or "")
+    out["recent_tools"] = names[-5:]
+    out["last_result"] = last_result
+    try:
+        out["elapsed_sec"] = float(diag["elapsed_sec"]) if diag.get("elapsed_sec") is not None else None
+    except (TypeError, ValueError):
+        out["elapsed_sec"] = None
+    return out
 
 
 def _format_stale_placeholder_content(
@@ -4340,6 +4452,7 @@ def _format_stale_placeholder_content(
     superseded: bool = False,
     tool_count: Optional[int] = None,
     last_tool: str = "",
+    work_extra: Optional[Dict[str, Any]] = None,
 ) -> str:
     clean = _strip_streaming_progress_markers(content or "")
     if _has_meaningful_partial_content(clean):
@@ -4351,7 +4464,9 @@ def _format_stale_placeholder_content(
         if tool_count is None:
             tool_count, last_tool = _parse_progress_tool_info(content)
         if tool_count and tool_count > 0:
-            return _superseded_work_summary_notice(tool_count, last_tool)
+            return _superseded_work_summary_notice(
+                tool_count, last_tool, **(work_extra or {})
+            )
     return (
         "⚠️ _응답 생성이 중단되어 여기까지 보존된 내용이 없습니다. "
         "같은 질문으로 다시 요청할 수 있습니다._"
@@ -5822,6 +5937,13 @@ async def _mark_execution_interrupted(
         tool_count, last_tool = _resolve_turn_tool_work(session_id, execution_id, partial_content or "")
     tool_count = max(0, int(tool_count or 0))
     last_tool = str(last_tool or "")
+    # 삭제·요약 분기 전에 DB 기록값(diagnostics.tool_count, tools_called)을 반영한다.
+    # 메모리가 비어도 기록상 도구를 돌린 턴의 placeholder 를 지우지 않기 위함이다.
+    _rec_work: Dict[str, Any] = {}
+    if pid and not clean_partial:
+        _rec_work = await _recorded_turn_work(conn, pid)
+        tool_count = max(tool_count, int(_rec_work.get("tool_count") or 0))
+        last_tool = last_tool or str(_rec_work.get("last_tool") or "")
     # 도구를 돌렸지만 본문이 없는 superseded 턴은 지우지 않고 작업 요약을 남긴다.
     work_summary_only = bool(is_superseded_cancel and not clean_partial and tool_count > 0)
     interruption_quality_details = _build_interruption_diagnostics(
@@ -5896,7 +6018,13 @@ async def _mark_execution_interrupted(
             )
             assistant_message_id = pid
         elif work_summary_only:
-            final_content = _superseded_work_summary_notice(tool_count, last_tool)
+            final_content = _superseded_work_summary_notice(
+                tool_count,
+                last_tool,
+                recent_tools=_rec_work.get("recent_tools"),
+                elapsed_sec=_rec_work.get("elapsed_sec"),
+                last_result=_rec_work.get("last_result"),
+            )
             await conn.execute(
                 """
                 UPDATE chat_messages
@@ -6038,10 +6166,11 @@ async def _mark_execution_interrupted(
                 WHEN $3::boolean THEN $2
                 ELSE COALESCE($2, assistant_message_id)
             END,
-            interruption_diagnostics = COALESCE(interruption_diagnostics, '{}'::jsonb) || $4::jsonb,
+            interruption_diagnostics = COALESCE(interruption_diagnostics, '{}'::jsonb) || $4::jsonb
+                __TC_MERGE__,
             updated_at = NOW()
         WHERE id = $1
-        """,
+        """.replace("__TC_MERGE__", _diag_tool_count_merge_sql("$4")),
         eid,
         assistant_message_id,
         bool(delete_empty_placeholder and assistant_message_id is None),
@@ -8174,6 +8303,10 @@ async def with_background_completion(
                 _ph_tools, _ph_last_tool = _resolve_turn_tool_work(
                     session_id, _ph_execution_id, _ph["content"] or ""
                 )
+                if not _clean:
+                    _ph_rec = await _recorded_turn_work(_conn, _ph["id"])
+                    _ph_tools = max(int(_ph_tools or 0), int(_ph_rec["tool_count"] or 0))
+                    _ph_last_tool = _ph_last_tool or _ph_rec["last_tool"]
                 if _ph_execution_id:
                     # 2026-09-29. 보존할 본문이 없으면 "preserving" 이라고 적지 않는다.
                     # 빈 placeholder 는 아래 delete_empty_placeholder 로 삭제되므로
