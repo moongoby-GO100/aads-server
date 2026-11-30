@@ -349,12 +349,21 @@
     return clean(payload?.message) || `HTTP ${status}`;
   }
 
+  // 첫 화면 '출퇴근 기록' 버튼. 사업장이 여럿이면 사업장마다 하나, 목록이 없으면 id 없는 버튼 하나.
+  // clock.html 은 주소의 값을 읽지 않으므로 누를 때 data-business-id 를 저장소에 남겨 넘긴다.
+  function clockEntryLinks(businesses) {
+    const list = (Array.isArray(businesses) ? businesses : []).filter(item => clean(item?.id));
+    const link = (label, id) => `<a class="em-btn primary" href="${PATHS.clock}"${id ? ` data-em-clock-business data-business-id="${esc(id)}"` : ""}>${esc(label)}</a>`;
+    if (list.length < 2) return link("출퇴근 기록", list[0]?.id);
+    return list.map((item, i) => link(`${clean(item.name) || `사업장 ${i + 1}`} 출퇴근 기록`, item.id)).join("");
+  }
+
   const core = {
     PATHS, PREVIEW_REQUEST_KEY, PREVIEW_RETURN_KEY, PREVIEW_REQUEST_TTL_MS, READ_ONLY_MESSAGE, SECTIONS, MAX_UPLOAD_BYTES,
     esc, isEmployeeSession, decideEntry, employeeStatus, safeReturnHash, consumePreviewRequest, previewCandidates, filterCandidates,
     maskEmail, matchesTarget, scopeToTarget, visiblePayroll, payrollCard, requiredDocTypes, onboardingChecklist, onboardingProgress,
     expiryRequired, suggestExpiry, validateUpload, kstDate, shiftMonth, monthBounds, monthGrid, attendanceEntry, attendanceByDay,
-    attendanceSummary, durationText, minutesBetween, recoveryFor, assertWritable, loginUrl, errorDetail
+    attendanceSummary, durationText, minutesBetween, recoveryFor, assertWritable, loginUrl, errorDetail, clockEntryLinks
   };
 
   // ── 화면 ────────────────────────────────────────────────────────────────
@@ -569,6 +578,13 @@
       const payload = await workspaceApi("/businesses");
       app.data.businesses = Array.isArray(payload.businesses) ? payload.businesses : [];
       contractCore.setBusinessResolver?.(id => app.data.businesses.find(item => clean(item.id) === clean(id)) || null);
+      renderClockBar();
+    }
+    // 조회 전·실패 때는 employee.html 의 기본 버튼이 그대로 남는다. 미리보기는 출퇴근이 없다.
+    function renderClockBar() {
+      const bar = $("emClockBar");
+      if (!bar || app.mode === "preview") return;
+      bar.innerHTML = clockEntryLinks(app.data.businesses);
     }
     async function loadAttendance() {
       if (!app.loaded.businesses) { await loadBusinesses(); app.loaded.businesses = true; }
@@ -1019,10 +1035,13 @@
     // ── 이벤트 ──
     function bind() {
       doc.addEventListener("click", event => {
-        const target = event.target?.closest?.("[data-em-recover],[data-em-reload],[data-em-payroll-pdf],[data-em-doc-view],[data-em-doc-start],[data-em-month],[data-em-day],[data-em-pick],[data-em-preview-exit],[data-em-preview-switch],[data-em-renew],[data-em-alert-close]");
+        const target = event.target?.closest?.("[data-em-recover],[data-em-reload],[data-em-payroll-pdf],[data-em-doc-view],[data-em-doc-start],[data-em-month],[data-em-day],[data-em-pick],[data-em-preview-exit],[data-em-preview-switch],[data-em-renew],[data-em-alert-close],[data-em-clock-business]");
         if (!target || target.disabled) return;
         const data = target.dataset;
-        if (data.emRecover === "login") goLogin();
+        if ("emClockBusiness" in data) {
+          // 저장만 하고 이동은 링크 기본 동작에 맡긴다. 저장이 막혀도 clock.html 에서 사업장을 고를 수 있다.
+          try { local?.setItem("obys_clock_business_id", data.businessId); } catch (_) { /* 저장소 차단 */ }
+        } else if (data.emRecover === "login") goLogin();
         else if (data.emRecover === "retry") { $("emAlert").hidden = true; if (app.ready) { loadAll().then(() => { renderSection(); syncPortal(); }); } else start(); }
         else if (data.emRecover === "admin") win.location.replace(PATHS.admin);
         else if (data.emRecover === "close") $("emAlert").hidden = true;

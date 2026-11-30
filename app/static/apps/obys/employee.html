@@ -97,6 +97,10 @@
     .em-install #pwaInstallHint a{color:var(--blue);font-weight:750;display:inline-block;min-height:44px;line-height:44px}
     .em-install .pwa-hint-close{min-width:48px;min-height:44px;margin-left:8px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:#fff;color:#344054;font-size:12px}
     body.em-preview-mode .em-install{display:none}
+    /* 출퇴근 기록 진입: 사업장 목록을 받으면 modules/employee-app.js 가 사업장별 버튼으로 바꾼다. */
+    .em-clock{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;padding:10px 14px;background:#fff;border-bottom:1px solid var(--line)}
+    .em-clock .em-btn{flex:1 1 200px;max-width:420px;min-width:0;min-height:48px;padding:8px 16px;white-space:normal;overflow-wrap:anywhere;text-align:center;font-size:15px}
+    body.em-preview-mode .em-clock{display:none}
     @media(max-width:760px){
       .em-section{padding:14px 14px calc(96px + env(safe-area-inset-bottom))}
       .em-head{flex-direction:column}.em-head-actions{margin-left:0;justify-content:flex-start}
@@ -120,6 +124,9 @@
     <span id="pwaInstallHint" hidden></span>
     <button id="pwaInstallBtn" type="button" hidden>앱 설치</button>
   </div>
+  <nav id="emClockBar" class="em-clock" aria-label="출퇴근">
+    <a class="em-btn primary" href="/static/apps/obys/clock.html">출퇴근 기록</a>
+  </nav>
   <div id="emLoading" class="em-loading" role="status" aria-live="polite">로그인 정보를 확인하는 중입니다.</div>
   <div id="emRecovery" hidden></div>
   <div id="emPicker" hidden></div>
@@ -132,7 +139,7 @@
   <script src="/static/apps/obys/modules/contract-core.js?v=20261116-r1"></script>
   <script src="/static/apps/obys/modules/employee-portal.js?v=20261116-r1"></script>
   <script src="/static/apps/obys/modules/attendance-corrections.js?v=20261116-r1"></script>
-  <script src="/static/apps/obys/modules/employee-app.js?v=20261116-r1"></script>
+  <script src="/static/apps/obys/modules/employee-app.js?v=20261130-r1"></script>
   <script>
     (function () {
       "use strict";
