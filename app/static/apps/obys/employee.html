@@ -87,6 +87,16 @@
     .em-two{display:grid;grid-template-columns:1fr 1fr;gap:12px}
     .em-error{margin:0;color:var(--red);font-size:13px;min-height:1em}
     .em-toast{position:fixed;left:50%;bottom:calc(84px + env(safe-area-inset-bottom));transform:translateX(-50%);z-index:70;max-width:min(520px,calc(100vw - 24px));padding:12px 16px;border-radius:12px;background:#111827;color:#fff;font-size:14px;line-height:1.5;box-shadow:var(--shadow)}
+    /* 앱 설치 바: modules/pwa-install.js 가 id 로 찾아 표시한다(hidden 이 기본). */
+    .em-install{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:8px;padding:8px 14px;background:var(--blue2);border-bottom:1px solid var(--line)}
+    .em-install[hidden]{display:none}
+    .em-install #pwaInstallBtn{min-height:44px;padding:0 18px;border:1px solid var(--blue);border-radius:10px;background:var(--blue);color:#fff;font-weight:750;font-size:14px;cursor:pointer}
+    .em-install #pwaInstallBtn[hidden]{display:none}
+    .em-install #pwaInstallHint{flex:1 1 220px;min-width:0;font-size:13px;line-height:1.5;color:var(--ink)}
+    .em-install #pwaInstallHint[hidden]{display:none}
+    .em-install #pwaInstallHint a{color:var(--blue);font-weight:750;display:inline-block;min-height:44px;line-height:44px}
+    .em-install .pwa-hint-close{min-width:48px;min-height:44px;margin-left:8px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:#fff;color:#344054;font-size:12px}
+    body.em-preview-mode .em-install{display:none}
     @media(max-width:760px){
       .em-section{padding:14px 14px calc(96px + env(safe-area-inset-bottom))}
       .em-head{flex-direction:column}.em-head-actions{margin-left:0;justify-content:flex-start}
@@ -106,6 +116,10 @@
     <button type="button" class="em-btn" data-em-preview-exit>관리자 화면으로 돌아가기</button>
   </div>
   <div id="emAlert" class="em-alert" role="alert" hidden></div>
+  <div id="pwaInstallBar" class="em-install" hidden>
+    <span id="pwaInstallHint" hidden></span>
+    <button id="pwaInstallBtn" type="button" hidden>앱 설치</button>
+  </div>
   <div id="emLoading" class="em-loading" role="status" aria-live="polite">로그인 정보를 확인하는 중입니다.</div>
   <div id="emRecovery" hidden></div>
   <div id="emPicker" hidden></div>
@@ -141,7 +155,12 @@
       employeeApp.start();
       // 앱 접속 기록(POST /app-install/ping)은 직원 본인 접속에서만 보낸다.
       // 관리자의 읽기 전용 미리보기(?preview=1)에서는 수집 모듈을 아예 불러오지 않는다.
+      // 앱 설치 버튼·안내(#pwaInstallBar)와 service worker 등록은 공용 모듈이 맡는다.
+      // 정적 스크립트 목록(재사용 모듈 고정)을 건드리지 않도록 동적으로 불러온다.
       if (!preview) {
+        var pwa = document.createElement("script");
+        pwa.src = "/static/apps/obys/modules/pwa-install.js";
+        document.body.appendChild(pwa);
         var ping = document.createElement("script");
         ping.src = "/static/apps/obys/modules/app-install-ping.js?v=20261116-r2";
         ping.setAttribute("data-business-keys", "obys_clock_business_id,obys_v41_business_id");
