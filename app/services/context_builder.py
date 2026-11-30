@@ -978,6 +978,17 @@ async def build_messages_context(
         ledger_out.update(_ledger_block.provenance)
     system_prompt = layer1 + "\n\n" + layer2 + memory_layer + preload_layer + auto_rag_layer + artifact_layer + "\n\n" + _layer4 + "\n\n" + approved_documents + "\n\n" + server_ledger + f"\n\n<currentTime>\n{_kst_now}\n</currentTime>"
 
+    from app.services.session_mission import build_responsibility_context
+    try:
+        responsibility, responsibility_provenance = await build_responsibility_context(db_conn, session_id)
+    except Exception:
+        logger.exception("responsibility_context_unavailable")
+        responsibility, responsibility_provenance = "", {}
+    if responsibility:
+        system_prompt = responsibility + system_prompt
+        if ledger_out is not None:
+            ledger_out["responsibility_sections"] = responsibility_provenance
+
     # 구간별 계측.
     #
     # 총량(system_prompt_chars)만 남기면 무엇을 줄여야 할지 알 수 없다.
@@ -1160,6 +1171,17 @@ async def build(
         {"type": "text", "text": server_ledger},
         {"type": "text", "text": _kst_block},
     ]
+
+    from app.services.session_mission import build_responsibility_context
+    try:
+        responsibility, responsibility_provenance = await build_responsibility_context(db_conn, session_id)
+    except Exception:
+        logger.exception("responsibility_context_unavailable")
+        responsibility, responsibility_provenance = "", {}
+    if responsibility:
+        system_text = responsibility + system_text
+        system_blocks = [{"type": "text", "text": responsibility}] + system_blocks
+        _ledger_block.provenance["responsibility_sections"] = responsibility_provenance
 
     # 토큰 절감 측정 로깅
     _sp_chars = len(system_text)

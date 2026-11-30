@@ -1293,6 +1293,9 @@ async def add_goal_owner(
                 goal_id, role, sid, tenant_id,
             )
 
+        from app.services.session_mission import ensure_mission
+        await ensure_mission(conn, sid)
+
         has_prompt = bool(role) and bool(await conn.fetchval(
             "SELECT 1 FROM prompt_assets WHERE enabled "
             "  AND role_scope @> ARRAY[$1]::text[] LIMIT 1",
@@ -1583,6 +1586,8 @@ async def set_goal_lead(
         )
         if not updated:
             raise HTTPException(status_code=404, detail="goal_not_found")
+        from app.services.session_mission import ensure_mission
+        await ensure_mission(conn, sid)
 
     return {"ok": True, "goal_id": updated, "lead": sess["title"],
             "role_key": sess["role_key"]}
@@ -2112,6 +2117,8 @@ async def set_milestone_owner(
             "RETURNING version",
             mid, gid, tenant_id, new_session, new_role,
         )
+        from app.services.session_mission import ensure_mission
+        await ensure_mission(conn, new_session)
     logger.info(
         "milestone_owner_set goal=%s milestone=%s tenant=%s actor=%s "
         "owner_session=%s->%s role=%s->%s",

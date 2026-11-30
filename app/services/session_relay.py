@@ -737,6 +737,11 @@ async def ask(origin_session_id: str, target: str, question: str,
     if tgt["id"] == origin_session_id:
         return {"sent": False, "error": "self_target", "message": "자기 자신에게는 물을 수 없습니다."}
 
+    from app.services.session_mission import is_mission_flag_on, ensure_mission
+    if await is_mission_flag_on('mission_charter', tgt['id']):
+        async with pool.acquire() as mission_conn:
+            await ensure_mission(mission_conn, tgt['id'], question)
+
     goal_id = await _relay_goal(origin_session_id, tgt["id"], question)
     target_busy = await _target_is_busy(tgt["id"])
     goal_paused = await _relay_paused(goal_id, "new")

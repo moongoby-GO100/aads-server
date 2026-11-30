@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import logging
 import time as _time_mod
 from typing import Any
@@ -110,3 +111,38 @@ async def list_flags() -> list[dict[str, Any]]:
         return []
 
     return [dict(row) for row in rows]
+
+
+def mission_flag_cached(flag_key: str, session_id: str | None) -> bool:
+    """Synchronous consumers use only a previously resolved scoped row."""
+    if not session_id:
+        return False
+    if os.getenv(flag_key.upper(), '0').strip() == '1':
+        return True
+    if _cache_get(flag_key) is not True:
+        return False
+    scope = _FLAG_CACHE[flag_key].get('scope', '')
+    return scope == 'global' or (
+        scope.startswith('session:') and any(
+            str(session_id).startswith(prefix.strip())
+            for prefix in scope[len('session:'):].split(',') if prefix.strip()
+        )
+    )
+
+
+async def is_mission_flag_on(flag_key: str, session_id: str | None) -> bool:
+    if not session_id or flag_key not in {'mission_charter', 'memory_responsibility_ledger'}:
+        return False
+    if os.getenv(flag_key.upper(), '0').strip() == '1':
+        return True
+    cached = _cache_get(flag_key)
+    if cached is None or 'scope' not in _FLAG_CACHE.get(flag_key, {}):
+        try:
+            async with get_pool().acquire() as conn:
+                row = await conn.fetchrow(
+                    'SELECT enabled, scope FROM feature_flags WHERE flag_key=$1', flag_key)
+            _cache_set(flag_key, bool(row and row['enabled']))
+            _FLAG_CACHE[flag_key]['scope'] = str(row['scope'] or '') if row else ''
+        except Exception:
+            return False
+    return mission_flag_cached(flag_key, session_id)

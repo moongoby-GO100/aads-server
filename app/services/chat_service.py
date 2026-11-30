@@ -2233,11 +2233,13 @@ async def _prepare_turn_todo_context(
         should_resume_session_todos,
     )
 
+    from app.services.session_mission import is_mission_flag_on
+    await is_mission_flag_on('memory_responsibility_ledger', session_id)
     todo_items: list[dict[str, Any]] = []
     created_this_turn = False
     try:
         if should_create_todos(content, intent=intent, use_tools=use_tools):
-            titles = extract_todo_titles(content, intent=intent, use_tools=use_tools)
+            titles = extract_todo_titles(content, intent=intent, use_tools=use_tools, session_id=session_id)
             if titles:
                 todo_items = await create_todo_items(
                     session_id=session_id,
@@ -2276,6 +2278,11 @@ async def _prepare_turn_todo_context(
     if not todo_items:
         return None
 
+    prompt_block = build_todo_prompt_block(todo_items, session_id=session_id)
+    from app.services.session_mission import is_mission_flag_on, scoped_todos
+    if await is_mission_flag_on('memory_responsibility_ledger', session_id):
+        todo_items, _ = scoped_todos(todo_items, session_id)
+
     return {
         "session_id": session_id,
         "execution_id": execution_id,
@@ -2283,7 +2290,7 @@ async def _prepare_turn_todo_context(
         "created_this_turn": created_this_turn,
         "resume_session_scope": not created_this_turn,
         "todo_ids": [str(item.get("id")) for item in todo_items if item.get("id")],
-        "prompt_block": build_todo_prompt_block(todo_items),
+        "prompt_block": prompt_block,
         "missing_titles": [],
     }
 

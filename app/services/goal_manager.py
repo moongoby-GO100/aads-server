@@ -453,6 +453,10 @@ class GoalStateMachine:
                 if inserted == "INSERT 0 0":
                     from app.services.milestone_idempotency import MilestoneGoalNotFound
                     raise MilestoneGoalNotFound()
+        from app.services.session_mission import is_mission_flag_on, ensure_mission
+        if await is_mission_flag_on('mission_charter', owner_session_id) and owner_session_id:
+            async with pool.acquire() as mission_conn:
+                await ensure_mission(mission_conn, owner_session_id)
         await self._trace(
             "milestone_add",
             goal_id=goal_id,

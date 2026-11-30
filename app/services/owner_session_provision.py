@@ -354,6 +354,9 @@ async def provision_owner_session(approval_scope: Dict[str, Any]) -> Dict[str, A
                 goal_id, role_key, session_id,
             ) or 0)
 
+        from app.services.session_mission import ensure_mission
+        await ensure_mission(conn, session_id)
+
     logger.warning(
         "owner_session_provisioned session=%s role=%s created=%s linked=%s prompt=%s",
         session_id[:8], role_key, created, linked, has_prompt,

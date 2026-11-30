@@ -187,6 +187,8 @@ async def report_done(
             milestone_id, reporter_session_id, json.dumps(evidence, ensure_ascii=False),
         )
     logger.info("milestone_reported", milestone=milestone_id[:8], title=row["title"][:30])
+    from app.services.session_mission import record_milestone_decision
+    await record_milestone_decision(milestone_id, f"확인 대기: {evidence}", reporter_session_id or None)
     return {"status": "review", "milestone": row["title"], "goal_id": row["goal_id"]}
 
 
@@ -294,6 +296,8 @@ async def confirm(
     from app.services.goal_manager import goal_state_machine
 
     await goal_state_machine._update_goal_progress(row["goal_id"])
+    from app.services.session_mission import record_milestone_decision
+    await record_milestone_decision(milestone_id, f"{new}: {reason}")
     return {"status": new, "milestone": row["title"], "goal_id": row["goal_id"]}
 
 

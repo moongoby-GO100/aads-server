@@ -304,7 +304,13 @@ def _derive_match_terms(title: str) -> list[str]:
     return terms[:6]
 
 
-def extract_todo_titles(message: str, *, intent: str, use_tools: bool, max_items: int = 8) -> list[str]:
+def extract_todo_titles(message: str, *, intent: str, use_tools: bool, max_items: int = 8, session_id: str | None = None) -> list[str]:
+    from app.services.session_mission import enabled
+    if enabled('MEMORY_RESPONSIBILITY_LEDGER', session_id):
+        message = "\n".join(line for line in (message or "").splitlines()
+                            if not line.lstrip().startswith(("[첨부이미지:", "[첨부파일:")))
+        if not message.strip():
+            return []
     raw_candidates = _split_clause_candidates(message)
     titles: list[str] = []
     seen: set[str] = set()
@@ -338,7 +344,7 @@ def extract_todo_titles(message: str, *, intent: str, use_tools: bool, max_items
     return [fallback[:160]]
 
 
-def build_todo_prompt_block(todo_items: Iterable[dict[str, Any]]) -> str:
+def build_todo_prompt_block(todo_items: Iterable[dict[str, Any]], *, session_id: str | None = None) -> str:
     items = list(todo_items)
     if not items:
         return ""
@@ -351,11 +357,17 @@ def build_todo_prompt_block(todo_items: Iterable[dict[str, Any]]) -> str:
         "- todo_write가 실패한 경우에만 최종 응답의 수행 내역으로 보조 판정한다.",
         "- 최종 응답 전 TODO 누락 여부를 다시 점검하라.",
     ]
+    from app.services.session_mission import enabled, scoped_todos
+    extra = 0
+    if enabled('MEMORY_RESPONSIBILITY_LEDGER', session_id):
+        items, extra = scoped_todos(items)
     for index, item in enumerate(items[:8], start=1):
         lines.append(
             f"{index}. [{item.get('status', 'pending')}] {item.get('title', '')} "
             f"(todo_id={item.get('id', '')})"
         )
+    if extra:
+        lines.append(f"외 {extra}건")
     return "\n".join(lines)
 
 
@@ -511,14 +523,24 @@ async def create_todo_items(
         return []
 
     async def _create(active_conn: Any) -> list[dict[str, Any]]:
-        if eid:
+        from app.services.session_mission import is_mission_flag_on
+        if not await is_mission_flag_on('memory_responsibility_ledger', session_id):
+            return await _insert(active_conn)
+        async with active_conn.transaction():
+            await active_conn.fetchrow('SELECT id FROM chat_sessions WHERE id=$1 FOR UPDATE', sid)
+            return await _insert(active_conn)
+
+    async def _insert(active_conn: Any) -> list[dict[str, Any]]:
+        from app.services.session_mission import is_mission_flag_on
+        guarded = await is_mission_flag_on('memory_responsibility_ledger', session_id)
+        if eid and not guarded:
             await active_conn.execute(
                 "DELETE FROM chat_todo_items WHERE session_id = $1 AND execution_id = $2 AND source = $3",
                 sid,
                 eid,
                 source,
             )
-        elif mid:
+        elif mid and not guarded:
             await active_conn.execute(
                 "DELETE FROM chat_todo_items WHERE session_id = $1 AND message_id = $2 AND source = $3",
                 sid,
@@ -528,6 +550,16 @@ async def create_todo_items(
 
         rows: list[dict[str, Any]] = []
         for sort_order, title in enumerate(prepared_titles):
+            if guarded:
+                if title.lstrip().startswith(("[첨부이미지:", "[첨부파일:")):
+                    continue
+                existing = await active_conn.fetchrow(
+                    "SELECT * FROM chat_todo_items WHERE session_id=$1 AND status IN ('pending','in_progress') "
+                    "AND lower(regexp_replace(btrim(title), '\\s+', ' ', 'g'))=$2 LIMIT 1",
+                    sid, _normalize_text(title))
+                if existing:
+                    rows.append(_normalize_todo_row(existing))
+                    continue
             item_metadata = _normalize_metadata(metadata)
             item_metadata.setdefault("match_terms", _derive_match_terms(title))
             item_metadata.setdefault("requires_tool", bool(item_metadata.get("requires_tool")))
@@ -658,6 +690,20 @@ async def cleanup_stale_in_progress_todos_all_sessions(
     stale_after_minutes = max(5, int(stale_after_minutes or DEFAULT_STALE_IN_PROGRESS_MINUTES))
     # execute() 가 'UPDATE <n>' 상태 문자열을 준다. fetchval 은 RETURNING 없는
     # UPDATE 에서 None 을 돌려주므로 건수를 셀 수 없다.
+    from app.services.session_mission import is_mission_flag_on
+    sessions = await get_pool().fetch(
+        "SELECT DISTINCT session_id FROM chat_todo_items WHERE status IN ('pending','in_progress')")
+    guarded_sessions = [row['session_id'] for row in sessions
+                        if await is_mission_flag_on('memory_responsibility_ledger', str(row['session_id']))]
+    expired = 0
+    if guarded_sessions:
+        expired_result = await get_pool().execute(
+            "UPDATE chat_todo_items SET status='skipped',completed_at=NOW(),updated_at=NOW(), "
+            "metadata=COALESCE(metadata,'{}'::jsonb) || "
+            "'{\"stale_reset_reason\":\"기한 경과 자동 정리\"}'::jsonb "
+            "WHERE session_id=ANY($1::uuid[]) AND status IN ('pending','in_progress') "
+            "AND created_at < NOW()-interval '7 days'", guarded_sessions)
+        expired = int(str(expired_result).split()[-1])
     reset = await get_pool().execute(
         """
         WITH stale AS (
@@ -693,7 +739,7 @@ async def cleanup_stale_in_progress_todos_all_sessions(
         logger.info(
             "chat_todo_stale_reset_all count=%s minutes=%s", count, stale_after_minutes
         )
-    return count
+    return count + expired
 
 
 async def cleanup_stale_in_progress_todos(
@@ -707,6 +753,15 @@ async def cleanup_stale_in_progress_todos(
     stale_after_minutes = max(5, int(stale_after_minutes or DEFAULT_STALE_IN_PROGRESS_MINUTES))
 
     async def _cleanup(active_conn: Any) -> list[dict[str, Any]]:
+        from app.services.session_mission import is_mission_flag_on
+        expired = []
+        if await is_mission_flag_on('memory_responsibility_ledger', session_id):
+            expired = list(await active_conn.fetch(
+                "UPDATE chat_todo_items SET status='skipped', completed_at=NOW(), updated_at=NOW(), "
+                "metadata=COALESCE(metadata,'{}'::jsonb) || "
+                "'{\"stale_reset_reason\":\"기한 경과 자동 정리\"}'::jsonb "
+                "WHERE session_id=$1 AND status IN ('pending','in_progress') "
+                "AND created_at < NOW()-interval '7 days' RETURNING *", sid))
         rows = await active_conn.fetch(
             """
             UPDATE chat_todo_items
@@ -769,7 +824,7 @@ async def cleanup_stale_in_progress_todos(
             )
             if promoted:
                 reset_rows.append(promoted)
-        return reset_rows
+        return [_normalize_todo_row(row) for row in expired] + reset_rows
 
     if conn is not None:
         return await _cleanup(conn)

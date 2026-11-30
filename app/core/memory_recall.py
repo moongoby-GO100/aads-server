@@ -214,6 +214,9 @@ async def _build_session_notes(
                 decisions = list(r.get("key_decisions") or [])
                 if decisions:
                     line += f" (결정: {', '.join(decisions[:2])})"
+                from app.services.session_mission import is_mission_flag_on
+                if await is_mission_flag_on('memory_responsibility_ledger', session_id) and decisions:
+                    line = f"- [{ts}] 결정: {', '.join(str(d) for d in decisions[-2:])}; {r['summary']}"
                 lines.append(line)
             text = "\n".join(lines)
             # 긴 첫 줄도 버리지 않고 현재 요약의 앞부분을 예산만큼 보존한다.

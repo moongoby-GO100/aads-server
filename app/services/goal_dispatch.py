@@ -648,13 +648,30 @@ async def _send_milestone(
                 session_id, message, source="goal_dispatch",
             ):
                 return True
+            execution_id = None
             async for _chunk in cs.send_message_stream(
                 session_id=session_id,
                 content=message,
                 intent_override="system_trigger",
                 response_mode="quality",
             ):
-                pass
+                from app.services.session_mission import is_mission_flag_on
+                if await is_mission_flag_on('memory_responsibility_ledger', session_id) and isinstance(_chunk, str) and '"execution_id"' in _chunk:
+                    try:
+                        import json
+                        event = json.loads(_chunk[_chunk.index('{'):_chunk.rindex('}') + 1])
+                        execution_id = event.get('execution_id') or execution_id
+                    except (ValueError, TypeError):
+                        pass
+            if execution_id:
+                from app.core.db_pool import get_pool
+                from app.services.session_mission import record_milestone_decision
+                answer = await get_pool().fetchval(
+                    "SELECT content FROM chat_messages WHERE execution_id=$1::uuid "
+                    "AND session_id=$2::uuid AND role='assistant' ORDER BY created_at DESC LIMIT 1",
+                    execution_id, session_id)
+                if answer:
+                    await record_milestone_decision(milestone_id, answer, session_id)
             return True
 
     try:
@@ -1285,6 +1302,8 @@ def _build_triage_message(
         f"## 마일스톤\n**{row['milestone_title']}** (상태: {status})",
         f"\nGOAL_ID: {row['goal_id']}\nMILESTONE_ID: {row['milestone_id']}",
     ]
+    if row.get('previous_decision'):
+        body.append("\n## 직전 판단\n" + str(row['previous_decision'])[:600])
     if unowned_milestone:
         lines = [f"담당 세션이 없는 {status} 마일스톤이다."]
         blocked_at = row.get("dispatch_blocked_at")
@@ -1361,13 +1380,30 @@ async def _send_triage(
                 session_id, message, source="goal_lead_triage",
             ):
                 return True
+            execution_id = None
             async for _chunk in cs.send_message_stream(
                 session_id=session_id,
                 content=message,
                 intent_override="system_trigger",
                 response_mode="quality",
             ):
-                pass
+                from app.services.session_mission import is_mission_flag_on
+                if await is_mission_flag_on('memory_responsibility_ledger', session_id) and isinstance(_chunk, str) and '"execution_id"' in _chunk:
+                    try:
+                        import json
+                        event = json.loads(_chunk[_chunk.index('{'):_chunk.rindex('}') + 1])
+                        execution_id = event.get('execution_id') or execution_id
+                    except (ValueError, TypeError):
+                        pass
+            if execution_id:
+                from app.core.db_pool import get_pool
+                from app.services.session_mission import record_milestone_decision
+                answer = await get_pool().fetchval(
+                    "SELECT content FROM chat_messages WHERE execution_id=$1::uuid "
+                    "AND session_id=$2::uuid AND role='assistant' ORDER BY created_at DESC LIMIT 1",
+                    execution_id, session_id)
+                if answer:
+                    await record_milestone_decision(milestone_id, answer, session_id)
             return True
 
     try:
@@ -1488,6 +1524,23 @@ async def triage_unowned_milestones(project: str | None = None) -> dict[str, int
                     _TRIAGE_FAILED_JOB_SQL, row["milestone_id"],
                     list(_TRIAGE_FAILED_LINK_STATUSES),
                 )
+
+            from app.services.session_mission import is_mission_flag_on, milestone_state, triage_fingerprint, suppress_triage
+            if await is_mission_flag_on('memory_responsibility_ledger', row.get('session_id') or row.get('goal_lead_session_id')):
+                state, state_links = await milestone_state(conn, row['milestone_id'])
+                if not state:
+                    result['skipped'] += 1
+                    continue
+                previous = await conn.fetchrow(
+                    "SELECT body,metadata,updated_at FROM project_handover_entries "
+                    "WHERE tenant_id=$1 AND project_key=$2 AND entry_key=$3",
+                    state['tenant_id'], state['project'], f"ms:{row['milestone_id']}:state")
+                decision = previous['body'] if previous else ''
+                if suppress_triage(previous, triage_fingerprint(state, state_links, decision)):
+                    result['skipped'] += 1
+                    continue
+                row = dict(row)
+                row['previous_decision'] = decision
 
             # 보내기 전에 소유권부터 잡는다 — 24시간 안에 이미 보냈으면 빈손이다.
             claimed = await conn.fetchrow(_TRIAGE_CLAIM_SQL, row["milestone_id"], cooldown)

@@ -344,6 +344,10 @@ async def register_goal(
                 kind,
                 task_id,
             )
+        from app.services.session_mission import ensure_mission
+        for assigned_session in {owner_session, *(owner[1] for owner in milestone_owners)}:
+            if assigned_session:
+                await ensure_mission(conn, assigned_session)
     # Preserve creation observability now that registration owns all goal writes.
     from app.services.goal_manager import goal_state_machine
 
