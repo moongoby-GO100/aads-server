@@ -882,3 +882,65 @@ async def test_discovery_failure_log_and_error_do_not_leak_api_key(monkeypatch, 
     assert "test-key" not in caplog.text
     assert "test-key" not in json.dumps(runs, default=str)
     assert "http_403" in caplog.text
+
+
+@pytest.mark.parametrize("provider,model_id", list(model_registry._VERIFIED_RELEASES))
+def test_reviewed_releases_pass_validation_and_discovery(provider, model_id):
+    fields = model_registry._reviewed_release_fields(provider, model_id)
+    assert model_registry.release_date_fields(fields) == fields
+    row = model_registry._discovered_model_row(
+        provider=provider, model_id=model_id, display_name=model_id,
+        key_state={}, raw={"created": 1}, source="test",
+    )
+    assert model_registry.release_date_fields(row["metadata"]) == fields
+
+
+@pytest.mark.parametrize("model_id", [
+    "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra",
+])
+def test_codex_release_matches_openai(model_id):
+    assert model_registry._reviewed_release_fields("codex", model_id) == (
+        model_registry._reviewed_release_fields("openai", model_id)
+    )
+
+
+@pytest.mark.parametrize("base,provider,expected_date", [
+    ("claude-opus-5-5", "anthropic", "2026-09-22"),
+    ("claude-sonnet-5-5", "anthropic", "2026-09-28"),
+    ("gemini-4-argon", None, "2026-09-30"),
+    ("gemini-4-carbon", None, "2026-10-28"),
+])
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh"])
+def test_agy_reviewed_effort_release(base, provider, expected_date, effort):
+    fields = model_registry._reviewed_release_fields("antigravity", f"{base}-{effort}")
+    assert fields["release_date"] == expected_date
+    assert fields["release_date_verified_at"] == model_registry._RELEASES_VERIFIED_AT
+    if provider:
+        assert fields == model_registry._reviewed_release_fields(provider, base)
+
+
+@pytest.mark.parametrize("provider,model_id", [
+    ("anthropic", "claude-fable-5-3"), ("openai", "gpt-6.2-sol-20990101"),
+    ("antigravity", "claude-opus-5-5-max"), ("antigravity", "gemini-4-unknown-high"),
+    ("other", "gpt-6.2-sol"),
+])
+def test_unreviewed_release_ids_stay_null(provider, model_id):
+    row = model_registry._discovered_model_row(
+        provider=provider, model_id=model_id, display_name=model_id,
+        key_state={}, raw={"created": 1793404800, "first_seen": "2026-11-01"}, source="test",
+    )
+    assert model_registry._reviewed_release_fields(provider, model_id) == {}
+    assert all(value is None for value in model_registry.release_date_fields(row["metadata"]).values())
+
+
+@pytest.mark.parametrize("provider,model_id,expected_date", [
+    ("openai", "gpt-4.1", "2025-04-14"),
+    ("openai", "gpt-4.1-mini", "2025-04-14"),
+    ("openai", "gpt-4.1-nano", "2025-04-14"),
+    ("anthropic", "claude-sonnet-4-5", "2025-09-29"),
+    ("anthropic", "claude-sonnet-4-5-20250929", "2025-09-29"),
+])
+def test_original_release_verification_unchanged(provider, model_id, expected_date):
+    fields = model_registry._reviewed_release_fields(provider, model_id)
+    assert fields["release_date"] == expected_date
+    assert fields["release_date_verified_at"] == "2026-10-30T11:08:43Z"

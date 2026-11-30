@@ -2986,12 +2986,48 @@ _VERIFIED_RELEASES = {
 }
 
 
+# Official announcements reviewed 2026-11-30. Explicit base IDs and effort
+# variants only: lookup must never infer a release from an arbitrary model name.
+_RELEASES_VERIFIED_AT = "2026-11-30T07:14:52Z"
+_VERIFIED_RELEASES.update({
+    ("anthropic", "claude-fable-5-2"): ("2026-11-09", "https://www.anthropic.com/claude-fable-and-mythos-5-2", _RELEASES_VERIFIED_AT),
+    ("anthropic", "claude-fable-5-1"): ("2026-09-15", "https://www.anthropic.com/claude-fable-and-mythos-5-1", _RELEASES_VERIFIED_AT),
+    ("anthropic", "claude-fable-5"): ("2026-06-09", "https://www.anthropic.com/news/claude-fable-5-mythos-5", _RELEASES_VERIFIED_AT),
+    ("anthropic", "claude-opus-5-5"): ("2026-09-22", "https://www.anthropic.com/claude-opus-5-5", _RELEASES_VERIFIED_AT),
+    ("anthropic", "claude-sonnet-5-5"): ("2026-09-28", "https://www.anthropic.com/claude-sonnet-5-5", _RELEASES_VERIFIED_AT),
+    ("anthropic", "claude-haiku-5-5"): ("2026-10-07", "https://www.anthropic.com/claude-haiku-5-5", _RELEASES_VERIFIED_AT),
+    ("anthropic", "claude-opus-5"): ("2026-07-24", "https://www.anthropic.com/news/claude-opus-5", _RELEASES_VERIFIED_AT),
+    ("anthropic", "claude-sonnet-5"): ("2026-06-30", "https://www.anthropic.com/news/claude-sonnet-5", _RELEASES_VERIFIED_AT),
+    ("anthropic", "claude-opus-4-8"): ("2026-05-28", "https://www.anthropic.com/news/claude-opus-4-8", _RELEASES_VERIFIED_AT),
+    ("anthropic", "claude-opus-4-7"): ("2026-04-16", "https://www.anthropic.com/news/claude-opus-4-7", _RELEASES_VERIFIED_AT),
+})
+for _provider in ("openai", "codex"):
+    for _model_id, _release_date, _source in (
+        ("gpt-6.2-sol", "2026-11-17", "https://openai.com/index/introducing-gpt-6-2-astra-sol/"),
+        ("gpt-6.2-astra", "2026-11-17", "https://openai.com/index/introducing-gpt-6-2-astra-sol/"),
+        ("gpt-6.1-sol", "2026-09-29", "https://openai.com/index/introducing-gpt-6-1-sol/"),
+        ("gpt-6.1-terra", "2026-10-26", "https://openai.com/index/introducing-gpt-6-1-terra/"),
+        ("gpt-6-astra", "2026-09-03", "https://openai.com/index/safety-overview-gpt-6-astra/"),
+    ):
+        _VERIFIED_RELEASES[(_provider, _model_id)] = (_release_date, _source, _RELEASES_VERIFIED_AT)
+
+# Reviewed AGY families only; no suffix stripping or provider-wide fallback.
+for _base_id, _release in (
+    ("claude-opus-5-5", _VERIFIED_RELEASES[("anthropic", "claude-opus-5-5")]),
+    ("claude-sonnet-5-5", _VERIFIED_RELEASES[("anthropic", "claude-sonnet-5-5")]),
+    ("gemini-4-argon", ("2026-09-30", "https://blog.google/innovation-and-ai/models-and-research/gemini-models/gemini-4-argon/", _RELEASES_VERIFIED_AT)),
+    ("gemini-4-carbon", ("2026-10-28", "https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-4-carbon/", _RELEASES_VERIFIED_AT)),
+):
+    for _effort in ("low", "medium", "high", "xhigh"):
+        _VERIFIED_RELEASES[("antigravity", f"{_base_id}-{_effort}")] = _release
+
+
 def _reviewed_release_fields(provider: str, model_id: str) -> dict[str, str]:
     release = _VERIFIED_RELEASES.get((provider, model_id))
     if release is None:
         return {}
     return {"release_date": release[0], "release_date_source": release[1],
-            "release_date_verified_at": "2026-10-30T11:08:43Z"}
+            "release_date_verified_at": release[2] if len(release) > 2 else "2026-10-30T11:08:43Z"}
 
 
 def release_date_fields(metadata: Any) -> dict[str, Any]:
