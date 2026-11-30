@@ -1,3 +1,9 @@
+-- [퇴역 2026-11-30 — 적용 금지] 릴리스 마이그레이션 인벤토리에서 제외된 파일(migrations/retired/).
+-- 사유: 이 파일은 runner_model_config XS 를 고정 목록으로 덮어쓴다. 그러나 운영 DB 의 XS 행은
+--       2026-11-19 11:54 KST 에 updated_by='CEO' 로 다시 설정되었다(183 작성 11-19 00:17 이후의 CEO 결정).
+--       적용하면 CEO 설정을 되돌리고, 목록에 없던 codex:gpt-6.1-terra 를 추가하며 순서도 바꾼다.
+-- XS 모델 변경이 필요하면 PUT /settings/runner-models 로 CEO 확인 후 수행한다.
+-- 내용은 이력 보존을 위해 그대로 둔다. 삭제하지 말 것.
 -- 대상: runner_model_config 의 XS 모델 목록 중 antigravity-flash 포함 행.
 -- 조건: 해당 모델 포함 시에만 갱신하며 재실행은 멱등이다.
 -- 금지: 다른 size 변경, 승인 없는 모델 복원 및 승인 게이트 우회 금지.
