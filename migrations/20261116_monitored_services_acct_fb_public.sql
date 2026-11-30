@@ -1,3 +1,4 @@
+-- 데이터 변경: monitored_services 1행 INSERT (ON CONFLICT (server, service_name) DO NOTHING), 되돌림은 해당 1행 삭제(CEO 승인 후 운영 세션)
 -- 롤백 정본: migrations/rollback/20261116_monitored_services_acct_fb_public.down.sql
 -- 실행 주체: CEO 승인 후 운영 세션. psql 변수 created_service_id, apply_started_at, apply_finished_at 을 전달한다.
 -- 증거 판정: schema_migrations.note 의 precheck 를 먼저 확인하되 이것만으로 적용 전 기존 행 부재를 판정하지 않는다.

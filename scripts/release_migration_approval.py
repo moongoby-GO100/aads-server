@@ -96,6 +96,22 @@ def sql_objects(text):
     return list(dict.fromkeys(found))
 
 
+def sql_data_changes(text):
+    """승인 설명용 DML 목록. 함수/DO 본문과 문자열은 문장 분리기로 제외한다."""
+    try:
+        from scripts.release_migration_autoverify import split_statements
+    except ModuleNotFoundError:
+        from release_migration_autoverify import split_statements
+    found = []
+    for statement in split_statements(text):
+        shape = statement['shape']
+        match = re.match(r'^(INSERT INTO|UPDATE)\s+' + _IDENT, shape, re.I)
+        if match:
+            operation = 'INSERT' if match.group(1).upper() == 'INSERT INTO' else 'UPDATE'
+            found.append(f'데이터 변경: {match.group(2).lower()} {operation}')
+    return list(dict.fromkeys(found))
+
+
 def describe_migration(item, text):
     out = f"- {item['file']}:\n"
     head = header_comments(text)
@@ -106,6 +122,9 @@ def describe_migration(item, text):
     objs = sql_objects(text)
     if objs:
         out += '  이 파일이 만드는 객체:\n' + ''.join(f'  - {o}\n' for o in objs)
+    changes = sql_data_changes(text)
+    if changes:
+        out += ''.join(f'  - {change}\n' for change in changes)
     return out
 
 
@@ -125,7 +144,12 @@ def summary_sections(items, root):
                     selected.append(line)
             defaults = {'대상': '승인 manifest에 기재된 SQL', '조건': 'CEO 승인 후 운영 세션에서 적용',
                         '금지': '승인 게이트 우회 및 승인 범위 밖 실행 금지', '롤백': 'API 복귀는 SQL을 되돌리지 않으며 파일별 down 선행조건 확인'}
-            rows.append(f"- {item['file']}: " + (' '.join(selected) or defaults[name]))
+            description = ' '.join(selected) or defaults[name]
+            if name == '대상':
+                changes = sql_data_changes((root / item['file']).read_text())
+                if changes:
+                    description += '; ' + '; '.join(changes)
+            rows.append(f"- {item['file']}: " + description)
         sections.append('## ' + name + '\n\n' + '\n'.join(rows) + '\n')
     return '\n'.join(sections) + '\n'
 

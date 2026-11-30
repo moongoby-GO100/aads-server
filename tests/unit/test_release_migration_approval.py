@@ -18,6 +18,9 @@ SHA = 'a' * 40
 def approved(tmp_path):
     (tmp_path / 'migrations').mkdir()
     (tmp_path / 'scripts').mkdir()
+    # 실제 shell gate 가 호출하는 읽기 전용 분류기를 fixture 에 포함한다.
+    for helper in ('release_migration_destructive.py', 'release_migration_autoverify.py'):
+        (tmp_path / 'scripts' / helper).write_bytes((ROOT / 'scripts' / helper).read_bytes())
     (tmp_path / 'migrations/a.sql').write_text('SELECT 1;')
     items = a.inventory(tmp_path, {})
     data = dict(purpose='migration_apply', project='AADS', tenant_id='tenant', target_db='aads',
@@ -476,3 +479,31 @@ def test_delegated_approval_requires_human_owner_grant(delegated, mutate_meta, e
     mutate_meta(state['document'])
     with pytest.raises(a.Rejected, match=expected):
         a.verify(root, SHA, a.inventory(root, {}), state)
+
+
+@pytest.mark.parametrize('sql,expected', [
+    ("INSERT INTO monitored_services(server, service_name) VALUES ('a', 'b') ON CONFLICT (server, service_name) DO NOTHING;", 'monitored_services INSERT'),
+    ("UPDATE monitored_services SET enabled = true;", 'monitored_services UPDATE'),
+])
+def test_dml_description_and_summary(tmp_path, sql, expected):
+    (tmp_path / 'migrations').mkdir()
+    item = {'file': 'migrations/data.sql'}
+    (tmp_path / item['file']).write_text(sql)
+    assert '데이터 변경: ' + expected in a.describe_migration(item, sql)
+    assert '데이터 변경: ' + expected in a.summary_sections([item], tmp_path)
+
+
+def test_data_description_excludes_comments_strings_and_function_body():
+    sql = """-- UPDATE secret SET x = 1;
+SELECT 'INSERT INTO hidden VALUES (1)';
+CREATE FUNCTION example() RETURNS void AS $$ BEGIN
+UPDATE nested SET x = 1;
+END $$ LANGUAGE plpgsql;
+"""
+    assert a.sql_data_changes(sql) == []
+
+
+def test_monitored_service_description_reports_actual_insert():
+    name = 'migrations/20261116_monitored_services_acct_fb_public.sql'
+    assert '데이터 변경: monitored_services INSERT' in a.describe_migration(
+        {'file': name}, (ROOT / name).read_text())

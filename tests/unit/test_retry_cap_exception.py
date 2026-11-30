@@ -125,3 +125,38 @@ def test_postgres_exception_one_shot_and_concurrency():
                 await other.close()
             await conn.close()
     _run(scenario)
+
+
+@pytest.mark.parametrize('signature', [None, '(text, integer)', '(other_job text, other_cap integer)'])
+def test_postgres_migration_reapply_and_unmarked_guard(signature):
+    from tests.integration.test_goal_retry_execution_ledger_postgres import _run, _connect
+
+    async def scenario(dsn, schema):
+        conn = await _connect(dsn, schema)
+        try:
+            # 격리 schema 만 사용하여 public 동명 함수를 참조하지 않는다.
+            await conn.execute(f'SET search_path TO {schema}')
+            sql = (ROOT / 'migrations/20261130_goal_retry_cap_exceptions.sql').read_text()
+            if signature is not None:
+                await conn.execute('CREATE FUNCTION charge_goal_retry_execution_with_exception'
+                                   + signature + " RETURNS jsonb LANGUAGE sql AS $$ SELECT '{}'::jsonb $$")
+                import asyncpg
+                async with conn.transaction():
+                    with pytest.raises(asyncpg.RaiseError, match='unmarked retry cap function already exists'):
+                        async with conn.transaction():
+                            await conn.execute(sql)
+                assert await conn.fetchval("SELECT to_regclass('goal_retry_cap_exceptions')") is None
+                assert await conn.fetchval("SELECT prosrc FROM pg_proc WHERE oid = "
+                                           "to_regprocedure('charge_goal_retry_execution_with_exception(text,integer)')") == " SELECT '{}'::jsonb "
+            else:
+                async with conn.transaction():
+                    await conn.execute(sql)
+                async with conn.transaction():
+                    await conn.execute(sql)
+                assert await conn.fetchval("SELECT to_regclass('goal_retry_cap_exceptions')") is not None
+                assert await conn.fetchval("SELECT position('AADS-RETRY-CAP-CEO-ONE-SHOT' in prosrc) > 0 "
+                                           "FROM pg_proc WHERE oid = "
+                                           "to_regprocedure('charge_goal_retry_execution_with_exception(text,integer)')")
+        finally:
+            await conn.close()
+    _run(scenario)

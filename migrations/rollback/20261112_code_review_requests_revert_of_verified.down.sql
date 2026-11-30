@@ -49,7 +49,9 @@ SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '60s';
 
 -- 스크립트 위치 기준 공통 함수(rollback 디렉터리의 파일은 같은 정본의 호환 별칭 사본).
--- 실행은 scripts/run_migration_down.sh 로만 한다(지문 함수 선주입)
+-- CEO 승인 후 운영 세션: bash scripts/apply_migration.sh migrations/rollback/20261112_code_review_requests_revert_of_verified.down.sql
+-- 실행 전 백업과 down 선행조건을 확인한다. pg_temp.release_object_fingerprint 가 같은 세션에 있어야 한다.
+-- 현재 적용기는 down 에 지문 함수를 주입하지 않으므로 선행조건 미충족 시 실행을 중단한다.
 -- 삭제 전 객체 존재·정의 확인 가드 (기존 객체 보호)
 DO $$
 DECLARE
