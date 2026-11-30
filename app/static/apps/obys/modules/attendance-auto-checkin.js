@@ -18,11 +18,12 @@
     const elapsed = Date.parse(state.server_time) - Date.parse(state.open_record.check_in_at);
     if (!Number.isFinite(elapsed) || elapsed < 30 * 60 * 1000) return false;
     if (accuracy !== undefined && (!Number.isFinite(accuracy) || accuracy < 0 || accuracy > 100)) return false;
-    if (verdict !== undefined && !(verdict.result === "outside" && verdict.auto_checkout_reason === "outside" ||
-        verdict.result === "inside" && verdict.auto_checkout_reason === "schedule_end")) return false;
+    // 근무 종료 시각이 지난 경우(schedule_end)만 통과. 종료 전 외출(outside)은 퇴근이 아니다.
+    if (verdict !== undefined && !(["inside", "outside"].includes(verdict.result) &&
+        verdict.auto_checkout_reason === "schedule_end")) return false;
     return true;
   }
-  function createRunner({ api, storage, navigator, onSuccess = () => {}, isCurrent = () => true }) {
+  function createRunner({ api, storage, navigator, onSuccess = () => {}, onOutside = () => {}, isCurrent = () => true }) {
     let started = false;
     return async function run(businessId, initialState) {
       if (started) return;
@@ -53,6 +54,7 @@
           if (!allowed(ready) || !isCurrent()) return;
           const base = `/${encodeURIComponent(businessId)}/attendance`;
           const verdict = await api(`${base}/geofence-check`, { method: "POST", body: JSON.stringify(body) });
+          if (checkout && verdict.result === "outside" && !verdict.auto_checkout_reason && isCurrent()) onOutside(verdict);
           if (!allowed({ ...ready, ...options(), attempted: false, verdict }) || !isCurrent()) return;
           if (checkout) {
             storage.setItem(key, "1");
@@ -85,6 +87,14 @@
     section.appendChild(link);
     (document.querySelector("main") || document.body).prepend(section);
   }
+  function outsideNotice(document) {
+    const section = document.createElement("section");
+    section.id = "autoCheckoutOutsideNotice";
+    section.setAttribute("role", "status");
+    section.style.cssText = "padding:16px;background:#fff6e0;color:#8a5a00;border-radius:12px;margin:12px;";
+    section.appendChild(document.createTextNode("근무 중 외출로 보고 퇴근을 기록하지 않았습니다. 퇴근이면 퇴근 버튼을 누르세요"));
+    (document.querySelector("main") || document.body).prepend(section);
+  }
   async function startEmployee() {
     try {
       if (new URLSearchParams(root.location.search).get("preview") === "1") return;
@@ -109,10 +119,11 @@
       const business = enabled.length === 1 ? enabled[0] : enabled.find(b => b.id === storage.getItem("obys_clock_business_id"));
       if (!business) return;
       await createRunner({ api, storage, navigator: root.navigator,
-        onSuccess: result => banner(result, root.document) })(business.id);
+        onSuccess: result => banner(result, root.document),
+        onOutside: () => outsideNotice(root.document) })(business.id);
     } catch (_) { /* 앱의 일반 진입에는 영향을 주지 않는다. */ }
   }
-  const api = { settingKey, attemptKey, checkoutAttemptKey, eligible, checkoutEligible, createRunner, banner, startEmployee };
+  const api = { settingKey, attemptKey, checkoutAttemptKey, eligible, checkoutEligible, createRunner, banner, outsideNotice, startEmployee };
   root.ObysAttendanceAutoCheckin = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   if (root.document?.currentScript?.hasAttribute("data-employee-auto")) startEmployee();

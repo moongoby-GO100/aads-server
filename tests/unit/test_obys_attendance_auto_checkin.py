@@ -164,11 +164,11 @@ def test_load_ui_and_no_tracking():
     employee = (OBYS / "employee.html").read_text()
     index = (OBYS / "index.html").read_text()
     assert 'if (shouldOpenEmployeeApp(session))' in index
-    assert 'attendance-auto-checkin.js?v=20261130-r2' in clock
-    assert 'attendance-auto-checkin.js?v=20261130-r2' in employee
+    assert 'attendance-auto-checkin.js?v=20261130-r3' in clock
+    assert 'attendance-auto-checkin.js?v=20261130-r3' in employee
     assert 'autoCheckin.setAttribute("data-employee-auto", "")' in employee
     assert '다음부터 앱을 열면 자동으로 출퇴근 기록' in clock
-    assert '출근: 매장 안에서 앱을 열 때 / 퇴근: 근무 종료 시각이 지났거나 매장을 벗어난 뒤 앱을 열 때. 앱을 열지 않으면 기록되지 않습니다.' in clock
+    assert '출근: 매장 안에서 앱을 열 때 / 퇴근: 근무 종료 시각이 지난 뒤 앱을 열 때. 앱을 열지 않으면 기록되지 않습니다.' in clock
     assert 'if (!consentAgreed()) localStorage.removeItem(autoKey)' in clock
     assert 'type="checkbox"' in clock and 'id="autoCheckinSettings" class="panel" hidden' in clock
     assert 'watchPosition' not in js + clock

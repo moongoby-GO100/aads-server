@@ -3611,7 +3611,7 @@ def auto_checkin_geofence(branches: list[dict[str, Any]], payload: AttendanceClo
 
 
 async def _auto_checkout_reason(connection, business_id, user, record, verdict, now):
-    """출근 지점 판정과 기존 근무표로만 자동 퇴근을 허용한다."""
+    """근무표 종료 시각이 지난 뒤(inside/outside 무관)에만 자동 퇴근을 허용한다."""
     consent = await _clock_consent(connection, business_id, user)
     if (not consent["agreed"] or verdict["result"] not in ("inside", "outside")
             or verdict["accuracy_m"] is None or not 0 <= verdict["accuracy_m"] <= 100
@@ -3624,8 +3624,7 @@ async def _auto_checkout_reason(connection, business_id, user, record, verdict, 
         business_id, record["employee_email"], now.date())
     if completed is not None:
         return None
-    if verdict["result"] == "outside":
-        return "outside"
+    # 근무표 종료 시각이 지난 뒤에만 허용한다. 종료 전 outside(점심·심부름·GPS 흔들림)는 퇴근이 아니다.
     schedule = await connection.fetchrow(ABSENCE_SCHEDULE_DAY_SQL, business_id,
                                          record["employee_email"].lower(), record["work_date"])
     if schedule and schedule["kind"] == "work":
@@ -3812,7 +3811,7 @@ async def attendance_check_out(
                     RETURNING {ATTENDANCE_CLOCK_COLUMNS}""",
                 record["id"], business_id, now, end_at, worked, verdict["latitude"],
                 verdict["longitude"], verdict["accuracy_m"], verdict["distance_m"], combined, status,
-                _clock_memo(record["memo"], "자동 퇴근(auto_open)" if auto_reason else "퇴근", verdict["reason"]), payload.device_info.strip(),
+                _clock_memo(record["memo"], f"자동 퇴근(auto_open, 근무 종료 후 앱 열기: {auto_reason})" if auto_reason else "퇴근", verdict["reason"]), payload.device_info.strip(),
                 consent_at, night,
             )
             if row is None:

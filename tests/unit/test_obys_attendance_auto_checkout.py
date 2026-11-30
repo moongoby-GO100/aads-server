@@ -25,16 +25,18 @@ const {checkoutEligible:eligible,createRunner,settingKey,checkoutAttemptKey,bann
 const state={consent:{agreed:true},server_time:'2026-11-30T18:00:00+09:00',today:[],
   open_record:{check_in_at:'2026-11-30T09:00:00+09:00'}};
 const good={enabled:true,state,permission:'granted',attempted:false,accuracy:10,
-  verdict:{result:'outside',auto_checkout_reason:'outside'}};
+  verdict:{result:'outside',auto_checkout_reason:'schedule_end'}};
 assert(eligible(good));
 assert(eligible({...good,verdict:{result:'inside',auto_checkout_reason:'schedule_end'}}));
+assert(!eligible({...good,verdict:{result:'outside',auto_checkout_reason:'outside'}}));
+assert(!eligible({...good,verdict:{result:'outside',auto_checkout_reason:null}}));
 const cases=[{enabled:false},{permission:'prompt'},{permission:'denied'},{attempted:true},
   {state:{...state,consent:{agreed:false}}},{state:{...state,open_record:null}},
   {state:{...state,open_record:{check_in_at:'2026-11-30T17:31:00+09:00'}}},
   {state:{...state,today:[{check_out_at:'done'}]}},{accuracy:101},{accuracy:null},
   {accuracy:NaN},{verdict:{result:'unknown',auto_checkout_reason:'schedule_end'}},
   {verdict:{result:'inside',auto_checkout_reason:null}},
-  {verdict:{result:'inside'}}];
+  {verdict:{result:'inside'}},{verdict:{result:'outside',auto_checkout_reason:'outside'}}];
 for(const c of cases)assert(!eligible({...good,...c}),JSON.stringify(c));
 async function run(change={}) {
   const data=new Map([[settingKey('biz'),'1']]);
@@ -70,6 +72,16 @@ async function run(change={}) {
         {result:'inside',auto_checkout_reason:ended?'schedule_end':null}:(punches++,{})};
     await createRunner(args)('biz',state);assert(!data.has(checkoutAttemptKey('biz','2026-11-30')));
     ended=true;await createRunner(args)('biz',state);assert.equal(punches,1);
+  }
+  {
+    let notices=0,punches=0;const data=new Map([[settingKey('biz'),'1']]);
+    const args={storage:{getItem:k=>data.get(k),setItem:(k,v)=>data.set(k,v)},
+      navigator:{permissions:{query:async()=>({state:'granted'})},
+        geolocation:{getCurrentPosition:ok=>ok({coords:{latitude:37,longitude:127,accuracy:10}})}},
+      onOutside:()=>notices++,
+      api:async path=>path.endsWith('geofence-check')?{result:'outside',auto_checkout_reason:null}:(punches++,{})};
+    await createRunner(args)('biz',state);
+    assert.equal(notices,1);assert.equal(punches,0);
   }
   const t=await run({conflict:true});assert.equal(t.positions,1);assert.equal(t.success,0);
   let text='';const section={style:{},setAttribute(){},appendChild(n){text+=n.textContent||'';}};
@@ -122,10 +134,11 @@ def checkout_api(checkin_api):
     return _Client(app), db, consent, scope, record, schedule, verdict
 
 
-@pytest.mark.parametrize("reason", ["outside", "schedule_end"])
-def test_auto_checkout_records_and_audits(checkout_api, reason):
+@pytest.mark.parametrize("result", ["outside", "inside"])
+def test_auto_checkout_records_and_audits(checkout_api, result):
+    reason = "schedule_end"
     client, db, _, scope, _, _, verdict = checkout_api
-    verdict["result"] = "outside" if reason == "outside" else "inside"
+    verdict["result"] = result
     response = client.post("/biz/attendance/check-out", json=_auto_body())
     assert response.status_code == 200
     scope["_clock_lock"].assert_awaited_once()
@@ -133,11 +146,11 @@ def test_auto_checkout_records_and_audits(checkout_api, reason):
     assert audit["trigger"] == "auto_open"
     assert audit["auto_checkout_reason"] == reason
     update = next(c for c in db.fetchrow.call_args_list if c.args[0].lstrip().startswith("UPDATE"))
-    assert "자동 퇴근(auto_open)" in update.args[12]
+    assert "자동 퇴근(auto_open" in update.args[12] and reason in update.args[12]
 
 
 @pytest.mark.parametrize("case", ["no_open", "consent", "early", "accuracy", "unknown", "inside_early",
-                                  "no_schedule", "completed", "overnight"])
+                                  "outside_early", "outside_no_schedule", "no_schedule", "completed", "overnight"])
 def test_server_revalidates_and_returns_409(checkout_api, case):
     client, db, consent, scope, record, schedule, verdict = checkout_api
     if case == "no_open":
@@ -153,9 +166,11 @@ def test_server_revalidates_and_returns_409(checkout_api, case):
     elif case == "completed":
         db.fetchval.return_value = "completed"
     else:
-        verdict["result"] = "inside"
-        if case == "inside_early":
+        verdict["result"] = "outside" if case.startswith("outside") else "inside"
+        if case in ("inside_early", "outside_early"):
             schedule["end_time"] = time(19)
+        elif case == "outside_no_schedule":
+            schedule.clear()
         elif case == "no_schedule":
             schedule.clear()
         else:
@@ -176,7 +191,7 @@ def test_preview_is_readonly_and_checkout_rechecks_consent(checkout_api):
     client, db, consent, scope, _, _, _ = checkout_api
     preview = client.post("/biz/attendance/geofence-check", json=_auto_body(action="check_out"))
     assert preview.status_code == 200
-    assert preview.json() == {"result": "outside", "auto_checkout_reason": "outside"}
+    assert preview.json() == {"result": "outside", "auto_checkout_reason": "schedule_end"}
     scope["_clock_lock"].assert_not_awaited()
     scope["_attendance_audit"].assert_not_awaited()
     assert not any("FOR UPDATE" in c.args[0] for c in db.fetchrow.call_args_list)
