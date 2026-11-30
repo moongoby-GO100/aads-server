@@ -3387,6 +3387,7 @@ class AttendanceClockIn(BaseModel):
     location_consent: bool = False
     branch_id: str = Field(default="", max_length=64)
     trigger: Literal["manual", "auto_open"] = "manual"
+    action: Literal["check_in", "check_out"] = "check_in"
 
 
 class AttendanceConsentIn(BaseModel):
@@ -3609,15 +3610,64 @@ def auto_checkin_geofence(branches: list[dict[str, Any]], payload: AttendanceClo
     return {"result": "outside" if outside else "unknown", "branch_id": None}
 
 
+async def _auto_checkout_reason(connection, business_id, user, record, verdict, now):
+    """출근 지점 판정과 기존 근무표로만 자동 퇴근을 허용한다."""
+    consent = await _clock_consent(connection, business_id, user)
+    if (not consent["agreed"] or verdict["result"] not in ("inside", "outside")
+            or verdict["accuracy_m"] is None or not 0 <= verdict["accuracy_m"] <= 100
+            or now - record["check_in_at"] < timedelta(minutes=30)):
+        return None
+    completed = await connection.fetchval(
+        """SELECT id FROM yeoljeong_attendance_records
+           WHERE business_id=$1 AND employee_email=$2 AND deleted_at IS NULL
+             AND (check_out_at AT TIME ZONE 'Asia/Seoul')::date=$3 LIMIT 1""",
+        business_id, record["employee_email"], now.date())
+    if completed is not None:
+        return None
+    if verdict["result"] == "outside":
+        return "outside"
+    schedule = await connection.fetchrow(ABSENCE_SCHEDULE_DAY_SQL, business_id,
+                                         record["employee_email"].lower(), record["work_date"])
+    if schedule and schedule["kind"] == "work":
+        # 동일 종료/시작 시각도 기존 근무분 계산과 같이 익일 종료로 본다.
+        end = datetime.combine(attendance_default._day(schedule["work_date"]),
+                               attendance_default._clock(schedule["end_time"]), tzinfo=now.tzinfo)
+        if attendance_default._minutes(schedule["end_time"]) <= attendance_default._minutes(schedule["start_time"]):
+            end += timedelta(days=1)
+        if now >= end:
+            return "schedule_end"
+    return None
+
+
+async def _clock_open_record(connection, business_id, email, now, *, lock=True):
+    suffix = " FOR UPDATE" if lock else ""
+    return await connection.fetchrow(
+        f"""SELECT {ATTENDANCE_CLOCK_COLUMNS} FROM yeoljeong_attendance_records
+             WHERE business_id=$1 AND employee_email=$2 AND source='pwa'
+               AND check_in_at IS NOT NULL AND check_in_at >= $3
+               AND check_out_at IS NULL AND deleted_at IS NULL
+             ORDER BY check_in_at DESC LIMIT 1{suffix}""",
+        business_id, email, now - CLOCK_OPEN_WINDOW)
+
+
 @router.post("/{business_id}/attendance/geofence-check")
 async def attendance_geofence_check(
     business_id: str, payload: AttendanceClockIn,
     current_user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
-    _clock_identity(current_user)
+    identity = _clock_identity(current_user)
     await _clock_business(current_user, business_id)
     connection = await upload_svc._connect()
     try:
+        if payload.action == "check_out":
+            now = _clock_now()
+            record = await _clock_open_record(connection, business_id, identity["email"], now, lock=False)
+            if record is None:
+                return {"result": "unknown", "auto_checkout_reason": None}
+            _, _, verdict = await _clock_judge(connection, business_id, current_user, payload,
+                                              branch_id="", branch_name=record["branch"] or "")
+            reason = await _auto_checkout_reason(connection, business_id, current_user, record, verdict, now)
+            return {"result": verdict["result"], "auto_checkout_reason": reason}
         consent = await _clock_consent(connection, business_id, current_user)
         branches = [dict(row) for row in await connection.fetch(_BRANCH_GEOFENCE_SQL, business_id)]
         return auto_checkin_geofence(branches, payload, consent["agreed"])
@@ -3639,7 +3689,7 @@ async def attendance_location_consent(
         async with connection.transaction():
             await _attendance_audit(connection, business_id, current_user, action,
                                     f"consent:{identity['masked']}",
-                                    {"agree": payload.agree, "scope": "출퇴근 버튼 또는 자동 출근 설정 후 앱을 열 때 위치 1점",
+                                    {"agree": payload.agree, "scope": "출퇴근 버튼 또는 자동 출퇴근 설정 후 앱을 열 때 위치 1점",
                                      "purpose": "근태 확인"})
     finally:
         await connection.close()
@@ -3723,8 +3773,6 @@ async def attendance_check_out(
     payload: AttendanceClockIn,
     current_user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
-    if payload.trigger == "auto_open":
-        raise HTTPException(400, "퇴근은 버튼으로만 기록할 수 있습니다")
     identity = _clock_identity(current_user)
     business = await _clock_business(current_user, business_id)
     now = _clock_now()
@@ -3733,20 +3781,19 @@ async def attendance_check_out(
     try:
         async with connection.transaction():
             await _clock_lock(connection, business_id, identity["email"])
-            record = await connection.fetchrow(
-                f"""SELECT {ATTENDANCE_CLOCK_COLUMNS} FROM yeoljeong_attendance_records
-                     WHERE business_id=$1 AND employee_email=$2 AND source='pwa'
-                       AND check_in_at IS NOT NULL AND check_in_at >= $3
-                       AND check_out_at IS NULL AND deleted_at IS NULL
-                     ORDER BY check_in_at DESC LIMIT 1 FOR UPDATE""",
-                business_id, identity["email"], now - CLOCK_OPEN_WINDOW,
-            )
+            record = await _clock_open_record(connection, business_id, identity["email"], now)
             if record is None:
                 raise HTTPException(status_code=409, detail="출근 기록이 없어 퇴근을 기록할 수 없습니다")
             # 퇴근은 출근한 지점 기준으로 판정한다.
             branch, consent_at, verdict = await _clock_judge(
                 connection, business_id, current_user, payload,
                 branch_id="", branch_name=record["branch"] or "")
+            auto_reason = None
+            if payload.trigger == "auto_open":
+                auto_reason = await _auto_checkout_reason(
+                    connection, business_id, current_user, record, verdict, now)
+                if not auto_reason:
+                    raise HTTPException(409, "자동 퇴근 조건을 충족하지 않습니다")
             # 근무분은 수기 입력과 같은 함수로 계산한다(자정 넘김·24시간 상한 동일).
             worked = attendance_worked_minutes(record["start_at"], end_at, int(record["break_minutes"] or 0))
             night = attendance_night_minutes(record["start_at"], end_at, int(record["break_minutes"] or 0))
@@ -3765,14 +3812,15 @@ async def attendance_check_out(
                     RETURNING {ATTENDANCE_CLOCK_COLUMNS}""",
                 record["id"], business_id, now, end_at, worked, verdict["latitude"],
                 verdict["longitude"], verdict["accuracy_m"], verdict["distance_m"], combined, status,
-                _clock_memo(record["memo"], "퇴근", verdict["reason"]), payload.device_info.strip(),
+                _clock_memo(record["memo"], "자동 퇴근(auto_open)" if auto_reason else "퇴근", verdict["reason"]), payload.device_info.strip(),
                 consent_at, night,
             )
             if row is None:
                 raise HTTPException(status_code=409, detail="이미 퇴근이 기록되었습니다")
             await _attendance_audit(connection, business_id, current_user, "attendance.check_out",
                                     str(row["id"]), _clock_audit(verdict, branch)
-                                    | {"worked_minutes": worked, "night_minutes": night})
+                                    | {"worked_minutes": worked, "night_minutes": night,
+                                       "trigger": payload.trigger, "auto_checkout_reason": auto_reason})
             await _recompute_attendance_week(connection, business_id, identity["email"],
                                              row["work_date"])
     finally:

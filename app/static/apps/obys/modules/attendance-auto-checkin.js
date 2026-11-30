@@ -1,4 +1,4 @@
-/* 앱을 열 때만 위치 한 점을 확인한다. 재시도·퇴근·백그라운드 수집 없음. */
+/* 앱을 열 때만 위치 한 점을 확인한다. 재시도·백그라운드 수집 없음. */
 (function (root) {
   "use strict";
   const settingKey = id => `obys_auto_checkin:${id}`;
@@ -11,6 +11,17 @@
         !(state.branches || []).some(b => String(b.id) === String(verdict.branch_id)))) return false;
     return true;
   }
+  const checkoutAttemptKey = (id, day) => `obys_auto_checkout_attempt:${id}:${day}`;
+  function checkoutEligible({ enabled, state, permission, attempted, accuracy, verdict }) {
+    if (!enabled || state?.consent?.agreed !== true || permission !== "granted" || attempted) return false;
+    if (!state.open_record || (state.today || []).some(r => r.check_out_at)) return false;
+    const elapsed = Date.parse(state.server_time) - Date.parse(state.open_record.check_in_at);
+    if (!Number.isFinite(elapsed) || elapsed < 30 * 60 * 1000) return false;
+    if (accuracy !== undefined && (!Number.isFinite(accuracy) || accuracy < 0 || accuracy > 100)) return false;
+    if (verdict !== undefined && !(verdict.result === "outside" && verdict.auto_checkout_reason === "outside" ||
+        verdict.result === "inside" && verdict.auto_checkout_reason === "schedule_end")) return false;
+    return true;
+  }
   function createRunner({ api, storage, navigator, onSuccess = () => {}, isCurrent = () => true }) {
     let started = false;
     return async function run(businessId, initialState) {
@@ -21,26 +32,33 @@
         if (!state.consent?.agreed) storage.removeItem(settingKey(businessId));
         const permission = await navigator.permissions.query({ name: "geolocation" });
         const day = state.server_time.slice(0, 10); // 서버 KST 날짜
-        const key = attemptKey(businessId, day);
+        const checkout = Boolean(state.open_record);
+        const allowed = checkout ? checkoutEligible : eligible;
+        const key = (checkout ? checkoutAttemptKey : attemptKey)(businessId, day);
         const options = () => ({ enabled: storage.getItem(settingKey(businessId)) === "1", state,
           permission: permission.state, attempted: storage.getItem(key) === "1" });
         const execute = async () => {
-          if (!eligible(options()) || !isCurrent()) return;
-          // 위치 실패·outside·응답 유실도 당일 재시도하지 않는다. 저장 불가 시 중단.
-          storage.setItem(key, "1");
-          if (storage.getItem(key) !== "1") return;
+          if (!allowed(options()) || !isCurrent()) return;
+          // 출근의 기존 시도 정책 유지. 퇴근은 실제 전송 직전에 당일 시도를 기록한다.
+          if (!checkout) {
+            storage.setItem(key, "1");
+            if (storage.getItem(key) !== "1") return;
+          }
           const position = await new Promise((resolve, reject) => navigator.geolocation.getCurrentPosition(
             resolve, reject, { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }));
           const body = { location_consent: true, latitude: position.coords.latitude,
             longitude: position.coords.longitude, accuracy_m: position.coords.accuracy,
-            device_info: (navigator.userAgent || "").slice(0, 300), trigger: "auto_open" };
+            device_info: (navigator.userAgent || "").slice(0, 300), trigger: "auto_open", ...(checkout ? { action: "check_out" } : {}) };
           const ready = { ...options(), attempted: false, accuracy: body.accuracy_m };
-          if (!eligible(ready) || !isCurrent()) return;
+          if (!allowed(ready) || !isCurrent()) return;
           const base = `/${encodeURIComponent(businessId)}/attendance`;
           const verdict = await api(`${base}/geofence-check`, { method: "POST", body: JSON.stringify(body) });
-          if (!eligible({ ...ready, ...options(), attempted: false, verdict }) || !isCurrent()) return;
-          body.branch_id = verdict.branch_id;
-          const result = await api(`${base}/check-in`, { method: "POST", body: JSON.stringify(body) });
+          if (!allowed({ ...ready, ...options(), attempted: false, verdict }) || !isCurrent()) return;
+          if (checkout) {
+            storage.setItem(key, "1");
+            if (storage.getItem(key) !== "1") return;
+          } else body.branch_id = verdict.branch_id;
+          const result = await api(`${base}/${checkout ? "check-out" : "check-in"}`, { method: "POST", body: JSON.stringify(body) });
           await onSuccess(result);
         };
         // 탭 간 동시 열기에서도 플래그 검사와 기록을 직렬화한다.
@@ -55,9 +73,9 @@
     section.id = "autoCheckinResult";
     section.setAttribute("role", "status");
     section.style.cssText = "padding:16px;background:#e8f6ef;color:#0f7b52;border-radius:12px;margin:12px;";
-    const time = new Date(record.check_in_at).toLocaleTimeString("ko-KR", {
+    const time = new Date(record.check_out_at || record.check_in_at).toLocaleTimeString("ko-KR", {
       timeZone: "Asia/Seoul", hour: "2-digit", minute: "2-digit", hour12: false });
-    section.appendChild(document.createTextNode(`자동 출근 기록됨 · ${time} · ${record.branch} `));
+    section.appendChild(document.createTextNode(`자동 ${record.check_out_at ? "퇴근" : "출근"} 기록됨 · ${time} · ${record.branch} `));
     const link = document.createElement("a");
     link.textContent = "잘못 기록됐나요? 정정 신청";
     link.href = "/static/apps/obys/clock.html#attendanceCorrections";
@@ -94,7 +112,7 @@
         onSuccess: result => banner(result, root.document) })(business.id);
     } catch (_) { /* 앱의 일반 진입에는 영향을 주지 않는다. */ }
   }
-  const api = { settingKey, attemptKey, eligible, createRunner, banner, startEmployee };
+  const api = { settingKey, attemptKey, checkoutAttemptKey, eligible, checkoutEligible, createRunner, banner, startEmployee };
   root.ObysAttendanceAutoCheckin = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   if (root.document?.currentScript?.hasAttribute("data-employee-auto")) startEmployee();
