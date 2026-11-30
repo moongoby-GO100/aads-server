@@ -7088,20 +7088,24 @@ mark_job_started_or_abort() {
 # ── 재작업 실제 실행 차감 (AADS-GOAL-RETRY-EXECUTION-ACCOUNTING-IMPLEMENT-20261014) ──
 # started_at 은 관찰값일 뿐이다(AGENTS.md 규칙 5: 실제 모델 호출 직전에만 증가). 대기·claim·릴레이 슬롯·
 # 의존성 대기·승인만·제출 거절·시작 전 취소는 여기까지 오지 않으므로 차감되지 않는다.
-# RETRY_OF_LINK 줄이 있는 재작업만 DB 장부(charge_goal_retry_execution)를 부른다. 함수는 job_id 로 멱등이고
-# (tenant, milestone, 계보) 당 2행 UNIQUE 로 상한을 강제한다. 장부를 읽을 수 없으면 모델을 띄우지 않는다(fail closed).
+# RETRY_OF_LINK 재작업만 DB 차감 함수를 부른다. 기본 장부의 2행 UNIQUE 상한은 유지하고,
+# 초과 실행은 CEO 승인 예외 장부에서만 1회 허용한다. 장부 확인/이벤트 저장 실패는 fail closed.
 # 한 job 안의 여러 모델 시도·폴백은 같은 job_id 라 다시 차감되지 않는다.
 retry_execution_charge_or_abort() {
     local job_id="$1" session_id="$2" project="$3" parallel_group="${4:-}" instruction="$5" model="${6:-}"
     printf '%s\n' "$instruction" | grep -qE '^RETRY_OF_LINK: [^[:space:]]+[[:space:]]*$' || return 0
     local row="" outcome="" used="" lineage=""
     row=$(db_exec "SELECT r->>'outcome', COALESCE(r->>'used',''), COALESCE(r->>'lineage','')
-                   FROM (SELECT charge_goal_retry_execution('${job_id}', 2) AS r) t;" 2>/dev/null | head -n1) || row=""
+                   FROM (SELECT charge_goal_retry_execution_with_exception('${job_id}', 2) AS r) t;" 2>/dev/null | head -n1) || row=""
     IFS=$'\x1e' read -r outcome used lineage <<< "$row"
     case "$outcome" in
         charged)
             log "  RETRY_EXECUTION_CHARGED job=$job_id lineage=${lineage}"
             record_runner_event "$job_id" "retry_execution_charged" "running" "claude_code_work" "$model" "" "" "" "{\"lineage\":\"${lineage}\"}" || true
+            return 0 ;;
+        exception_charged)
+            # 소비와 approval_ref 이벤트는 DB 함수가 같은 트랜잭션으로 기록했다.
+            log "  RETRY_CAP_EXCEPTION_CONSUMED job=$job_id lineage=${lineage}"
             return 0 ;;
         already_charged|not_retry) return 0 ;;
     esac
