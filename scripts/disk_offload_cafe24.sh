@@ -83,6 +83,12 @@ RSYNC_ATTEMPT_TIMEOUT="${AADS_OFFLOAD_RSYNC_ATTEMPT_TIMEOUT:-1800}"
 # 전송 단계(워크트리 → 보존 덤프 재검증 → 새 덤프) 사이에 5분 간격을 두고,
 # rsync 전송에는 속도 상한을 둔다. 0 이면 각각 끈다.
 # 덤프 스트리밍(pg_dump | ssh)은 pv 가 없어 상한을 걸지 않는다 — pg_dump 속도(약 4~5MB/s)에 묶인다.
+DUMP_TIMEOUT="${AADS_OFFLOAD_DUMP_TIMEOUT:-${AADS_OFFLOAD_STREAM_TIMEOUT:-3600}}"
+[[ "$DUMP_TIMEOUT" =~ ^[1-9][0-9]{0,5}$ ]] || DUMP_TIMEOUT=3600
+DUMP_APPNAME="aads_disk_offload_${DAY}_$$"
+DUMP_ACTIVE=0
+LAST_SUCCESS=unknown
+BACKUP_AGE=unknown
 PHASE_GAP_SEC="${AADS_OFFLOAD_PHASE_GAP_SEC:-300}"
 BWLIMIT_KBPS="${AADS_OFFLOAD_BWLIMIT_KBPS:-10240}"
 RSYNC_BW=()
@@ -103,6 +109,50 @@ mkdir -p "$(dirname "$LOG")" || exit 1
 exec >>"$LOG" 2>&1
 log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >&2; }
 fail() { log "ERROR $*"; ERRORS=$((ERRORS + 1)); }
+cleanup_dump() {
+    (( DRY_RUN == 0 && DUMP_ACTIVE == 1 )) || return 0
+    local count
+    if count="$(timeout 30 docker exec aads-postgres psql -X -v ON_ERROR_STOP=1 \
+        -U aads -d aads -qAtc "SELECT count(*) FROM (SELECT pg_terminate_backend(pid) AS terminated FROM pg_stat_activity WHERE application_name = '${DUMP_APPNAME}') AS own_backends WHERE terminated" 2>&1)" && [[ "$count" =~ ^[0-9]+$ ]]; then
+        log "CLEANUP terminated_backends=$count"
+        DUMP_ACTIVE=0
+    else
+        log "WARN CLEANUP failed: $count"
+    fi
+}
+
+wait_for_deployment() {
+    if ! flock -n 8; then
+        log 'DUMP deployment active; waiting up to 900s'
+        flock -w 900 8 || log 'WARN deployment wait expired; proceeding'
+    fi
+    flock -u 8
+}
+
+run_dump() {
+    local mode="$1" started=$SECONDS rc
+    log "DUMP start elapsed=0s rc=0 mode=$mode"
+    timeout "$((10#$DUMP_TIMEOUT + 120))" docker exec -e PGAPPNAME="$DUMP_APPNAME" aads-postgres \
+        timeout -s TERM -k 60 "$DUMP_TIMEOUT" pg_dump --lock-wait-timeout=60s -U aads -d aads -Fc
+    rc=$?
+    log "DUMP end elapsed=$((SECONDS - started))s rc=$rc mode=$mode"
+    return "$rc"
+}
+
+backup_age() {
+    local last_epoch now_epoch
+    LAST_SUCCESS="$(timeout 30 ssh $SSH_OPTS "$REMOTE" \
+        "timeout 25 find '$REMOTE_ROOT' -type f -name 'aads_????????.dump' | sort -r | head -n 1" 2>/dev/null)" || LAST_SUCCESS=''
+    if [[ "$LAST_SUCCESS" =~ aads_([0-9]{8})\.dump$ ]]; then
+        LAST_SUCCESS="${BASH_REMATCH[1]}"
+        last_epoch="$(date -d "${LAST_SUCCESS:0:4}-${LAST_SUCCESS:4:2}-${LAST_SUCCESS:6:2}" +%s 2>/dev/null)" || return 0
+        now_epoch="$(date -d "${DAY:0:4}-${DAY:4:2}-${DAY:6:2}" +%s)"
+        BACKUP_AGE=$(((now_epoch - last_epoch) / 86400))
+    else
+        LAST_SUCCESS=unknown
+    fi
+}
+
 notify_errors() {
     local result
     (( ERRORS > 0 )) || return 0
@@ -110,11 +160,12 @@ notify_errors() {
         log "DRY-RUN OHVIS alert skipped (errors=$ERRORS)"
         return 0
     fi
+    backup_age
     result="$(timeout 30 docker exec aads-postgres psql -X -v ON_ERROR_STOP=1 \
         -U aads -d aads -qAtc \
         "INSERT INTO alert_history (severity, category, title, message, server, project, acknowledged)
          SELECT 'critical', 'backup', 'AADS 디스크 오프로드 실패',
-                'errors=${ERRORS}; server=contabo116; log=/root/aads/logs/disk_offload_cafe24.log',
+                'errors=${ERRORS}; last_success=${LAST_SUCCESS}; ${BACKUP_AGE}일째 미백업; server=contabo116; log=/root/aads/logs/disk_offload_cafe24.log',
                 'contabo116', 'AADS', false
          WHERE NOT EXISTS (
              SELECT 1 FROM alert_history
@@ -136,12 +187,16 @@ notify_errors() {
     fi
 }
 finish() {
+    cleanup_dump
     log "FINISH errors=$ERRORS dry_run=$DRY_RUN"
     notify_errors
     # The final log line is always the requested root filesystem measurement.
     df -h / | tail -1
 }
 trap finish EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
 
 exec 9>/tmp/aads-disk-offload.lock
 if ! flock -n 9; then
@@ -331,10 +386,13 @@ stream_dump_to_remote() {
     remote_mkdir "$(dirname "$remote_final")" || { STREAM_FAIL_REASON='remote mkdir failed'; return 1; }
     sumfile="$(mktemp /tmp/aads-offload-sum.XXXXXX)" || { STREAM_FAIL_REASON='mktemp failed'; return 1; }
 
-    timeout "${AADS_OFFLOAD_STREAM_TIMEOUT:-1800}" docker exec aads-postgres pg_dump -U aads -d aads -Fc \
+    wait_for_deployment
+    DUMP_ACTIVE=1
+    run_dump stream \
         | tee >(sha256sum | awk '{print $1}' >"$sumfile") \
-        | timeout "${AADS_OFFLOAD_STREAM_TIMEOUT:-1800}" ssh $SSH_OPTS "$REMOTE" "umask 077; cat > '$remote_part'"
+        | timeout "$((10#$DUMP_TIMEOUT + 120))" ssh $SSH_OPTS "$REMOTE" "umask 077; cat > '$remote_part'"
     rcs=("${PIPESTATUS[@]}")
+    cleanup_dump
 
     # tee 의 sha256sum 프로세스 치환은 파이프라인 종료 뒤에 끝날 수 있어 잠시 기다린다.
     for (( i = 0; i < 100; i++ )); do
@@ -344,8 +402,8 @@ stream_dump_to_remote() {
     local_sum="$(tr -d '[:space:]' <"$sumfile")"
     rm -f -- "$sumfile"
 
-    if (( rcs[0] != 0 || rcs[2] != 0 )); then
-        STREAM_FAIL_REASON="pipeline exit pg_dump=${rcs[0]} ssh=${rcs[2]}"
+    if (( rcs[0] != 0 || rcs[1] != 0 || rcs[2] != 0 )); then
+        STREAM_FAIL_REASON="pipeline exit pg_dump=${rcs[0]} tee=${rcs[1]} ssh=${rcs[2]} (124=timeout)"
     elif [[ ! "$local_sum" =~ ^[0-9a-f]{64}$ ]]; then
         STREAM_FAIL_REASON='local stream sha256 missing'
     else
@@ -438,9 +496,9 @@ dump_dst="$(dump_remote_path "$dump")"
 if (( DRY_RUN )); then
     log "DRY-RUN retained dump append backfill; source preserved until SHA-256 match"
     log "DRY-RUN free space check >= latest dump size + ${MIN_FREE_GB}GB on $(dirname "$DUMPS")"
-    log "DRY-RUN timeout 1800 docker exec aads-postgres pg_dump -U aads -d aads -Fc > $dump"
+    log "DRY-RUN timeout $((10#$DUMP_TIMEOUT + 120)) docker exec -e PGAPPNAME=$DUMP_APPNAME aads-postgres timeout -s TERM -k 60 $DUMP_TIMEOUT pg_dump --lock-wait-timeout=60s -U aads -d aads -Fc > $dump"
     log "DRY-RUN dump rsync/checksum -> $dump_dst; local retention unchanged"
-    log "DRY-RUN if free space is short: streaming path pg_dump | tee sha256 | ssh cat > ${dump_dst}.partial.<pid>, verify sha256+size, mv -> $dump_dst (no local file, timeout ${AADS_OFFLOAD_STREAM_TIMEOUT:-1800}s)"
+    log "DRY-RUN if free space is short: streaming path pg_dump | tee sha256 | ssh cat > ${dump_dst}.partial.<pid>, verify sha256+size, mv -> $dump_dst (no local file, timeout ${DUMP_TIMEOUT}s)"
 else
     mkdir -p "$DUMPS" || { fail "cannot create $DUMPS"; exit 1; }
     chmod 700 "$DUMPS" || fail "cannot chmod $DUMPS"
@@ -461,7 +519,12 @@ else
         # umask 077: 덤프 파일이 rsync 로 /www 하위 경로에 나가므로 소유자 외
         # 읽기 권한을 주지 않는다(R1 리뷰 지적 2 — DB 덤프 웹 노출 위험).
         tmp="$dump.partial.$$"
-        if (umask 077; timeout 1800 docker exec aads-postgres pg_dump -U aads -d aads -Fc >"$tmp") && [[ -s "$tmp" ]]; then
+        wait_for_deployment
+        DUMP_ACTIVE=1
+        (umask 077; run_dump local >"$tmp")
+        dump_rc=$?
+        cleanup_dump
+        if (( dump_rc == 0 )) && [[ -s "$tmp" ]]; then
             mv -f -- "$tmp" "$dump"
             chmod 600 "$dump" || fail "cannot chmod $dump"
             if offload_dump_file "$dump"; then
@@ -471,7 +534,7 @@ else
             fi
         else
             rm -f -- "$tmp"
-            fail 'pg_dump failed, timed out, or produced an empty file'
+            fail "pg_dump failed or empty rc=$dump_rc (124=timeout)"
         fi
     fi
 fi

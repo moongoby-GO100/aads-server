@@ -37,7 +37,7 @@ def test_choose_dump_mode_selection():
                          "choose_dump_mode 20000000 13190526",
                          "choose_dump_mode '' 13190526",
                          "choose_dump_mode abc 13190526"])
-    out = subprocess.run(["bash", "-c", harness], capture_output=True, text=True, check=True).stdout.split()
+    out = subprocess.run(["bash", "-c", harness], capture_output=True, text=True, timeout=20, check=True).stdout.split()
     assert out == ["stream", "local", "local", "stream", "stream"]
 
 
@@ -65,15 +65,20 @@ def _run_stream(tmp_path: Path, **env) -> tuple[subprocess.CompletedProcess, Pat
         'REMOTE="fake@remote"',
         'REMOTE_ROOT="/remote/root"',
         "SSH_OPTS='-p 1'",
-        'log() { printf "LOG %s\\n" "$*"; }',
+        'log() { printf "LOG %s\\n" "$*" >&2; }',
         _extract_function(text, "dump_remote_path"),
         "remote_mkdir() { mkdir -p -- \"${1//\\/remote\\/root/$FAKE_REMOTE_DIR}\"; }",
+        'DRY_RUN=0; DUMP_ACTIVE=0; DUMP_TIMEOUT=3600; DUMP_APPNAME=aads_disk_offload_20261016_123',
+        'wait_for_deployment() { :; }',
+        'cleanup_dump() { :; }',
+        _extract_function(text, "run_dump"),
         _extract_function(text, "stream_dump_to_remote"),
         'stream_dump_to_remote /local/aads_20261016.dump; rc=$?',
         'echo "RC=$rc REASON=$STREAM_FAIL_REASON"',
     ]), encoding="utf-8")
     proc = subprocess.run(
         ["bash", str(harness)], capture_output=True, text=True,
+        timeout=20,
         env={"PATH": f"{bindir}:/usr/bin:/bin", "FAKE_REMOTE_DIR": str(remote), **env},
     )
     return proc, remote
