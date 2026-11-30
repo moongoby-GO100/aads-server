@@ -1558,7 +1558,10 @@ async def _fetch_gemini_models() -> tuple[list[dict[str, Any]], dict[str, Any]]:
     if not api_key:
         return [], {"status": "skipped", "error": "missing_key"}
     async with httpx.AsyncClient(timeout=_DISCOVERY_TIMEOUT_SECONDS) as client:
-        response = await client.get("https://generativelanguage.googleapis.com/v1beta/models", params={"key": api_key})
+        response = await client.get(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            headers={"x-goog-api-key": api_key},
+        )
         response.raise_for_status()
         payload = response.json()
     rows = []
@@ -1589,7 +1592,7 @@ async def _google_commercial_routes_enabled() -> bool:
             )
         return bool(enabled)
     except Exception as exc:
-        logger.warning("model_registry.google_route_policy_check_failed: %s", str(exc)[:160])
+        logger.warning("model_registry.google_route_policy_check_failed: %s", _discovery_error_code(exc, 160))
         return False
 
 
@@ -2087,7 +2090,7 @@ async def discover_provider_model_rows(
                 },
             })
         except Exception as exc:
-            logger.warning("model_registry.discovery_failed: %s: %s", provider, str(exc)[:200])
+            logger.warning("model_registry.discovery_failed: %s: %s", provider, _discovery_error_code(exc, 200))
             provider_state = key_state.get(provider, {})
             run_results.append({
                 "provider": provider,
@@ -3976,8 +3979,8 @@ async def _sync_model_registry_locked(*, triggered_by: str = "system", reason: s
                 verified_codex_ids=verified_codex_ids,
             )
     except Exception as exc:
-        logger.warning("model_registry.cli_autoreg_failed: %s", str(exc)[:200])
-        cli_autoreg = {"error": str(exc)[:200]}
+        logger.warning("model_registry.cli_autoreg_failed: %s", _discovery_error_code(exc, 200))
+        cli_autoreg = {"error": _discovery_error_code(exc, 200)}
 
     invalidate_registry_cache()
     await refresh_model_freshness_cache()

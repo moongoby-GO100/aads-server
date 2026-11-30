@@ -285,7 +285,7 @@ async def _test_gemini_key(plain_key: str) -> tuple[bool, str]:
         async with httpx.AsyncClient(timeout=10) as client:
             resp = await client.get(
                 "https://generativelanguage.googleapis.com/v1beta/models",
-                params={"key": plain_key},
+                headers={"x-goog-api-key": plain_key},
             )
         if resp.status_code == 200:
             return True, "ok"
@@ -293,7 +293,7 @@ async def _test_gemini_key(plain_key: str) -> tuple[bool, str]:
             return False, "invalid_api_key"
         return False, f"http_{resp.status_code}"
     except Exception as exc:
-        return False, f"error:{str(exc)[:120]}"
+        return False, f"error:{type(exc).__name__}"
 
 
 @router.post("/{key_id}/test")

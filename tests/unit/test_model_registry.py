@@ -490,11 +490,16 @@ async def test_fetch_gemini_models_fetches_when_google_routes_disabled(monkeypat
 
         async def get(self, url, **kwargs):
             calls.append(url)
+            kwargs_seen.append(kwargs)
             return Response()
 
+    kwargs_seen = []
     monkeypatch.setattr(model_registry.httpx, "AsyncClient", Client)
     rows, result = await model_registry._fetch_gemini_models()
     assert calls == ["https://generativelanguage.googleapis.com/v1beta/models"]
+    # 키는 쿼리 문자열이 아니라 헤더로만 전달한다 (URL 이 예외/로그에 실리는 유출 방지)
+    assert "params" not in kwargs_seen[0]
+    assert kwargs_seen[0]["headers"] == {"x-goog-api-key": "test-key"}
     assert rows[0]["model_id"] == "gemini-new"
     assert result["status"] == "ok"
 
@@ -846,3 +851,34 @@ async def test_policy_on_gemini_row_uses_normal_probe_path(monkeypatch):
     probe.assert_awaited_once()
     assert saved['is_active'] and saved['is_executable']
     assert saved['metadata'].get('activation_review_reason') != 'google_routes_disabled'
+
+
+@pytest.mark.asyncio
+async def test_discovery_failure_log_and_error_do_not_leak_api_key(monkeypatch, caplog):
+    import logging
+
+    import httpx
+
+    url = "https://generativelanguage.googleapis.com/v1beta/models?key=test-key"
+    request = httpx.Request("GET", url)
+    response = httpx.Response(403, request=request)
+
+    async def skipped(*_provider):
+        return [], {"status": "skipped", "error": "x"}
+
+    async def leaking(*_provider):
+        raise httpx.HTTPStatusError(f"Client error '403 Forbidden' for url '{url}'", request=request, response=response)
+
+    for name in ("_fetch_openai_models", "_fetch_anthropic_models", "_fetch_litellm_models",
+                 "_fetch_kimi_models", "_fetch_deepseek_models", "_fetch_codex_cli_models",
+                 "_fetch_antigravity_models", "_fetch_openai_compatible_models"):
+        monkeypatch.setattr(model_registry, name, skipped)
+    monkeypatch.setattr(model_registry, "_fetch_gemini_models", leaking)
+    with caplog.at_level(logging.DEBUG):
+        _rows, runs = await model_registry.discover_provider_model_rows([], enabled=True)
+    gemini = next(run for run in runs if run["provider"] == "gemini")
+    assert gemini["status"] == "failed"
+    assert gemini["error"] == "http_403"
+    assert "test-key" not in caplog.text
+    assert "test-key" not in json.dumps(runs, default=str)
+    assert "http_403" in caplog.text
