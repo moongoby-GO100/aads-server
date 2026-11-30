@@ -18,6 +18,9 @@ _HEAD_SQL = (
 
 async def run_worker(tenant, project, document_key, revision_id, follow_up=False):
     await init_pool()
+    # 웹 서버와 달리 별도 프로세스라 startup 의 ensure_loaded() 가 없다 — 동기 role_* 가 루프 안에서 터지지 않게 선적재한다.
+    from app.services import model_roles
+    await model_roles.ensure_loaded()
     try:
         async with get_pool().acquire() as conn:
             head = await conn.fetchrow(_HEAD_SQL, tenant, project, document_key)

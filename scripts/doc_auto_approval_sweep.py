@@ -134,6 +134,9 @@ async def run(args) -> int:
     mode = doc_auto_approval.auto_approve_mode()
     applied = bool(args.apply) and mode == 'on'
     await init_pool()
+    # 웹 서버와 달리 별도 프로세스라 startup 의 ensure_loaded() 가 없다 — 동기 role_* 가 루프 안에서 터지지 않게 선적재한다.
+    from app.services import model_roles
+    await model_roles.ensure_loaded()
     try:
         async with get_pool().acquire() as conn:
             items = await collect(conn, args.tenant, args.project.upper() if args.project else None)
