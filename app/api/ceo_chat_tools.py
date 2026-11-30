@@ -969,6 +969,13 @@ TOOL_DEFINITIONS: List[Dict] = [
             "required": ["command_type"],
         },
     },
+    {
+        "name": "work_item_bind_job",
+        "description": "기존 러너 작업을 같은 목표·마일스톤의 업무 카드에 사후 연결한다.",
+        "input_schema": {"type": "object", "properties": {
+            "job_id": {"type": "string"}, "work_item_id": {"type": "string"}},
+            "required": ["job_id", "work_item_id"]},
+    },
     # ── Pipeline Runner 도구 (호스트 독립 실행 — 권장) ─────────────────────
     {
         "name": "pipeline_runner_submit",
@@ -7097,6 +7104,21 @@ async def execute_tool(name: str, params: Dict[str, Any], dsn: str, chat_session
             limit=int(params.get("limit", 2000) or 2000),
         )
     # ── Pipeline Runner 도구 (호스트 독립 실행) ─────────────────────────────
+    elif name == "work_item_bind_job":
+        from fastapi import HTTPException
+        from app.core.db_pool import get_pool
+        from app.services.tool_executor import resolve_bound_tenant_id, _resolve_bound_chat_session_id
+        from app.services.goal_work_item_sync import bind_job
+        sid = _resolve_bound_chat_session_id(chat_session_id)
+        tenant = await resolve_bound_tenant_id("", sid)
+        if not sid or not tenant:
+            return json.dumps({"error": "session_context_required"})
+        try:
+            async with get_pool().acquire() as conn:
+                result = await bind_job(conn, params["job_id"], params["work_item_id"], tenant, sid)
+            return json.dumps(result, ensure_ascii=False)
+        except HTTPException as exc:
+            return json.dumps({"status_code": exc.status_code, **exc.detail}, ensure_ascii=False)
     elif name == "pipeline_runner_submit":
         from app.services.tool_executor import current_chat_session_id
         from app.services.pipeline_runner_client import (

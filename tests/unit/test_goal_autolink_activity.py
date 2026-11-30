@@ -1057,3 +1057,29 @@ def test_prd_copy_matches_canonical_rev5_hash():
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     assert digest == "db0b7f54ce1a7522889ca95a07861dfef4e798dc2e8eb0150c769dec6fa73dcc"
 
+
+
+@pytest.mark.parametrize('mode', ['single', 'batch'])
+def test_submit_binding_gate_rejects_before_insert(world, monkeypatch, mode):
+    from fastapi import HTTPException
+    from unittest.mock import AsyncMock
+    from app.core import feature_flags
+    from app.services import goal_work_item_sync as sync
+    pr = _runner_env(monkeypatch, world)
+    _seed_goals(world)
+    monkeypatch.setattr(feature_flags, 'get_flag', AsyncMock(return_value=True))
+    candidates = [{'id': 'card', 'title': '연결할 업무'}]
+    monkeypatch.setattr(sync, '_auto_match', AsyncMock(return_value=(None, sync._unbound('no_match', '', candidates))))
+    instruction = f'작업\nGOAL_ID: {GOAL_A}\nMILESTONE_ID: {MS_A}'
+    with pytest.raises(HTTPException) as error:
+        if mode == 'single':
+            req = pr.JobSubmitRequest(project='AADS', session_id=SESSION, instruction=instruction)
+            asyncio.run(pr.submit_job(req, context=_CTX))
+        else:
+            req = pr.BatchSubmitRequest(project='AADS', session_id=SESSION,
+                                         jobs=[dict(key='one', instruction=instruction)])
+            asyncio.run(pr.submit_batch(req, context=_CTX))
+    assert error.value.status_code == 422
+    assert error.value.detail['error'] == 'work_item_binding_required'
+    assert error.value.detail['candidates'] == candidates
+    assert world.inserts == []

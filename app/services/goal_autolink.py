@@ -228,9 +228,17 @@ async def autolink_job(
             from app.core.db_pool import get_pool
             from app.services.goal_work_item_sync import bind_work_items
 
+            from app.core.feature_flags import get_flag
+            bind_instruction = instruction or ''
+            if await get_flag('runner_work_item_binding_required', default=True):
+                bind_instruction += f'\nGOAL_ID: {result.goal_id}'
             async with get_pool().acquire() as conn:
                 async with conn.transaction():
-                    binding = await bind_work_items(conn, job_id, instruction)
+                    binding = await bind_work_items(conn, job_id, bind_instruction)
+                    from app.services.goal_work_item_sync import parse_directive_field
+                    exemption = parse_directive_field(instruction, 'NO_WORK_ITEM')
+                    if len(exemption) >= 10 and not (binding or {}).get('bound'):
+                        binding = {'bound': False, 'source': 'no_work_item', 'reason': exemption}
         except Exception as exc:
             logger.warning("work_item_bind_failed job=%s: %s", job_id, str(exc)[:200])
             binding = {"bound": False, "reason": f"bind_error:{type(exc).__name__}",
@@ -291,3 +299,20 @@ async def _resolve_and_link(
     if not link:
         return _none(REASON_CANDIDATE_REJECTED)
     return AutolinkResult(link.goal_id, link.milestone_id, SOURCE_SESSION_SINGLE)
+
+
+async def enforce_submission_binding(*, job_id, project, instruction, goal_id,
+                                     milestone_id, session_id, tenant_id):
+    """INSERT 전에 명시 또는 세션 자동 연결 범위를 검증한다."""
+    from app.core.feature_flags import get_flag
+    from app.core.db_pool import get_pool
+    from app.services.goal_work_item_sync import check_submission_binding
+
+    if not await get_flag('runner_work_item_binding_required', default=True):
+        return
+    if not goal_id:
+        picked = pick_single(await _session_candidates(session_id, tenant_id, project))
+        if picked:
+            goal_id, milestone_id = picked
+    async with get_pool().acquire() as conn:
+        await check_submission_binding(conn, job_id, instruction, goal_id, milestone_id, tenant_id)

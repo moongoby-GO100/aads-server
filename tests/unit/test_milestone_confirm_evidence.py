@@ -38,9 +38,13 @@ def review(monkeypatch):
     dispatch = types.SimpleNamespace(note_record_reset=lambda *a, **k: None)
     monkeypatch.setitem(sys.modules, 'app.services.goal_dispatch', dispatch)
     monkeypatch.setattr(services, 'goal_dispatch', dispatch, raising=False)
+    # 판정 부수효과는 별도 서비스 테스트 범위다. 카드/증거 트랜잭션은 실제 실행한다.
+    from app.services import session_mission
+    monkeypatch.setattr(session_mission, 'record_milestone_decision', AsyncMock())
     spec = importlib.util.spec_from_file_location('review_under_test', ROOT / 'app/services/milestone_review.py')
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod, '_lead_session', AsyncMock(return_value=None))
     return mod
 
 
@@ -69,6 +73,9 @@ class Conn:
         return 'm'
 
     async def fetch(self, sql, *args):
+        if "status <> 'completed'" in sql:
+            return [dict(c) for c in self.cards if c['type'] in ('task', 'story')
+                    and c['status'] != 'completed']
         if "status = 'in_review'" in sql:
             return [dict(c) for c in self.cards if c['status'] == 'in_review']
         return [dict(c) for c in self.cards]
@@ -203,3 +210,83 @@ def test_evidence_insert_sql_is_idempotent_and_satisfies_foundation(review, refs
         assert row[:3] == (kind, 2, 'milestone:m')
         assert row[3] == 'sha256:' + hashlib.sha256(row[8].encode()).hexdigest()
         assert row[4:8] == (1, 'verified', '2026-11-06T00:00:00Z', 'audit')
+
+
+def test_confirm_reports_unclosed_cards(review, monkeypatch):
+    conn = Conn({'summary': '검증 결과'})
+    conn.cards.append(dict(id='draft-card', title='미연결 업무', type='task', status='draft',
+                           parent_id=None, tenant_id='tenant', project='AADS', goal_id='g', version=1))
+    install_pool(monkeypatch, conn)
+    monkeypatch.setattr(review, '_lead_session', AsyncMock(return_value=None))
+    result = asyncio.run(review.confirm('m', True))
+    assert result['status'] == 'completed'
+    assert result['unclosed_cards'] == [{'id': 'draft-card', 'title': '미연결 업무', 'status': 'draft'}]
+
+
+def test_confirm_notifies_lead_about_unclosed_cards(review, monkeypatch):
+    conn = Conn({'summary': '검증 결과'})
+    conn.cards.append(dict(id='draft-card', title='미연결 업무', type='task', status='draft',
+                           parent_id=None, tenant_id='tenant', project='AADS', goal_id='g', version=1))
+    install_pool(monkeypatch, conn)
+    monkeypatch.setattr(review, '_lead_session', AsyncMock(return_value='lead'))
+    notify = AsyncMock(return_value=True)
+    chat = types.SimpleNamespace(handoff_internal_turn_if_standby=notify)
+    import app.services as services
+    monkeypatch.setitem(sys.modules, 'app.services.chat_service', chat)
+    monkeypatch.setattr(services, 'chat_service', chat, raising=False)
+    result = asyncio.run(review.confirm('m', True))
+    assert result['unclosed_cards'][0]['id'] == 'draft-card'
+    assert notify.await_args.args[0] == 'lead'
+    assert '미연결 업무' in notify.await_args.args[1]
+
+
+@pytest.mark.parametrize('mode', ['slow', 'same_session', 'failure'])
+def test_confirm_notification_is_nonblocking_and_isolated(review, monkeypatch, mode):
+    conn = Conn({'summary': '검증 결과'})
+    conn.cards.append(dict(id='draft-card', title='미연결 업무', type='task', status='draft',
+                           parent_id=None, tenant_id='tenant', project='AADS', goal_id='g', version=1))
+    install_pool(monkeypatch, conn)
+    monkeypatch.setattr(review, '_lead_session', AsyncMock(return_value='lead'))
+    import app.services as services
+    from app.services import goal_manager, session_mission
+    started = asyncio.Event()
+    errors = []
+    monkeypatch.setattr(review.logger, 'warning', lambda *args, **kwargs: errors.append(args[0]))
+
+    async def stream(**kwargs):
+        started.set()
+        if mode == 'failure':
+            raise RuntimeError('notification unavailable')
+        await asyncio.sleep(30)
+        yield 'done'
+
+    handoff = AsyncMock(return_value=False)
+    chat = types.SimpleNamespace(handoff_internal_turn_if_standby=handoff, send_message_stream=stream)
+    monkeypatch.setitem(sys.modules, 'app.services.chat_service', chat)
+    monkeypatch.setattr(services, 'chat_service', chat, raising=False)
+
+    async def run():
+        result = await asyncio.wait_for(review.confirm(
+            'm', True, confirming_session_id='lead' if mode == 'same_session' else 'reviewer',
+        ), timeout=1)
+        assert result['status'] == 'completed'
+        assert result['unclosed_cards'][0]['id'] == 'draft-card'
+        goal_manager.goal_state_machine._update_goal_progress.assert_awaited_once_with('g')
+        session_mission.record_milestone_decision.assert_awaited_once()
+        await asyncio.sleep(0)
+        if mode == 'same_session':
+            handoff.assert_not_awaited()
+            assert not started.is_set()
+        elif mode == 'failure':
+            assert 'unclosed_cards_notify_failed' in errors
+        else:
+            assert started.is_set()
+            assert review._notification_tasks
+        pending = list(review._notification_tasks)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.sleep(0)
+        assert not review._notification_tasks
+
+    asyncio.run(run())

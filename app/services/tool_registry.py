@@ -72,6 +72,7 @@ _DEFER_LOADING: Dict[str, bool] = {
     "my_milestones": True,                 # 내 목표·마일스톤 조회 (2026-09-17)
     "report_milestone_done": True,         # 마일스톤 완료 신고 (2026-09-14)
     "confirm_milestone": True,             # 마일스톤 완료 판정 — 주도 (2026-09-14)
+    "work_item_bind_job": True,            # 기존 러너 작업을 같은 범위 업무 카드에 연결
     "work_item_review": True,              # 업무 카드 인수/보완요청 — 담당 본인 제외 (2026-11-04)
     "work_item_change_set_execute": True,  # 승인된 변경안 실행 — 현재 턴 lease 로 execute_change_set (2026-11-04)
     "work_item_change_set_create": True,   # 업무 변경안 등록 — create_change_set+route_change_set 경유 (2026-11-11)
@@ -577,6 +578,13 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
             },
             "required": ["milestone_id", "ok"],
         },
+    },
+    "work_item_bind_job": {
+        "name": "work_item_bind_job",
+        "description": "이미 제출된 러너 작업을 같은 테넌트·목표·마일스톤의 업무 카드에 연결합니다. 완료 작업은 기존 상태 동기화를 재실행합니다.",
+        "input_schema": {"type": "object", "properties": {
+            "job_id": {"type": "string"}, "work_item_id": {"type": "string"}},
+            "required": ["job_id", "work_item_id"]},
     },
     "work_item_review": {
         "name": "work_item_review",
@@ -4112,7 +4120,7 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
 
 _GROUPS: Dict[str, List[str]] = {
     "system": ["health_check", "dashboard_query", "task_history", "server_status"],
-    "action": ["goal_register", "directive_create", "create_design_modification_request", "todo_write", "handover_write", "handover_search", "handover_export", "canonical_document_register", "canonical_document_lookup", "canonical_document_review", "canonical_document_approve", "mockup_review_submit", "skill_find", "skill_load", "skill_execute", "read_github_file", "query_database", "query_project_database", "read_remote_file", "list_remote_dir", "cost_report", "export_data", "schedule_task", "read_uploaded_file", "google_sheets_register", "google_sheets_read", "google_sheets_update", "google_sheets_append", "google_sheets_write_records", "google_sheets_clear", "google_sheets_create", "device_command", "generate_image", "edit_image", "generate_video", "video_status", "video_download", "local_model_queue_status", "local_model_install_test", "generate_music", "generate_three_d_asset", "media_job_status", "work_item_change_set_execute", "work_item_change_set_create", "work_item_create"],
+    "action": ["goal_register", "directive_create", "create_design_modification_request", "todo_write", "handover_write", "handover_search", "handover_export", "canonical_document_register", "canonical_document_lookup", "canonical_document_review", "canonical_document_approve", "mockup_review_submit", "skill_find", "skill_load", "skill_execute", "read_github_file", "query_database", "query_project_database", "read_remote_file", "list_remote_dir", "cost_report", "export_data", "schedule_task", "read_uploaded_file", "google_sheets_register", "google_sheets_read", "google_sheets_update", "google_sheets_append", "google_sheets_write_records", "google_sheets_clear", "google_sheets_create", "device_command", "generate_image", "edit_image", "generate_video", "video_status", "video_download", "local_model_queue_status", "local_model_install_test", "generate_music", "generate_three_d_asset", "media_job_status", "work_item_change_set_execute", "work_item_change_set_create", "work_item_create", "work_item_bind_job"],
     "search": ["search_crawl_match", "search_searxng", "web_search"],
     "workflow": ["inspect_service", "get_all_service_status", "generate_directive"],
     # AADS-159: 브라우저 도구 그룹 (소스 분석 도구도 함께 제공 — Tier 6 원칙)

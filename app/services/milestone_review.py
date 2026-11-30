@@ -29,6 +29,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -38,6 +39,8 @@ from typing import Any, Dict, Optional
 import structlog
 
 logger = structlog.get_logger(__name__)
+
+_notification_tasks: set[asyncio.Task] = set()
 
 _REVIEW_RETRY_MIN = int(os.getenv("MILESTONE_REVIEW_RETRY_MIN", "30"))
 _REVIEW_MAX_ASK = int(os.getenv("MILESTONE_REVIEW_MAX_ASK", "3"))
@@ -195,6 +198,7 @@ async def report_done(
 async def confirm(
     milestone_id: str, ok: bool, reason: str = "", negative: bool = False,
     confirmer: str = "lead", tenant_id: Optional[str] = None,
+    confirming_session_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """주도(또는 대표님)가 판정한다.
 
@@ -284,6 +288,21 @@ async def confirm(
                     )
         except Exception as exc:
             logger.warning("work_item_sync_failed", error=str(exc)[:200])
+    unclosed_cards = []
+    try:
+        async with pool.acquire() as conn:
+            remaining = await conn.fetch(
+                "SELECT id, title, status FROM work_items WHERE milestone_id=$1::uuid "
+                "AND goal_id=$2::uuid AND type IN ('task','story') AND status <> 'completed' "
+                "AND ($3::uuid IS NULL OR tenant_id=$3::uuid) ORDER BY id",
+                milestone_id, row["goal_id"], tenant_id,
+            )
+            unclosed_cards = [{"id": str(c["id"]), "title": c.get("title", ""), "status": c["status"]}
+                              for c in remaining]
+    except Exception as exc:
+        logger.warning("unclosed_cards_lookup_failed", milestone=milestone_id, error=str(exc)[:160])
+    if unclosed_cards:
+        logger.warning("milestone_unclosed_cards", milestone=milestone_id, cards=unclosed_cards)
     logger.info(
         "milestone_confirmed", milestone=milestone_id[:8],
         result=new, by=confirmer,
@@ -298,7 +317,32 @@ async def confirm(
     await goal_state_machine._update_goal_progress(row["goal_id"])
     from app.services.session_mission import record_milestone_decision
     await record_milestone_decision(milestone_id, f"{new}: {reason}")
-    return {"status": new, "milestone": row["title"], "goal_id": row["goal_id"]}
+    if unclosed_cards:
+        task = asyncio.create_task(_notify_unclosed_cards(
+            pool, row["goal_id"], milestone_id, unclosed_cards, confirming_session_id,
+        ))
+        _notification_tasks.add(task)
+        task.add_done_callback(_notification_tasks.discard)
+    return {"status": new, "milestone": row["title"], "goal_id": row["goal_id"],
+            "unclosed_cards": unclosed_cards}
+
+
+async def _notify_unclosed_cards(pool, goal_id, milestone_id, cards, confirming_session_id):
+    """판정 기록 후 주도 알림을 보내며 알림 실패는 판정에 전파하지 않는다."""
+    try:
+        async with pool.acquire() as conn:
+            lead = await _lead_session(conn, goal_id)
+        if not lead or str(lead) == str(confirming_session_id):
+            return
+        from app.services import chat_service as cs
+        text = f"마일스톤 판정 후 미종결 업무 카드: {cards}"
+        if not await cs.handoff_internal_turn_if_standby(lead, text, source="milestone_review"):
+            async for _ in cs.send_message_stream(
+                session_id=lead, content=text, intent_override="system_trigger", response_mode="quality",
+            ):
+                pass
+    except Exception as exc:
+        logger.warning("unclosed_cards_notify_failed", milestone=milestone_id, error=str(exc)[:160])
 
 
 async def _record_confirmation_evidence(

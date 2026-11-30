@@ -370,3 +370,80 @@ async def reconcile_runner_items(conn, project=None):
         logger.warning("work_item_reconcile_archive_failed: %s", str(exc)[:200])
     for job in jobs:
         await sync_runner(conn, job['job_id'], job['status'], job['phase'])
+
+
+async def check_submission_binding(conn, job_id, instruction, goal_id, milestone_id, tenant_id):
+    """제출 전 기존 자동 매칭으로 카드 선택 필요 여부를 판정한다."""
+    from fastapi import HTTPException
+
+    if not goal_id or not milestone_id or parse_work_item_ids(instruction):
+        return None
+    scope = (str(goal_id), str(milestone_id), str(tenant_id))
+    ids, failure = await _auto_match(conn, job_id, None, instruction, scope)
+    if ids or not failure['candidates']:
+        return None
+    reason = parse_directive_field(instruction, 'NO_WORK_ITEM')
+    if len(reason) >= 10:
+        return {'bound': False, 'source': 'no_work_item', 'reason': reason}
+    raise HTTPException(status_code=422, detail={
+        'error': 'work_item_binding_required', **failure,
+    })
+
+
+async def bind_job(conn, job_id, work_item_id, tenant_id, actor):
+    """동일 범위의 기존 작업을 카드에 연결하고 기존 완료 동기화를 재실행한다."""
+    import json
+    from fastapi import HTTPException
+
+    async with conn.transaction():
+        job = await conn.fetchrow(
+            'SELECT status, phase FROM pipeline_jobs WHERE job_id=$1 AND tenant_id=$2::uuid FOR UPDATE',
+            job_id, tenant_id,
+        )
+        archived = False
+        if not job:
+            job = await conn.fetchrow(
+                "SELECT status, row_data->>'phase' AS phase FROM pipeline_jobs_archive "
+                "WHERE job_id=$1 AND row_data->>'tenant_id'=$2 FOR UPDATE", job_id, tenant_id,
+            )
+            archived = bool(job)
+        if not job:
+            raise HTTPException(404, detail={'error': 'job_not_found'})
+        links = await conn.fetch("""
+            SELECT id, goal_id, milestone_id, tenant_id, work_item_ids FROM goal_task_links
+            WHERE task_type='pipeline_job' AND task_id=$1 AND tenant_id=$2::uuid
+              AND link_state='active' AND superseded_by IS NULL ORDER BY id FOR UPDATE
+        """, job_id, tenant_id)
+        card = await conn.fetchrow("""
+            SELECT goal_id, milestone_id FROM work_items
+            WHERE id=$1::uuid AND tenant_id=$2::uuid AND type IN ('task','story')
+        """, work_item_id, tenant_id)
+        if not card or not links or any(
+            (str(link['goal_id']), str(link['milestone_id'])) !=
+            (str(card['goal_id']), str(card['milestone_id'])) for link in links
+        ):
+            raise HTTPException(422, detail={'error': 'work_item_out_of_scope'})
+        if any(set(map(str, link['work_item_ids'] or [])) - {str(work_item_id)} for link in links):
+            raise HTTPException(409, detail={'error': 'work_item_already_bound'})
+        await conn.execute("""
+            UPDATE goal_task_links SET work_item_ids=ARRAY[$3::uuid],
+                work_items_synced_status=NULL, updated_at=NOW()
+            WHERE task_type='pipeline_job' AND task_id=$1 AND tenant_id=$2::uuid
+              AND link_state='active' AND superseded_by IS NULL
+              AND work_item_ids IS DISTINCT FROM ARRAY[$3::uuid]
+        """, job_id, tenant_id, work_item_id)
+        event = {'event': 'work_item_bind', 'source': 'manual', 'actor': actor,
+                 'bound': True, 'work_item_ids': [str(work_item_id)]}
+        if archived:
+            await conn.execute("""
+                UPDATE pipeline_jobs_archive SET row_data=jsonb_set(row_data, '{logs}',
+                    COALESCE(row_data->'logs','[]'::jsonb)||$3::jsonb)
+                WHERE job_id=$1 AND row_data->>'tenant_id'=$2
+            """, job_id, tenant_id, json.dumps([event]))
+        else:
+            await conn.execute("""
+                UPDATE pipeline_jobs SET logs=COALESCE(logs,'[]'::jsonb)||$3::jsonb
+                WHERE job_id=$1 AND tenant_id=$2::uuid
+            """, job_id, tenant_id, json.dumps([event]))
+        await sync_runner(conn, job_id, job['status'], job['phase'], tenant_id)
+        return event

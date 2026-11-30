@@ -2434,6 +2434,12 @@ async def submit_job(
     )
     if not goal_pair.allowed:
         _raise_goal_pair_denial(goal_pair)
+    from app.services.goal_autolink import enforce_submission_binding
+    await enforce_submission_binding(
+        job_id=job_id, project=req.project, instruction=req.instruction,
+        goal_id=goal_pair.goal_id, milestone_id=goal_pair.milestone_id,
+        session_id=session_id, tenant_id=_tenant_id(context),
+    )
     from app.services import mockup_gate_rules as _mockup_rules
     mockup_gate = await _run_mockup_gate(
         context, phase="submit", project=req.project, task_id=job_id, instruction=req.instruction,
@@ -4849,6 +4855,12 @@ async def submit_batch(
         if not verdict.allowed:
             _raise_goal_pair_denial(verdict, key=item.key)
         goal_pairs[item.key] = verdict
+        from app.services.goal_autolink import enforce_submission_binding
+        await enforce_submission_binding(
+            job_id=key_to_job_id[item.key], project=req.project, instruction=item.instruction,
+            goal_id=verdict.goal_id, milestone_id=verdict.milestone_id,
+            session_id=req.session_id, tenant_id=_tenant_id(context),
+        )
 
     # 목업 승인 게이트: submit_job 과 같은 submit 단계 검증을 job 마다 태운다. 하나라도 거절되면
     # 배치 전체를 거절한다(부분 제출 금지) — 아래 INSERT 트랜잭션에 들어가기 전이라 job 행은 생기지 않는다.

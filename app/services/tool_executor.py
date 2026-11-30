@@ -1249,6 +1249,7 @@ class ToolExecutor:
             "my_milestones":          self._my_milestones,
             "report_milestone_done":  self._report_milestone_done,
             "confirm_milestone":      self._confirm_milestone,
+            "work_item_bind_job":     self._work_item_bind_job,
             "work_item_review":       self._work_item_review,
             "work_item_change_set_execute": self._work_item_change_set_execute,
             "work_item_change_set_create": self._work_item_change_set_create,
@@ -5604,7 +5605,12 @@ class ToolExecutor:
             negative=bool(inp.get("negative")),
             confirmer=confirmer,
             tenant_id=tenant_id,
+            confirming_session_id=sid,
         )
+
+    async def _work_item_bind_job(self, inp: Dict[str, Any]) -> Any:
+        from app.api.ceo_chat_tools import execute_tool
+        return await execute_tool("work_item_bind_job", inp, "", _resolve_bound_chat_session_id(""))
 
     async def _work_item_review(self, inp: Dict[str, Any]) -> Any:
         """업무 카드를 현재 세션 이름으로 인수/보완요청한다. 상태 변경은 review_item 에 위임한다."""
@@ -6181,6 +6187,28 @@ class ToolExecutor:
             )
             if not tenant_id:
                 return {"error": "세션을 찾을 수 없습니다", "fallback_reason": reason}
+            from fastapi import HTTPException
+            from app.services.goal_submit_gate import evaluate_submit_goal_pair
+            from app.services.goal_autolink import enforce_submission_binding
+            pair = await evaluate_submit_goal_pair(
+                instruction=instruction, goal_id=payload.get("goal_id"),
+                milestone_id=payload.get("milestone_id"), tenant_id=tenant_id,
+                session_id=session_id, project=project,
+            )
+            if not pair.allowed:
+                from app.api.pipeline_runner import _raise_goal_pair_denial
+                try:
+                    _raise_goal_pair_denial(pair)
+                except HTTPException as exc:
+                    return {"status_code": exc.status_code, "detail": exc.detail}
+            try:
+                await enforce_submission_binding(
+                    job_id=job_id, project=project, instruction=instruction,
+                    goal_id=pair.goal_id, milestone_id=pair.milestone_id,
+                    session_id=session_id, tenant_id=tenant_id,
+                )
+            except HTTPException as exc:
+                return {"status_code": exc.status_code, "detail": exc.detail}
             existing = await conn.fetchrow(
                 """
                 SELECT job_id, status, phase
