@@ -23,9 +23,14 @@ review_join_request_with_membership 가 연결하지만, 그 이전 승인분은
     이후 반려·퇴사가 회수할 수 있는 것은 이 표시가 있는 멤버십뿐이다.
   - --apply 로 바꾼 행은 yeoljeong_hr_tenant_attribution_audit 에 source=backfill_script 로 남긴다.
 
+  - 기본으로는 이미 있는 멤버십이 active 가 아니거나(removed·suspended·invited 등) 삭제 표시가
+    있으면 skip_removed 로 건너뛴다 — 관리자가 회수한 소속을 백필이 되살리지 않는다.
+    되살려야 할 때만 --include-removed 를 준다.
+  - --email(여러 번)·--user-id 를 주면 그 대상만 처리한다. 없으면 테넌트 전체.
+
 DSN:
-  --obys-dsn  기본 $YEOLJEONG_FINANCE_DATABASE_URL 또는 $OBYS_DATABASE_URL (가입요청·감사)
-  --auth-dsn  기본 $DATABASE_URL (saas_users·tenants·tenant_memberships)
+  --obys-dsn  기본 $YEOLJEONG_FINANCE_DATABASE_URL → $OBYS_DATABASE_URL (서비스 _db_url() 과 같은 순서)
+  --auth-dsn  기본 $OBYS_AUTH_DATABASE_URL → $DATABASE_URL (saas_users·tenants·tenant_memberships)
 
 사용 (운영 컨테이너 안):
     python3 scripts/obys_employee_membership_backfill.py                       # dry-run
@@ -87,7 +92,23 @@ def dedupe_targets(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def plan_action(*, tenant_kind: str | None, user_id: str | None, before: dict[str, Any] | None) -> str:
+def mask_email(email: str) -> str:
+    """a***@d***.com 형태로 가린다 (--mask)."""
+    local, sep, domain = str(email or "").partition("@")
+    if not sep:
+        return (local[:1] + "***") if local else ""
+    head, dot, tail = domain.rpartition(".")
+    domain_masked = (head[:1] + "***" + dot + tail) if dot else domain[:1] + "***"
+    return f"{local[:1]}***@{domain_masked}"
+
+
+def plan_action(
+    *,
+    tenant_kind: str | None,
+    user_id: str | None,
+    before: dict[str, Any] | None,
+    include_removed: bool = False,
+) -> str:
     """dry-run·apply 가 같은 판정을 쓴다. 반환값은 서비스 경로의 status 와 같은 어휘다."""
     if str(tenant_kind or "").lower() != "customer":
         return "skipped"
@@ -98,6 +119,9 @@ def plan_action(*, tenant_kind: str | None, user_id: str | None, before: dict[st
         return "kept_elevated"
     if active and str(before.get("role") or "").lower() == "member":
         return "unchanged"
+    if before and not active and not include_removed:
+        # 회수·정지·초대 중 등 사람이 정한 상태는 기본으로 되살리지 않는다.
+        return "skip_removed"
     return "link"
 
 
@@ -114,9 +138,9 @@ async def run(args: argparse.Namespace) -> int:
     from app import auth as auth_module
 
     obys_dsn = args.obys_dsn or os.getenv("YEOLJEONG_FINANCE_DATABASE_URL") or os.getenv("OBYS_DATABASE_URL") or ""
-    auth_dsn = args.auth_dsn or os.getenv("DATABASE_URL") or ""
+    auth_dsn = args.auth_dsn or os.getenv("OBYS_AUTH_DATABASE_URL") or os.getenv("DATABASE_URL") or ""
     if not obys_dsn or not auth_dsn:
-        print("오류: --obys-dsn / --auth-dsn (또는 OBYS_DATABASE_URL / DATABASE_URL) 가 필요하다", file=sys.stderr)
+        print("오류: --obys-dsn / --auth-dsn (또는 OBYS_DATABASE_URL / OBYS_AUTH_DATABASE_URL / DATABASE_URL) 가 필요하다", file=sys.stderr)
         return 2
 
     obys = await asyncpg.connect(obys_dsn, timeout=10)
@@ -124,6 +148,11 @@ async def run(args: argparse.Namespace) -> int:
     try:
         rows = [dict(r) for r in await obys.fetch(APPROVED_JOIN_REQUESTS_SQL, args.tenant)]
         targets = dedupe_targets(rows)
+        email_filter = {str(e).strip().lower() for e in (args.email or []) if str(e).strip()}
+        user_filter = {str(u).strip() for u in (args.user_id or []) if str(u).strip()}
+        if email_filter:
+            targets = [t for t in targets if str(t.get("email") or "") in email_filter]
+        show = mask_email if args.mask else (lambda value: value)
         mode = "APPLY" if args.apply else "DRY-RUN"
         print(f"[{mode}] 승인 가입요청 {len(rows)}건 → 대상 (tenant,email) {len(targets)}건")
         print(f"{'tenant_id':36}  {'email':32}  {'user':12}  {'before':18}  {'action':15}  after")
@@ -147,6 +176,8 @@ async def run(args: argparse.Namespace) -> int:
                 user_id = await auth_module._active_user_id_by_email(
                     auth, email, tenant_id=tenant_id, context_tenant_id=tenant_id
                 )
+            if user_filter and str(user_id or "") not in user_filter:
+                continue
             approver_id = (
                 await auth_module._active_user_id_by_email(
                     auth, target["reviewed_by"], tenant_id=tenant_id, context_tenant_id=tenant_id
@@ -162,7 +193,12 @@ async def run(args: argparse.Namespace) -> int:
                 before = (
                     await auth_module._membership_state_for_update(auth, tenant_id, str(user_id)) if user_id else None
                 )
-                action = plan_action(tenant_kind=tenant_kind, user_id=user_id, before=before)
+                action = plan_action(
+                    tenant_kind=tenant_kind,
+                    user_id=user_id,
+                    before=before,
+                    include_removed=args.include_removed,
+                )
                 if args.apply and action == "link":
                     after = await auth_module.upsert_tenant_membership(
                         auth,
@@ -176,7 +212,7 @@ async def run(args: argparse.Namespace) -> int:
             planned_after = _state(after) if after else ("member/active" if action == "link" else _state(before))
             counts[action] = counts.get(action, 0) + 1
             print(
-                f"{tenant_id:36}  {email:32}  {('yes/' + basis) if user_id else 'no':12}  {_state(before):18}  "
+                f"{tenant_id:36}  {show(email):32}  {('yes/' + basis) if user_id else 'no':12}  {_state(before):18}  "
                 f"{action:15}  {planned_after}{'' if args.apply or action != 'link' else ' (예정)'}"
             )
             if args.apply and action == "link" and after:
@@ -195,8 +231,11 @@ async def run(args: argparse.Namespace) -> int:
                     ),
                 )
             if args.apply and action in {"link", "pending_account"}:
-                await _record_audit(obys_dsn, target, action, tenant_id, email, user_id, before, after)
+                await _record_audit(obys_dsn, target, action, tenant_id, email, user_id, before, after, args.mask)
         print("요약:", json.dumps(counts, ensure_ascii=False, sort_keys=True))
+        skipped = counts.get("skip_removed", 0)
+        if skipped:
+            print(f"회수·비활성 소속 {skipped}건은 건너뛰었다 (되살리려면 --include-removed).")
         if not args.apply:
             print("dry-run 이다. 반영하려면 --apply 를 붙여 다시 실행한다.")
         return 0
@@ -214,6 +253,7 @@ async def _record_audit(
     user_id: str | None,
     before: dict[str, Any] | None,
     after: dict[str, Any] | None,
+    mask: bool = False,
 ) -> None:
     os.environ.setdefault("OBYS_DATABASE_URL", obys_dsn)
     from app.services import yeoljeong_finance_service as svc
@@ -235,7 +275,7 @@ async def _record_audit(
         actor_email="script:obys_employee_membership_backfill",
     )
     if not await svc.record_membership_audit(row):
-        print(f"  경고: 감사 기록 실패 tenant={tenant_id} email={email}", file=sys.stderr)
+        print(f"  경고: 감사 기록 실패 tenant={tenant_id} email={mask_email(email) if mask else email}", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -243,6 +283,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--apply", action="store_true", help="실제로 반영한다 (기본은 dry-run)")
     parser.add_argument("--dry-run", action="store_true", help="명시적 dry-run (기본값과 같다)")
     parser.add_argument("--tenant", default=None, help="고용주 테넌트 UUID 로 한정")
+    parser.add_argument("--email", action="append", default=[], help="이 이메일만 처리 (여러 번 지정 가능)")
+    parser.add_argument("--user-id", action="append", default=[], help="이 계정 user_id 만 처리 (여러 번 지정 가능)")
+    parser.add_argument(
+        "--include-removed", action="store_true", help="회수·비활성·삭제된 기존 멤버십도 되살린다 (기본은 건너뜀)"
+    )
+    parser.add_argument("--mask", action="store_true", help="출력의 이메일을 가린다")
     parser.add_argument("--obys-dsn", default="", help="오비서 업무 DB DSN")
     parser.add_argument("--auth-dsn", default="", help="AADS 인증 DB DSN")
     args = parser.parse_args(argv)

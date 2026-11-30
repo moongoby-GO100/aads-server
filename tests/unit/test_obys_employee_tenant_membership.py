@@ -1391,6 +1391,10 @@ def test_backfill_plan_matches_service_rules():
     assert backfill.plan_action(tenant_kind="customer", user_id="u", before=active("admin")) == "kept_elevated"
     assert backfill.plan_action(
         tenant_kind="customer", user_id="u", before={"role": "admin", "status": "removed", "deleted": False}
+    ) == "skip_removed"
+    assert backfill.plan_action(
+        tenant_kind="customer", user_id="u", before={"role": "admin", "status": "removed", "deleted": False},
+        include_removed=True,
     ) == "link"
     rows = [{"tenant_id": EMPLOYER, "email": "a@x"}, {"tenant_id": EMPLOYER, "email": "a@x"},
             {"tenant_id": EMPLOYER, "email": ""}, {"tenant_id": OTHER, "email": "a@x"}]
@@ -1464,3 +1468,99 @@ def test_backfill_dry_run_prints_targets_and_writes_nothing(monkeypatch, capsys)
     assert "kept_elevated" in out and "pending_account" in out
     assert '"link": 1' in out
     print(out)  # -rP 로 실행하면 dry-run 출력 예시를 그대로 볼 수 있다
+
+
+# ---------------------------------------------------------------------------
+# 5-1. 백필: 회수된 소속 보호·대상 필터·DSN 순서·마스킹
+# ---------------------------------------------------------------------------
+def _run_backfill(monkeypatch, argv, befores, *, env=None):
+    """befores: user_id -> 기존 멤버십 상태. dry-run 을 돌려 연결 DSN 과 출력 원문을 돌려준다."""
+    import sys
+    import types
+
+    from scripts import obys_employee_membership_backfill as backfill
+
+    for key in ("YEOLJEONG_FINANCE_DATABASE_URL", "OBYS_DATABASE_URL", "OBYS_AUTH_DATABASE_URL", "DATABASE_URL"):
+        monkeypatch.delenv(key, raising=False)
+    for key, value in (env or {}).items():
+        monkeypatch.setenv(key, value)
+    emails = {"a@x.com": "u-a", "b@x.com": "u-b", "c@x.com": "u-c", "d@x.com": "u-d"}
+    rows = [{"id": f"j{i}", "tenant_id": YEOLJEONG, "business_id": "biz", "email": e, "reviewed_by": ""}
+            for i, e in enumerate(emails)]
+    dsns = []
+
+    class Conn:
+        @asynccontextmanager
+        async def transaction(self):
+            yield
+
+        async def fetch(self, sql, *args):
+            if "FROM saas_users u" in sql:
+                uid = emails.get(args[0])
+                return [{"id": uid, "bound_to_tenant": False}] if uid else []
+            return rows
+
+        async def execute(self, sql, *args):
+            raise AssertionError("dry-run 이 쓰기를 했다")
+
+        async def fetchval(self, sql, *args):
+            return "customer" if "FROM tenants" in sql else emails.get(args[0])
+
+        async def fetchrow(self, sql, *args):
+            return befores.get(args[1])
+
+        async def close(self):
+            return None
+
+    async def connect(dsn, *args, **kwargs):
+        dsns.append(dsn)
+        return Conn()
+
+    monkeypatch.setitem(sys.modules, "asyncpg", types.SimpleNamespace(connect=connect))
+    return backfill.main(argv), dsns
+
+
+def _st(role, status, deleted=False):
+    return {"role": role, "status": status, "deleted": deleted}
+
+
+def test_backfill_skips_removed_suspended_deleted_by_default(monkeypatch, capsys):
+    befores = {"u-a": _st("member", "removed"), "u-b": _st("member", "suspended"),
+               "u-c": _st("member", "active", True), "u-d": None}
+    rc, _ = _run_backfill(monkeypatch, ["--obys-dsn", "o", "--auth-dsn", "a"], befores)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert '"skip_removed": 3' in out and '"link": 1' in out
+    assert "--include-removed" in out
+
+
+def test_backfill_include_removed_relinks(monkeypatch, capsys):
+    befores = {"u-a": _st("member", "removed"), "u-b": _st("member", "suspended"),
+               "u-c": _st("member", "active", True), "u-d": None}
+    rc, _ = _run_backfill(monkeypatch, ["--obys-dsn", "o", "--auth-dsn", "a", "--include-removed"], befores)
+    out = capsys.readouterr().out
+    assert rc == 0 and '"link": 4' in out and "skip_removed" not in out
+
+
+def test_backfill_email_and_user_id_filters(monkeypatch, capsys):
+    base = ["--obys-dsn", "o", "--auth-dsn", "a"]
+    _run_backfill(monkeypatch, base + ["--email", "A@x.com", "--email", "b@x.com"], {})
+    out = capsys.readouterr().out
+    assert "a@x.com" in out and "b@x.com" in out and "c@x.com" not in out and '"link": 2' in out
+    _run_backfill(monkeypatch, base + ["--user-id", "u-c"], {})
+    out = capsys.readouterr().out
+    assert "c@x.com" in out and "a@x.com" not in out and '"link": 1' in out
+    _run_backfill(monkeypatch, base, {})
+    assert '"link": 4' in capsys.readouterr().out
+
+
+def test_backfill_dsn_order_and_mask(monkeypatch, capsys):
+    env = {"OBYS_DATABASE_URL": "obys-env", "OBYS_AUTH_DATABASE_URL": "auth-env", "DATABASE_URL": "db-env"}
+    rc, dsns = _run_backfill(monkeypatch, ["--mask"], {}, env=env)
+    out = capsys.readouterr().out
+    assert rc == 0 and dsns == ["obys-env", "auth-env"]
+    assert "a@x.com" not in out and "a***@x***.com" in out
+    env = {"YEOLJEONG_FINANCE_DATABASE_URL": "fin", "OBYS_DATABASE_URL": "obys-env", "DATABASE_URL": "db-env"}
+    _, dsns = _run_backfill(monkeypatch, [], {}, env=env)
+    assert dsns == ["fin", "db-env"]
+    assert "a@x.com" in capsys.readouterr().out
