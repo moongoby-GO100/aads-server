@@ -21,7 +21,7 @@ from app.core.claude_slots import (
 )
 from app.core.credential_vault import decrypt_value, encrypt_value
 from app.core.db_pool import get_pool
-from app.core.llm_key_provider import invalidate_key_cache
+from app.core.llm_key_provider import invalidate_key_cache, key_unavailable_reason
 from app.services.model_registry import append_key_audit_log, invalidate_registry_cache, normalize_provider, sync_model_registry
 
 logger = logging.getLogger(__name__)
@@ -151,7 +151,7 @@ async def list_llm_keys() -> list[dict[str, Any]]:
             """
             SELECT id, provider, key_name, encrypted_value, label, priority,
                    is_active, rate_limited_until, last_used_at, last_verified_at,
-                   created_at, updated_at, notes
+                   created_at, updated_at, notes, manual_disabled
             FROM llm_api_keys
             ORDER BY provider, priority, id
             """
@@ -172,6 +172,7 @@ async def list_llm_keys() -> list[dict[str, Any]]:
                 "label": row["label"],
                 "priority": row["priority"],
                 "is_active": row["is_active"],
+                "key_unavailable_reason": key_unavailable_reason(row),
                 "rate_limited_until": row["rate_limited_until"].isoformat() if row["rate_limited_until"] else None,
                 "last_used_at": row["last_used_at"].isoformat() if row["last_used_at"] else None,
                 "last_verified_at": row["last_verified_at"].isoformat() if row["last_verified_at"] else None,
@@ -199,7 +200,7 @@ async def codex_usage() -> dict[str, Any]:
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT k.key_name, k.label, k.priority, k.is_active, k.rate_limited_until,
+            SELECT k.key_name, k.label, k.priority, k.is_active, k.manual_disabled, k.rate_limited_until,
                    s.used_percent, s.window_minutes, s.resets_at, s.snapshot_at,
                    s.ok_72h, s.limit_72h, s.sessions, s.collected_at
             FROM llm_api_keys k
@@ -223,6 +224,7 @@ async def codex_usage() -> dict[str, Any]:
                 "label": row["label"],
                 "priority": row["priority"],
                 "is_active": row["is_active"],
+                "key_unavailable_reason": key_unavailable_reason(row),
                 "rate_limited": limited,
                 "rate_limited_until": limited_until.isoformat() if limited_until else None,
                 "used_percent": float(row["used_percent"]) if row["used_percent"] is not None else None,
@@ -518,7 +520,7 @@ def _antigravity_account(bindings: dict[str, dict[str, Any]] | None) -> dict[str
         "login_in_progress": False,
         "login_target": "antigravity:host",
         "subscription": None,
-        "rate_limited_until": None,
+        "rate_limited_until": None, "key_unavailable_reason": None,
         "windows": [],
         "used_percent": None, "resets_at": None, "snapshot_age_hours": None,
         "ok_72h": None, "limit_72h": None, "notes": None,
@@ -690,6 +692,7 @@ async def llm_overview() -> dict[str, Any]:
                 "subscription_hold": bool(sub.get("hold")),
                 "key_name": row["key_name"], "provider": provider, "label": row["label"],
                 "priority": row["priority"], "is_active": row["is_active"],
+                "key_unavailable_reason": key_unavailable_reason(row),
                 "manual_disabled": bool(row["manual_disabled"]),
                 "manual_disabled_at": (
                     row["manual_disabled_at"].isoformat() if row["manual_disabled_at"] else None
@@ -736,7 +739,8 @@ async def llm_overview() -> dict[str, Any]:
             p["keys"].append({
                 "id": row["id"], "key_name": row["key_name"], "label": row["label"],
                 "priority": row["priority"], "masked_value": masked,
-                "is_active": row["is_active"], "state": state, "notes": row["notes"],
+                "is_active": row["is_active"],
+                "key_unavailable_reason": key_unavailable_reason(row), "state": state, "notes": row["notes"],
             })
 
     if not any(a["provider"] == "antigravity" for a in accounts):

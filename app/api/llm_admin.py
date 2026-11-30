@@ -72,12 +72,13 @@ async def invalidate_chain_cache():
 
 @router.get("/keys")
 async def get_keys():
+    from app.core.llm_key_provider import key_unavailable_reason
     from app.core.db_pool import get_pool
     pool = get_pool()
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT key_name, provider, label, priority, is_active,
+            SELECT key_name, provider, label, priority, is_active, manual_disabled,
                    rate_limited_until, last_used_at, last_verified_at, notes
             FROM llm_api_keys
             ORDER BY provider, priority
@@ -86,6 +87,7 @@ async def get_keys():
     keys = []
     for row in rows:
         r = dict(row)
+        r["key_unavailable_reason"] = key_unavailable_reason(row)
         r["rate_limited_until"] = str(r["rate_limited_until"]) if r["rate_limited_until"] else None
         r["last_used_at"] = str(r["last_used_at"]) if r["last_used_at"] else None
         r["last_verified_at"] = str(r["last_verified_at"]) if r["last_verified_at"] else None

@@ -99,6 +99,25 @@ refresh_failed() {
     n=$(( $(_state_read "${ALERT_STATE_DIR}/slot${slot}.fails") + 1 ))
     printf '%s' "$n" > "${ALERT_STATE_DIR}/slot${slot}.fails" 2>/dev/null \
         || log "ERROR: 알림 상태 기록 실패 (${ALERT_STATE_DIR}) — 연속 실패 판정이 부정확하다"
+    # 알림 임계값/중복 억제와 독립적으로 실패마다 DB UPSERT 한다.
+    local container remaining="${after:-${left:-}}" expired="" classification="${3:-refresh_failed}"
+    if [[ "$remaining" =~ ^-?[0-9]+$ ]]; then
+        expired=$(( -remaining ))
+        [ "$expired" -ge 0 ] || expired=0
+    fi
+    container="$(cat "${STATE_DIR}/.active_container" 2>/dev/null || echo aads-server)"
+    timeout 60 docker exec -i "$container" python3 - "$slot" "$expired" "$n" "$classification" >/dev/null 2>&1 <<'PYDB'
+import asyncio, sys
+sys.path.insert(0, "/app")
+from app.core.db_pool import init_pool
+from app.services.slot_token_health import record_refresh_failure
+async def main():
+    await init_pool()
+    await record_refresh_failure(sys.argv[1], int(sys.argv[2]) if sys.argv[2] else None,
+                                 int(sys.argv[3]), sys.argv[4])
+asyncio.run(main())
+PYDB
+    [ "$?" -eq 0 ] || log "ERROR: slot${slot} 갱신 실패 DB 기록 실패"
     if [ "$n" -lt "$ALERT_AFTER_FAILS" ]; then
         log "  연속 갱신 실패 ${n}/${ALERT_AFTER_FAILS} — 아직 알리지 않음"
         return 0
@@ -398,7 +417,7 @@ for slot in $CLAUDE_SLOTS; do
         else
             log "  ⛔ 갱신이 토큰을 지웠고 되돌릴 백업도 없다 — 재로그인 필요"
         fi
-        refresh_failed "$slot" "🔴 Claude slot${slot} 자격증명이 비었다 — 재로그인 필요"
+        refresh_failed "$slot" "🔴 Claude slot${slot} 자격증명이 비었다 — 재로그인 필요" "relogin_required"
         continue
     fi
     if [[ "$after" =~ ^-?[0-9]+$ ]] && [ "$after" -gt "$left" ]; then

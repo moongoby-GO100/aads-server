@@ -52,6 +52,40 @@ def snapshot() -> Dict[str, Dict[str, Any]]:
     return {k: dict(v) for k, v in _state.items()}
 
 
+async def record_refresh_failure(slot: str, expired_minutes: int | None,
+                                 consecutive_failures: int,
+                                 classification: str = "refresh_failed") -> None:
+    """허용한 메타데이터만 기록한다. 자격증명/원시 오류를 받지 않는다."""
+    import hashlib
+    import json
+    from app.core.claude_slots import key_name_for_slot
+    from app.core.db_pool import get_pool
+
+    slot = str(int(str(slot).removeprefix("slot")))
+    if classification not in ("refresh_failed", "relogin_required"):
+        raise ValueError("invalid refresh classification")
+    key_name = key_name_for_slot(slot)
+    async with get_pool().acquire() as conn:
+        label = await conn.fetchval(
+            "SELECT label FROM llm_api_keys WHERE key_name=$1", key_name)
+        context = {"slot": slot, "label": label or key_name,
+                   "expired_minutes": max(0, expired_minutes) if expired_minutes is not None else None,
+                   "consecutive_failures": max(0, int(consecutive_failures)),
+                   "classification": classification}
+        # DB 라벨도 자유 입력이므로 토큰 형태를 저장하지 않는다.
+        import re
+        context["label"] = re.sub(r"(?:sk-ant-|refresh[_-]?token)[^\s]*", "[redacted]",
+                                  str(context["label"]), flags=re.I)
+        digest = hashlib.sha256(f"claude-token:{slot}:{classification}".encode()).hexdigest()[:16]
+        await conn.execute(
+            "INSERT INTO error_log (error_hash, error_type, source, server, message, context) "
+            "VALUES ($1, $2, 'claude_token_keeper', 'aads-server', $3, $4::jsonb) "
+            "ON CONFLICT (error_hash) DO UPDATE SET "
+            "occurrence_count=error_log.occurrence_count+1, last_seen=NOW(), "
+            "message=EXCLUDED.message, context=EXCLUDED.context",
+            digest, classification, f"Claude slot{slot}: {classification}", json.dumps(context))
+
+
 async def check_slot(slot: str) -> Dict[str, Any]:
     """그 슬롯 토큰이 지금 살아 있나. **한도를 쓰지 않는다.**"""
     from app.core.auth_provider import get_oauth_key_records_async
@@ -170,8 +204,23 @@ async def check_credential_expiry(bindings: list | None = None,
         {(sl, v["reason"]) for sl, v in seen.items() if v["needs_login"]})
 
     for slot, v in seen.items():
-        if not v["needs_login"] or v["reason"] not in ("token_expired", "refresh_missing"):
+        if not v["needs_login"] or v["reason"] not in ("token_expired", "refresh_missing", "credential_missing"):
             continue
+        try:
+            from datetime import datetime, timezone
+            expires = v["expires_at"]
+            expired = None
+            if expires:
+                try:
+                    dt = datetime.fromisoformat(str(expires).replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    expired = int((datetime.now(timezone.utc) - dt).total_seconds() // 60)
+                except (ValueError, TypeError):
+                    pass
+            await record_refresh_failure(slot, expired, v["refresh_failures"], "relogin_required")
+        except Exception:
+            logger.warning("slot_refresh_failure_db_write_failed slot=%s", slot)
         logger.warning("slot_token_expired slot=%s reason=%s expires_at=%s refresh_failures=%s",
                        slot, v["reason"], v["expires_at"], v["refresh_failures"])
         key = (slot, v["reason"])

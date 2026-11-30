@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import logging
 import os
 import time
@@ -12,6 +13,22 @@ logger = logging.getLogger(__name__)
 
 _CACHE_TTL_SECONDS = 300
 _cache: dict[str, tuple[str, float]] = {}
+
+
+def key_unavailable_reason(row) -> str | None:
+    """기존 컬럼만으로 사용불가 사유를 판정한다. 운영자 비활성이 우선한다."""
+    if row.get("manual_disabled", False):
+        return "disabled_by_operator"
+    until = row.get("rate_limited_until")
+    if until is None:
+        return None
+    if until.tzinfo is None:
+        until = until.replace(tzinfo=timezone.utc)
+    if until >= datetime(2099, 1, 1, tzinfo=timezone.utc):
+        return "relogin_required"
+    if until > datetime.now(timezone.utc):
+        return "rate_limited"
+    return None
 
 
 def _get_cached_value(key_name: str, *, allow_stale: bool = False) -> str:
