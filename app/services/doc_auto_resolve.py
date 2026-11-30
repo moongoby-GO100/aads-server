@@ -747,6 +747,18 @@ async def _read_job_revision(project: str, source: str, commit: str) -> str:
     return content
 
 
+def _dedupe_markers(markers: list[dict]) -> list[dict]:
+    """(document_key, revision_id, path) 가 같은 마커는 1개로 센다. 순서 보존."""
+    seen: set[tuple] = set()
+    unique = []
+    for marker in markers:
+        ident = (marker.get('document_key'), marker.get('revision_id'), marker.get('path'))
+        if ident not in seen:
+            seen.add(ident)
+            unique.append(marker)
+    return unique
+
+
 async def register_revision_from_job(pool: Any, job_id: str) -> None:
     """Best effort done hook. Job lock and canonical idempotency fence retries."""
     from app.api import canonical_documents as docs
@@ -757,10 +769,12 @@ async def register_revision_from_job(pool: Any, job_id: str) -> None:
             if not job or job['status'] != 'done':
                 return
             instruction = job['instruction'] or ''
-            markers = fix.parse_markers(instruction) + parse_markers(instruction)
+            resolve_markers = _dedupe_markers(parse_markers(instruction))
+            fix_markers = _dedupe_markers(fix.parse_markers(instruction))
+            markers = resolve_markers + fix_markers
             if not markers:
                 return
-            if len(markers) != 1:
+            if len(markers) != 1:  # 혼재(resolve+fix)·서로 다른 마커 다수는 모호
                 raise ValueError('ambiguous_instruction_marker')
             tenant, project = str(job['tenant_id']), job['project'].upper()
             key = markers[0]['document_key']
