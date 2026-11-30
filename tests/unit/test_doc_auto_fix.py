@@ -703,3 +703,59 @@ def test_canonical_body_limit_boundary(size, action):
 def test_canonical_path_kind_and_korean_title(kind, directory):
     assert fix.canonical_revision_path({**HEAD, 'kind': kind}, {**REVISION, 'title': 'English'}) == (
         f'docs/{directory}/정본 문서 English__doc-a.md')
+
+
+@pytest.mark.parametrize('check', sorted(fix.QUALITY_CHECKS))
+def test_quality_only_hold_plans_fix(check):
+    decision = hold(['checks_failed:' + check])
+    assert plan(decision, reviews=[]).action == 'fix'
+    assert fix.quality_hold_priority(decision) == 0
+
+
+def test_runner_revision_does_not_reset_exhausted_rounds():
+    history = {'rounds': [{'job_id': 'runner-1', 'fingerprint': 'a' * 16},
+                          {'job_id': 'runner-2', 'fingerprint': 'b' * 16}], 'daily': 2}
+    p = plan(hold(['checks_failed:paths_exist']), reviews=[], history=history,
+             revision={**REVISION, 'source_task_id': 'runner-2'})
+    assert p.action == 'escalate' and 'rounds_exhausted' in p.reasons and p.round == 2
+
+
+def test_sweep_quality_hold_uses_budget_before_other_hold(monkeypatch):
+    from scripts import doc_auto_approval_sweep as sweep
+    calls = []
+
+    async def schedule(conn, tenant, project, head, revision):
+        calls.append(head)
+        p = plan(hold(['checks_failed:paths_exist']), reviews=[],
+                 history={'daily': fix.DOC_AUTO_FIX_DAILY_LIMIT - 2 + len(calls)})
+        return {'action': p.action, 'reasons': p.reasons}
+
+    monkeypatch.setattr(fix, 'maybe_schedule_auto_fix', schedule)
+    items = [dict(tenant_id=TENANT, project='AADS', head_id=n, revision=REVISION,
+                  action='hold', risk='normal', reasons=reasons, **{'class': 'hold'})
+             for n, reasons in [(1, ['major_present']), (2, ['checks_failed:paths_exist'])]]
+    asyncio.run(sweep.apply_items(None, items, 10))
+    assert calls == [2, 1]
+    assert items[0]['applied']['reasons'] == ['daily_limit']
+    assert items[1]['applied']['action'] == 'fix'
+
+
+
+def test_retry_prioritizes_quality_hold(monkeypatch):
+    monkeypatch.setenv('DOC_AUTO_FIX', 'on')
+    rows = [{'tenant_id': TENANT, 'project_key': 'AADS', 'head_id': n, 'revision_id': REV}
+            for n in (1, 2)]
+    conn = SimpleNamespace(fetch=AsyncMock(return_value=rows))
+    async def assess(conn, tenant, project, head, revision):
+        return {'decision': hold(['checks_failed:required_sections'] if head == 2 else ['major_present'])}
+    calls = []
+    async def schedule(conn, tenant, project, head, revision):
+        calls.append(head)
+        return {'action': 'none'}
+    @asynccontextmanager
+    async def acquire():
+        yield conn
+    monkeypatch.setattr(auto, 'assess', assess)
+    monkeypatch.setattr(fix, 'maybe_schedule_auto_fix', schedule)
+    asyncio.run(fix.retry_stalled_auto_fixes(SimpleNamespace(acquire=acquire)))
+    assert calls == [2, 1]

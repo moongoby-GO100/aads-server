@@ -94,13 +94,19 @@ async def daily_budget_left(conn, tenant) -> int:
 
 
 async def apply_items(conn, items, limit):
-    from app.services import doc_auto_approval, doc_cross_review
+    from app.services import doc_auto_approval, doc_cross_review, doc_auto_fix
     rereviews = 0
-    for item in items:
+    from types import SimpleNamespace
+    for item in sorted(items, key=lambda i: doc_auto_fix.quality_hold_priority(
+            SimpleNamespace(action=i['action'], risk=i['risk'], reasons=i['reasons']))):
         if item['class'] == 'would_approve':
             decision = await doc_auto_approval.maybe_auto_approve(
                 conn, item['tenant_id'], item['project'], item['head_id'], item['revision']['id'])
             item['applied'] = 'approved' if decision.action == 'approve' else f'not_approved:{decision.action}'
+        elif item['class'] == 'hold':
+            outcome = await doc_auto_fix.maybe_schedule_auto_fix(
+                conn, item['tenant_id'], item['project'], item['head_id'], item['revision']['id'])
+            item['applied'] = outcome or {'action': 'none'}
         elif item['class'] in ('would_rereview', 'would_review'):
             if rereviews >= limit:
                 item['applied'] = 'skipped_limit'

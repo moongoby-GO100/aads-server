@@ -47,6 +47,19 @@ SEVERITY_ORDER = {'blocker': 0, 'major': 1, 'minor': 2}
 NON_DEFECT_REASONS = frozenset({'needs_second_company', 'legacy_review_no_score',
                                 'review_state_pending', 'review_state_blocked', 'review_state_None'})
 
+QUALITY_CHECKS = frozenset({'required_sections', 'measurable_criteria', 'paths_exist', 'placeholders'})
+
+
+def quality_hold_priority(decision: Any) -> int:
+    """정상 위험·품질 검사만 보류된 문서를 먼저 처리한다(회차/한도 판정은 그대로)."""
+    reasons = list(getattr(decision, 'reasons', None) or [])
+    checks = failed_check_ids(reasons)
+    return 0 if (getattr(decision, 'action', None) == 'hold'
+                 and getattr(decision, 'risk', 'normal') == 'normal'
+                 and checks and set(checks) <= QUALITY_CHECKS
+                 and all(str(r).startswith('checks_failed:') for r in reasons)) else 1
+
+
 ESCALATE_REASON_KO = {
     'canonical_body_too_large': '정본 본문이 자동 보완 상한(60,000자)을 넘어 사람이 직접 처리해야 합니다',
     'no_session': '세션 없음 — 이 문서에 연결된 채팅 세션(작성 세션·목표 주도 세션)이 없어 자동 처리를 제출·카드로 올릴 수 없습니다',
@@ -517,7 +530,18 @@ async def retry_stalled_auto_fixes(pool: Any, *, limit: int = RETRY_BATCH_LIMIT)
         return result
     async with pool.acquire() as conn:
         rows = await conn.fetch(_RETRY_SQL, MARKER_PREFIX, limit)
+        from app.services import doc_auto_approval
+        ranked = []
         for row in rows:
+            try:
+                ctx = await doc_auto_approval.assess(conn, row['tenant_id'], row['project_key'],
+                                                    row['head_id'], row['revision_id'])
+                priority = quality_hold_priority(ctx['decision']) if ctx else 1
+            except Exception:
+                logger.warning('doc_auto_fix_retry_assess_failed', exc_info=True)
+                priority = 1
+            ranked.append((priority, row))
+        for _, row in sorted(ranked, key=lambda entry: entry[0]):
             result['checked'] += 1
             try:
                 out = await maybe_schedule_auto_fix(conn, row['tenant_id'], row['project_key'], row['head_id'], row['revision_id'])
