@@ -944,3 +944,75 @@ def test_original_release_verification_unchanged(provider, model_id, expected_da
     fields = model_registry._reviewed_release_fields(provider, model_id)
     assert fields["release_date"] == expected_date
     assert fields["release_date_verified_at"] == "2026-10-30T11:08:43Z"
+
+
+@pytest.mark.asyncio
+async def test_list_registered_models_includes_tier_in_select():
+    mock_conn = AsyncMock()
+    mock_row_dict = {
+        "provider": "anthropic",
+        "model_id": "claude-opus-5-5",
+        "display_name": "Claude Opus 5.5",
+        "family": "opus",
+        "category": "reasoning",
+        "supports_tools": True,
+        "supports_thinking": True,
+        "supports_vision": True,
+        "supports_coding": True,
+        "input_cost": None,
+        "output_cost": None,
+        "is_active": True,
+        "activation_source": "db",
+        "linked_key_name": "ANTHROPIC_AUTH_TOKEN",
+        "metadata": {},
+        "updated_at": datetime.now(timezone.utc),
+        "execution_model_id": None,
+        "discovery_source": "template",
+        "first_seen_at": None,
+        "last_seen_at": None,
+        "retired_at": None,
+        "verification_status": "verified",
+        "last_verified_at": datetime.now(timezone.utc),
+        "capabilities": {},
+        "pricing": {},
+        "is_selectable": True,
+        "is_executable": True,
+        "tier": "S",
+    }
+    mock_conn.fetch = AsyncMock(return_value=[mock_row_dict])
+    result = await model_registry._fetch_registry_rows(mock_conn)
+
+    call_args = mock_conn.fetch.call_args[0][0]
+    assert "tier" in call_args
+    assert result
+    assert result[0]["tier"] == "S"
+
+
+def test_build_registry_snapshots_includes_tier_field():
+    now = datetime.now(timezone.utc)
+    model_rows, _ = model_registry.build_registry_snapshots(
+        [
+            {
+                "id": 1,
+                "provider": "anthropic",
+                "key_name": "ANTHROPIC_AUTH_TOKEN",
+                "priority": 1,
+                "is_active": True,
+                "rate_limited_until": None,
+                "last_used_at": now,
+                "last_verified_at": now,
+            }
+        ]
+    )
+
+    for row in model_rows:
+        if row["provider"] == "anthropic":
+            assert "tier" in row, f"tier key missing in row: {row['model_id']}"
+            assert row["tier"] is None, f"tier should be None for {row['model_id']}, got {row['tier']}"
+
+    alias_rows = [row for row in model_rows if row.get("is_selectable") is False]
+    if alias_rows:
+        for alias_row in alias_rows:
+            if alias_row["provider"] == "anthropic":
+                assert "tier" in alias_row, f"tier key missing in alias row: {alias_row['model_id']}"
+                assert alias_row["tier"] is None
