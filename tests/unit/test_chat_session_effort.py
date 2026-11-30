@@ -612,3 +612,113 @@ async def test_decision_inherited_by_other_session_call_is_ignored(monkeypatch):
     finally:
         se.reset_current_decision(token)
     assert se.current_decision("session-A") is None
+
+
+@pytest.fixture
+def effort_router(monkeypatch):
+    import sys
+
+    router = SimpleNamespace(
+        _get_default_llm_model_from_db=AsyncMock(return_value=None),
+        _split_provider_qualified_model=lambda value: (None, value),
+        _prefer_codex_for_openai_pinned=AsyncMock(return_value=None),
+        _resolve_registered_model_alias=AsyncMock(),
+        _route_metadata=lambda row: row['metadata'],
+        _ANTHROPIC_MODEL_ID={}, _CLAUDE_CLI_ENABLED=False,
+        _CODEX_MODELS=set(), _OPENAI_MODELS=set(), _GEMINI_MODELS=set(),
+    )
+    from app import services
+
+    monkeypatch.setitem(sys.modules, 'app.services.model_selector', router)
+    monkeypatch.setattr(services, 'model_selector', router, raising=False)
+    return router
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('model,backend,supported,clamped', [
+    ('claude-opus-5-5', 'claude_cli_relay', True, {}),
+    ('claude-opus-4-6', 'claude_cli_relay', True, {'xhigh': 'high'}),
+    ('gemini-3-pro', 'litellm_proxy', False, {}),
+    ('gpt-6-sol', 'codex_cli', True, {}),
+])
+async def test_current_model_support(effort_router, model, backend, supported, clamped):
+    effort_router._resolve_registered_model_alias.return_value = (
+        model, {'metadata': {'execution_backend': backend}},
+    )
+    result = await se.model_support(model)
+    assert result['model'] == model
+    assert result['supported'] is supported
+    assert result['reason'] is None
+    assert result['clamped'] == clamped
+    assert result['selectable_levels'] == (list(se.POLICY_LEVELS) if supported else [])
+    if model == 'claude-opus-5-5':
+        assert result['path'] == se.PATH_ANTHROPIC
+        assert 'xhigh' in result['supported_levels']
+
+
+@pytest.mark.asyncio
+async def test_unknown_and_auto_model_support(effort_router):
+    result = await se.model_support('mixture')
+    assert result['model'] is None
+    assert result['path'] is None
+    assert result['supported'] is True
+    assert result['reason'] == 'unknown_model'
+    effort_router._get_default_llm_model_from_db.return_value = 'claude-opus-5-5'
+    effort_router._resolve_registered_model_alias.return_value = (
+        'claude-opus-5-5', {'metadata': {'execution_backend': 'claude_cli_relay'}},
+    )
+    assert (await se.model_support('auto'))['supported'] is True
+    effort_router._resolve_registered_model_alias.return_value = ('unknown', None)
+    assert (await se.model_support('unknown'))['reason'] == 'unknown_model'
+    effort_router._resolve_registered_model_alias.return_value = ('unknown', {'metadata': {}})
+    assert (await se.model_support('unknown'))['reason'] == 'unknown_path'
+
+
+def test_effort_response_schema_preserves_fields():
+    from app.models.chat import SessionEffortOut
+
+    response = SessionEffortOut(mode='auto', policy_version=se.POLICY_VERSION)
+    assert {'mode', 'level', 'pending', 'status', 'policy_version', 'latest_execution'} <= response.model_dump().keys()
+    assert response.model_support is None
+
+
+@pytest.mark.asyncio
+async def test_effort_get_put_use_fresh_session_model(monkeypatch):
+    # Extract service entrypoints to avoid importing unrelated runtime integrations.
+    import ast
+    from pathlib import Path
+    from typing import Any, Dict, Optional
+
+    tree = ast.parse(Path('app/services/chat_service.py').read_text())
+    nodes = [n for n in tree.body if isinstance(n, ast.AsyncFunctionDef)
+             and n.name in {'get_session_effort', 'update_session_effort'}]
+    session = {'current_model': 'claude-opus-5-5'}
+    namespace = dict(Optional=Optional, Dict=Dict, Any=Any,
+                     get_session=AsyncMock(side_effect=lambda *a, **kw: dict(session)),
+                     _require_tenant_uuid=lambda *a: 'tenant')
+    monkeypatch.setattr(se, 'session_view', AsyncMock(return_value={'mode': 'auto'}))
+    monkeypatch.setattr(se, 'update_session_setting', AsyncMock(return_value={'mode': 'manual'}))
+    support = AsyncMock(side_effect=lambda model: {'model': model})
+    monkeypatch.setattr(se, 'model_support', support)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), '<effort-service>', 'exec'), namespace)
+    assert (await namespace['get_session_effort']('s'))['model_support']['model'] == 'claude-opus-5-5'
+    session['current_model'] = 'gemini-3-pro'
+    assert (await namespace['get_session_effort']('s'))['model_support']['model'] == 'gemini-3-pro'
+    assert (await namespace['update_session_effort']('s', 'manual', 'high'))['model_support']['model'] == 'gemini-3-pro'
+
+
+@pytest.mark.asyncio
+async def test_cli_support_uses_executable_model(effort_router):
+    effort_router._CLAUDE_CLI_ENABLED = True
+    effort_router._resolve_registered_model_alias.return_value = (
+        'claude-opus', {'metadata': {'execution_backend': 'claude_cli_relay'}},
+    )
+    effort_router.resolve_executable_claude_model = AsyncMock(return_value='claude-opus-4-6')
+    result = await se.model_support('claude-opus')
+    assert result['path'] == se.PATH_CLAUDE_CLI
+    assert result['clamped'] == {'xhigh': 'high'}
+    effort_router.resolve_executable_claude_model.assert_awaited_once_with('claude-opus')
+    effort_router.resolve_executable_claude_model.side_effect = ValueError('unavailable')
+    result = await se.model_support('claude-opus')
+    assert result['supported'] is True
+    assert result['reason'] == 'unknown_model'

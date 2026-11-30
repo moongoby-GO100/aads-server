@@ -96,6 +96,18 @@ class SessionEffortUpdate(BaseModel):
     level: Optional[Literal["medium", "high", "xhigh"]] = None
 
 
+class SessionEffortModelSupport(BaseModel):
+    """판정 불가이면 supported=True 와 reason 을 함께 반환한다(미지원 단정 금지)."""
+
+    model: Optional[str] = None
+    path: Optional[str] = None
+    supported: bool
+    supported_levels: List[str] = Field(default_factory=list)
+    selectable_levels: List[str] = Field(default_factory=list)
+    clamped: Dict[str, str] = Field(default_factory=dict)
+    reason: Optional[str] = None
+
+
 class SessionEffortOut(BaseModel):
     mode: str
     level: Optional[str] = None
@@ -103,6 +115,7 @@ class SessionEffortOut(BaseModel):
     status: Optional[str] = None
     policy_version: str
     latest_execution: Optional[Dict[str, Any]] = None
+    model_support: Optional[SessionEffortModelSupport] = None
 
 
 class SessionAttentionOut(BaseModel):

@@ -86,6 +86,68 @@ def clamp_to_supported(level: str, supported: Tuple[str, ...]) -> Tuple[Optional
     return chosen, f"{level} 미지원 → 지원 최근접 {chosen}"
 
 
+async def model_support(selected_model: Any) -> Dict[str, Any]:
+    """현재 선택의 라우트를 조회한다. 모델/경로 판정 불가는 supported=True + reason.
+
+    True 는 미지원으로 단정하지 않는 호환 기본값이며 reason 이 있으면 판정 불가다.
+    auto/mixture 는 기존 DB 기본 모델 해석을 사용하고 요청별 정책은 예측하지 않는다.
+    """
+    out = dict(model=None, path=None, supported=True, supported_levels=[],
+               selectable_levels=[], clamped={}, reason="unknown_model")
+    try:
+        from app.services import model_selector as router
+        from app.services.turn_model_contract import is_auto_selection, normalize_selected_model
+
+        selected = str(selected_model or "").strip()
+        if is_auto_selection(selected):
+            selected = await router._get_default_llm_model_from_db()
+        if not selected or is_auto_selection(selected):
+            return out
+        out["model"] = selected
+        normalized = await normalize_selected_model(selected)
+        provider, model = router._split_provider_qualified_model(normalized)
+        provider = await router._prefer_codex_for_openai_pinned(provider, model)
+        model, row = await router._resolve_registered_model_alias(model, provider=provider)
+        if not model or not row:
+            return out
+        metadata = router._route_metadata(row)
+        backend = metadata.get("execution_backend")
+        runtime_model = metadata.get("execution_model_id") or model
+        path = {
+            "openai_compatible_direct": PATH_OPENAI_CHAT,
+            "litellm_proxy": PATH_OPENAI_CHAT,
+            "codex_cli": PATH_CODEX_CLI,
+            "pc_ollama": "pc_ollama",
+        }.get(backend)
+        if backend == "claude_cli_relay" or (not backend and model in router._ANTHROPIC_MODEL_ID):
+            path = PATH_CLAUDE_CLI if router._CLAUDE_CLI_ENABLED else PATH_ANTHROPIC
+            if path == PATH_CLAUDE_CLI:
+                runtime_model = await router.resolve_executable_claude_model(model)
+            else:
+                runtime_model = router._ANTHROPIC_MODEL_ID.get(model, runtime_model)
+        elif not backend and model in router._CODEX_MODELS:
+            path = PATH_CODEX_CLI
+        elif not backend and model in router._OPENAI_MODELS:
+            path = PATH_OPENAI_CHAT
+        elif not backend and model in router._GEMINI_MODELS:
+            path = "litellm"
+        if path is None:
+            out["reason"] = "unknown_path"
+            return out
+        levels = supported_levels(path, runtime_model)
+        out.update(path=path, supported=bool(levels), supported_levels=list(levels), reason=None)
+        for level in POLICY_LEVELS:
+            value, _ = clamp_to_supported(level, levels)
+            if value is not None:
+                out["selectable_levels"].append(level)
+                if value != level:
+                    out["clamped"][level] = value
+        return out
+    except Exception as exc:
+        logger.debug("effort_model_support_unresolved: %s", type(exc).__name__)
+        return out
+
+
 # ── 자동 정책 ────────────────────────────────────────────────────────────────
 
 _XHIGH_INTENTS = frozenset({

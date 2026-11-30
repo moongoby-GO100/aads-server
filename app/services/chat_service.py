@@ -10530,9 +10530,13 @@ async def get_session_effort(session_id: str, tenant_id: Optional[str] = None) -
     """세션 추론 강도 설정 + 최근 실행 기록. 테넌트 밖 세션은 None."""
     from app.services import session_effort
 
-    if not await get_session(session_id, tenant_id=tenant_id):
+    session = await get_session(session_id, tenant_id=tenant_id)
+    if not session:
         return None
-    return await session_effort.session_view(session_id)
+    out = await session_effort.session_view(session_id)
+    if out is not None:
+        out["model_support"] = await session_effort.model_support(session.get("current_model"))
+    return out
 
 
 async def update_session_effort(
@@ -10551,6 +10555,8 @@ async def update_session_effort(
     if out is None:
         return None
     out["latest_execution"] = (await session_effort.session_view(session_id) or {}).get("latest_execution")
+    session = await get_session(session_id, tenant_id=tenant_id)
+    out["model_support"] = await session_effort.model_support((session or {}).get("current_model"))
     return out
 
 
