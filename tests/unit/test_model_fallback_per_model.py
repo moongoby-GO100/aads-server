@@ -6,6 +6,7 @@ import pytest
 from fastapi import HTTPException
 
 from app.api import llm_models as api
+from app.services import model_roles as mr
 from app.services import model_selector as ms
 
 
@@ -28,6 +29,17 @@ class Pool:
     @asynccontextmanager
     async def acquire(self):
         yield self.conn
+
+
+@pytest.fixture(autouse=True)
+def roles_snapshot(monkeypatch):
+    """운영은 시작 시 ensure_loaded() 로 스냅샷이 있다 — 코드 시드로 같은 상태를 만든다(DB 접속 없음)."""
+    mr.reset_for_tests()
+    snap = {role: mr._seed_rows(role) for role in mr.ROLE_SEED}
+    monkeypatch.setattr(mr, '_snapshot', snap)
+    monkeypatch.setattr(mr, '_snapshot_expires', float('inf'))
+    yield
+    mr.reset_for_tests()
 
 
 @pytest.fixture(autouse=True)
