@@ -1554,15 +1554,6 @@ async def _fetch_anthropic_models() -> tuple[list[dict[str, Any]], dict[str, Any
 
 
 async def _fetch_gemini_models() -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    if not await _google_commercial_routes_enabled():
-        return [], {
-            "status": "skipped",
-            "error": "google_routes_disabled",
-            "count": 0,
-            "auto_discovery_supported": False,
-            "discovery_requirement": "Google/Gemini routes disabled by DB policy",
-            "model_source": "template",
-        }
     api_key = await _get_first_provider_key("gemini")
     if not api_key:
         return [], {"status": "skipped", "error": "missing_key"}
@@ -1580,7 +1571,7 @@ async def _fetch_gemini_models() -> tuple[list[dict[str, Any]], dict[str, Any]]:
 
 
 async def _google_commercial_routes_enabled() -> bool:
-    """Gate Gemini/Google catalog calls behind the DB routing policy."""
+    """Read the Gemini/Google execution policy independently of catalog discovery."""
     if os.getenv(_GOOGLE_ROUTE_ENV, "").strip().lower() in {"1", "true", "yes"}:
         return True
     try:
@@ -2146,6 +2137,7 @@ class ProbeOutcome(NamedTuple):
     error: str = ""
     transient: bool = False
     retry_after: float | None = None  # 서버가 준 Retry-After(초). 없으면 None.
+    error_detail_class: str = "unknown"
 
 
 _ACTIVATION_BACKOFF_BASE = timedelta(minutes=5)
@@ -2183,14 +2175,11 @@ def _probe_retry_due_at(probe: Mapping[str, Any]) -> datetime | None:
 
 
 def _activation_next_retry(prior_probe: Mapping[str, Any], outcome: ProbeOutcome, now: datetime) -> tuple[int, datetime]:
-    """실패 판정의 (연속 일시 실패 횟수, 다음 재시도 시각). 일시 오류는 지수 backoff, Retry-After 가 더 길면 그것을 따른다.
-
-    영구 오류(401/403/404/400 등)는 기존 24시간 주기를 유지한다 — 유료 호출을 반복하지 않는다.
-    """
-    if not outcome.transient:
-        return 0, now + _ACTIVATION_RETRY_AFTER
-    prev = prior_probe.get("attempts") if prior_probe.get("status") == "failed" and prior_probe.get("transient") else 0
+    """연속 실패 횟수와 재시각. 비일시 오류는 24h부터 최대 7일로 backoff 한다."""
+    prev = prior_probe.get("attempts") if prior_probe.get("status") == "failed" else 0
     attempts = (int(prev) if isinstance(prev, (int, float)) else 0) + 1
+    if not outcome.transient:
+        return attempts, now + min(_ACTIVATION_RETRY_AFTER * (2 ** min(attempts - 1, 3)), timedelta(days=7))
     wait = min(_ACTIVATION_BACKOFF_BASE * (2 ** min(attempts - 1, 10)), _ACTIVATION_BACKOFF_CAP)
     if outcome.retry_after is not None:
         wait = max(wait, min(timedelta(seconds=outcome.retry_after), _ACTIVATION_RETRY_AFTER_CAP))
@@ -2290,13 +2279,15 @@ def _classify_cli_probe_error(text: Any, retry_after: float | None = None) -> Pr
     low = raw.lower()
     version = _CLI_VERSION_REQUIRED_RE.search(raw)
     if "does not support this model" in low and version:
-        return ProbeOutcome(False, f"cli_version_required:{version.group(1)}", False)
+        return ProbeOutcome(False, f"cli_version_required:{version.group(1)}", False, error_detail_class="cli_version")
+    if any(m in low for m in ("unsupported model", "model not found", "does not support this model", "unknown model", "invalid model")):
+        return ProbeOutcome(False, "cli_error", False, error_detail_class="model_unsupported")
     status = _CLI_HTTP_STATUS_RE.search(raw)
     code = int(status.group(1)) if status else 0
     if code in (401, 403, 404) or any(
         m in low for m in ("unauthorized", "forbidden", "invalid api key", "authentication", "permission denied")
     ):
-        return ProbeOutcome(False, f"http_{code}" if code in (401, 403, 404) else "cli_auth_failed", False)
+        return ProbeOutcome(False, f"http_{code}" if code in (401, 403, 404) else "cli_auth_failed", False, error_detail_class="model_unsupported" if code == 404 else "permission")
     if code == 429 or any(m in low for m in _CLI_LIMIT_PHRASES):
         return ProbeOutcome(False, "http_429", True, retry_after)
     if code >= 500:
@@ -2636,7 +2627,7 @@ async def apply_activation_probes(
         queues.setdefault(provider, []).append((row, status == "failed"))
 
     async def run_provider(provider: str, items: list[tuple[dict[str, Any], bool]]) -> None:
-        items.sort(key=lambda it: (it[1], _snapshot_rank(str(it[0]["model_id"])), str(it[0]["model_id"])))
+        items.sort(key=lambda it: (not it[1], _snapshot_rank(str(it[0]["model_id"])), str(it[0]["model_id"])))
         calls = 0
         provider_down = False
         for row, _retry in items:
@@ -2663,6 +2654,7 @@ async def apply_activation_probes(
                 "at": now.isoformat(),
                 "error": outcome.error,
                 "transient": bool(outcome.transient),
+                "error_detail_class": outcome.error_detail_class,
                 "max_tokens": _ACTIVATION_PROBE_MAX_TOKENS,
             }
             if not outcome.ok:
@@ -3563,7 +3555,7 @@ async def _fetch_activation_state(conn: asyncpg.Connection) -> dict[tuple[str, s
 
 
 async def has_due_activation_retry(*, now: datetime | None = None) -> bool:
-    """일시 오류(429/timeout/5xx)로 검증 대기 중이고 next_retry_at 이 지난 발견 모델이 있는가.
+    """검증 실패 후 next_retry_at 이 지난 발견 모델이 있는가.
 
     스케줄러가 이것이 참일 때만 sync 를 돌려, 6시간 주기를 기다리지 않고 backoff 만큼만 기다려 재검증한다.
     관리자가 끈 행·은퇴 행은 제외한다.
@@ -3578,7 +3570,6 @@ async def has_due_activation_retry(*, now: datetime | None = None) -> bool:
             WHERE is_active = FALSE AND retired_at IS NULL
               AND activation_source IS DISTINCT FROM 'manual'
               AND metadata->'activation_probe'->>'status' = 'failed'
-              AND metadata->'activation_probe'->>'transient' = 'true'
             """
         )
     for r in rows or []:

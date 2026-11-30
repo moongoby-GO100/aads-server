@@ -89,7 +89,8 @@ async def test_probe_failure_leaves_review_required_with_reason(provider, model_
     assert row["metadata"]["activation_review_reason"] == "http_404"
     assert row["metadata"]["activation_probe"] == {
         "status": "failed", "at": NOW.isoformat(), "error": "http_404", "transient": False, "max_tokens": 16,
-        "attempts": 0, "next_retry_at": (NOW + timedelta(hours=24)).isoformat(),  # 영구 오류는 24시간 주기
+        "attempts": 1, "next_retry_at": (NOW + timedelta(hours=24)).isoformat(),
+        "error_detail_class": "unknown",  # 비일시 오류의 첫 실패는 24시간 뒤 재시도
     }
 
 
@@ -1038,7 +1039,7 @@ async def test_429_records_exponential_backoff_and_retry_after_floor_then_activa
     assert r4["is_active"] and r4["is_executable"]
 
 
-def test_backoff_is_capped_and_permanent_errors_use_24h():
+def test_backoff_is_capped_and_permanent_errors_start_at_24h():
     prior = {"status": "failed", "transient": True, "attempts": 20}
     attempts, due = model_registry._activation_next_retry(prior, ProbeOutcome(False, "http_429", True), NOW)
     assert due == NOW + timedelta(hours=6) and attempts == 21
@@ -1046,7 +1047,7 @@ def test_backoff_is_capped_and_permanent_errors_use_24h():
     assert due == NOW + timedelta(hours=24)
     for err in ("http_401", "http_404"):
         attempts, due = model_registry._activation_next_retry({}, ProbeOutcome(False, err, False), NOW)
-        assert attempts == 0 and due == NOW + timedelta(hours=24)
+        assert attempts == 1 and due == NOW + timedelta(hours=24)
     assert model_registry._parse_retry_after("-1") is None
     assert model_registry._parse_retry_after("Wed, 21 Oct") is None
     assert model_registry._parse_retry_after("30") == 30.0
@@ -1347,7 +1348,7 @@ async def test_cli_relay_version_required_is_permanent_with_visible_reason(monke
     msg = "There's an issue with the selected model. It does not support this model; version 2.1.290 or newer is required. /root/x"
     _patch_relay(monkeypatch, [{"type": "error", "content": msg}])
     out = await model_registry.probe_model_execution(_relay_row())
-    assert out == ProbeOutcome(False, "cli_version_required:2.1.290", False)
+    assert out == ProbeOutcome(False, "cli_version_required:2.1.290", False, None, "cli_version")
     row = _discovered("anthropic", "claude-fable-5-2")
     row["metadata"]["execution_backend"] = "claude_cli_relay"
     await model_registry.apply_activation_probes([row], {}, now=NOW, prober=_prober_fixed(out))

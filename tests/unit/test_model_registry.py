@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -463,15 +465,38 @@ async def test_fetch_anthropic_models_reports_oauth_runtime_only(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_fetch_gemini_models_skips_when_google_routes_disabled(monkeypatch):
+async def test_fetch_gemini_models_fetches_when_google_routes_disabled(monkeypatch):
     monkeypatch.delenv("AADS_ALLOW_GOOGLE_COMMERCIAL_ROUTES", raising=False)
     monkeypatch.setattr(model_registry, "_google_commercial_routes_enabled", AsyncMock(return_value=False))
+    monkeypatch.setattr(model_registry, "_get_first_provider_key", AsyncMock(return_value="test-key"))
+    calls = []
 
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"models": [{"name": "models/gemini-new"}]}
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def get(self, url, **kwargs):
+            calls.append(url)
+            return Response()
+
+    monkeypatch.setattr(model_registry.httpx, "AsyncClient", Client)
     rows, result = await model_registry._fetch_gemini_models()
-
-    assert rows == []
-    assert result["status"] == "skipped"
-    assert result["error"] == "google_routes_disabled"
+    assert calls == ["https://generativelanguage.googleapis.com/v1beta/models"]
+    assert rows[0]["model_id"] == "gemini-new"
+    assert result["status"] == "ok"
 
 
 @pytest.mark.parametrize("metadata", [
@@ -577,3 +602,247 @@ async def test_discovery_observes_failures_without_changing_provider_set(monkeyp
     assert rows == []
     assert [run["provider"] for run in runs] == list(model_registry._DISCOVERY_PROVIDERS)
     assert all(run["status"] == "failed" and run["observed_at"] for run in runs)
+
+
+class _SyncTx:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _SyncConn:
+    """sync 가 쓰는 SQL 만 흉내 낸다. llm_models UPSERT 결과를 다음 sync 의 활성화 상태로 돌려준다."""
+
+    def __init__(self):
+        self.models: dict[tuple[str, str], dict] = {}
+
+    def transaction(self):
+        return _SyncTx()
+
+    async def fetchval(self, query, *args):
+        assert "pg_try_advisory_lock" in query  # sync 직렬화 락
+        return True
+
+    async def fetch(self, query, *args):
+        if "activation_source = 'manual'" in query:
+            return []
+        if query.strip() == "SELECT provider, model_id FROM llm_models":
+            return [{"provider": p, "model_id": m} for p, m in self.models]
+        if "SELECT provider, model_id, input_cost, output_cost, supports_thinking" in query:
+            return []  # DB 우선 속성 조회 — 이 fake 는 저장된 가격·thinking 값이 없다.
+        if "activation_probe" in query:
+            return [
+                {
+                    "provider": p, "model_id": m, "is_active": v["is_active"], "is_executable": v["is_executable"],
+                    "activation_source": v["activation_source"], "verification_status": v["verification_status"],
+                    "discovery_source": v["discovery_source"], "retired_at": None,
+                    "activation_probe": (v["metadata"].get("activation_probe") and
+                                         json.dumps(v["metadata"]["activation_probe"])),
+                    "deactivation_source": v["metadata"].get("deactivation_source"),
+                }
+                for (p, m), v in self.models.items()
+            ]
+        if "status = 'verified'" in query or "MAX(created_at) AS last_success_at" in query:
+            return []
+        if "INSERT INTO llm_model_candidates" in query or "SELECT provider, model_id, execution_model_id" in query:
+            return []
+        if "FROM model_routing_preferences" in query or "INSERT INTO model_routing_preferences" in query:
+            return []
+        raise AssertionError(f"unexpected fetch: {query[:80]}")
+
+    async def execute(self, query, *args):
+        if "INSERT INTO llm_models" in query:
+            self.models[(args[0], args[1])] = {
+                "is_active": args[11], "activation_source": args[12], "metadata": json.loads(args[14]),
+                "discovery_source": args[16], "verification_status": args[17], "is_executable": args[22],
+                "is_selectable": args[21],
+            }
+        return "OK"
+
+
+def _discovered(provider, model_id):
+    key_state = model_registry._build_key_state([{
+        "id": 1, "provider": provider, "key_name": f"{provider.upper()}_KEY", "priority": 1,
+        "is_active": True, "rate_limited_until": None,
+        "last_used_at": None, "last_verified_at": None,
+    }])
+    return model_registry._discovered_model_row(
+        provider=provider, model_id=model_id, display_name=model_id,
+        key_state=key_state, raw={}, source=f"{provider}_api",
+    )
+
+
+@pytest.mark.asyncio
+async def test_nontransient_retry_backoff_and_activation_survives_sync(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from copy import deepcopy
+
+    now = datetime.now(timezone.utc)
+    key = ('anthropic', 'claude-mythos-5')
+    row = _discovered(*key)
+    prior_probe = {'status': 'failed', 'error': 'cli_error', 'transient': False,
+                   'attempts': 0, 'at': (now - timedelta(days=16)).isoformat(),
+                   'next_retry_at': (now - timedelta(days=15)).isoformat()}
+    prior = {key: {'is_active': False, 'activation_source': 'review_required', 'activation_probe': prior_probe}}
+    fail = AsyncMock(return_value=model_registry.ProbeOutcome(False, 'cli_error'))
+    for attempt, hours in ((1, 24), (2, 48), (3, 96), (4, 168), (5, 168)):
+        candidate = deepcopy(row)
+        await model_registry.apply_activation_probes([candidate], prior, now=now, prober=fail)
+        record = candidate['metadata']['activation_probe']
+        assert record['attempts'] == attempt
+        assert record['at'] == now.isoformat()
+        assert model_registry._probe_retry_due_at(record) == now + timedelta(hours=hours)
+        assert record['error_detail_class'] == 'unknown'
+        prior[key]['activation_probe'] = record
+        now += timedelta(hours=hours)
+    assert fail.await_count == 5
+
+    manual = deepcopy(prior)
+    manual[key]['activation_source'] = 'manual'
+    skipped = AsyncMock()
+    await model_registry.apply_activation_probes([deepcopy(row)], manual, now=now, prober=skipped)
+    skipped.assert_not_awaited()
+
+    class Conn(_SyncConn):
+        def __init__(self):
+            super().__init__()
+            self.sql = []
+        async def execute(self, query, *args):
+            self.sql.append(query)
+            return await super().execute(query, *args)
+        async def fetch(self, query, *args):
+            self.sql.append(query)
+            if "WHERE provider = 'anthropic' AND is_executable = TRUE" in query:
+                return []
+            return await super().fetch(query, *args)
+    conn = Conn()
+    conn.models[key] = dict(prior[key], is_executable=False, verification_status='review_required',
+                            discovery_source='anthropic_api', metadata={'activation_probe': prior[key]['activation_probe']})
+    class Pool:
+        def acquire(self):
+            class Acquire:
+                async def __aenter__(self): return conn
+                async def __aexit__(self, *args): return False
+            return Acquire()
+    monkeypatch.setattr(model_registry, 'get_pool', lambda: Pool())
+    monkeypatch.setattr(model_registry, '_fetch_key_rows', AsyncMock(return_value=[]))
+    monkeypatch.setattr(model_registry, 'build_registry_snapshots', lambda _: ([], []))
+    monkeypatch.setattr(model_registry, 'discover_provider_model_rows', AsyncMock(side_effect=lambda _: ( [deepcopy(row)], [])))
+    monkeypatch.setattr(model_registry, '_google_commercial_routes_enabled', AsyncMock(return_value=False))
+    monkeypatch.setattr(model_registry, 'refresh_model_freshness_cache', AsyncMock())
+    monkeypatch.setattr(model_registry.cli_model_autoreg, 'autoregister_after_sync', AsyncMock(return_value={}))
+    success = AsyncMock(return_value=model_registry.ProbeOutcome(True))
+    monkeypatch.setattr(model_registry, 'probe_model_execution', success)
+    monkeypatch.setenv('LLM_MODEL_AUTO_ACTIVATE', '1')
+    # The backoff loop advanced the clock; make the saved deadline due for real sync.
+    conn.models[key]['metadata']['activation_probe']['next_retry_at'] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+    for _ in range(2):
+        result = await model_registry._sync_model_registry_locked()
+        assert result['ok']
+        saved = conn.models[key]
+        assert saved['is_active'] and saved['is_executable']
+        assert saved['verification_status'] == 'verified'
+    success.assert_awaited_once()
+    assert not any('model_routing_preferences' in q and any(w in q.upper() for w in ('INSERT', 'UPDATE', 'DELETE')) for q in conn.sql)
+
+
+@pytest.mark.parametrize('message,expected', [
+    ('unsupported model', 'model_unsupported'),
+    ('permission denied', 'permission'),
+    ('does not support this model; version 2.4.0 or newer', 'cli_version'),
+    ('unrecognized failure', 'unknown'),
+])
+def test_cli_probe_error_detail_class(message, expected):
+    outcome = model_registry._classify_cli_probe_error(message)
+    assert outcome.error_detail_class == expected
+    assert message not in outcome.error
+
+
+@pytest.mark.asyncio
+async def test_due_retry_precedes_new_candidates():
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    retry = _discovered('anthropic', 'claude-mythos-5')
+    fresh = _discovered('anthropic', 'claude-aaa-new')
+    prior = {('anthropic', retry['model_id']): {'activation_probe': {
+        'status': 'failed', 'transient': False, 'next_retry_at': (now - timedelta(seconds=1)).isoformat()}}}
+    probe = AsyncMock(return_value=model_registry.ProbeOutcome(True))
+    await model_registry.apply_activation_probes([fresh, retry], prior, now=now, prober=probe, max_per_provider=1)
+    assert probe.call_args.args[0]['model_id'] == retry['model_id']
+
+
+@pytest.mark.asyncio
+async def test_nontransient_due_retry_is_detected(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    class Connection:
+        async def fetch(self, sql):
+            assert "->>'transient' = 'true'" not in sql
+            assert "activation_source IS DISTINCT FROM 'manual'" in sql
+            return [{'activation_probe': {'status': 'failed', 'transient': False,
+                     'next_retry_at': (now - timedelta(seconds=1)).isoformat()}}]
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+    class Pool:
+        def acquire(self): return Connection()
+    monkeypatch.setattr(model_registry, 'get_pool', lambda: Pool())
+    assert await model_registry.has_due_activation_retry(now=now)
+
+
+async def _run_gemini_sync(monkeypatch, *, policy_enabled, prior_active):
+    """정책 on/off 로 실제 sync(apply_activation_probes + UPSERT 변환 경로)를 돌린다."""
+    from copy import deepcopy
+    key = ('gemini', 'gemini-new-pro')
+    row = _discovered(*key)
+    conn = _SyncConn()
+    if prior_active:
+        conn.models[key] = {
+            'is_active': True, 'is_selectable': True, 'is_executable': True, 'activation_source': 'db',
+            'verification_status': 'verified', 'discovery_source': 'gemini_api', 'metadata': {},
+        }
+
+    class Pool:
+        def acquire(self):
+            class Acquire:
+                async def __aenter__(self): return conn
+                async def __aexit__(self, *args): return False
+            return Acquire()
+    monkeypatch.setattr(model_registry, 'get_pool', lambda: Pool())
+    monkeypatch.setattr(model_registry, '_fetch_key_rows', AsyncMock(return_value=[]))
+    monkeypatch.setattr(model_registry, 'build_registry_snapshots', lambda _: ([], []))
+    monkeypatch.setattr(model_registry, 'discover_provider_model_rows', AsyncMock(side_effect=lambda _: ([deepcopy(row)], [])))
+    monkeypatch.setattr(model_registry, '_google_commercial_routes_enabled', AsyncMock(return_value=policy_enabled))
+    monkeypatch.setattr(model_registry, 'refresh_model_freshness_cache', AsyncMock())
+    monkeypatch.setattr(model_registry.cli_model_autoreg, 'autoregister_after_sync', AsyncMock(return_value={}))
+    probe = AsyncMock(return_value=model_registry.ProbeOutcome(True))
+    monkeypatch.setattr(model_registry, 'probe_model_execution', probe)
+    monkeypatch.setenv('LLM_MODEL_AUTO_ACTIVATE', '1')
+    result = await model_registry._sync_model_registry_locked()
+    assert result['ok']
+    return conn.models[key], probe
+
+
+@pytest.mark.asyncio
+async def test_policy_off_existing_active_gemini_row_becomes_inactive(monkeypatch):
+    saved, probe = await _run_gemini_sync(monkeypatch, policy_enabled=False, prior_active=True)
+    assert saved['is_active'] is False and saved['is_selectable'] is False and saved['is_executable'] is False
+    assert saved['metadata']['activation_review_reason'] == 'google_routes_disabled'
+    probe.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_policy_off_new_gemini_row_is_inactive(monkeypatch):
+    saved, probe = await _run_gemini_sync(monkeypatch, policy_enabled=False, prior_active=False)
+    assert saved['is_active'] is False and saved['is_selectable'] is False and saved['is_executable'] is False
+    assert saved['metadata']['activation_review_reason'] == 'google_routes_disabled'
+    probe.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_policy_on_gemini_row_uses_normal_probe_path(monkeypatch):
+    saved, probe = await _run_gemini_sync(monkeypatch, policy_enabled=True, prior_active=False)
+    probe.assert_awaited_once()
+    assert saved['is_active'] and saved['is_executable']
+    assert saved['metadata'].get('activation_review_reason') != 'google_routes_disabled'
