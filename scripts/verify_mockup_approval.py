@@ -31,6 +31,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -60,16 +61,30 @@ def _ask(api: str, job_id: str, phase: str, timeout: float, **extra) -> dict:
     if phase == "pre_push":
         return _post(api, "/api/v1/pipeline/mockup-gate/push",
                      {"phase": phase, "task_id": job_id, "project": extra.get("project", "AADS"),
-                      "paths": extra.get("paths", []), "message": extra.get("message", "")}, timeout)
+                      "paths": extra.get("paths", []), "message": extra.get("message", ""),
+                      **({"job_id": extra["runner_job_id"]} if extra.get("runner_job_id") else {})}, timeout)
     return _post(api, f"/api/v1/pipeline/jobs/{job_id}/mockup-gate", {"phase": phase}, timeout)
 
 
-def _record(ask, args, phase: str, **extra) -> None:
-    """Let the API write its verdict row for a decision the CLI already made locally. Never changes the exit code."""
+def _record(ask, args, phase: str, **extra) -> dict:
+    """Let the API write its verdict row for a decision the CLI already made locally. Never changes the exit code.
+
+    Returns {"recorded": True} or {"recorded": False, "record_error": ...}: a verdict row that silently never
+    arrives is how pre_execution evidence went missing on every non-primary runner host (M8 T2), so the failure
+    is reported in the CLI answer (and therefore in the runner log) instead of being swallowed.
+    """
     try:
-        ask(args.api_url, args.job_id, phase, min(args.timeout, 5.0), **extra)
-    except Exception:  # noqa: BLE001 - evidence is best effort
-        pass
+        answer = ask(args.api_url, args.job_id, phase, min(args.timeout, 5.0), **extra)
+    except Exception as exc:  # noqa: BLE001 - evidence is best effort
+        return {"recorded": False, "record_error": f"{type(exc).__name__}: {str(exc)[:120]}", "api_url": args.api_url}
+    # HTTP 200 does not mean a row was written: the server answers recorded=false when its own insert failed.
+    if not isinstance(answer, dict) or "recorded" not in answer:
+        return {"recorded": False, "record_error": "malformed_response: no recorded field", "api_url": args.api_url}
+    if answer["recorded"] is not True:
+        reasons = answer.get("reasons")
+        detail = str(answer.get("record_error") or (",".join(map(str, reasons)) if isinstance(reasons, list) else "") or "server_reported_not_recorded")
+        return {"recorded": False, "record_error": f"server: {detail[:120]}", "api_url": args.api_url}
+    return {"recorded": True}
 
 
 def _offline(rules, info: dict) -> tuple[int, dict]:
@@ -94,6 +109,8 @@ def run(argv: list[str], stdin_text: str | None = None, environ: dict[str, str] 
     parser.add_argument("--instruction-file", default="-", help="path, or - for stdin (the commit message for pre_push)")
     parser.add_argument("--changed-files", default="", help="pre_push / offline: file with one changed path per line")
     parser.add_argument("--project", default="AADS")
+    parser.add_argument("--runner-job-id", default=env.get("AADS_RUNNER_JOB_ID", ""),
+                        help="pre_push: the runner job doing the push, so the verdict row carries job_id")
     parser.add_argument("--api-url", default=env.get("AADS_API_URL", "http://127.0.0.1"))
     parser.add_argument("--timeout", type=float, default=15.0)
     parser.add_argument("--classify-only", action="store_true", help="server rules only; exit 0 or 11")
@@ -116,7 +133,8 @@ def run(argv: list[str], stdin_text: str | None = None, environ: dict[str, str] 
         if args.changed_files:
             paths = [p for p in Path(args.changed_files).read_text(encoding="utf-8", errors="replace").splitlines() if p.strip()]
         info = rules.classify_paths(paths, instruction, env)
-        extra = {"project": args.project, "paths": paths, "message": instruction}
+        extra = {"project": args.project, "paths": paths, "message": instruction,
+                 "runner_job_id": args.runner_job_id if re.fullmatch(r"runner-[A-Za-z0-9]{4,64}", args.runner_job_id or "") else ""}
     else:
         info = rules.classify(instruction, env)
     if args.classify_only:
@@ -141,8 +159,9 @@ def run(argv: list[str], stdin_text: str | None = None, environ: dict[str, str] 
         reasons = [f"bundle_{e}" for e in info["bundle"]["errors"]]
         local = DENIED, {"applicable": True, "allowed": False, "mode": info["mode"], "reasons": reasons}
     if local is not None:
-        _record(ask, args, args.phase, **extra)
-        return finish(*local)
+        recorded = _record(ask, args, args.phase, **extra)
+        code, answer = local
+        return finish(code, {**answer, **recorded})
     try:
         answer = ask(args.api_url, args.job_id, args.phase, args.timeout, **extra)
         allowed = answer["allowed"] is True

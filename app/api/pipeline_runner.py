@@ -2270,7 +2270,7 @@ def _enforce_owner_resolved_gate(instruction: str, project: str) -> None:
 
 async def _run_mockup_gate(
     context: TenantContext, *, phase: str, project: str, task_id: str, instruction: str, goal_id: str | None,
-    paths: list[str] | None = None,
+    paths: list[str] | None = None, job_id: str | None = None,
 ) -> dict:
     """Verify the approved mockup bundle named in the instruction. Unrelated tasks return without touching the DB.
 
@@ -2300,7 +2300,8 @@ async def _run_mockup_gate(
 
             result = await mockup.gate_check(
                 conn, phase=phase, tenant=_tenant_id(context), project=project_key, task_id=task_id,
-                instruction=instruction, goal_id=goal_id, actor=actor, authorize=authorize, info=info)
+                instruction=instruction, goal_id=goal_id, actor=actor, authorize=authorize, info=info,
+                job_id=job_id)
     except HTTPException:
         raise
     except Exception:  # noqa: BLE001 - pool exhausted / DB down
@@ -2310,14 +2311,14 @@ async def _run_mockup_gate(
                   **rules.unavailable_decision(info)}
         result["blocking"] = (not result["allowed"]) and rules.stops_action(phase, info["mode"])
     if result.get("recorded") is False and "gate_unavailable" in result["reasons"]:
-        await _record_gate_decision_fresh(result, context, project_key, task_id, actor)
+        await _record_gate_decision_fresh(result, context, project_key, task_id, actor, job_id)
     if result["allowed"] and result.get("shadow"):
         logger.warning("mockup_gate_shadow", phase=phase, task_id=task_id, reasons=result["reasons"])
     return result
 
 
 async def _record_gate_decision_fresh(result: dict, context: TenantContext, project: str, task_id: str,
-                                      actor: str) -> None:
+                                      actor: str, job_id: str | None = None) -> None:
     """Second chance to write the verdict after the gate's own transaction failed (best effort, never raises)."""
     try:
         from app.core.db_pool import get_pool
@@ -2325,7 +2326,7 @@ async def _record_gate_decision_fresh(result: dict, context: TenantContext, proj
 
         async with get_pool().acquire() as conn:
             await mockup.record_gate_decision(conn, result=result, tenant=_tenant_id(context), project=project,
-                                              task_id=task_id, actor=actor)
+                                              task_id=task_id, actor=actor, job_id=job_id)
     except Exception:  # noqa: BLE001
         logger.warning("mockup_gate_record_failed", phase=result.get("phase"), task_id=task_id, exc_info=True)
 
@@ -2394,6 +2395,8 @@ class MockupPushGateRequest(BaseModel):
     task_id: str = Field(min_length=1, max_length=200)
     paths: list[str] = Field(default_factory=list, max_length=2000)
     message: str = Field("", max_length=20000)
+    # The runner job whose push this is (hook reads AADS_RUNNER_JOB_ID). Lets the verdict row carry job_id.
+    job_id: str | None = Field(None, pattern=r"^runner-[A-Za-z0-9]{4,64}$")
 
 
 @router.post("/pipeline/mockup-gate/push", tags=["pipeline-runner"])
@@ -2408,7 +2411,8 @@ async def mockup_gate_for_push(
     from app.services import mockup_gate_rules as rules
     return await _run_mockup_gate(
         context, phase=body.phase, project=body.project, task_id=body.task_id, instruction=body.message,
-        goal_id=rules.declared_goal_id(body.message), paths=body.paths)
+        goal_id=rules.declared_goal_id(body.message), paths=body.paths,
+        job_id=body.job_id)
 
 
 @router.post("/pipeline/jobs", response_model=JobSubmitResponse, tags=["pipeline-runner"])

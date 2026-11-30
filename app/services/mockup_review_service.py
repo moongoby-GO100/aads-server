@@ -1212,19 +1212,23 @@ _RECORD_SQL = (
 
 
 async def record_gate_decision(conn: Any, *, result: dict, tenant: str | None, project: str, task_id: str,
-                               actor: str) -> bool:
+                               actor: str, job_id: str | None = None) -> bool:
     """Persist one gate verdict (shadow evidence for the enforce switch). True when the row was written.
 
     A failed insert (table not migrated yet, DB trouble) is logged and swallowed: recording can never change the
     verdict. The insert runs in a savepoint so it cannot abort the caller's transaction.
+
+    job_id links the row to a runner job. A runner task_id is its own job; a pre_push task_id is `push-<sha>`, so the
+    hook passes the pushing runner's job id explicitly (M8 T3).
     """
+    job_id = job_id or (task_id if task_id.startswith("runner-") else None)
     try:
         async with conn.transaction():
             await conn.execute(
                 _RECORD_SQL, result["phase"], result["mode"], bool(result["allowed"]), bool(result.get("blocking")),
                 bool(result.get("shadow")), json.dumps(result.get("reasons") or []),
                 json.dumps(result.get("ui_reasons") or []), bool(result.get("declared")), task_id[:200],
-                task_id if task_id.startswith("runner-") else None, project, tenant, result.get("review_id"),
+                job_id, project, tenant, result.get("review_id"),
                 result.get("revision_id"), result.get("audit_event_id"), actor[:200])
         return True
     except Exception as exc:  # noqa: BLE001 - evidence is best effort; the verdict stands
@@ -1235,7 +1239,8 @@ async def record_gate_decision(conn: Any, *, result: dict, tenant: str | None, p
 
 async def gate_check(conn: Any, *, phase: str, tenant: str, project: str, task_id: str, instruction: str,
                      goal_id: str | None, actor: str, authorize: Any = None,
-                     environ: dict[str, str] | None = None, info: dict | None = None, record: bool = True) -> dict:
+                     environ: dict[str, str] | None = None, info: dict | None = None, record: bool = True,
+                     job_id: str | None = None) -> dict:
     """Decide whether this instruction (or, with `info`, these changed files) may be submitted / started / written.
 
     Never raises: every failure is a denial. `info` is a rules.classify / rules.classify_paths result; without it the
@@ -1258,7 +1263,7 @@ async def gate_check(conn: Any, *, phase: str, tenant: str, project: str, task_i
         unavailable = "gate_unavailable" in result["reasons"] and not result["allowed"]
         # After a database error the surrounding transaction may be aborted; the caller records on a fresh connection.
         result["recorded"] = False if unavailable else await record_gate_decision(
-            conn, result=result, tenant=tenant, project=project, task_id=task_id, actor=actor)
+            conn, result=result, tenant=tenant, project=project, task_id=task_id, actor=actor, job_id=job_id)
     return result
 
 

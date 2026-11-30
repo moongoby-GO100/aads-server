@@ -129,7 +129,7 @@ if [ -n "$_TOP" ] && [ -f "$MOCKUP_CLI" ] && command -v python3 >/dev/null 2>&1;
             [ -s "$_FILES" ] || continue
             git log -1 --format=%B "$sha" > "$_MSG" 2>/dev/null
             OUT=$($_T python3 "$MOCKUP_CLI" --phase pre_push --task-id "push-${sha:0:12}" \
-                --changed-files "$_FILES" --instruction-file "$_MSG" --timeout 10 2>&1); RC=$?
+                --runner-job-id "${AADS_RUNNER_JOB_ID:-}" --changed-files "$_FILES" --instruction-file "$_MSG" --timeout 10 2>&1); RC=$?
             case "$RC" in
                 0)
                     if printf '%s' "$OUT" | grep -q '"applicable": false'; then

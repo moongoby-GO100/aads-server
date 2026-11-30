@@ -387,18 +387,18 @@ def chat(monkeypatch, request):
 
 def test_chat_write_to_a_ui_file_in_shadow_records_warns_and_still_writes(chat, monkeypatch):
     monkeypatch.setenv("MOCKUP_GATE_MODE", "shadow")
-    out = run(chat.tools.tool_write_remote_file("GO100", "src/components/Panel.tsx", "x"))
-    assert out.startswith("[GO100 파일 쓰기 완료") and "목업 승인 게이트 shadow" in out
-    assert chat.writes == [("GO100", "src/components/Panel.tsx")]
+    out = run(chat.tools.tool_write_remote_file("AADS", "src/components/Panel.tsx", "x"))
+    assert out.startswith("[AADS 파일 쓰기 완료") and "목업 승인 게이트 shadow" in out
+    assert chat.writes == [("AADS", "src/components/Panel.tsx")]
     row = chat.rec.last
     assert (row["phase"], row["mode"], row["allowed"], row["blocking"], row["project"]) == (
-        "chat_write", "shadow", True, False, "GO100")
+        "chat_write", "shadow", True, False, "AADS")
     assert row["task_id"].startswith("chat:") and row["actor"].startswith("chat:")
 
 
 def test_chat_write_to_a_ui_file_under_enforce_is_blocked_before_any_write(chat, monkeypatch):
     monkeypatch.setenv("MOCKUP_GATE_MODE", "enforce")
-    out = run(chat.tools.tool_write_remote_file("GO100", "src/components/Panel.tsx", "x"))
+    out = run(chat.tools.tool_write_remote_file("AADS", "src/components/Panel.tsx", "x"))
     assert out.startswith("[ERROR] 목업 승인 게이트 차단") and "mockup_bundle_required" in out
     assert chat.writes == [] and chat.rec.last["blocking"] is True
 
@@ -412,8 +412,8 @@ def test_chat_write_to_a_backend_file_never_reaches_the_gate(chat, monkeypatch):
 
 def test_chat_write_is_not_gated_when_the_mode_is_off(chat, monkeypatch):
     monkeypatch.setenv("MOCKUP_GATE_MODE", "off")
-    out = run(chat.tools.tool_write_remote_file("GO100", "src/components/Panel.tsx", "x"))
-    assert out.startswith("[GO100 파일 쓰기 완료") and chat.conn.calls == []
+    out = run(chat.tools.tool_write_remote_file("AADS", "src/components/Panel.tsx", "x"))
+    assert out.startswith("[AADS 파일 쓰기 완료") and chat.conn.calls == []
 
 
 def test_chat_write_declares_the_bundle_through_tool_parameters(chat, monkeypatch):
@@ -427,8 +427,8 @@ def test_chat_write_declares_the_bundle_through_tool_parameters(chat, monkeypatc
     params = {"mockup_review_id": REVIEW, "mockup_revision_id": REVISION, "mockup_manifest_hash": HASH}
     declaration = chat.tools.mockup_declaration_from_params(params)
     assert rules.parse_bundle(declaration)["review_id"] == REVIEW and chat.tools.mockup_declaration_from_params({}) == ""
-    out = run(chat.tools.tool_write_remote_file("GO100", "src/components/Panel.tsx", "x", mockup_declaration=declaration))
-    assert out.startswith("[GO100 파일 쓰기 완료") and "게이트" not in out
+    out = run(chat.tools.tool_write_remote_file("AADS", "src/components/Panel.tsx", "x", mockup_declaration=declaration))
+    assert out.startswith("[AADS 파일 쓰기 완료") and "게이트" not in out
     assert verify.seen == (REVIEW, "chat_write", "chat") and chat.rec.last["allowed"] is True
 
 
@@ -438,10 +438,10 @@ def test_chat_gate_failure_fails_closed_under_enforce_and_open_in_shadow(chat, m
 
     monkeypatch.setattr("app.services.tool_executor.resolve_bound_tenant_id", no_tenant)
     monkeypatch.setenv("MOCKUP_GATE_MODE", "enforce")
-    assert run(chat.tools.tool_write_remote_file("GO100", "src/components/Panel.tsx", "x")).startswith("[ERROR] 목업")
+    assert run(chat.tools.tool_write_remote_file("AADS", "src/components/Panel.tsx", "x")).startswith("[ERROR] 목업")
     monkeypatch.setenv("MOCKUP_GATE_MODE", "shadow")
-    assert run(chat.tools.tool_write_remote_file("GO100", "src/components/Panel.tsx", "x")).startswith("[GO100 파일 쓰기")
-    assert chat.writes == [("GO100", "src/components/Panel.tsx")]
+    assert run(chat.tools.tool_write_remote_file("AADS", "src/components/Panel.tsx", "x")).startswith("[AADS 파일 쓰기")
+    assert chat.writes == [("AADS", "src/components/Panel.tsx")]
 
 
 def test_patch_gates_once_and_writes_through_the_ungated_impl(chat, monkeypatch):
@@ -594,20 +594,36 @@ def test_pre_push_hook_runs_the_mockup_gate_per_commit(tmp_path, mode, message, 
     (repo / "app" / "services").mkdir(parents=True)
     shutil.copy(ROOT / "scripts" / "verify_mockup_approval.py", repo / "scripts")
     shutil.copy(ROOT / "app" / "services" / "mockup_gate_rules.py", repo / "app" / "services")
-    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
-           "GIT_COMMITTER_EMAIL": "t@t", "MOCKUP_GATE_MODE": mode, "AADS_API_URL": "http://127.0.0.1:9"}
-    git = lambda *a: subprocess.run(["git", *a], cwd=repo, env=env, capture_output=True, text=True, check=True).stdout.strip()  # noqa: E731
-    git("init", "-q")
-    git("commit", "-q", "--allow-empty", "-m", "base")
-    base = git("rev-parse", "HEAD")
+    # Keep this hook test hermetic: no repository mutations or network connections.
+    bindir = repo / "bin"
+    bindir.mkdir()
+    git_stub = bindir / "git"
     target = "src/components/Panel.tsx" if message == "ui change" else "app/api/x.py"
-    (repo / target).parent.mkdir(parents=True, exist_ok=True)
-    (repo / target).write_text("x", encoding="utf-8")
-    git("add", "-A")
-    git("commit", "-q", "-m", message)
-    head = git("rev-parse", "HEAD")
-    proc = subprocess.run(["bash", str(HOOK), "origin", "file:///nowhere"], cwd=repo, env=env, capture_output=True, text=True,
-                          input=f"refs/heads/main {head} refs/heads/main {base}\n", timeout=60)
+    git_stub.write_text('''#!/bin/bash
+case "$1 $2" in
+ "rev-parse --git-dir"|"rev-parse --git-common-dir") echo "$TEST_REPO/.git" ;;
+ "rev-parse --show-toplevel") echo "$TEST_REPO" ;;
+ "rev-list "*) echo abc123 ;;
+ "diff-tree "*) echo "$TEST_TARGET" ;;
+ "log "*) echo "$TEST_MESSAGE" ;;
+ *) exit 90 ;;
+esac
+''')
+    git_stub.chmod(0o755)
+    guard = repo / "guard"
+    guard.mkdir()
+    (guard / "sitecustomize.py").write_text(
+        "import urllib.request, socket\n"
+        "def denied(*a, **k): raise OSError('isolated hook test')\n"
+        "urllib.request.urlopen = denied\n"
+        "socket.socket.connect = denied\n"
+        "socket.getaddrinfo = denied\n")
+    env = {**os.environ, "MOCKUP_GATE_MODE": mode, "AADS_API_URL": "http://isolated.invalid",
+           "PATH": str(bindir) + os.pathsep + os.environ["PATH"], "PYTHONPATH": str(guard),
+           "TEST_REPO": str(repo), "TEST_TARGET": target, "TEST_MESSAGE": message}
+    proc = subprocess.run(["bash", str(HOOK), "origin", "file:///nowhere"], cwd=repo, env=env,
+                          capture_output=True, text=True,
+                          input="refs/heads/main abc123 refs/heads/main " + "0" * 40 + "\n", timeout=60)
     combined = proc.stdout + proc.stderr
     assert proc.returncode == expect_rc, combined
     if mode == "shadow":

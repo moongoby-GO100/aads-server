@@ -606,8 +606,9 @@ def test_cli_does_not_touch_jobs():
 
 def test_runner_script_runs_the_gate_before_the_worker_and_blocks_on_failure():
     text = (Path(__file__).resolve().parents[2] / "scripts" / "pipeline-runner.sh").read_text()
-    assert text.index("pre_validate \"$job_id\"") < text.index("verify_mockup_approval.py") < text.index(
-        "check_duplicate \"$job_id\"")
+    run_job = text[text.index("run_job() {"):text.index("deploy_job() {")]
+    assert run_job.index('pre_validate "$job_id"') < run_job.index(
+        'runner_mockup_pre_execution "$job_id" "$instruction"') < run_job.index('check_duplicate "$job_id"')
     assert "mockup_approval_required" in text
 
 

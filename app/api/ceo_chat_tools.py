@@ -2784,6 +2784,7 @@ async def _mockup_chat_gate(project: str, paths: list, *, message: str = "", dec
         return None, ""
     project = (project or "").upper()
     session_id = ""
+    tenant = ""
     try:
         from app.services import mockup_review_service as mockup
         from app.services.tool_executor import current_chat_session_id, resolve_bound_tenant_id
@@ -2804,6 +2805,18 @@ async def _mockup_chat_gate(project: str, paths: list, *, message: str = "", dec
         result = {"applicable": True, "mode": info["mode"], "phase": "chat_write", "ui_reasons": info["ui_reasons"],
                   **rules.unavailable_decision(info)}
         result["blocking"] = (not result["allowed"]) and rules.stops_action("chat_write", info["mode"])
+        # 판정 불능이어도 증거는 남긴다 — tenant 를 못 구한 채팅 세션(미바인딩·서브에이전트)은 예전에 기록 없이
+        # 사라졌다(M8 T1). tenant_id 는 NULL 허용이므로 새 연결로 tenant 없이라도 쓴다. 기록 실패는 판정을 바꾸지 않는다.
+        try:
+            from app.core.db_pool import get_pool as _get_pool
+            from app.services import mockup_review_service as _mockup
+
+            async with _get_pool().acquire() as _conn:
+                result["recorded"] = await _mockup.record_gate_decision(
+                    _conn, result=result, tenant=tenant or None, project=project,
+                    task_id=f"chat:{session_id or 'unbound'}", actor=f"chat:{session_id[:8] or 'unbound'}")
+        except Exception as rec_exc:  # noqa: BLE001
+            logger.warning("mockup chat gate record failed: %s: %s", type(rec_exc).__name__, str(rec_exc)[:160])
     reasons = ", ".join(str(r) for r in result.get("reasons", []))
     ui_files = ", ".join(info["ui_reasons"][:3])
     if result.get("blocking"):

@@ -11,6 +11,22 @@
 # 보안: C1(SQL인젝션방지), C3(크래시복구), C4(원자적Job클레임),
 #       H3(임시파일정리), H4(승인타임아웃), H5(재시도)
 # ═══════════════════════════════════════════════════════════════════════
+# Sourceable gate/push entrypoints: sourcing must not acquire leases or start polling.
+runner_mockup_pre_execution() {
+    local job_id="$1" instruction="$2"
+    printf '%s' "$instruction" | timeout 30 python3 "$(dirname "${BASH_SOURCE[0]}")/verify_mockup_approval.py" \
+        --job-id "$job_id" --phase pre_execution --api-url "$AADS_API_URL" --instruction-file -
+}
+
+runner_push_release() {
+    local job_id="$1" worktree_dir="$2" current_sha="$3"
+    AADS_RUNNER_JOB_ID="$job_id" git -C "$worktree_dir" push origin "${current_sha}:refs/heads/main"
+}
+
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+    return 0
+fi
+
 set -eo pipefail
 CLAUDE_MODEL_CONTRACT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/claude_model_contract.py"
 RUNNER_ANTIGRAVITY_EXEC="${RUNNER_ANTIGRAVITY_EXEC:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/runner_antigravity_exec.py}"
@@ -7235,8 +7251,7 @@ run_job() {
     # 실행 중인 다른 작업은 건드리지 않는다.
     local _mockup_out _mockup_rc=0 _mockup_script
     _mockup_script="$(dirname "${BASH_SOURCE[0]}")/verify_mockup_approval.py"
-    _mockup_out=$(printf '%s' "$instruction" | timeout 30 python3 "$_mockup_script" \
-        --job-id "$job_id" --phase pre_execution --instruction-file - 2>&1) || _mockup_rc=$?
+    _mockup_out=$(runner_mockup_pre_execution "$job_id" "$instruction" 2>&1) || _mockup_rc=$?
     # 게이트 스크립트 자체의 오류(rc 가 0/10/20 이 아님)는 서버 규칙으로 적용 여부를 다시 판정한다.
     # 지시서 문구가 없다는 이유로 통과시키지 않는다 — enforce 에서 판정 불가는 차단(fail-closed).
     if [ "$_mockup_rc" -ne 0 ] && [ "$_mockup_rc" -ne 10 ] && [ "$_mockup_rc" -ne 20 ]; then
@@ -10058,7 +10073,7 @@ deploy_job() {
         else
             {
                 if flock -w 300 "$push_lock_fd"; then
-                    git -C "$worktree_dir" push origin "${current_sha}:refs/heads/main" || push_exit=$?
+                    runner_push_release "$job_id" "$worktree_dir" "$current_sha" || push_exit=$?
                 else
                     push_exit=75
                 fi
@@ -10758,7 +10773,7 @@ deploy_job() {
             rollback_sha=$(git -C "$worktree_dir" rev-parse HEAD 2>/dev/null || true)
             rollback_out=$(mktemp "/tmp/pipeline-rollback-${job_id}.out.XXXXXX")
             rollback_err=$(mktemp "/tmp/pipeline-rollback-${job_id}.err.XXXXXX")
-            git -C "$worktree_dir" push origin "${rollback_sha}:refs/heads/main" >"$rollback_out" 2>"$rollback_err" || rollback_exit=$?
+            AADS_RUNNER_JOB_ID="$job_id" git -C "$worktree_dir" push origin "${rollback_sha}:refs/heads/main" >"$rollback_out" 2>"$rollback_err" || rollback_exit=$?
             record_git_diagnostics "$job_id" "$([[ "$rollback_exit" -eq 0 ]] && echo rollback_push_succeeded || echo rollback_push_failed)" \
                 "$worktree_dir" "$rollback_exit" "$(tail -30 "$rollback_out")" "$(tail -30 "$rollback_err")" >/dev/null
             rm -f "$rollback_out" "$rollback_err"
