@@ -110,6 +110,8 @@ _RELAY_MIN_AVAILABLE_DEFAULT = {"claude": 1, "antigravity": 1}
 _STDERR_READ_TIMEOUT_SEC = float(os.getenv("CLAUDE_RELAY_STDERR_READ_TIMEOUT_SEC", "3"))
 
 # AADS-191B: lease registry — 세션별 슬롯 점유 현황 추적 (운영 가시성)
+_DRAINING = False
+_PROCESS_STARTED_AT = time.time()
 _LEASE_REGISTRY = {}  # lease_id -> {relay, session_id, started_at, proc_pid, cli_model}
 _LEASE_ID_COUNTER = 0
 
@@ -327,10 +329,12 @@ class _SemaphoreLease:
             entry["cli_model"] = model
 
     async def __aenter__(self):
+        _reject_if_draining()
         started_at = time.monotonic()
         _record_relay_acquire_attempt(self._relay_name)
         deadline = time.monotonic() + self._timeout_sec
         while True:
+            _reject_if_draining()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 _record_relay_acquire_timeout(self._relay_name, time.monotonic() - started_at)
@@ -359,6 +363,9 @@ class _SemaphoreLease:
                 acquire_task.cancel()
                 await asyncio.sleep(0.05)
                 continue
+            if _DRAINING:
+                self._semaphore.release()
+                _reject_if_draining()
             reserved_for_others = _reserved_slots_needed_for_others(self._relay_name)
             if _semaphore_available() >= reserved_for_others:
                 break
@@ -2809,6 +2816,8 @@ async def handle_codex_stream(request):
             "error_type": "relay_semaphore_timeout",
             "detail": "No Codex relay slot became available within %.1f seconds" % _SEMAPHORE_ACQUIRE_TIMEOUT_SEC,
         }, status=503)
+    except web.HTTPServiceUnavailable:
+        raise
     except Exception as e:
         if _is_client_disconnect_error(e):
             logger.info("Codex handler client disconnected: session=%s", (session_id or "default")[:8])
@@ -3544,6 +3553,8 @@ async def handle_antigravity_stream(request):
             "detail": "No Antigravity relay slot became available within %.1f seconds"
                       % _ANTIGRAVITY_ACQUIRE_TIMEOUT_SEC,
         }, status=503)
+    except web.HTTPServiceUnavailable:
+        raise
     except Exception as e:
         if _is_client_disconnect_error(e):
             logger.info("Antigravity handler client disconnected: session=%s", sid)
@@ -3555,10 +3566,24 @@ async def handle_antigravity_stream(request):
             agy_sem.release()
 
 
+def _reject_if_draining():
+    if _DRAINING:
+        raise web.HTTPServiceUnavailable(
+            text='{"error": "temporarily unavailable: relay draining"}',
+            content_type="application/json", headers={"Retry-After": "3"},
+        )
+
+
+async def handle_drain(request):
+    global _DRAINING
+    _DRAINING = request.path == "/admin/drain"
+    return web.json_response({"draining": _DRAINING, "lease_count": len(_LEASE_REGISTRY)})
+
+
 async def handle_health(request):
     # Public health checks expose liveness only; operational details need the secret.
     if not _relay_secret_ok(request):
-        return web.json_response({"status": "ok"})
+        return web.json_response({"status": "ok", "draining": _DRAINING})
     # AADS-191: 세마포어 leak 가시성을 위해 active_leases / semaphore_value 노출
     sem_value = None
     try:
@@ -3571,7 +3596,8 @@ async def handle_health(request):
         _, _, current_oauth, _, _ = _read_oauth_tokens()
     except Exception:
         current_oauth = ""
-    health = {"status": "ok", "port": PORT, "sessions": len(_session_map),
+    health = {"status": "ok", "draining": _DRAINING,
+              "process_started_at": _PROCESS_STARTED_AT, "port": PORT, "sessions": len(_session_map),
               "current_oauth": current_oauth,
               "claude_model_contract": {"version": CONTRACT_VERSION, "models": sorted(EXACT_MODEL_IDS), "source": "pattern+fallback"},
               "auth_mode": "direct_oauth" if _DIRECT_OAUTH_ENABLED else "litellm_proxy",
@@ -3851,6 +3877,8 @@ def _relay_secret_ok(request):
 async def relay_secret_middleware(request, handler):
     if request.path != "/health" and not _relay_secret_ok(request):
         return web.json_response({"error": "invalid relay secret"}, status=403)
+    if request.path in {"/stream", "/codex-stream", "/antigravity-stream"}:
+        _reject_if_draining()
     return await handler(request)
 
 
@@ -4128,6 +4156,8 @@ def create_app():
         logger.error("Relay shared secret missing or empty; non-health requests denied")
     app = web.Application(middlewares=[relay_secret_middleware])
     app.on_startup.append(_on_startup)
+    app.router.add_post("/admin/drain", handle_drain)
+    app.router.add_post("/admin/undrain", handle_drain)
     app.router.add_post("/stream", handle_stream)
     app.router.add_post("/codex-stream", handle_codex_stream)
     app.router.add_post("/antigravity-stream", handle_antigravity_stream)
