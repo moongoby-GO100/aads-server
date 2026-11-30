@@ -737,10 +737,15 @@ def test_sweep_apply_respects_limit_and_budget(monkeypatch):
     execute = AsyncMock(return_value={})
     monkeypatch.setattr(auto, 'maybe_auto_approve', approve)
     monkeypatch.setattr(cross, 'execute_review', execute)
+    # 46f0b26c(B안): hold 항목은 자동 보완 예약으로 넘긴다 — 보완 함수는 가짜로 두고 결과만 확인한다
+    import app.services.doc_auto_fix as fix
+    schedule = AsyncMock(return_value={'action': 'fix_scheduled'})
+    monkeypatch.setattr(fix, 'maybe_schedule_auto_fix', schedule)
     items = [_item('would_approve', 'a'), _item('would_rereview', 'b'), _item('would_rereview', 'c'), _item('hold', 'd')]
     conn = SweepConn([], [])
     run(sweep.apply_items(conn, items, 1))
-    assert [i.get('applied') for i in items] == ['approved', 'rereviewed', 'skipped_limit', None]
+    assert [i.get('applied') for i in items] == ['approved', 'rereviewed', 'skipped_limit', {'action': 'fix_scheduled'}]
+    schedule.assert_awaited_once()
     approve.assert_awaited_once()
     execute.assert_awaited_once()
     assert execute.await_args.kwargs == {'follow_up': True}

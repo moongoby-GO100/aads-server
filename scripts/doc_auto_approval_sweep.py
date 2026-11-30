@@ -98,7 +98,7 @@ async def apply_items(conn, items, limit):
     rereviews = 0
     from types import SimpleNamespace
     for item in sorted(items, key=lambda i: doc_auto_fix.quality_hold_priority(
-            SimpleNamespace(action=i['action'], risk=i['risk'], reasons=i['reasons']))):
+            SimpleNamespace(action=i.get('action'), risk=i.get('risk', 'normal'), reasons=i.get('reasons') or []))):
         if item['class'] == 'would_approve':
             decision = await doc_auto_approval.maybe_auto_approve(
                 conn, item['tenant_id'], item['project'], item['head_id'], item['revision']['id'])
