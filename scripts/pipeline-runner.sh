@@ -8451,6 +8451,19 @@ $(printf '%s\n' "$_dirty_status" | head -20)
                 review_diff+=$'\n\n'"${SELF_VERIFY_PREFIX}"
             fi
 
+            # 러너가 검수 전에 직접 만든 커밋 증거. 모든 줄을 줄 머리 '[Runner commit] ' 로 시작시켜
+            # 서버가 diff 본문(항상 +/-/공백 머리)과 구분한다. 커밋이 없으면 아무것도 붙이지 않는다.
+            local runner_commit_head="" runner_commit_stat="" runner_commit_block=""
+            runner_commit_head=$(git -C "$worktree_dir" log -1 --format='%H %s' 2>/dev/null | head -n 1 | tr -d '\r') || runner_commit_head=""
+            if [[ "$runner_commit_head" =~ ^[0-9a-f]{40}[[:space:]] ]]; then
+                runner_commit_stat=$(git -C "$worktree_dir" show --stat --format= HEAD 2>/dev/null | tail -n 20 | tr -d '\r') || runner_commit_stat=""
+                runner_commit_block="[Runner commit] ${runner_commit_head}"
+                while IFS= read -r _rc_line; do
+                    [[ -n "$_rc_line" ]] && runner_commit_block+=$'\n'"[Runner commit] ${_rc_line}"
+                done <<< "$runner_commit_stat"
+                review_diff+=$'\n\n'"${runner_commit_block}"
+            fi
+
             # JSON body 생성 (jq 사용)
             local review_body=""
             review_body=$(jq -n \
