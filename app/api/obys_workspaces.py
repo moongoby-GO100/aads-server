@@ -3386,6 +3386,7 @@ class AttendanceClockIn(BaseModel):
     device_info: str = Field(default="", max_length=300)
     location_consent: bool = False
     branch_id: str = Field(default="", max_length=64)
+    trigger: Literal["manual", "auto_open"] = "manual"
 
 
 class AttendanceConsentIn(BaseModel):
@@ -3594,6 +3595,36 @@ async def attendance_clock_state(
     }
 
 
+def auto_checkin_geofence(branches: list[dict[str, Any]], payload: AttendanceClockIn,
+                         agreed: bool) -> dict[str, Any]:
+    """읽기 전용: 정확히 한 지점 안으로 판정된 경우에만 자동 출근 허용."""
+    results = [(branch, judge_geofence(
+        consent=bool(agreed and payload.location_consent), latitude=payload.latitude,
+        longitude=payload.longitude, accuracy_m=payload.accuracy_m, branch=branch))
+        for branch in branches]
+    inside = [branch for branch, verdict in results if verdict["result"] == "inside"]
+    if len(inside) == 1:
+        return {"result": "inside", "branch_id": str(inside[0]["id"])}
+    outside = bool(results) and all(verdict["result"] == "outside" for _, verdict in results)
+    return {"result": "outside" if outside else "unknown", "branch_id": None}
+
+
+@router.post("/{business_id}/attendance/geofence-check")
+async def attendance_geofence_check(
+    business_id: str, payload: AttendanceClockIn,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    _clock_identity(current_user)
+    await _clock_business(current_user, business_id)
+    connection = await upload_svc._connect()
+    try:
+        consent = await _clock_consent(connection, business_id, current_user)
+        branches = [dict(row) for row in await connection.fetch(_BRANCH_GEOFENCE_SQL, business_id)]
+        return auto_checkin_geofence(branches, payload, consent["agreed"])
+    finally:
+        await connection.close()
+
+
 @router.post("/{business_id}/attendance/consent")
 async def attendance_location_consent(
     business_id: str,
@@ -3608,7 +3639,7 @@ async def attendance_location_consent(
         async with connection.transaction():
             await _attendance_audit(connection, business_id, current_user, action,
                                     f"consent:{identity['masked']}",
-                                    {"agree": payload.agree, "scope": "출퇴근 버튼을 누른 순간 위치 1점",
+                                    {"agree": payload.agree, "scope": "출퇴근 버튼 또는 자동 출근 설정 후 앱을 열 때 위치 1점",
                                      "purpose": "근태 확인"})
     finally:
         await connection.close()
@@ -3631,9 +3662,27 @@ async def attendance_check_in(
     try:
         async with connection.transaction():
             await _clock_lock(connection, business_id, identity["email"])
+            if payload.trigger == "auto_open":
+                consent = await _clock_consent(connection, business_id, current_user)
+                branches = [dict(item) for item in await connection.fetch(_BRANCH_GEOFENCE_SQL, business_id)]
+                match = auto_checkin_geofence(branches, payload, consent["agreed"])
+                if match["result"] != "inside" or match["branch_id"] != payload.branch_id:
+                    raise HTTPException(409, "자동 출근 위치를 확인할 수 없습니다")
+                # 잠금 안에서 다시 확인: 다른 기기·수동 타각과의 경합도 차단한다.
+                existing = await connection.fetch(
+                    f"""SELECT {ATTENDANCE_CLOCK_COLUMNS} FROM yeoljeong_attendance_records
+                         WHERE business_id=$1 AND employee_email=$2 AND deleted_at IS NULL
+                           AND (work_date=$3 OR (check_in_at IS NOT NULL AND check_out_at IS NULL))""",
+                    business_id, identity["email"], now.date(),
+                )
+                if any(str(row["work_date"]) == now.date().isoformat()
+                       or (row["check_in_at"] and not row["check_out_at"]) for row in existing):
+                    raise HTTPException(409, "이미 출퇴근 기록이 있어 자동 출근하지 않습니다")
             branch, consent_at, verdict = await _clock_judge(
                 connection, business_id, current_user, payload,
                 branch_id=payload.branch_id.strip(), branch_name=None)
+            if payload.trigger == "auto_open" and verdict["result"] != "inside":
+                raise HTTPException(409, "자동 출근 동의 또는 위치를 확인할 수 없습니다")
             already_open = await connection.fetchval(
                 """SELECT id FROM yeoljeong_attendance_records
                     WHERE business_id=$1 AND employee_email=$2 AND work_date=$3 AND source='pwa'
@@ -3654,12 +3703,13 @@ async def attendance_check_in(
                     RETURNING {ATTENDANCE_CLOCK_COLUMNS}""",
                 business_id, identity["email"], identity["masked"], identity["name"],
                 (branch or {}).get("name") or "", now.date(), start_at, verdict["status"],
-                _clock_memo("", "출근", verdict["reason"]), upload_svc._actor(current_user), now,
+                _clock_memo("", "자동 출근(auto_open)" if payload.trigger == "auto_open" else "출근",
+                            verdict["reason"]), upload_svc._actor(current_user), now,
                 verdict["latitude"], verdict["longitude"], verdict["accuracy_m"], verdict["distance_m"],
                 verdict["result"], payload.device_info.strip(), consent_at,
             )
             await _attendance_audit(connection, business_id, current_user, "attendance.check_in",
-                                    str(row["id"]), _clock_audit(verdict, branch))
+                                    str(row["id"]), _clock_audit(verdict, branch) | {"trigger": payload.trigger})
     except asyncpg.UniqueViolationError as exc:
         raise HTTPException(status_code=409, detail="같은 시각의 출근이 이미 기록되어 있습니다") from exc
     finally:
@@ -3673,6 +3723,8 @@ async def attendance_check_out(
     payload: AttendanceClockIn,
     current_user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
+    if payload.trigger == "auto_open":
+        raise HTTPException(400, "퇴근은 버튼으로만 기록할 수 있습니다")
     identity = _clock_identity(current_user)
     business = await _clock_business(current_user, business_id)
     now = _clock_now()

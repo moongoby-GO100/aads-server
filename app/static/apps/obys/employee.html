@@ -165,6 +165,10 @@
       // 앱 설치 버튼·안내(#pwaInstallBar)와 service worker 등록은 공용 모듈이 맡는다.
       // 정적 스크립트 목록(재사용 모듈 고정)을 건드리지 않도록 동적으로 불러온다.
       if (!preview) {
+        var autoCheckin = document.createElement("script");
+        autoCheckin.src = "/static/apps/obys/modules/attendance-auto-checkin.js?v=20261130-r1";
+        autoCheckin.setAttribute("data-employee-auto", "");
+        document.body.appendChild(autoCheckin);
         var pwa = document.createElement("script");
         pwa.src = "/static/apps/obys/modules/pwa-install.js";
         document.body.appendChild(pwa);

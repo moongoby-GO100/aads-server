@@ -101,7 +101,7 @@
   <section id="consentView" class="panel" hidden>
     <h2>위치정보 수집·이용 동의</h2>
     <ul class="consent">
-      <li><b>수집 항목</b>: 출근·퇴근 버튼을 누른 순간의 위치 1점(위도·경도·오차 범위). 근무 중 위치를 계속 추적하지 않습니다.</li>
+      <li><b>수집 항목</b>: 출근·퇴근 버튼을 누르거나 자동 출근 설정 후 앱을 열 때의 위치 1점(위도·경도·오차 범위). 근무 중 위치를 계속 추적하지 않습니다.</li>
       <li><b>목적</b>: 근태 확인 — 매장 반경 안에서 기록했는지 판정합니다.</li>
       <li><b>보관 기간</b>: 위치 좌표는 90일 보관 후 파기합니다. 출퇴근 시각 기록은 근로기준법에 따라 3년 보관합니다.</li>
       <li><b>거부할 수 있습니다</b>: 동의하지 않아도 출퇴근은 기록됩니다. 다만 위치를 확인할 수 없어 모든 기록이 <b>확인필요</b>로 남고 사장님·관리자가 확인한 뒤 확정됩니다.</li>
@@ -111,6 +111,14 @@
       <button id="consentDeclineBtn" class="btn" type="button">동의하지 않음</button>
       <button id="consentAgreeBtn" class="btn primary" type="button">동의합니다</button>
     </div>
+  </section>
+
+  <section id="autoCheckinSettings" class="panel" hidden>
+    <label style="display:flex;align-items:center;gap:10px;min-height:44px">
+      <input id="autoCheckinToggle" type="checkbox">
+      다음부터 앱을 열면 매장 안에서 자동으로 출근 기록
+    </label>
+    <p class="muted">앱을 열 때만 위치를 1번 확인합니다. 앱을 열지 않으면 기록되지 않습니다.</p>
   </section>
 
   <!-- 오늘 상태 -->
@@ -164,6 +172,7 @@
   </footer>
 </main>
 
+<script src="modules/attendance-auto-checkin.js?v=20261130-r1"></script>
 <script src="modules/attendance-corrections.js?v=20261105-r1"></script>
 <script src="modules/app-install-ping.js?v=20261105-r1" data-business-keys="obys_clock_business_id"></script>
 <script>
@@ -263,10 +272,21 @@
 
   function consentAgreed() { return Boolean(state.clock?.consent?.agreed); }
 
+  const autoCheckin = window.ObysAttendanceAutoCheckin;
+  let autoStarted = false;
+  const autoRun = autoCheckin?.createRunner({ api, storage: localStorage, navigator,
+    isCurrent: () => consentAgreed() && state.clock?.business.id === state.businessId,
+    onSuccess: async result => { await loadState(); autoCheckin.banner(result, document); }
+  });
+
   function render() {
     const clock = state.clock;
     $("whoName").textContent = clock.employee.name;
     $("whoBusiness").textContent = clock.business.name;
+    const autoKey = `obys_auto_checkin:${state.businessId}`;
+    if (!consentAgreed()) localStorage.removeItem(autoKey);
+    show("autoCheckinSettings", Boolean(autoCheckin) && consentAgreed());
+    $("autoCheckinToggle").checked = consentAgreed() && localStorage.getItem(autoKey) === "1";
     const needsConsent = !consentAgreed() && localStorage.getItem(DECLINED_KEY) !== "1";
     show("consentView", needsConsent);
     show("todayView", !needsConsent);
@@ -314,6 +334,7 @@
 
   async function loadState() {
     clearError();
+    $("autoCheckinResult")?.remove();
     $("attendanceCorrections")?.remove();
     const businessId = state.businessId;
     const loadId = ++state.loadId;
@@ -328,6 +349,16 @@
       let corrections = $("attendanceCorrections");
       if (!corrections) { corrections = document.createElement("section"); corrections.id = "attendanceCorrections"; corrections.className = "card"; $("todayView").after(corrections); }
       window.ObysAttendanceCorrections.mount(corrections, {api, businessId, onSaved:loadState});
+      if (autoRun && !autoStarted) {
+        autoStarted = true;
+        clockSaving = true;
+        render();
+        try { await autoRun(businessId, clock); } finally {
+          clockSaving = false;
+          if (state.clock?.business.id === state.businessId) render();
+        }
+      }
+      if (window.location.hash === "#attendanceCorrections") corrections.scrollIntoView({ block: "start" });
     } catch (error) {
       if (loadId !== state.loadId || businessId !== state.businessId) return;
       if (error.status === 401) { show("loginView", true); return; }
@@ -446,6 +477,11 @@
     }
   }
 
+  $("autoCheckinToggle").addEventListener("change", event => {
+    const key = autoCheckin.settingKey(state.businessId);
+    if (event.target.checked && consentAgreed()) localStorage.setItem(key, "1");
+    else localStorage.removeItem(key);
+  });
   $("consentAgreeBtn").addEventListener("click", () => saveConsent(true));
   $("consentDeclineBtn").addEventListener("click", () => { localStorage.setItem(DECLINED_KEY, "1"); render(); });
   $("consentToggleBtn").addEventListener("click", () => {
