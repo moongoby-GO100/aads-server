@@ -13201,6 +13201,13 @@
       if (!pendingPhoneInvite) return;
       const inviteBusinessId = pendingPhoneInvite.business_id || pendingPhoneInvite.targets?.[0]?.business_id || "";
       const inviteBranch = pendingPhoneInvite.targets?.[0]?.branch || pendingPhoneInvite.branch || "";
+      // 공개 응답에는 회사 ID가 없다. 이름으로 다른 회사의 선택 값을 추측하지 않는다.
+      if (!inviteBusinessId) {
+        [els.gateSignupForm, els.signupForm].forEach(form => {
+          if (form) renderJoinWorkplaceStatus(form, `초대 회사 · 지점: ${[pendingPhoneInvite.business_name, pendingPhoneInvite.branch, ...(pendingPhoneInvite.branch_labels || [])].filter(Boolean).join(" / ")}`, "info", false);
+        });
+        return;
+      }
       [els.gateSignupForm, els.signupForm].forEach(form => {
         if (!form?.businessId) return;
         if (inviteBusinessId && [...form.businessId.options].some(option => option.value === inviteBusinessId)) form.businessId.value = inviteBusinessId;
@@ -13853,6 +13860,7 @@
     function sessionFromAuthPayload(payload = {}) {
       if (payload.user && payload.permissions) return payload;
       return {
+        token: payload.token || "",
         user: {
           id: payload.user_id || payload.id || "",
           email: payload.email || "",
@@ -14908,15 +14916,43 @@
       return copied;
     }
 
+    function restoreInviteWorkplaceSelectors() {
+      syncSignupBranchSelects();
+      [els.gateSignupForm, els.signupForm].forEach(form => {
+        if (!form) return;
+        for (const field of [form.businessId, form.branch]) {
+          const label = field?.closest("label");
+          if (label) label.hidden = false;
+        }
+      });
+    }
+
     async function resolvePhoneInviteToken(token) {
       if (!token) return null;
-      const payload = await financeApi(`/employees/invites/resolve?token=${encodeURIComponent(token)}`);
+      let payload;
+      try {
+        const route = hasServerAuth() ? "resolve" : "public-resolve";
+        payload = await financeApi(`/employees/invites/${route}?token=${encodeURIComponent(token)}`);
+      } catch (err) {
+        pendingPhoneInvite = null;
+        if ([404, 410].includes(err.status)) {
+          pendingPhoneInviteToken = "";
+          releaseInviteEmailLock();
+        }
+        restoreInviteWorkplaceSelectors();
+        throw err;
+      }
       pendingPhoneInvite = payload.invite || null;
       if (pendingPhoneInvite?.name) {
         if (els.gateSignupForm?.name && !els.gateSignupForm.name.value) els.gateSignupForm.name.value = pendingPhoneInvite.name;
         if (els.signupForm?.name && !els.signupForm.name.value) els.signupForm.name.value = pendingPhoneInvite.name;
       }
       applyPendingInviteToSignupForms();
+      if (pendingPhoneInvite) {
+        [els.gateSignupForm, els.signupForm].forEach(form => {
+          if (form) renderJoinWorkplaceStatus(form, `초대 회사 · 지점: ${[pendingPhoneInvite.business_name, pendingPhoneInvite.branch, ...(pendingPhoneInvite.branch_labels || [])].filter(Boolean).join(" / ")}`, "info", false);
+        });
+      }
       if (els.employeeJoinRequestForm) {
         if (pendingPhoneInvite?.name) els.employeeJoinRequestForm.name.value = pendingPhoneInvite.name;
         if (pendingPhoneInvite?.phone) els.employeeJoinRequestForm.phone.value = pendingPhoneInvite.phone;
@@ -14928,6 +14964,38 @@
         ? `직원 초대 링크를 확인했습니다. ${pendingPhoneInvite.email_masked} 이메일로 가입/로그인해 주십시오.`
         : "직원 초대 링크를 확인했습니다. 회원가입 후 서류등록으로 이동합니다.");
       return pendingPhoneInvite;
+    }
+
+    function applyInviteSession(payload) {
+      if (!payload?.token) return;
+      persistServerAuthToken(payload.token);
+      saveAuthSession(sessionFromAuthPayload({ ...payload,
+        user_id: payload.user_id || authSession?.user?.id,
+        email: payload.email || authSession?.user?.email,
+        name: payload.name || authSession?.user?.name }));
+    }
+
+    function showInviteRecovery(error) {
+      els.loginModal?.classList.add("hidden");
+      els.loginForm?.reset();
+      els.gateLoginForm?.reset();
+      const host = hasServerAuth() ? els.employeeJoinRequestForm : els.gateSignupForm;
+      if (!host) return;
+      host.querySelector("[data-invite-recovery]")?.remove();
+      const box = document.createElement("div");
+      box.dataset.inviteRecovery = "1";
+      const message = document.createElement("p");
+      message.textContent = `초대 처리 실패: ${error.message}. 다시 시도하거나 초대 없이 회사·점포를 선택해 가입요청을 보내십시오.`;
+      box.append(message);
+      for (const [label, action] of [
+        ["다시 시도", async () => { try { if (hasServerAuth()) await acceptPendingPhoneInvite(authSession?.user?.name || ""); else await resolvePhoneInviteToken(pendingPhoneInviteToken); box.remove(); } catch (err) { showInviteRecovery(err); } }],
+        ["초대 없이 회사·점포 선택", () => { pendingPhoneInviteToken = ""; pendingPhoneInvite = null; releaseInviteEmailLock(); syncSignupBranchSelects(); box.remove(); }]
+      ]) {
+        const button = document.createElement("button");
+        button.type = "button"; button.textContent = label; button.onclick = action; box.append(button);
+      }
+      host.prepend(box);
+      if (hasServerAuth()) setView("employees");
     }
 
     async function acceptPendingPhoneInvite(preferredName = "", { emailDomainConfirmed = false } = {}) {
@@ -14946,6 +15014,8 @@
           email_domain_confirmed: Boolean(emailDomainConfirmed)
         })
       });
+      applyInviteSession(payload);
+      if (payload.session_switch === "failed") showToast(payload.message);
       pendingPhoneInviteToken = "";
       pendingPhoneInvite = null;
       releaseInviteEmailLock();
@@ -14990,6 +15060,7 @@
       const inviteEmailCheck = await confirmEmailDomain(inviteEmail, { onFix: () => form.email?.focus() });
       if (!inviteEmailCheck.proceed) return;
       const body = {
+        targets: [{ business_id: state.businessId || selectedSettingsBusinessId(), branch: form.branch.value || "" }],
         email_domain_confirmed: inviteEmailCheck.confirmed,
         phone: form.phone.value.trim(),
         name: form.name.value.trim(),
@@ -15079,6 +15150,7 @@
       form.reset();
       if (form.nationality) form.nationality.value = "대한민국";
       prefillEmployeeJoinForm();
+      applyInviteSession(payload);
       employeeJoinRequests = [payload.request, ...employeeJoinRequests.filter(item => item.id !== payload.request.id)];
       await refreshFinanceSession();
       renderEmployees();
@@ -15306,7 +15378,9 @@
         pendingPhoneInviteToken = phoneToken;
         applyInviteEmailLock(params.get("yf_invite_email") || "");
         setAuthMode(hasServerAuth() ? "login" : "signup");
-        resolvePhoneInviteToken(phoneToken).catch(err => showToast(`초대 확인 실패: ${err.message}`));
+        resolvePhoneInviteToken(phoneToken).catch(err => {
+          showInviteRecovery(err);
+        });
         return;
       }
       const token = params.get("invite_token") || "";
@@ -15655,6 +15729,16 @@
       els.loginModal.classList.add("hidden");
       els.loginForm.reset();
       els.gateLoginForm.reset();
+      if (pendingPhoneInviteToken) {
+        try { await acceptPendingPhoneInvite(authSession?.user?.name || ""); }
+        catch (err) {
+          pendingPhoneInviteToken = "";
+          pendingPhoneInvite = null;
+          releaseInviteEmailLock();
+          restoreInviteWorkplaceSelectors();
+          showToast(`초대 처리 실패: ${err.message}`);
+        }
+      }
       if (followPostLoginRedirect()) return;
       if (await shouldOpenV41AppVerified() && openV41App()) return;
       if (!await verifyLegacyEntry()) return;
@@ -15663,9 +15747,6 @@
       renderAuthState();
       refreshFinanceSessionInBackground();
       showToast("로그인되었습니다.");
-      if (pendingPhoneInviteToken) {
-        acceptPendingPhoneInvite(authSession?.user?.name || "").catch(err => showToast(`초대 처리 실패: ${err.message}`));
-      }
       loadServerSettings().catch(err => showToast(`기초설정 불러오기 실패: ${err.message}`)).then(() => autoMigrateLocalShifts());
       loadTenantList().catch(() => {});
       if (canManageAutomation()) refreshServerAccounts().catch(() => {});
@@ -15776,7 +15857,7 @@
         throw new Error("비밀번호 확인이 일치하지 않습니다.");
       }
       // 초대 링크로 들어온 가입은 회사·점포를 초대가 정한다. 그 밖의 직원 가입은 회사와 점포를 직접 고르게 한다.
-      if (accountType === "employee" && !pendingPhoneInviteToken) {
+      if (accountType === "employee" && (!pendingPhoneInviteToken || !pendingPhoneInvite)) {
         if (!businessId) throw new Error("회사(사업자)를 선택해 주십시오.");
         if (!branch) throw new Error("근무 점포를 선택해 주십시오.");
       }
@@ -15843,7 +15924,8 @@
 	            if (branch) joinForm.branch.value = branch;
 	            if (phone) joinForm.phone.value = phone;
 	          }
-	          showToast(`계정은 만들어졌지만 가입요청 전송에 실패했습니다(${joinError.message}). 직원 가입요청 화면에서 다시 보내십시오.`);
+	          if (pendingPhoneInviteToken) showInviteRecovery(joinError);
+          else showToast(`계정은 만들어졌지만 가입요청 전송에 실패했습니다(${joinError.message}). 직원 가입요청 화면에서 다시 보내십시오.`);
 	          return;
 	        }
 	        await refreshFinanceSession();

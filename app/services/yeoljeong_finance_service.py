@@ -3029,6 +3029,7 @@ def create_invite(payload: dict[str, Any], user: dict[str, Any]) -> dict[str, An
     invite = {
         "id": str(uuid4()),
         "token": token,
+        "tenant_id": str(user.get("tenant_id") or _run_db(_db_business_tenant_id(targets[0]["business_id"])) or ""),
         "phone": str(payload.get("phone") or "").strip(),
         "phone_masked": _mask_phone(str(payload.get("phone") or "")),
         "name": str(payload.get("name") or "").strip(),
@@ -3079,6 +3080,89 @@ def resolve_invite(token: str) -> dict[str, Any]:
     view = _invite_view(_find_invite(token), {})
     view.pop("token", None)
     return view
+
+
+def public_resolve_invite(token: str) -> dict[str, Any]:
+    """Public response is an allowlist; never expose contact originals or internal IDs."""
+    invite = _find_invite(token)
+    try:
+        expires = datetime.fromisoformat(str(invite.get("expires_at") or ""))
+    except ValueError:
+        raise HTTPException(status_code=410, detail="유효기간을 확인할 수 없는 초대입니다")
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=KST)
+    if expires <= datetime.now(KST):
+        raise HTTPException(status_code=410, detail="만료된 초대입니다")
+    view = _invite_view(invite, {})
+    view["phone_masked"] = _mask_phone(str(invite.get("phone") or ""))
+    return {key: view.get(key, "") for key in (
+        "business_name", "branch", "branch_labels", "name", "email_masked", "phone_masked"
+    )}
+
+
+async def _personal_tenant_has_business(tenant_id: str) -> bool:
+    import asyncpg
+
+    conn = await asyncpg.connect(_db_url(), timeout=5)
+    try:
+        return bool(await conn.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM yeoljeong_business_tenant_mapping WHERE tenant_id=$1::uuid)", tenant_id
+        ))
+    finally:
+        await conn.close()
+
+
+async def _archive_invite_personal_tenant(user_id: str, personal: str, company: str) -> bool:
+    from app import auth
+
+    if not personal or personal == company or await _personal_tenant_has_business(personal):
+        logger.info("invite personal tenant archive skipped: mapped or same tenant")
+        return False
+    pool = await auth._ensure_pool()
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            tenant = await conn.fetchrow("SELECT id FROM tenants WHERE id=$1::uuid FOR UPDATE", personal)
+            if not tenant:
+                return False
+            eligible = await conn.fetchval("""
+                SELECT EXISTS(SELECT 1 FROM tenants t WHERE t.id=$1::uuid
+                  AND t.kind='customer' AND t.status='active' AND t.deleted_at IS NULL
+                  AND t.created_at >= now()-interval '24 hours'
+                  AND (SELECT count(*) FROM tenant_memberships m
+                       WHERE m.tenant_id=t.id AND m.status='active')=1
+                  AND EXISTS(SELECT 1 FROM tenant_memberships m WHERE m.tenant_id=t.id
+                       AND m.user_id=$2 AND m.status='active' AND m.role='owner')
+                  AND NOT EXISTS(SELECT 1 FROM tenant_invites i WHERE i.tenant_id=t.id))
+            """, personal, user_id)
+            if not eligible:
+                logger.info("invite personal tenant archive skipped: eligibility")
+                return False
+            await conn.execute("""UPDATE tenants SET status='archived', deleted_at=now(),
+                metadata=COALESCE(metadata,'{}'::jsonb)||'{"archived_reason":"employee_invite_accepted"}'::jsonb
+                WHERE id=$1::uuid""", personal)
+            await conn.execute("""UPDATE tenant_memberships SET status='removed', updated_at=now()
+                WHERE tenant_id=$1::uuid AND user_id=$2 AND status='active'""", personal, user_id)
+    return True
+
+
+async def _switch_invite_session(user: dict[str, Any], company: str) -> dict[str, Any]:
+    from app import auth
+
+    user_id = str(user.get("user_id") or user.get("id") or "")
+    switched = await auth.switch_user_tenant(user_id, company)
+    version = await auth.session_version_for(user_id)
+    token = auth.create_token(user_id, _email(user), is_admin=bool(user.get("is_admin")),
+                              tenant_id=company, session_version=version)
+    archive_status = "skipped"
+    try:
+        if await _archive_invite_personal_tenant(user_id, str(user.get("tenant_id") or ""), company):
+            archive_status = "ok"
+    except Exception:
+        archive_status = "failed"
+        logger.exception("초대 개인 테넌트 보관 실패: user_id=%s", user_id)
+    return {"token": token, "tenant_id": company, "session_version": version,
+            "user_id": user_id, "email": _email(user), "name": switched["user"].get("name") or "",
+            "session_switch": "ok", "personal_tenant_archive": archive_status}
 
 
 def _rollback_join_requests(done: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]]) -> None:
@@ -4383,7 +4467,16 @@ async def accept_invite_with_auto_approval(payload: dict[str, Any], user: dict[s
         requests.append(outcome["request"])
         summaries.append(_auto_approve_summary(outcome))
     warnings = [warning for item in requests for warning in join_request_warnings(item)]
-    return {**result, "request": requests[0], "requests": requests, "auto_approve": summaries, "warnings": warnings}
+    response = {**result, "request": requests[0], "requests": requests, "auto_approve": summaries, "warnings": warnings}
+    try:
+        company = str(invite.get("tenant_id") or requests[0].get("tenant_id") or "")
+        if not company:
+            raise ValueError("invite company missing")
+        response.update(await _switch_invite_session(user, company))
+    except Exception:
+        logger.exception("invite accepted but session switch failed: invite=%s", invite.get("id"))
+        response.update(session_switch="failed", message="초대 수락은 완료됐습니다. 회사 조직으로 연결하려면 다시 로그인해 주십시오.")
+    return response
 
 
 def update_approved_employee_role(request_id: str, role: str, memo: str, user: dict[str, Any]) -> dict[str, Any]:

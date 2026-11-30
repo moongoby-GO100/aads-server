@@ -4,7 +4,7 @@ const source=html.slice(html.indexOf('    function renderEmployeeOnboardingV41()
 const els=Object.fromEntries(['empInviteResultV41','empInviteCopyV41','empInviteCopyStatusV41','empInviteLinkV41'].map(id=>[id,{focus(){},select(){this.selected=true}}]));
 const writes=[],copies=[],toasts=[];
 let fail=false;
-const ctx=vm.createContext({location:{origin:'https://fixture.test'},document:{getElementById:id=>els[id]},navigator:{clipboard:{writeText:async s=>{if(fail)throw Error('denied');copies.push(s)}}},showToast:s=>toasts.push(s),escapeHtml:s=>String(s),financeApiV41:async(u,o)=>{writes.push(JSON.parse(o.body));return {invite:{token:'fixture-token',branch_labels:['테스트 매장']}}},console});
+const ctx=vm.createContext({location:{origin:'https://fixture.test'},document:{getElementById:id=>els[id],addEventListener(){}},navigator:{clipboard:{writeText:async s=>{if(fail)throw Error('denied');copies.push(s)}}},showToast:s=>toasts.push(s),escapeHtml:s=>String(s),financeApiV41:async(u,o)=>{writes.push(JSON.parse(o.body));return {invite:{token:'fixture-token',branch_labels:['테스트 매장']}}},console});
 vm.runInContext(source+';loadInvitesV41=async()=>{}',ctx);
 const form={email:{value:''},name:{value:'테스트 직원'},phone:{value:''},querySelectorAll:()=>[{dataset:{businessId:'fixture-biz',branch:'',label:'테스트 매장'}}],reset(){}};
 (async()=>{

@@ -593,6 +593,49 @@ async def revoke_employee_invite(invite_id: str, current_user: dict = Depends(ge
     return {"invite": await run_in_threadpool(svc.revoke_invite, invite_id, current_user)}
 
 
+# This router is already mounted without the legacy/auth dependency.
+_INVITE_PUBLIC_LIMIT = 30
+_invite_public_hits: dict[str, list[float]] = {}
+_invite_public_lock = threading.Lock()
+
+
+def _invite_client_ip(request: Request) -> str:
+    from ipaddress import ip_address, ip_network
+
+    peer = request.client.host if request.client else "unknown"
+    try:
+        address = ip_address(peer)
+        trusted = address.is_loopback or address in ip_network("172.16.0.0/12")
+        real = request.headers.get("x-real-ip", "")
+        return str(ip_address(real)) if trusted and real else str(address)
+    except ValueError:
+        return peer
+
+
+def _limit_public_invite(request: Request) -> None:
+    import time
+
+    now = time.monotonic()
+    key = _invite_client_ip(request)
+    with _invite_public_lock:
+        for old_key in list(_invite_public_hits):
+            hits = [stamp for stamp in _invite_public_hits[old_key] if now - stamp < 60]
+            if hits:
+                _invite_public_hits[old_key] = hits
+            else:
+                del _invite_public_hits[old_key]
+        hits = _invite_public_hits.setdefault(key, [])
+        if len(hits) >= _INVITE_PUBLIC_LIMIT:
+            raise HTTPException(status_code=429, detail="초대 조회가 너무 많습니다. 잠시 후 다시 시도해 주십시오.")
+        hits.append(now)
+
+
+@signed_pdf_link_router.get("/employees/invites/public-resolve")
+async def public_resolve_employee_invite(request: Request, token: str = Query(max_length=256)) -> dict[str, Any]:
+    _limit_public_invite(request)
+    return {"invite": await run_in_threadpool(svc.public_resolve_invite, token)}
+
+
 @router.get("/employees/invites/resolve")
 async def resolve_employee_invite(token: str, current_user: dict = Depends(get_current_user)) -> dict[str, Any]:
     return {"invite": await run_in_threadpool(svc.resolve_invite, token)}
@@ -601,12 +644,10 @@ async def resolve_employee_invite(token: str, current_user: dict = Depends(get_c
 @router.post("/employees/invites/accept")
 async def accept_employee_invite(payload: InviteAccept, current_user: dict = Depends(get_current_user)) -> dict[str, Any]:
     result = await svc.accept_invite_with_auto_approval(payload.model_dump(), current_user)
-    return {
-        "request": result["request"],
-        "requests": result["requests"],
-        "payroll_link": result.get("payroll_link"),
-        "auto_approve": result.get("auto_approve"),
-    }
+    return {key: result[key] for key in (
+        "request", "requests", "payroll_link", "auto_approve", "token", "tenant_id",
+        "session_version", "user_id", "email", "name", "session_switch", "personal_tenant_archive", "message"
+    ) if key in result}
 
 
 @router.get("/employees/join-requests")
