@@ -1,0 +1,6 @@
+[shared] core.hooksPath(show-origin):
+rc=1 (1=미설정)
+[shared] git-path hooks/pre-commit: /root/aads/aads-server/.git/hooks/pre-commit
+[shared] pre-commit: 파일 부재(/root/aads/aads-server/.git/hooks/pre-commit)
+[shared] post-commit: 파일 부재(/root/aads/aads-server/.git/hooks/post-commit)
+[shared] commit-msg: 파일 부재(/root/aads/aads-server/.git/hooks/commit-msg)

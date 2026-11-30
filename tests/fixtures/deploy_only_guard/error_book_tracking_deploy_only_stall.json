@@ -1,0 +1,32 @@
+{
+  "error_key": "runner.deploy_only_failed_dependency_queue_stall",
+  "db_update_status": "DB 갱신 미완료 — 워커 범위상 오류사전 쓰기 미수행. 후처리 담당 AADS-006 이 아래 절차로 반영",
+  "original_preserved_verbatim": {
+    "status": "active",
+    "root_cause": "cleanup_blocked_dependencies는 DEPLOY_ONLY를 blocked_existing/blocked_missing 취소에서 제외하지만 claim SQL은 선행 done만 허용. 09cafd38 error → 186244e0 cancelled/blocked_dependency → beae45d5 queued 및 후손13건 DB 확인.",
+    "prevention": "명시 의존 부모가 실패(error/rejected/rejected_done, cancelled+blocked_dependency/no_changes)·부재면 배포잡도 blocked_dependency 로 종결한다. 파일충돌 자동 의존은 부모 terminal 시 해제(queued 유지). 무조건 의존성 해제 금지.",
+    "metadata_fix_previous": {
+      "note": "AADS-RUNNER-DEPLOY-DEPENDENCY-DEADLOCK-20261130(runner-0366ca41): blocked_existing/blocked_missing 의 NOT(DEPLOY_ONLY_HEADER_SQL) 제외 삭제. 기반 HEAD de805836. 수정 커밋 SHA 는 작업자가 커밋 불가 — 러너 커밋 후 fix-commit 추가 필요. runner-live/원격 사본 미반영.",
+      "files": ["scripts/pipeline-runner.sh", "scripts/pipeline-runner.sh.local", "tests/unit/test_pipeline_runner_deploy_dependency_cleanup.py"],
+      "recorded_at": "2026-11-30 11:51:21"
+    },
+    "signatures": ["blocked_dependency: parent"]
+  },
+  "tracking_record": {
+    "source_job": "runner-d7a06fa7 (재제출 계보: runner-4d6c2095 <- runner-0366ca41)",
+    "original_candidate": "d0940706684fe4bd42d8b57745362cd7aabdada9 (runner-4d6c2095, 반려됨)",
+    "pinned_baseline_sha": "d668c4a42fe7f15c3e08cb3f078658fb7f1f47ed",
+    "candidate_files_sha256": "evidence_dependency_cleanup/meta.txt 의 --- sha256 절 참조",
+    "candidate_commit": "candidate_commit_pending (최종 SHA 미확보 — 꾸며 적지 않는다)",
+    "deploy_state": "미배포. runner-live·원격 사본 미반영. 배포 전 '해결 완료' 승격 금지(status=active 유지)",
+    "post_processing_owner": "AADS-006",
+    "execution_condition": "러너 정상 커밋(훅 통과) 후 검수 및 승인된 push 이후"
+  },
+  "post_processing_procedure": [
+    "1) 조회: psql -X -t -A -c \"select status,root_cause,prevention,metadata::text from ohvis_wiki_error_book where error_key='runner.deploy_only_failed_dependency_queue_stall'\"",
+    "2) 러너 커밋 SHA 확보: git log --format=%H -1 -- tests/unit/test_pipeline_runner_deploy_dependency_cleanup.py",
+    "3) 고정 기준 음성대조 재실행: bash tests/fixtures/deploy_only_guard/run_dependency_cleanup_evidence.sh <출력디렉터리> (rc=0 이어야 함)",
+    "4) 오류사전 갱신: python3 scripts/error_book.py register --key runner.deploy_only_failed_dependency_queue_stall --fix-commit <3단계 SHA> --fix-note '...pinned_baseline_sha=d668c4a4... 미배포' (root_cause/prevention 는 위 원문 그대로 재입력)",
+    "5) 재조회로 root_cause/prevention 원문 보존과 fix 기록을 확인. status 는 배포·runner-live 반영 확인 전까지 active 유지"
+  ]
+}

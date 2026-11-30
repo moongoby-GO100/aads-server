@@ -1,0 +1,1 @@
+$ env AADS_REQUIRE_DB_TESTS=1 PYTHONPATH=/root/aads/.testdeps python3 -m pytest -p no:cacheprovider -q -rs --junitxml=tests/fixtures/deploy_only_guard/evidence_dependency_cleanup/pytest_candidate.junit.xml tests/unit/test_pipeline_runner_deploy_dependency_cleanup.py tests/unit/test_pipeline_runner_autodep_release.py

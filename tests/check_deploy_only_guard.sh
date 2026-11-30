@@ -53,7 +53,8 @@ echo "== R1 보조: 가드 SQL 에 본문 substring 매칭이 남아 있지 않�
 guard_ilike=$(sed -n '/^cleanup_blocked_dependencies() {/,/^}$/p' "$SCRIPT" | grep -c "ILIKE '%DEPLOY_ONLY%'")
 check "cleanup_blocked_dependencies 안 ILIKE '%DEPLOY_ONLY%' 개수" 0 "$guard_ilike"
 guard_use=$(sed -n '/^cleanup_blocked_dependencies() {/,/^}$/p' "$SCRIPT" | grep -c 'NOT (${DEPLOY_ONLY_HEADER_SQL})')
-check "가드 SQL 의 헤더 판정 사용 횟수(취소 2 = existing/missing)" 2 "$guard_use"
+# 2026-11-30: 명시 의존 부모가 실패하면 배포잡도 blocked_dependency 로 종결한다 — 제외 조건 폐지.
+check "가드 SQL 의 헤더 판정 사용 횟수(제외 폐지 = 0)" 0 "$guard_use"
 
 # ── R3 ────────────────────────────────────────────────────────────────
 eval "$(extract_fn is_deploy_only_instruction)"

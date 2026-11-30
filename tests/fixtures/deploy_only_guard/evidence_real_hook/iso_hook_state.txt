@@ -1,0 +1,5 @@
+[iso] core.hooksPath(show-origin):
+rc=1 (1=미설정, 기본 .git/hooks 사용)
+[iso] pre-commit => /tmp/aads-real-hook-iso.GoWjbS/repo/.git/hooks/pre-commit sha256=5530b74e3288488041c62761562bde1be48d8168ce5fb25533b68bee5b46853b repo_sha256=5530b74e3288488041c62761562bde1be48d8168ce5fb25533b68bee5b46853b
+[iso] post-commit => /tmp/aads-real-hook-iso.GoWjbS/repo/.git/hooks/post-commit sha256=c280230149f6160929fb35d3f13d358b28693bcf03a416a502df00f68dca86a4 repo_sha256=c280230149f6160929fb35d3f13d358b28693bcf03a416a502df00f68dca86a4
+[iso] commit-msg => /tmp/aads-real-hook-iso.GoWjbS/repo/.git/hooks/commit-msg sha256=fe4c55e65136dc78541588b9581ce6132e6a2f58b20f156dec7ce527cffd26af repo_sha256=fe4c55e65136dc78541588b9581ce6132e6a2f58b20f156dec7ce527cffd26af

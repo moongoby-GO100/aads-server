@@ -179,9 +179,9 @@ def test_blocked_dependency_parent_cascades_to_explicit_child():
         # 원 상류 추적: 부모가 blocked_dependency 면 부모 error_detail 의 root/parent 를 승계
         assert "dep.phase='blocked_dependency'" in sql and "' (root '" in sql, name
         assert "substring(dep.error_detail from 'root ([A-Za-z0-9_-]+)')" in sql, name
-        # 자동(파일충돌) 의존성·릴리스 잡 제외는 그대로
+        # 자동(파일충돌) 의존성 제외는 그대로. 릴리스 잡 제외는 2026-11-30 폐지(명시 의존 교착 방지)
         assert AUTO_MARKER in sql
-        assert "AND NOT (${DEPLOY_ONLY_HEADER_SQL})" in sql, name
+        assert "DEPLOY_ONLY_HEADER_SQL" not in sql, name
 
 
 def test_plain_cancelled_parent_is_not_cascaded():
@@ -224,7 +224,7 @@ def test_no_changes_parent_cascades_blocked_dependency_with_reason():
         assert "'(no_changes)'" in sql, name
 
 
-def test_no_changes_parent_still_releases_auto_dependency_and_keeps_deploy_only():
+def test_no_changes_parent_still_releases_auto_dependency_and_no_deploy_only_exemption():
     for name in SCRIPTS:
         blocks = _sql_blocks(_cleanup_fn(_read(name)))
         released = _flat(blocks["released"])
@@ -232,7 +232,7 @@ def test_no_changes_parent_still_releases_auto_dependency_and_keeps_deploy_only(
         assert released.index(AUTO_MARKER) < released.index("OR (dep.status = 'cancelled'"), name
         assert _NOT_NC not in released.split("OR (dep.status = 'cancelled'")[0].split("WHERE")[-1], name
         existing = _flat(blocks["blocked_existing"])
-        assert AUTO_MARKER in existing and "AND NOT (${DEPLOY_ONLY_HEADER_SQL})" in existing, name
+        assert AUTO_MARKER in existing and "DEPLOY_ONLY_HEADER_SQL" not in existing, name
 
 
 def test_2026_11_06_case_documented_in_comment():

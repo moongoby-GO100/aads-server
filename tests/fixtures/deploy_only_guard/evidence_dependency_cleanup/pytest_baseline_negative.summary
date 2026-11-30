@@ -1,0 +1,1 @@
+errors=0 skipped=0 must_fail_assertion(test_deploy_only_failed_parents_are_cancelled_rejected_variants_included)=True cases=2

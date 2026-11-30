@@ -1,0 +1,1 @@
+$ env AADS_RUNNER_SCRIPT_ROOT=/tmp/tmp.9IUwWKKxY8 env AADS_REQUIRE_DB_TESTS=1 PYTHONPATH=/root/aads/.testdeps python3 -m pytest -p no:cacheprovider -q -rs --junitxml=tests/fixtures/deploy_only_guard/evidence_dependency_cleanup/pytest_baseline_negative.junit.xml tests/unit/test_pipeline_runner_deploy_dependency_cleanup.py

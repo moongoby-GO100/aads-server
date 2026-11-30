@@ -6105,7 +6105,7 @@ cleanup_blocked_dependencies() {
     # 3건은 no_changes, 1건은 API 없이 화면만 만들어 반려됐다. no_changes 는 중복·대체·수동 회수가
     # 아니라 "선행이 산출물을 못 냈다"는 뜻이므로 blocked_dependency 와 같이 취급한다.
     # 판정은 error_detail 접두 'no_changes' (기록 지점이 'no_changes' 또는 'no_changes: <첫 줄>' 을 쓴다).
-    # 자동 부여(file_conflict_auto_dependency) 의존성은 종전대로 풀리고 DEPLOY_ONLY 예외도 그대로다.
+    # 자동 부여(file_conflict_auto_dependency) 의존성은 종전대로 풀린다. (DEPLOY_ONLY 예외는 2026-11-30 폐지 — 아래 blocked_existing 주석 참조)
     released=$(db_exec "UPDATE pipeline_jobs p SET depends_on=NULL,
                         review_feedback=COALESCE(p.review_feedback,'') || E'\n[Runner Guard] 선행 작업 ' || p.depends_on || ' 이 ' || dep.status || CASE WHEN dep.status='cancelled' AND COALESCE(dep.phase,'') <> 'blocked_dependency' AND COALESCE(dep.error_detail,'') NOT LIKE 'no_changes%' THEN ' 로 끝났다 — 취소는 실패가 아니므로 의존성만 풀고 단독 실행한다' ELSE ' 로 끝나 같은 파일을 더 건드리지 않는다 — 자동 부여된 의존성을 풀고 단독 실행한다' END,
                         updated_at=NOW()
@@ -6139,16 +6139,10 @@ cleanup_blocked_dependencies() {
                                        OR (dep.status='cancelled' AND (dep.phase='blocked_dependency'
                                                                  OR COALESCE(dep.error_detail,'') LIKE 'no_changes%')))
                                   AND NOT (p.logs @> '[{\"event\": \"file_conflict_auto_dependency\"}]'::jsonb)
-                                  -- 릴리스 잡(DEPLOY_ONLY)은 앞 잡이 실패해도 죽이지 않는다.
-                                  -- 2026-09-19 실측: runner-30757edd 가 선행 runner-e345161d
-                                  -- 의 error 에 끌려 blocked_dependency 로 취소됐다. 그 잡의
-                                  -- 일은 '앞에서 push 된 것들을 한 번에 배포하는 것' 이므로,
-                                  -- 앞 잡 하나가 실패해도 이미 push 된 커밋은 여전히 배포해야
-                                  -- 한다. 릴리스 잡까지 죽으면 배포 주체가 사라져 큐가 통째로
-                                  -- 방치된다 — 오늘 실제로 그렇게 됐다.
-                                  -- 판정은 헤더 선언만 본다(DEPLOY_ONLY_HEADER_SQL). 본문 산문의
-                                  -- 언급까지 잡는 substring 매칭은 2026-09-30 큐 정지를 불렀다.
-                                  AND NOT (${DEPLOY_ONLY_HEADER_SQL})
+                                  -- 릴리스 잡(DEPLOY_ONLY)도 예외가 아니다 (AADS-RUNNER-DEPLOY-DEPENDENCY-DEADLOCK-20261130).
+                                  -- 명시 depends_on 이 실패한 부모를 가리키면 claim(dep.status='done' 만 허용)이 영구히
+                                  -- 통과하지 못해 배포잡이 queued 로 남는다(오류 사전 runner.deploy_only_failed_dependency_queue_stall).
+                                  -- 파일충돌 자동 의존은 위 NOT 조건으로 이미 제외되어 released 가 풀어준다.
                                 RETURNING p.job_id;" 2>/dev/null) || true
     blocked_missing=$(db_exec "UPDATE pipeline_jobs p SET status='cancelled',
                                phase='blocked_dependency',
@@ -6159,7 +6153,6 @@ cleanup_blocked_dependencies() {
                                  AND p.phase IN ('queued','coding')
                                  AND p.depends_on IS NOT NULL
                                  AND NOT (p.logs @> '[{\"event\": \"file_conflict_auto_dependency\"}]'::jsonb)
-                                 AND NOT (${DEPLOY_ONLY_HEADER_SQL})
                                  AND NOT EXISTS (
                                      SELECT 1 FROM pipeline_jobs dep
                                      WHERE dep.job_id = p.depends_on

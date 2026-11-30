@@ -1,0 +1,4 @@
+baseline pipeline-runner.sh DEPLOY_ONLY 제외 개수=2
+baseline pipeline-runner.sh.local DEPLOY_ONLY 제외 개수=2
+baseline pipeline-runner.sh DEPLOY_ONLY 제외 개수=2
+baseline pipeline-runner.sh.local DEPLOY_ONLY 제외 개수=2
