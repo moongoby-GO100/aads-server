@@ -1,0 +1,38 @@
+scripts/aads_api_watchdog.sh|repo|aads-api-watchdog.service|managed
+scripts/aads_deploy_drain.sh|repo|aads-deploy-drain.service|managed
+scripts/aag_all_projects_refresh.sh|repo|aads-aag-all-projects.service|managed
+scripts/pipeline-runner.sh|repo|aads-pipeline-runner.service|managed
+scripts/review-hold-sweeper.sh|repo|aads-review-hold-sweeper.service|managed
+tools/aag/behavior_check.py|repo|aads-aag-behavior-check.service|managed
+tools/aag/scan_aads.py|repo|aads-aag-struct-check.service|managed
+scripts/claude_relay_server.py|repo|claude-relay.service|relay
+scripts/claude-docker-wrapper-active.sh|repo|claude-relay.service Environment|relay
+scripts/restart-claude-relay-when-idle.sh|repo|claude-relay idle restart helper|relay
+scripts/agy_usage_server.py|/root/aads/runtime/agy-usage|aads-agy-usage.service|agy
+scripts/agy_usage.py|/root/aads/runtime/agy-usage|aads-agy-usage.service|agy
+scripts/account_login.py|/root/aads/runtime/agy-usage|aads-agy-usage.service|agy
+scripts/agy_login.py|/root/aads/runtime/agy-usage|aads-agy-usage.service|agy
+app/core/claude_slots.py|/root/aads/runtime/agy-usage|account_login.py import|agy
+scripts/account_login.py|repo|aads-antigravity-identity.service|none
+scripts/claude-lease-push.sh|repo|aads-claude-lease-push.service|none
+scripts/slot_lease_push.sh|repo|aads-claude-lease-push.service|none
+scripts/claude_token_keeper.sh|repo|root crontab|none
+scripts/aag_go100_refresh.sh|repo|root crontab|none
+scripts/active_slot_watchdog.sh|repo|root crontab|none
+scripts/chat_outbox_prune.sh|repo|root crontab|none
+scripts/check_account_binding.py|repo|root crontab|none
+scripts/check_dependency_vulns.py|repo|root crontab|none
+scripts/check_doc_index_freshness.py|repo|root crontab|none
+scripts/codex_auth_sync.sh|repo|root crontab|none
+scripts/codex_model_probe.py|repo|root crontab|none
+scripts/codex_usage.py|repo|root crontab|none
+scripts/container_watchdog_cron.sh|repo|root crontab|none
+scripts/index_docs.py|repo|root crontab|none
+scripts/pre_deploy_validate.sh|repo|root crontab|none
+scripts/prune_claude_sessions.sh|repo|root crontab|none
+scripts/reap_stale_processes.sh|repo|root crontab|none
+scripts/reconcile_account_primary.sh|repo|root crontab|none
+scripts/refresh_llm_report_export.sh|repo|root crontab|none
+scripts/run_go100_card119_watch.sh|repo|root crontab|none
+scripts/scan_claude_code_sessions.sh|repo|root crontab|none
+scripts/scan_codex_sessions.sh|repo|root crontab|none

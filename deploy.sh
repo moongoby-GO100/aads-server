@@ -4625,5 +4625,37 @@ if [[ "$FINAL_DEPLOY_STATUS" == "success" ]] \
         --release-ref "HEAD" || echo "[deploy.sh] ⚠️ release provenance not recorded (non-fatal)"
 fi
 
+# Host executable sync is best effort, after certification and outside nginx lock.
+if [[ "$MODE" == "bluegreen" && "$FINAL_DEPLOY_STATUS" == "success" ]]; then
+    _host_sync_rc=0
+    _host_sync_log_dir="${AADS_HOST_RUNTIME_LOG_DIR:-/var/log/aads}"
+    _host_sync_log="${_host_sync_log_dir}/host-runtime-${DEPLOY_RUN_ID:-unknown}.json"
+    _host_sync_summary="host-runtime warning: log directory unavailable"
+    if mkdir -p "$_host_sync_log_dir"; then
+        python3 "${COMPOSE_DIR}/scripts/sync_host_runtime.py" \
+            --source-repo "$COMPOSE_DIR" \
+            --host-repo "${AADS_HOST_RUNTIME_REPO:-/root/aads/aads-server}" \
+            --sha "$AADS_RELEASE_SHA" \
+            --manifest "${COMPOSE_DIR}/scripts/host_runtime_manifest.txt" \
+            --backup-root "${AADS_HOST_RUNTIME_BACKUP_ROOT:-/root/aads/runtime/host-runtime-sync}" \
+            >"$_host_sync_log" || _host_sync_rc=$?
+        cat "$_host_sync_log" 2>/dev/null || true
+        _host_sync_summary="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["summary"])' "$_host_sync_log" 2>/dev/null)" || {
+            _host_sync_rc=3
+            _host_sync_summary="host-runtime warning: missing or invalid result; rc=${_host_sync_rc}"
+        }
+    else
+        _host_sync_rc=3
+    fi
+    if [[ "$_host_sync_rc" == 0 ]]; then
+        audit_control "host-runtime-sync" "$AADS_RELEASE_SHA" "success" "$_host_sync_summary" || true
+    else
+        echo "[deploy.sh] ⚠️ $_host_sync_summary"
+        audit_control "host-runtime-sync" "$AADS_RELEASE_SHA" "warning" "$_host_sync_summary" || true
+    fi
+    _host_sync_sql="$(sql_escape "$_host_sync_summary")"
+    deploy_db_exec "UPDATE deploy_runs SET release_summary=concat_ws(E'\\n', NULLIF(release_summary, ''), '${_host_sync_sql}'), updated_at=NOW() WHERE id=${DEPLOY_RUN_ID};" >/dev/null 2>&1 || echo "[deploy.sh] ⚠️ host-runtime summary DB write failed"
+fi
+
 start_deploy_queue_worker "post_success"
 exit 0
