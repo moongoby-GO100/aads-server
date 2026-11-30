@@ -45,6 +45,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import unicodedata
 import re
 from app.services import live_trading_guard
 from typing import Any, Dict, List, Optional
@@ -62,11 +64,104 @@ MAX_STEPS = 5
 _RISK_LEVELS = ("low", "medium", "high")
 
 
+# ── 항상 카드 판정 (2026-11-24) ─────────────────────────────────────────
+# 기존 next_step grant·목표 정책이 덮고 있어도 아래에 해당하면 auto 로 보내지 않는다.
+# 목표 보관·취소·완료 판정이 카드 0장으로 실행 큐에 들어간 사고의 재발 방지.
+ALWAYS_CARD_RISK_LEVELS = ("medium", "high", "critical")
+# 비교 전에 NFKC·소문자 정규화 후 공백·구두점을 제거한다.
+# re-start, rm -rf, 전각 문자 및 한글 활용형도 보수적으로 카드로 보낸다.
+# 정규식은 중첩 반복 없이 단순 구성만 쓴다(R-BG).
+ALWAYS_CARD_KEYWORDS = {
+    "goal_state_change": (
+        "취소", "보관", "아카이브", "완료 판정", "완료판정", "완료 처리", "완료처리",
+        "통합", "흡수", "삭제", "cancel", "archive", "abandon", "merge milestone",
+    ),
+    "deploy_restart": (
+        "배포", "재기동", "재시작", "restart", "deploy", "systemd", "systemctl",
+        "docker", "supervisorctl", "rollout",
+    ),
+    "live_trading": (
+        "실매매", "주문", "계좌", "live trading", "live_trading", "order", "account",
+    ),
+    "backup": ("백업", "backup"),
+    "state_change": ("상태 변경", "상태 전환", "change status", "set status", "update status"),
+    "process_stop": ("rm -rf", "프로세스 종료"),
+    "db_write": (
+        "truncate", "drop", "delete", "db_safe_write", "insert into",
+    ),
+}
+# 키워드로 못 잡는 형태 — (분류, 정규식). 목표·마일스톤 뒤에 '완료/종료' 가 붙는 표현,
+# DROP/DELETE 구문, UPDATE ... SET.
+ALWAYS_CARD_PATTERNS = (
+    ("goal_state_change",
+     r"(?:목표|마일스톤|goal|milestone)[^\n]{0,60}?(?:완료|종료|complete|close|finish|done)"),
+    ("goal_state_change", r"(?:완료|종료)\s*(?:로|으로)?\s*(?:판정|판단|확정|전환|변경)"),
+    ("db_write", r"\b(?:drop|delete|truncate)\b"),
+    ("db_write", r"\bupdate\b[\s\S]+?\bset\b"),
+    ("process_stop", r"\bkill\b|\bpkill\b"),
+)
+ALWAYS_CARD_TOOLS = ("db_safe_write", "db_write", "execute_sql_write")
+# 도구 이름이 이 조각을 포함하고 목표·마일스톤 계열이면 상태 변경 도구다
+# (예: goal_complete, goal_archive, milestone_cancel).
+ALWAYS_CARD_TOOL_FRAGMENTS = (
+    "complete", "archive", "cancel", "delete", "merge", "close", "abandon", "absorb",
+    "update", "finish", "done", "setstatus", "changestatus",
+)
+ALWAYS_CARD_TOOL_SCOPES = ("goal", "milestone")
+
+_ALWAYS_CARD_PATTERNS_COMPILED = tuple(
+    (cat, re.compile(pat)) for cat, pat in ALWAYS_CARD_PATTERNS
+)
+
+
+def _normalize_text(text: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKC", text or "").lower() if c.isalnum())
+
+
+def always_card_reason_text(text: str, tool: str = "", risk: str = "low") -> Optional[str]:
+    """텍스트(+도구·위험도)가 항상 카드 대상이면 이유를, 아니면 None."""
+    risk = unicodedata.normalize("NFKC", str(risk or "low")).strip().lower()
+    if risk in ALWAYS_CARD_RISK_LEVELS:
+        return f"risk={risk}"
+    if risk != "low":
+        return f"invalid_risk={risk}"
+    tool_n = _normalize_text(tool)
+    if tool_n in tuple(_normalize_text(t) for t in ALWAYS_CARD_TOOLS):
+        return f"tool={tool_n}"
+    if tool_n and any(sc in tool_n for sc in ALWAYS_CARD_TOOL_SCOPES):
+        for frag in ALWAYS_CARD_TOOL_FRAGMENTS:
+            if frag in tool_n:
+                return f"goal_state_change:tool={tool_n}"
+    raw_body = unicodedata.normalize("NFKC", text or "").lower()
+    body = _normalize_text(raw_body)
+    for category, words in ALWAYS_CARD_KEYWORDS.items():
+        for w in words:
+            if _normalize_text(w) in body:
+                return f"{category}:{w}"
+    for category, rx in _ALWAYS_CARD_PATTERNS_COMPILED:
+        m = rx.search(raw_body)
+        if m:
+            return f"{category}:{m.group(0)[:40]}"
+    return None
+
+
+def always_card_reason(step: Dict[str, Any]) -> Optional[str]:
+    """이 제안이 기존 승인과 무관하게 카드로 가야 하면 이유를, 아니면 None.
+
+    propose 의 auto 분류와 큐에서 꺼낸 재주입 모두
+    같은 판정(always_card_reason_text)을 쓴다.
+    """
+    text = "\n".join(str(step.get(k) or "") for k in ("title", "detail"))
+    return always_card_reason_text(
+        text, str(step.get("tool") or ""), str(step.get("risk") or "low"),
+    )
+
+
 def is_operational_change(title: str, detail: str = "", tool: str = "") -> bool:
     """제안 텍스트만으로 운영 변경 여부를 보수적으로 판별한다(순수 함수).
 
     원격 명령의 자연어 설명은 읽기 전용 실행을 보장하지 못하므로 카드로 보낸다.
-    주문 건수 조회처럼 query_database를 쓰는 읽기 제안은 그대로 허용한다.
+    계약 변경: 주문 언급 조회도 항상 카드. 항상 카드 판정이 주문·계좌를 추가 차단한다.
     """
     text = "\n".join((title, detail, tool)).lower()
     markers = (
@@ -90,6 +185,7 @@ def _requires_explicit_card(step: Dict[str, str]) -> bool:
     text = "\n".join((step["title"], step["detail"], step["tool"]))
     return (
         step.get("explicit_card") == "1"
+        or bool(always_card_reason(step))
         or is_operational_change(step["title"], step["detail"], step["tool"])
         or live_trading_guard.is_approval_protected_path(text)
         or any(marker in text.lower() for marker in (
@@ -327,10 +423,10 @@ def _normalize(step: Any, index: int, *, preserve_detail: bool = False) -> Optio
         return None
     risk = str(step.get("risk") or "low").lower()
     if risk not in _RISK_LEVELS:
-        risk = "low"
+        risk = "high"
     explicit_card = _requires_explicit_card({
         "title": title, "detail": str(step.get("detail") or ""),
-        "tool": str(step.get("tool") or ""),
+        "tool": str(step.get("tool") or ""), "risk": risk,
     })
     if explicit_card:
         risk = "high"
@@ -341,6 +437,9 @@ def _normalize(step: Any, index: int, *, preserve_detail: bool = False) -> Optio
         "tool": str(step.get("tool") or "").strip()[:64],
         "rollback": str(step.get("rollback") or "").strip()[:300],
         "risk": risk,
+        "original_risk": str(step.get("risk") or "low"),
+        "original_tool": str(step.get("tool") or ""),
+        "reason": always_card_reason(step) or ("explicit_card" if explicit_card else ""),
         "index": str(index + 1),
         "explicit_card": "1" if explicit_card else "0",
         "preserve_detail": "1" if preserve_detail else "0",
@@ -361,6 +460,99 @@ def _summary_of(step: Dict[str, str], context: str) -> str:
         lines.append(f"· 배경: {context[:200]}")
     summary = "\n".join(lines)
     return summary if step.get("preserve_detail") == "1" else summary[:1000]
+
+
+async def _create_or_reuse_card(
+    conn, tid: str, session_id: str, step: Dict[str, str], context: str,
+    bubble_id: str, project: str, reason: str = "",
+) -> Dict[str, str]:
+    """승인 카드를 만들거나, 같은 제안의 대기 카드를 재사용한다."""
+    work_key = _work_key(session_id, step["title"])
+    # 같은 제안을 두 번 올리면 카드가 쌓인다. 대기 중인 같은 제안이 있으면 그것을 쓴다.
+    existing = await conn.fetchval(
+        "SELECT id::text FROM agent_permission_requests "
+        "WHERE work_key = $1 AND decision = 'pending' "
+        "  AND expires_at > now() "
+        "ORDER BY created_at DESC LIMIT 1",
+        work_key,
+    )
+    if existing:
+        card = {"id": existing, "title": step["title"], "reused": "1"}
+        if reason:
+            card["reason"] = reason
+        return card
+    new_id = await conn.fetchval(
+        """
+        INSERT INTO agent_permission_requests
+            (tenant_id, work_key, origin, action_type, action_summary,
+             risk_level, decision, requested_by, approval_scope,
+             max_executions, expires_at, created_at, gate_source, tier,
+             source_message_id)
+        VALUES ($1::uuid, $2, 'chat_session', $3, $4,
+                $5, 'pending', $6,
+                -- 프로젝트를 같이 남긴다. 승인 화면이 "이 프로젝트
+                -- 전체" 를 눌러도 여기가 비어 있으면 다음 카드가
+                -- 그 승인을 찾지 못한다(2026-09-17).
+                jsonb_build_object('scope', 'single_call',
+                                   'project', $9::text),
+                1, now() + interval '24 hours', now(), $7, 'approve',
+                NULLIF($8, '')::uuid)
+        RETURNING id::text
+        """,
+        tid, work_key, ACTION_TYPE, _summary_of(step, context),
+        step["risk"], session_id, GATE_SOURCE, bubble_id or "",
+        project,
+    )
+    if not new_id:
+        raise RuntimeError("card insert returned no id")
+    card = {"id": str(new_id), "title": step["title"]}
+    if reason:
+        card["reason"] = reason
+    return card
+
+
+async def return_to_card(
+    session_id: str, message: str, reason: str, tenant_id: str = "",
+) -> Optional[Dict[str, str]]:
+    """큐에 들어 있던(또는 들어가려던) 자동 항목을 실행하지 않고 승인 카드로 돌린다.
+
+    message 는 auto 실행 프롬프트 전문이다. 카드 id 를 돌려주고, 만들지 못하면 None
+    (호출자는 그 경우에도 항목을 실행하지 않는다).
+    """
+    from app.core.db_pool import get_pool
+
+    msg = message or ""
+    start = msg.find("[다음단계")
+    body = msg[start:] if start >= 0 else msg
+    end = body.find("\n\n이 항목을 실제로")
+    if end >= 0:
+        body = body[:end]
+    first, _, rest = body.partition("\n")
+    title = first.split("]", 1)[-1].strip() or "다음 단계(재주입 차단)"
+    step = {
+        "index": "1", "title": title[:200], "detail": rest.strip(),
+        "tool": "", "rollback": "",
+        "risk": "medium",
+    }
+    try:
+        async with get_pool().acquire() as conn:
+            tid = tenant_id or str(await conn.fetchval(
+                "SELECT tenant_id::text FROM chat_sessions WHERE id = $1::uuid",
+                session_id,
+            ) or "")
+            if not tid:
+                return None
+            bubble_id = await _current_bubble_id(conn, session_id)
+            project = await _session_project(conn, session_id)
+            return await _create_or_reuse_card(
+                conn, tid, session_id, step, "", bubble_id, project, reason,
+            )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "next_step_return_to_card_failed session=%s error=%s",
+            (session_id or "")[:8], str(exc)[:160],
+        )
+        return None
 
 
 async def propose(
@@ -427,7 +619,7 @@ async def propose(
                 conn, session_id, step["tool"], project,
             )
             if grant_id:
-                auto.append({**step, "grant_id": grant_id[:8]})
+                auto.append({**step, "grant_id": grant_id[:8], "reason": "existing_grant"})
                 continue
 
             risk = step["risk"]
@@ -444,48 +636,15 @@ async def propose(
                 auto.append({
                     **step,
                     "grant_id": goal_id[:8],
-                    "via": "goal_policy",
+                    "via": "goal_policy", "reason": "goal_policy",
                 })
                 continue
 
-            work_key = _work_key(session_id, step["title"])
             try:
-                # 같은 제안을 두 번 올리면 카드가 쌓인다. 대기 중인 같은
-                # 제안이 있으면 그것을 쓴다.
-                existing = await conn.fetchval(
-                    "SELECT id::text FROM agent_permission_requests "
-                    "WHERE work_key = $1 AND decision = 'pending' "
-                    "  AND expires_at > now() "
-                    "ORDER BY created_at DESC LIMIT 1",
-                    work_key,
-                )
-                if existing:
-                    cards.append({"id": existing, "title": step["title"], "reused": "1"})
-                    continue
-
-                new_id = await conn.fetchval(
-                    """
-                    INSERT INTO agent_permission_requests
-                        (tenant_id, work_key, origin, action_type, action_summary,
-                         risk_level, decision, requested_by, approval_scope,
-                         max_executions, expires_at, created_at, gate_source, tier,
-                         source_message_id)
-                    VALUES ($1::uuid, $2, 'chat_session', $3, $4,
-                            $5, 'pending', $6,
-                            -- 프로젝트를 같이 남긴다. 승인 화면이 "이 프로젝트
-                            -- 전체" 를 눌러도 여기가 비어 있으면 다음 카드가
-                            -- 그 승인을 찾지 못한다(2026-09-17).
-                            jsonb_build_object('scope', 'single_call',
-                                               'project', $9::text),
-                            1, now() + interval '24 hours', now(), $7, 'approve',
-                            NULLIF($8, '')::uuid)
-                    RETURNING id::text
-                    """,
-                    tid, work_key, ACTION_TYPE, _summary_of(step, context),
-                    step["risk"], session_id, GATE_SOURCE, bubble_id or "",
-                    project,
-                )
-                cards.append({"id": str(new_id), "title": step["title"]})
+                cards.append(await _create_or_reuse_card(
+                    conn, tid, session_id, step, context, bubble_id, project,
+                    step["reason"] or ("require_card" if require_card else "no_approval_coverage"),
+                ))
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "next_step_proposal_failed title=%s error=%s",
@@ -505,6 +664,9 @@ async def propose(
                 "이미 끝낸 항목은 다시 하지 마세요.\n"
                 "**같은 항목을 propose_next_steps 로 다시 올리지 마세요** — 중복 실행이 됩니다."
             )
+            prompt += "\n" + NEXT_STEP_METADATA_PREFIX + json.dumps({
+                "risk": item["original_risk"], "tool": item["original_tool"],
+            }, ensure_ascii=False) + "\n"
             try:
                 from app.services.chat_service import enqueue_next_step_reaction
                 queued = await enqueue_next_step_reaction(
@@ -547,3 +709,29 @@ async def propose(
             "이미 끝낸 항목은 재주입 시 완료됨으로만 답하고 재실행하지 마라."
         ),
     }
+
+
+NEXT_STEP_METADATA_PREFIX = "[next_step_metadata] "
+
+
+def reinjected_message_reason(message: str) -> Optional[str]:
+    """Restore original risk/tool; legacy or malformed queue items require a card."""
+    try:
+        line = next(line for line in message.splitlines()
+                    if line.startswith(NEXT_STEP_METADATA_PREFIX))
+        metadata = json.loads(line[len(NEXT_STEP_METADATA_PREFIX):])
+        if not isinstance(metadata.get("risk"), str) or not isinstance(metadata.get("tool"), str):
+            return "missing_risk_tool_metadata"
+        if metadata["risk"].strip().lower() not in (*_RISK_LEVELS, "critical"):
+            return "invalid_risk_metadata"
+    except (StopIteration, ValueError, TypeError, AttributeError):
+        return "missing_risk_tool_metadata"
+    start = message.find("[다음단계")
+    body = message[start:] if start >= 0 else message
+    body = body.split("\n\n이 항목을 실제로", 1)[0]
+    reason = always_card_reason_text(body, metadata["tool"], metadata["risk"])
+    if reason:
+        return reason
+    if _requires_explicit_card({"title": body, "detail": "", "tool": metadata["tool"]}):
+        return "explicit_card"
+    return None

@@ -135,7 +135,9 @@ class _QueueFakes:
                     {
                         "id": fakes.deferred_id,
                         "session_id": str(uuid.uuid4()),
-                        "system_message": fakes.message,
+                        "system_message": fakes.message + (
+                            '\n[next_step_metadata] {"risk": "low", "tool": ""}\n'
+                            if str(fakes.dedupe_key).startswith("next_step:auto:") else ""),
                         "ohvis_task_id": None,
                         "attempts": 1,
                         "runner_job_id": None,

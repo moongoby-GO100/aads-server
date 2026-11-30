@@ -287,3 +287,185 @@ def test_기본값은_기존처럼_grant가_덮으면_auto(monkeypatch):
     out = asyncio.run(nsp.propose("sess", [_STEP], tenant_id="t"))
     assert len(out["auto"]) == 1 and not out["cards"]
     assert calls["grant"] == 1
+
+
+# ─── 항상 카드 판정 (2026-11-24) ──────────────────────────────────────
+
+import pytest  # noqa: E402
+
+
+@pytest.mark.parametrize("step", [
+    {"title": "목표 c2e208ee 보관", "detail": "", "tool": "goal_update"},
+    {"title": "마일스톤 DE8 취소", "detail": "", "tool": ""},
+    {"title": "a1d0b5e2 완료 판정", "detail": "", "tool": ""},
+    {"title": "DE11·12 통합", "detail": "", "tool": ""},
+    {"title": "실매매 레인 재기동", "detail": "", "tool": ""},
+    {"title": "서버 배포", "detail": "", "tool": ""},
+    {"title": "정리", "detail": "", "tool": "db_safe_write"},
+    {"title": "정리", "detail": "DELETE FROM goals", "tool": ""},
+    {"title": "점검", "detail": "", "tool": "", "risk": "medium"},
+    {"title": "점검", "detail": "", "tool": "", "risk": "high"},
+])
+def test_상태변경_제안은_grant가_덮어도_카드(monkeypatch, step):
+    nsp, calls = _setup_propose(monkeypatch, grant="grant-abcdef123", goal="goal-abcdef123")
+    out = asyncio.run(nsp.propose("sess", [step], tenant_id="t"))
+    assert len(out["cards"]) == 1 and not out["auto"]
+    assert out["cards"][0]["reason"]
+    assert calls["grant"] == 0 and calls["goal"] == 0
+
+
+@pytest.mark.parametrize("step", [
+    {"title": "로그 조회", "detail": "최근 에러 확인", "tool": "read_file", "risk": "low"},
+    {"title": "작업 계획 정리", "detail": "다음 순서 정리", "tool": ""},
+])
+def test_조회_계획은_기존처럼_auto(monkeypatch, step):
+    nsp, _ = _setup_propose(monkeypatch, grant="grant-abcdef123")
+    out = asyncio.run(nsp.propose("sess", [step], tenant_id="t"))
+    assert len(out["auto"]) == 1 and not out["cards"]
+
+
+def test_always_card_reason_공용함수():
+    from app.services.next_step_proposals import always_card_reason
+    assert always_card_reason({"title": "x", "risk": "low"}) is None
+    assert always_card_reason({"title": "목표 보관"})
+
+
+# ─── 우회 표현·재주입 (자동 재작업 라운드 1) ──────────────────────────
+
+
+@pytest.mark.parametrize("step", [
+    {"title": "정리", "detail": "DELETE\nFROM goals", "tool": ""},
+    {"title": "정리", "detail": "DROP\tTABLE goals", "tool": ""},
+    {"title": "정리", "detail": "drop   table x", "tool": ""},
+    {"title": "정리", "detail": "UPDATE goals\nSET status='x'", "tool": ""},
+    {"title": "목표 c2e208ee 완료", "detail": "", "tool": "goal_complete"},
+    {"title": "점검", "detail": "", "tool": "goal_complete"},
+    {"title": "마일스톤 DE9 종료", "detail": "", "tool": ""},
+    {"title": "정리", "detail": "", "tool": "milestone_archive"},
+])
+def test_공백_변형과_완료_표현도_카드(step):
+    from app.services.next_step_proposals import always_card_reason
+    assert always_card_reason(step)
+
+
+def test_조회_계획은_판정에_안_걸린다():
+    from app.services.next_step_proposals import always_card_reason
+    assert always_card_reason({"title": "로그 조회", "detail": "최근 에러 확인",
+                               "tool": "read_file", "risk": "low"}) is None
+
+
+
+
+@pytest.mark.parametrize("title", [
+    "목표 보관하", "목표 취소해", "재시작", "re-start", "restart",
+    "rm -rf", "docker compose", "ＤＯＣＫＥＲ", "백업", "kill",
+    "상태 변경", "목표 완료", "마일스톤 통합",
+])
+def test_normalized_variants_always_card(monkeypatch, title):
+    nsp, calls = _setup_propose(monkeypatch, grant="grant", goal="goal")
+    out = asyncio.run(nsp.propose("sess", [{"title": title}], tenant_id="t"))
+    assert len(out["cards"]) == 1 and not out["auto"]
+    assert out["cards"][0]["reason"]
+    assert calls["grant"] == calls["goal"] == 0
+
+
+@pytest.mark.parametrize("attempts", [1, 8])
+@pytest.mark.parametrize("metadata", [None, {"risk": "medium", "tool": ""},
+    {"risk": "low", "tool": "db_write"},
+    {"risk": "low", "tool": "execute_sql_write"}])
+@pytest.mark.parametrize("card_result", [None, {"id": "card-1"}, "exception"])
+def test_reinjected_risky_queue_never_executes(monkeypatch, metadata, card_result, attempts):
+    import json
+    from unittest.mock import AsyncMock
+    from app.services import next_step_proposals as nsp
+    from tests.unit.test_deferred_reaction_stale_jobs import _QueueFakes, _patch
+
+    msg = "[다음단계 1] 점검\n\n이 항목을 실제로 실행하세요."
+    if metadata is not None:
+        msg += "\n" + nsp.NEXT_STEP_METADATA_PREFIX + json.dumps(metadata)
+    fakes = _QueueFakes(msg, "next_step:auto:s:k", [])
+    cs, trigger = _patch(monkeypatch, fakes)
+    # Test the actual stored message, including legacy messages without metadata.
+    pool = fakes.pool()
+    acquire = pool.acquire
+    claim_queries = []
+    class Pool:
+        def acquire(self):
+            conn = acquire()
+            original_fetch = conn.fetch
+            async def fetch(sql, *args):
+                claim_queries.append(sql)
+                rows = await original_fetch(sql, *args)
+                for row in rows:
+                    row["system_message"] = msg
+                    row["attempts"] = attempts
+                return rows
+            conn.fetch = fetch
+            return conn
+    monkeypatch.setattr(cs, "get_pool", Pool)
+    ret = AsyncMock(return_value=card_result)
+    if card_result == "exception":
+        ret.side_effect = RuntimeError("database unavailable")
+    monkeypatch.setattr(nsp, "return_to_card", ret)
+    assert asyncio.run(cs._process_deferred_reactions_once()) == 0
+    trigger.assert_not_awaited()
+    ret.assert_awaited_once()
+    assert len(claim_queries) == 1
+    assert "q.updated_at <= NOW() - INTERVAL '1 minute'" in claim_queries[0]
+    assert "return_to_card_failed:%" in claim_queries[0]
+    update, args = next((q, a) for q, a in fakes.executed if "SET status = $3" in q)
+    assert args[2] == ("cancelled" if isinstance(card_result, dict) else ("error" if attempts >= 8 else "pending"))
+    if not isinstance(card_result, dict):
+        assert "return_to_card_failed" in args[3]
+        assert "attempts - 1" not in update
+
+
+
+def test_queue_preserves_original_risk_and_tool(monkeypatch):
+    from unittest.mock import AsyncMock
+    import json
+    from app.services import chat_service
+    nsp, _ = _setup_propose(monkeypatch, grant="grant")
+    enq = AsyncMock(return_value={"queue_id": "q", "queue_status": "pending", "created": True})
+    monkeypatch.setattr(chat_service, "enqueue_next_step_reaction", enq)
+    out = asyncio.run(nsp.propose("sess", [{"title": "로그 조회", "risk": "low", "tool": "read_file"}], tenant_id="t"))
+    msg = enq.call_args.args[1]
+    line = next(x for x in msg.splitlines() if x.startswith(nsp.NEXT_STEP_METADATA_PREFIX))
+    assert json.loads(line[len(nsp.NEXT_STEP_METADATA_PREFIX):]) == {"risk": "low", "tool": "read_file"}
+    assert nsp.reinjected_message_reason(msg) is None
+    assert out["auto"][0]["reason"] == "existing_grant"
+
+
+def test_goal_policy_and_plain_cards_have_reason(monkeypatch):
+    nsp, _ = _setup_propose(monkeypatch, goal="goal")
+    out = asyncio.run(nsp.propose("sess", [{"title": "로그 조회"}], tenant_id="t"))
+    assert out["auto"][0]["reason"] == "goal_policy"
+    nsp, _ = _setup_propose(monkeypatch)
+    out = asyncio.run(nsp.propose("sess", [{"title": "로그 조회"}], tenant_id="t"))
+    assert out["cards"][0]["reason"] == "no_approval_coverage"
+
+
+@pytest.mark.parametrize("title,tool,card", [
+    ("스킬 조회", "skill_find", False),
+    ("스킬 조회", "skill_execute", False),
+    ("프로세스 kill", "skill_find", True),
+    ("kill -9 123", "", True),
+    ("pkill worker", "", True),
+    ("UPDATE goals\nSET status='x'", "", True),
+])
+def test_tool_names_and_raw_patterns(monkeypatch, title, tool, card):
+    nsp, calls = _setup_propose(monkeypatch, grant="grant", goal="goal")
+    out = asyncio.run(nsp.propose("sess", [{"title": title, "tool": tool}], tenant_id="t"))
+    assert bool(out["cards"]) is card
+    assert bool(out["auto"]) is not card
+    if card:
+        assert calls["grant"] == calls["goal"] == 0
+
+
+def test_word_boundary_patterns_preserve_spaces():
+    from app.services.next_step_proposals import _ALWAYS_CARD_PATTERNS_COMPILED
+    patterns = dict(_ALWAYS_CARD_PATTERNS_COMPILED)
+    assert patterns["db_write"].search("update goals\nset status='x'")
+    assert not patterns["db_write"].search("updateset")
+    assert patterns["process_stop"].search("プロセス kill -9 123")
+    assert not patterns["process_stop"].search("skill_find")

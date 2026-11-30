@@ -91,9 +91,41 @@ async def _queued_message(monkeypatch, title: str, detail: str = "") -> str:
     return captured[0]
 
 
+async def _approved_card_message(monkeypatch, title: str, detail: str = "") -> str:
+    """명시 승인 카드 경로로 전달할 본문을 돌려준다."""
+    from app.core import db_pool
+
+    class _Conn:
+        async def fetchval(self, *_):
+            return "11111111-1111-4111-8111-111111111111"
+
+    monkeypatch.setattr(db_pool, "get_pool", lambda: _Pool(_Conn()))
+
+    async def bubble(*_):
+        return "a297f497-5a1e-4f0d-9c06-f536717d36d4"
+
+    async def project(*_):
+        return "AADS"
+
+    async def grant(*_):
+        return "grant-id"
+
+    monkeypatch.setattr(next_step_proposals, "_current_bubble_id", bubble)
+    monkeypatch.setattr(next_step_proposals, "_session_project", project)
+    monkeypatch.setattr(next_step_proposals, "_covered_by_existing_grant", grant)
+    step = {"title": title, "detail": detail, "tool": "pipeline_runner_submit"}
+    result = await next_step_proposals.propose(SESSION, [step], require_card=True)
+    assert result["cards"] and not result["auto"]
+    # Explicit CEO approval re-injects the persisted card summary.
+    normalized = next_step_proposals._normalize(step, 0)
+    return ("[시스템] 사전 승인 범위에 포함된 다음 단계입니다. 지금 수행하세요.\n\n"
+            + next_step_proposals._summary_of(normalized, "")
+            + "\n\n이 항목을 실제로 실행하고 결과를 보고하세요.")
+
+
 @pytest.mark.asyncio
 async def test_real_queue_message_has_system_preamble_before_title(monkeypatch):
-    msg = await _queued_message(monkeypatch, f"{JOB} 운영 반영(bluegreen 배포)")
+    msg = await _approved_card_message(monkeypatch, f"{JOB} 운영 반영(bluegreen 배포)")
 
     assert msg.startswith("[시스템] 사전 승인 범위에 포함된 다음 단계입니다.")
     assert step_title(msg) == f"{JOB} 운영 반영(bluegreen 배포)"
@@ -102,7 +134,7 @@ async def test_real_queue_message_has_system_preamble_before_title(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_done_release_step_is_delivered_not_skipped(monkeypatch):
-    msg = await _queued_message(monkeypatch, f"{JOB} 운영 반영(bluegreen 배포)")
+    msg = await _approved_card_message(monkeypatch, f"{JOB} 운영 반영(bluegreen 배포)")
 
     out, reason = await annotate_or_skip(_FakeConn([_job(JOB, "done")]), msg)
 
@@ -114,7 +146,7 @@ async def test_done_release_step_is_delivered_not_skipped(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["error", "cancelled", "rejected_done"])
 async def test_non_done_terminal_release_step_is_still_skipped(monkeypatch, status):
-    msg = await _queued_message(monkeypatch, f"{JOB} 운영 반영(bluegreen 배포)")
+    msg = await _approved_card_message(monkeypatch, f"{JOB} 운영 반영(bluegreen 배포)")
 
     out, reason = await annotate_or_skip(_FakeConn([_job(JOB, status)]), msg)
 
@@ -135,7 +167,7 @@ async def test_done_resubmit_step_keeps_existing_skip(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_release_keyword_only_in_detail_does_not_count(monkeypatch):
-    msg = await _queued_message(
+    msg = await _approved_card_message(
         monkeypatch, f"{JOB} 재제출", detail="배포는 별도 담당이 진행한다"
     )
 
@@ -147,7 +179,7 @@ async def test_release_keyword_only_in_detail_does_not_count(monkeypatch):
 @pytest.mark.asyncio
 async def test_release_step_with_mixed_done_and_error_is_skipped(monkeypatch):
     other = "runner-4a51ed6d"
-    msg = await _queued_message(monkeypatch, f"{JOB}, {other} 배포")
+    msg = await _approved_card_message(monkeypatch, f"{JOB}, {other} 배포")
 
     _out, reason = await annotate_or_skip(
         _FakeConn([_job(JOB, "done"), _job(other, "error")]), msg
@@ -158,7 +190,7 @@ async def test_release_step_with_mixed_done_and_error_is_skipped(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_release_step_with_live_job_still_delivered_with_block(monkeypatch):
-    msg = await _queued_message(monkeypatch, f"{JOB} 배포")
+    msg = await _approved_card_message(monkeypatch, f"{JOB} 배포")
 
     out, reason = await annotate_or_skip(_FakeConn([_job(JOB, "running")]), msg)
 
@@ -176,8 +208,8 @@ async def test_queue_row_release_step_done_is_delivered(monkeypatch):
     """_process_deferred_reactions_once 경유: 실제 큐 본문 + done 이면 배달된다."""
     from tests.unit.test_deferred_reaction_stale_jobs import _patch, _QueueFakes
 
-    msg = await _queued_message(monkeypatch, f"{JOB} 운영 반영(bluegreen 배포)")
-    fakes = _QueueFakes(msg, "next_step:auto:s:k", [_job(JOB, "done")])
+    msg = await _approved_card_message(monkeypatch, f"{JOB} 운영 반영(bluegreen 배포)")
+    fakes = _QueueFakes(msg, "next_step:approval:s:k", [_job(JOB, "done")])
     chat_svc, trigger = _patch(monkeypatch, fakes)
 
     await chat_svc._process_deferred_reactions_once()

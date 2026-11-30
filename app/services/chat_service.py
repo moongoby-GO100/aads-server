@@ -13131,6 +13131,9 @@ async def _process_deferred_reactions_once(max_rows: int = 3) -> int:
                     SELECT q.id
                     FROM chat_deferred_reactions q
                     WHERE q.attempts < 8
+                      -- 카드 복귀 실패는 기존 updated_at 으로 1분 간격을 둔다.
+                      AND (COALESCE(q.error_message, '') NOT LIKE 'return_to_card_failed:%'
+                           OR q.updated_at <= NOW() - INTERVAL '1 minute')
                       AND (
                         q.status = 'pending'
                         OR (q.status = 'claimed' AND q.lease_expires_at <= NOW())
@@ -13181,6 +13184,32 @@ async def _process_deferred_reactions_once(max_rows: int = 3) -> int:
     started = 0
     for row in rows:
         sid = row["session_id"]
+        if str(row.get("dedupe_key") or "").startswith("next_step:auto:"):
+            from app.services import next_step_proposals as _nsp
+
+            reason = _nsp.reinjected_message_reason(row["system_message"])
+            if reason:
+                try:
+                    card = await _nsp.return_to_card(sid, row["system_message"], reason)
+                except Exception as exc:
+                    logger.warning("deferred_next_step_card_failed error=%s", str(exc)[:160])
+                    card = None
+                confirmed = bool(card and card.get("id"))
+                async with get_pool().acquire() as card_conn:
+                    await card_conn.execute(
+                        """UPDATE chat_deferred_reactions
+                        SET status = $3,
+                            error_message = $4,
+                            claimed_by = NULL, lease_expires_at = NULL,
+                            completed_at = CASE WHEN $3 IN ('cancelled', 'error') THEN NOW() ELSE NULL END,
+                            updated_at = NOW()
+                        WHERE id = $1 AND claimed_by = $2""",
+                        uuid.UUID(row["id"]), _EXECUTION_OWNER_INSTANCE,
+                        "cancelled" if confirmed else ("error" if row["attempts"] >= 8 else "pending"),
+                        f"always_card: {reason} card={card['id']}"[:500] if confirmed
+                        else f"return_to_card_failed: {reason}"[:500],
+                    )
+                continue
         async with get_pool().acquire() as guard_conn:
             stale_status = await _find_stale_approval_job_status(
                 guard_conn, row["runner_job_id"], row["system_message"]

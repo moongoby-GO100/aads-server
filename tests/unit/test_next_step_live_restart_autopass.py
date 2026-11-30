@@ -62,6 +62,20 @@ def test_readonly_query_still_auto(setup_gate, grant_present):
     result = asyncio.run(nsp.propose('session', [{
         'title': 'DB에서 주문 건수 조회', 'tool': 'query_database',
     }], tenant_id='tenant'))
+    assert result['cards'] and not result['auto']
+    assert result['cards'][0]['reason'].startswith('live_trading:')
+    grant.assert_not_awaited()
+    goal.assert_not_awaited()
+    enqueue.assert_not_awaited()
+
+
+@pytest.mark.parametrize('grant_present', [True, False])
+def test_log_readonly_query_still_auto(setup_gate, grant_present):
+    _, grant, goal, enqueue = setup_gate
+    grant.return_value = 'grant-12345678' if grant_present else None
+    result = asyncio.run(nsp.propose('session', [{
+        'title': 'DB에서 로그 건수 조회', 'tool': 'query_database',
+    }], tenant_id='tenant'))
     assert result['auto'] and not result['cards']
     enqueue.assert_awaited_once()
     assert '되돌릴 필요 없음(읽기/조사)' in enqueue.call_args.args[1]
@@ -109,3 +123,51 @@ def test_operational_marker_survives_display_truncation(setup_gate):
     assert result['cards'] and not result['auto']
     grant.assert_not_awaited()
     goal.assert_not_awaited()
+
+
+@pytest.mark.parametrize('step', [
+    {'title': '목표 보관하'}, {'title': '마일스톤 취소해'},
+    {'title': '목표 완료 판정'}, {'title': '마일스톤 통합'},
+    {'title': '재기동'}, {'title': '배포'}, {'title': '백업'},
+    {'title': 'kill'}, {'title': '상태 변경'}, {'title': 're-start'},
+    {'title': 'rm -rf'}, {'title': 'docker compose'}, {'title': 'ＤＯＣＫＥＲ'},
+    {'title': '조회', 'tool': 'db_write'},
+    {'title': '조회', 'tool': 'execute_sql_write'},
+    {'title': '조회', 'risk': 'medium'}, {'title': '주문 건수 조회'},
+])
+@pytest.mark.parametrize('grant_present', [True, False])
+def test_always_card_overrides_grant_and_goal(setup_gate, step, grant_present):
+    _, grant, goal, enqueue = setup_gate
+    grant.return_value = 'grant' if grant_present else None
+    result = asyncio.run(nsp.propose('session', [step], tenant_id='tenant'))
+    assert result['cards'] and not result['auto']
+    assert result['cards'][0]['reason']
+    grant.assert_not_awaited()
+    goal.assert_not_awaited()
+    enqueue.assert_not_awaited()
+
+
+@pytest.mark.parametrize('metadata', [
+    None, {}, {'risk': 'medium', 'tool': ''},
+    {'risk': 'low', 'tool': 'db_write'},
+    {'risk': 'low', 'tool': 'execute_sql_write'},
+])
+def test_legacy_and_risky_metadata_requires_card(metadata):
+    import json
+    msg = '[다음단계 1] 점검\n\n이 항목을 실제로 실행하세요.'
+    if metadata is not None:
+        msg += '\n' + nsp.NEXT_STEP_METADATA_PREFIX + json.dumps(metadata)
+    assert nsp.reinjected_message_reason(msg)
+
+
+def test_safe_queue_metadata_roundtrip(setup_gate):
+    import json
+    _, _, _, enqueue = setup_gate
+    result = asyncio.run(nsp.propose('session', [{
+        'title': '조회 계획', 'tool': 'read_file', 'risk': 'low',
+    }], tenant_id='tenant'))
+    message = enqueue.call_args.args[1]
+    line = next(x for x in message.splitlines() if x.startswith(nsp.NEXT_STEP_METADATA_PREFIX))
+    assert json.loads(line[len(nsp.NEXT_STEP_METADATA_PREFIX):]) == {'risk': 'low', 'tool': 'read_file'}
+    assert nsp.reinjected_message_reason(message) is None
+    assert result['auto'][0]['reason'] == 'existing_grant'
