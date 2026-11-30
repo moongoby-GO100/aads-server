@@ -59,3 +59,32 @@ self.addEventListener("fetch", event => {
       .catch(() => caches.match(url.pathname).then(cached => cached || Response.error()))
   );
 });
+
+// 알림 URL 은 같은 출처의 지정 화면만 허용한다.
+function obysNotificationUrl(value) {
+  try {
+    const url = new URL(value, self.location.origin);
+    if (url.origin === self.location.origin &&
+        ["/static/apps/obys/clock.html", "/static/apps/obys/employee.html"].includes(url.pathname)) return url.href;
+  } catch (_) { /* 안전한 기본 화면 */ }
+  return self.location.origin + "/static/apps/obys/clock.html";
+}
+self.addEventListener("push", event => {
+  let data = {};
+  try { data = event.data ? event.data.json() : {}; } catch (_) { /* 기본 문구 */ }
+  event.waitUntil(self.registration.showNotification(String(data.title || "오비서"), {
+    body: String(data.body || "앱에서 알림을 확인하세요."),
+    icon: "/static/apps/obys/icons/obys-app-192.png",
+    data: { url: obysNotificationUrl(data.url) }
+  }));
+});
+self.addEventListener("notificationclick", event => {
+  event.notification.close();
+  const url = obysNotificationUrl(event.notification.data?.url);
+  event.waitUntil(self.clients.matchAll({ type: "window", includeUncontrolled: true }).then(async clients => {
+    const client = clients.find(c => new URL(c.url).origin === self.location.origin &&
+      new URL(c.url).pathname === new URL(url).pathname);
+    if (client) { await client.navigate(url); return client.focus(); }
+    return self.clients.openWindow(url);
+  }));
+});

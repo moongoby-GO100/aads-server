@@ -23,6 +23,7 @@ from app.api import (
     clobe_integration,
     obys_collections,
     obys_finance,
+    obys_notifications,
     obys_inventory,
     obys_workspaces,
     obys_attendance_corrections,
@@ -196,6 +197,7 @@ async def api_live_health_check():
 
 app.include_router(auth.router, prefix="/api/v1", tags=["auth"])
 app.include_router(obys_finance.router, prefix="/api/v1", tags=["yeoljeong-finance"])
+app.include_router(obys_notifications.router, prefix="/api/v1")
 app.include_router(obys_finance.public_router, prefix="/api/v1", tags=["yeoljeong-finance-public"])
 app.include_router(obys_finance.signed_pdf_link_router, prefix="/api/v1", tags=["yeoljeong-finance-signed-pdf-link"])
 app.include_router(acct_purchase.router, prefix="/api/v1", tags=["acct-purchase"])

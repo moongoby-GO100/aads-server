@@ -1,0 +1,7 @@
+[Unit]
+Description=오비서 알림 단발 실행
+After=docker.service network-online.target
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /srv/acct/bin/obys_notifications_tick.sh
+TimeoutStartSec=60

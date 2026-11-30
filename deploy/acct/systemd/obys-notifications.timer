@@ -1,0 +1,9 @@
+[Unit]
+Description=오비서 근무표 알림 매분 확인
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=5s
+Persistent=false
+Unit=obys-notifications.service
+[Install]
+WantedBy=timers.target
