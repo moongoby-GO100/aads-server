@@ -58,6 +58,8 @@ SERVICE_CALL_SOURCES = frozenset({
 
 # 성공 작업당 비용을 낼 최소 성공 작업 수.
 MIN_SUCCESS_SAMPLE = 5
+MIN_COST_COVERAGE_PCT = 80.0
+PER_SUCCESS_INSUFFICIENT_COVERAGE = "insufficient_coverage"
 
 # 러너 분모: 사람이 승인해 끝난 작업만 성공이다. rejected_done 은 제외한다.
 RUNNER_SUCCESS_STATUS = "done"
@@ -71,6 +73,7 @@ PER_SUCCESS_DENOMINATOR_UNDEFINED = "denominator_undefined"
 PER_SUCCESS_COST_UNKNOWN = "cost_unknown"
 PER_SUCCESS_STATUSES: Tuple[str, ...] = (
     PER_SUCCESS_OK,
+    PER_SUCCESS_INSUFFICIENT_COVERAGE,
     PER_SUCCESS_INSUFFICIENT,
     PER_SUCCESS_DENOMINATOR_ZERO,
     PER_SUCCESS_DENOMINATOR_UNDEFINED,
@@ -148,8 +151,11 @@ def cost_per_success(
     *,
     denominator_defined: bool,
     min_sample: int = MIN_SUCCESS_SAMPLE,
+    cost_coverage_pct: Optional[float] = None,
 ) -> Dict[str, Any]:
     """성공 작업당 비용. 값을 낼 수 없으면 None 과 이유를 돌려준다."""
+    if cost_coverage_pct is not None and cost_coverage_pct < MIN_COST_COVERAGE_PCT:
+        return {"value": None, "status": PER_SUCCESS_INSUFFICIENT_COVERAGE}
     if not denominator_defined:
         return {"value": None, "status": PER_SUCCESS_DENOMINATOR_UNDEFINED}
     n = int(success_jobs or 0)
@@ -172,6 +178,19 @@ def _num(value: Any) -> Optional[float]:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def cost_coverage(measured_calls: int, calls: int) -> Dict[str, Any]:
+    """빈 기간은 커버리지 0%. 판정에는 반올림 전 비율을 사용한다."""
+    return {
+        "measured_calls": measured_calls,
+        "unmeasured_calls": calls - measured_calls,
+        "cost_coverage_pct": round(measured_calls / calls * 100, 1) if calls else 0.0,
+    }
+
+
+def _coverage_value(measured: int, calls: int) -> float:
+    return measured / calls * 100 if calls else 0.0
 
 
 def summarize_usage_rows(
@@ -202,6 +221,7 @@ def summarize_usage_rows(
                 "model": model,
                 "cost_source": source,
                 "calls": 0,
+                "measured_calls": 0,
                 "total_cost_usd": None,
                 "catalog_cost_usd": None,
                 "catalog_calls": 0,
@@ -216,6 +236,7 @@ def summarize_usage_rows(
             }
         g["calls"] += int(row.get("calls") or 0)
         cost = _num(row.get("cost_usd"))
+        g["measured_calls"] += int(row.get("measured_calls", int(row.get("calls") or 0) if cost is not None else 0))
         if cost is not None:
             g["total_cost_usd"] = (g["total_cost_usd"] or 0.0) + cost
         catalog = _num(row.get("cost_usd_catalog"))
@@ -243,25 +264,41 @@ def summarize_usage_rows(
         surface_jobs.setdefault(skey, set()).update(g["_jobs"])
         surface_success.setdefault(skey, set()).update(g["_success_jobs"])
 
+    # 비용출처 unknown 행을 별도 그룹으로 분리해도 커버리지 분모에서는 제외하지 않는다.
+    model_counts: Dict[Tuple[str, str], List[int]] = {}
+    for g in groups.values():
+        counts = model_counts.setdefault((g["surface"], g["model"]), [0, 0])
+        counts[0] += g["measured_calls"]
+        counts[1] += g["calls"]
+
     out: List[Dict[str, Any]] = []
     for g in groups.values():
         defined = g["surface"] in _DENOMINATOR_DEFINED_SURFACES
         skey = (g["surface"], g["cost_source"])
         success = len(surface_success[skey]) if defined else None
+        measured, calls = model_counts[(g["surface"], g["model"])]
+        coverage = _coverage_value(measured, calls)
         per = cost_per_success(
-            g["total_cost_usd"], success, denominator_defined=defined, min_sample=min_sample
+            g["total_cost_usd"], success, denominator_defined=defined, min_sample=min_sample,
+            cost_coverage_pct=coverage
         )
         per_catalog = cost_per_success(
-            g["catalog_cost_usd"], success, denominator_defined=defined, min_sample=min_sample
+            g["catalog_cost_usd"], success, denominator_defined=defined, min_sample=min_sample,
+            cost_coverage_pct=_coverage_value(g["catalog_calls"], g["calls"])
         )
         ratio = None
-        if g["_both_catalog"] > 0:
+        if (coverage >= MIN_COST_COVERAGE_PCT
+                and _coverage_value(g["catalog_calls"], g["calls"]) >= MIN_COST_COVERAGE_PCT
+                and g["_both_catalog"] > 0):
             ratio = round(g["_both_reported"] / g["_both_catalog"], 4)
         out.append({
             "surface": g["surface"],
             "model": g["model"],
             "cost_source": g["cost_source"],
             "samples": g["calls"],
+            **cost_coverage(g["measured_calls"], g["calls"]),
+            "comparison_status": "ok" if coverage >= MIN_COST_COVERAGE_PCT else PER_SUCCESS_INSUFFICIENT_COVERAGE,
+            "comparison_cost_coverage_pct": round(coverage, 1),
             "jobs": len(surface_jobs[skey]) if defined else None,
             "success_jobs": success,
             "success_jobs_using_model": len(g["_success_jobs"]) if defined else None,
@@ -275,8 +312,10 @@ def summarize_usage_rows(
             "cost_per_success_scope": "model_share_of_surface" if defined else None,
             "catalog_cost_usd": None if g["catalog_cost_usd"] is None else round(g["catalog_cost_usd"], 6),
             "catalog_calls": g["catalog_calls"],
+            "catalog_cost_per_success_status": per_catalog["status"],
             "catalog_cost_per_success_usd": per_catalog["value"],
             "reported_to_catalog_ratio": ratio,
+            "billed_usd": None,
             "input_tokens": g["input_tokens"],
             "output_tokens": g["output_tokens"],
             "cache_read_tokens": g["cache_read_tokens"],
@@ -303,33 +342,65 @@ def summarize_by_surface(
             "surface": it["surface"],
             "cost_source": it["cost_source"],
             "samples": 0,
+            "measured_calls": 0,
+            "catalog_calls": 0,
             "total_cost_usd": None,
             "catalog_cost_usd": None,
             "jobs": it.get("jobs"),
             "success_jobs": it.get("success_jobs"),
+            "billed_usd": None,
         })
         a["samples"] += it["samples"]
+        a["measured_calls"] += it["measured_calls"]
+        a["catalog_calls"] += it["catalog_calls"]
         if it["total_cost_usd"] is not None:
             a["total_cost_usd"] = round((a["total_cost_usd"] or 0.0) + it["total_cost_usd"], 6)
         if it.get("catalog_cost_usd") is not None:
             a["catalog_cost_usd"] = round((a["catalog_cost_usd"] or 0.0) + it["catalog_cost_usd"], 6)
+    surface_counts: Dict[str, List[int]] = {}
     for a in acc.values():
+        counts = surface_counts.setdefault(a["surface"], [0, 0])
+        counts[0] += a["measured_calls"]
+        counts[1] += a["samples"]
+    for a in acc.values():
+        measured, calls = surface_counts[a["surface"]]
+        coverage = _coverage_value(measured, calls)
+        a.update(cost_coverage(a["measured_calls"], a["samples"]))
+        a["comparison_cost_coverage_pct"] = round(coverage, 1)
+        a["comparison_status"] = "ok" if coverage >= MIN_COST_COVERAGE_PCT else PER_SUCCESS_INSUFFICIENT_COVERAGE
         defined = a["surface"] in _DENOMINATOR_DEFINED_SURFACES
         per = cost_per_success(
-            a["total_cost_usd"], a["success_jobs"], denominator_defined=defined, min_sample=min_sample
+            a["total_cost_usd"], a["success_jobs"], denominator_defined=defined, min_sample=min_sample,
+            cost_coverage_pct=coverage
         )
         per_catalog = cost_per_success(
-            a["catalog_cost_usd"], a["success_jobs"], denominator_defined=defined, min_sample=min_sample
+            a["catalog_cost_usd"], a["success_jobs"], denominator_defined=defined, min_sample=min_sample,
+            cost_coverage_pct=_coverage_value(a["catalog_calls"], a["samples"])
         )
         a["cost_per_success_usd"] = per["value"]
         a["cost_per_success_status"] = per["status"]
         a["catalog_cost_per_success_usd"] = per_catalog["value"]
+        a["catalog_cost_per_success_status"] = per_catalog["status"]
     return sorted(acc.values(), key=lambda r: (SURFACES.index(r["surface"]), r["cost_source"]))
 
 
 # 작업 단위까지 쪼개 가져온다. 성공 작업 수는 모델 그룹마다 중복 없이 세야 하므로
 # job_id 를 Python 쪽에서 합친다. 표면 판정은 여기서 하지 않는다(classify_surface).
 COST_PER_SUCCESS_SQL = """
+    WITH measured_usage AS (
+        SELECT o.*,
+               CASE WHEN cost_source = 'unknown' AND COALESCE(cost_usd, 0) = 0 THEN NULL
+                    WHEN cost_source = 'catalog_estimated' AND (
+                        cost_usd_catalog IS NULL OR input_tokens IS NULL OR output_tokens IS NULL OR
+                        COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) <= 0
+                    ) THEN NULL
+                    ELSE cost_usd END AS measured_cost,
+               CASE WHEN input_tokens IS NOT NULL AND output_tokens IS NOT NULL
+                         AND COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) > 0
+                    THEN cost_usd_catalog ELSE NULL END AS measured_catalog
+          FROM oauth_usage_log o
+         WHERE o.created_at >= NOW() - (INTERVAL '1 day' * $1::int)
+    )
     SELECT o.call_source,
            o.model,
            o.cost_source,
@@ -337,20 +408,21 @@ COST_PER_SUCCESS_SQL = """
            (cs.id IS NOT NULL) AS session_is_chat,
            pj.status AS job_status,
            COUNT(*)::bigint AS calls,
-           SUM(o.cost_usd) AS cost_usd,
-           SUM(o.cost_usd_catalog) AS cost_usd_catalog,
-           COUNT(o.cost_usd_catalog)::bigint AS catalog_calls,
-           SUM(o.cost_usd) FILTER (
-               WHERE o.cost_usd IS NOT NULL AND o.cost_usd_catalog IS NOT NULL
+           SUM(o.measured_cost) AS cost_usd,
+           COUNT(o.measured_cost)::bigint AS measured_calls,
+           SUM(o.measured_catalog) AS cost_usd_catalog,
+           COUNT(o.measured_catalog)::bigint AS catalog_calls,
+           SUM(o.measured_cost) FILTER (
+               WHERE o.measured_cost IS NOT NULL AND o.measured_catalog IS NOT NULL
            ) AS both_cost_usd,
-           SUM(o.cost_usd_catalog) FILTER (
-               WHERE o.cost_usd IS NOT NULL AND o.cost_usd_catalog IS NOT NULL
+           SUM(o.measured_catalog) FILTER (
+               WHERE o.measured_cost IS NOT NULL AND o.measured_catalog IS NOT NULL
            ) AS both_catalog_usd,
            COALESCE(SUM(o.input_tokens), 0)::bigint AS input_tokens,
            COALESCE(SUM(o.output_tokens), 0)::bigint AS output_tokens,
            COALESCE(SUM(o.cache_read_tokens), 0)::bigint AS cache_read_tokens,
            COALESCE(SUM(o.cache_creation_tokens), 0)::bigint AS cache_creation_tokens
-      FROM oauth_usage_log o
+      FROM measured_usage o
       LEFT JOIN chat_sessions cs ON cs.id::text = o.session_id
       LEFT JOIN pipeline_jobs pj ON pj.job_id = o.job_id
      WHERE o.created_at >= NOW() - (INTERVAL '1 day' * $1::int)
@@ -365,6 +437,8 @@ async def fetch_cost_per_success(conn: Any, days: int = 7) -> Dict[str, Any]:
         "days": int(days),
         "source": "oauth_usage_log",
         "min_success_sample": MIN_SUCCESS_SAMPLE,
+        "min_cost_coverage_pct": MIN_COST_COVERAGE_PCT,
+        **cost_coverage(sum(it["measured_calls"] for it in items), sum(it["samples"] for it in items)),
         "by_surface": summarize_by_surface(items),
         "items": items,
         "notes": [
@@ -377,6 +451,8 @@ async def fetch_cost_per_success(conn: Any, days: int = 7) -> Dict[str, Any]:
             "성공 작업당 비용은 runner 표면만 정의된다(분모 pipeline_jobs.status='done'). "
             "chat/terminal_cli/service 는 분모 미정의로 NULL 이다.",
             "작업당 총비용은 by_surface 의 cost_per_success_usd 다(분모는 job_id 중복 제거). "
-            "items 의 cost_per_success_usd 는 같은 분모로 나눈 모델별 몫이라 더하면 by_surface 와 같다.",
+            "충분한 커버리지에서 items 의 모델별 몫을 더하면 by_surface 와 같다.",
+            "커버리지는 측정 호출/전체 호출이다. 비용출처별 건수와 별도로 비교 커버리지는 "
+            "같은 표면·모델의 모든 출처를 포함한다. 80% 미만은 insufficient_coverage 이다.",
         ],
     }

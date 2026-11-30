@@ -151,4 +151,27 @@ def serialize_row(row: Mapping[str, Any]) -> Dict[str, Any]:
     # 미검증 금액이 검증된 금액처럼 보이지 않게 한 칸 더 명시한다.
     if "price_status" in out:
         out["price_verified"] = out["price_status"] == "official_verified"
+    if "metrics_incumbent" in out and "metrics_candidate" in out:
+        from app.services.llm_cost_basis import MIN_COST_COVERAGE_PCT
+
+        coverages = []
+        for field in ("metrics_incumbent", "metrics_candidate"):
+            metrics = out.get(field) or {}
+            if not isinstance(metrics, dict):
+                metrics = {}
+            measured = metrics.get("measured_calls")
+            unmeasured = metrics.get("unmeasured_calls")
+            try:
+                measured, unmeasured = int(measured), int(unmeasured)
+                total = measured + unmeasured
+                coverage = measured / total * 100 if total > 0 and min(measured, unmeasured) >= 0 else 0.0
+            except (TypeError, ValueError):
+                coverage = 0.0
+            coverages.append(coverage)
+        sufficient = min(coverages) >= MIN_COST_COVERAGE_PCT
+        out["cost_comparison_status"] = "ok" if sufficient else "insufficient_coverage"
+        if not sufficient:
+            out["verdict"] = "insufficient_coverage"
+            for field in ("savings_pct", "cost_per_success_incumbent", "cost_per_success_candidate"):
+                out[field] = None
     return out
