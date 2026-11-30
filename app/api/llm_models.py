@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from app.core.db_pool import get_pool
 from app.services import cli_model_autoreg
 from app.services.model_registry import (
+    build_chat_preference_key,
     classify_stored_discovery_run,
     get_model_freshness_report,
     list_provider_discovery_freshness,
@@ -299,21 +300,7 @@ async def _ensure_model_routing_preferences_table() -> None:
 
 
 def _build_chat_preference_key(model_id: str, provider: str | None = None, preference_key: str | None = None) -> tuple[str, str, str]:
-    normalized_model = model_id.strip()
-    normalized_provider = (provider or "").strip().lower()
-    normalized_key = (preference_key or "").strip()
-    if normalized_key:
-        if normalized_key in {"mixture", "auto"}:
-            return "mixture", "auto", "mixture"
-        if not normalized_provider and ":" in normalized_key:
-            normalized_provider, normalized_model = normalized_key.split(":", 1)
-        return normalized_key, normalized_provider or "legacy", normalized_model
-    if normalized_model in {"mixture", "auto"}:
-        return "mixture", "auto", "mixture"
-    if ":" in normalized_model and not normalized_provider:
-        normalized_provider, normalized_model = normalized_model.split(":", 1)
-    normalized_provider = normalized_provider or "legacy"
-    return f"{normalized_provider}:{normalized_model}", normalized_provider, normalized_model
+    return build_chat_preference_key(model_id, provider, preference_key)
 
 
 def _routing_availability(row: Any) -> str:

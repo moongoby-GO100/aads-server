@@ -1016,3 +1016,71 @@ def test_build_registry_snapshots_includes_tier_field():
             if alias_row["provider"] == "anthropic":
                 assert "tier" in alias_row, f"tier key missing in alias row: {alias_row['model_id']}"
                 assert alias_row["tier"] is None
+
+
+class _HideConn:
+    def __init__(self, regclass="chat_model_preferences"):
+        self.regclass = regclass
+        self.executed: list[tuple[str, tuple]] = []
+
+    async def fetchval(self, sql, *args):
+        return self.regclass
+
+    async def execute(self, sql, *args):
+        self.executed.append((sql, args))
+
+
+@pytest.mark.asyncio
+async def test_default_hidden_openrouter_inserts_hidden_row():
+    conn = _HideConn()
+    n = await model_registry._hide_default_provider_models(
+        conn, [{"provider": "openrouter", "model_id": "x"}]
+    )
+    key = model_registry.build_chat_preference_key("x", "openrouter")
+    assert n == 1 and len(conn.executed) == 1
+    sql, args = conn.executed[0]
+    assert "is_hidden" in sql and "TRUE" in sql
+    assert args == (key[0], key[1], key[2])
+    assert args[0] == "openrouter:x"
+
+
+@pytest.mark.asyncio
+async def test_default_hidden_preserves_existing_rows_via_do_nothing():
+    conn = _HideConn()
+    await model_registry._hide_default_provider_models(
+        conn, [{"provider": "openrouter", "model_id": "x"}]
+    )
+    assert "ON CONFLICT (preference_key) DO NOTHING" in conn.executed[0][0]
+
+
+@pytest.mark.asyncio
+async def test_default_hidden_skips_other_providers():
+    conn = _HideConn()
+    n = await model_registry._hide_default_provider_models(
+        conn,
+        [{"provider": "anthropic", "model_id": "claude-x"}, {"provider": "openai", "model_id": "g"}],
+    )
+    assert n == 0 and conn.executed == []
+
+
+def test_chat_preference_key_wrapper_matches_service():
+    from app.api import llm_models
+
+    cases = [
+        ("claude-x", "anthropic", None),
+        ("openrouter:a/b", None, None),
+        ("mixture", None, None),
+        ("auto", None, None),
+        ("m", "OpenAI", "custom:key"),
+    ]
+    for mid, prov, pk in cases:
+        assert llm_models._build_chat_preference_key(mid, prov, pk) == model_registry.build_chat_preference_key(mid, prov, pk)
+
+
+@pytest.mark.asyncio
+async def test_default_hidden_skips_when_table_missing():
+    conn = _HideConn(regclass=None)
+    n = await model_registry._hide_default_provider_models(
+        conn, [{"provider": "openrouter", "model_id": "x"}]
+    )
+    assert n == 0 and conn.executed == []

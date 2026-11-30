@@ -3672,6 +3672,49 @@ def _would_zero_anthropic_executable(current: Sequence[Mapping[str, Any]], model
     )
 
 
+
+DEFAULT_HIDDEN_PROVIDERS = ('openrouter',)
+
+
+def build_chat_preference_key(model_id: str, provider: str | None = None, preference_key: str | None = None) -> tuple[str, str, str]:
+    normalized_model = model_id.strip()
+    normalized_provider = (provider or "").strip().lower()
+    normalized_key = (preference_key or "").strip()
+    if normalized_key:
+        if normalized_key in {"mixture", "auto"}:
+            return "mixture", "auto", "mixture"
+        if not normalized_provider and ":" in normalized_key:
+            normalized_provider, normalized_model = normalized_key.split(":", 1)
+        return normalized_key, normalized_provider or "legacy", normalized_model
+    if normalized_model in {"mixture", "auto"}:
+        return "mixture", "auto", "mixture"
+    if ":" in normalized_model and not normalized_provider:
+        normalized_provider, normalized_model = normalized_model.split(":", 1)
+    normalized_provider = normalized_provider or "legacy"
+    return f"{normalized_provider}:{normalized_model}", normalized_provider, normalized_model
+
+
+async def _hide_default_provider_models(conn: Any, model_rows: Iterable[Mapping[str, Any]]) -> int:
+    """기본 숨김 회사 모델을 chat_model_preferences 에 숨김으로 넣는다. 기존 행은 보존."""
+    targets = [r for r in model_rows if str(r.get("provider") or "").lower() in DEFAULT_HIDDEN_PROVIDERS]
+    if not targets:
+        return 0
+    if await conn.fetchval("SELECT to_regclass('chat_model_preferences')") is None:
+        return 0
+    count = 0
+    for row in targets:
+        key, provider, model_id = build_chat_preference_key(str(row["model_id"]), str(row["provider"]))
+        await conn.execute(
+            "INSERT INTO chat_model_preferences "
+            "(preference_key, provider, model_id, is_hidden, updated_by, updated_at) "
+            "VALUES ($1, $2, $3, TRUE, 'default-hidden-provider', NOW()) "
+            "ON CONFLICT (preference_key) DO NOTHING",
+            key, provider, model_id,
+        )
+        count += 1
+    return count
+
+
 async def _sync_model_registry_locked(*, triggered_by: str = "system", reason: str = "") -> dict[str, Any]:
     sync_token = uuid.uuid4().hex
     pool = get_pool()
@@ -3931,6 +3974,14 @@ async def _sync_model_registry_locked(*, triggered_by: str = "system", reason: s
                         fallback_group,
                         lookup_failed,
                     )
+
+                await _hide_default_provider_models(
+                    conn,
+                    [r for r in model_rows if not (
+                        (preserve_agy_cli_rows and r["provider"] == "antigravity")
+                        or (preserve_codex_cli_rows and r["provider"] == "codex")
+                    )],
+                )
 
                 await conn.execute(
                     """
