@@ -6991,7 +6991,10 @@ claim_approved_job() {
     db_exec "UPDATE pipeline_jobs SET status='deploying', phase='deploying', updated_at=NOW()
              WHERE job_id = (
                 SELECT job_id FROM pipeline_jobs
-                WHERE status='approved' $filter
+                WHERE (status='approved' OR (project='AADS' AND status='queued'
+                    AND phase='deploy_handoff_wait'
+                    AND logs @> '[{\"event\":\"deploy_handoff_wait\"}]'::jsonb
+                    AND updated_at < NOW() - INTERVAL '30 seconds')) $filter
                 ORDER BY updated_at ASC LIMIT 1
                 FOR UPDATE SKIP LOCKED
              )
@@ -9837,6 +9840,8 @@ follow_autoheal_successor() {
 DEPLOY_LOCK_MAX_WAIT_SEC="${DEPLOY_LOCK_MAX_WAIT_SEC:-900}"
 DEPLOY_LOCK_BACKOFF_SEC="${DEPLOY_LOCK_BACKOFF_SEC:-10 30 60}"
 DEPLOY_LOCK_WAIT_PHASE="deploy_lock_wait"
+# No deploy process sleeps in this phase; only the delayed approved claim resumes it.
+DEPLOY_HANDOFF_WAIT_PHASE="deploy_handoff_wait"
 
 acquire_deploy_lock_with_requeue() {
     local job_id="$1" project="$2" session_id="$3"
@@ -9944,6 +9949,77 @@ acct_release_via_aads() {
     return 1
 }
 
+# Missing cross-host handoffs alone are retryable. Existing paths always reach the strict preflight.
+deploy_restore_missing_handoff() {
+    local job_id="$1" session_id="$2" repo="$3" wt="$4" sha="$5"
+    local host alias tip="" src remote_repo attempt max="${RUNNER_DEPLOY_HANDOFF_WAIT_MAX:-3}"
+    local incoming="refs/runner-handoff-pull/${job_id}-$$"
+    [[ ! -e "$wt" && ! -L "$wt" ]] || return 0
+    [[ "$job_id" =~ ^[A-Za-z0-9_-]+$ && "$sha" =~ ^[0-9a-f]{40}$ \
+        && "$wt" == "/tmp/aads-wt-${job_id}" && "$repo" =~ ^/[A-Za-z0-9._/-]+$ ]] || {
+        _fail_job "$job_id" "$session_id" "deploy_worktree_not_isolated" "handoff identity/path invalid"
+        return 1
+    }
+    host=$(db_exec "SELECT COALESCE(runner_host,'') FROM pipeline_jobs WHERE job_id='${job_id}';") || return 1
+    [[ -n "$host" && "$host" != "${RUNNER_HOST_NAME:-}" && "$host" != "${RUNNER_HOSTNAME:-}" && "$host" != "$(hostname -s)" ]] || return 0
+    [[ "$host" =~ ^[A-Za-z0-9._-]+$ ]] || {
+        _fail_job "$job_id" "$session_id" "deploy_worktree_not_isolated" "handoff host invalid"
+        return 1
+    }
+    if git -C "$repo" show-ref --verify --quiet "refs/runner-handoff/${job_id}"; then
+        tip=$(git -C "$repo" rev-parse --verify "refs/runner-handoff/${job_id}^{commit}") || tip="invalid"
+    else
+        alias=$(runner_artifact_ssh_alias "$host") || alias="$host"
+        [[ "$alias" =~ ^[A-Za-z0-9._-]+$ ]] || return 1
+        # Discover the source repository from its registered job worktree, never from shell input.
+        remote_repo=$(timeout 30 ssh -o BatchMode=yes -o ConnectTimeout=8 "$alias" \
+            "git -C '$wt' rev-parse --path-format=absolute --git-common-dir" </dev/null 2>/dev/null) || remote_repo=""
+        if [[ -n "$remote_repo" && ! "$remote_repo" =~ ^/[A-Za-z0-9._/-]+/\.git$ ]]; then
+            _fail_job "$job_id" "$session_id" "deploy_worktree_not_isolated" "handoff remote repository path invalid"
+            return 1
+        fi
+        remote_repo="${remote_repo%/.git}"
+        # Handoff sweep uses the same absolute repository path on both hosts if the source worktree was removed.
+        remote_repo="${remote_repo:-$repo}"
+        for src in "refs/runner-artifacts/${job_id}" "refs/runner-handoff/${job_id}"; do
+            if GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=8" timeout 60 \
+                git -C "$repo" fetch --no-tags "$alias:$remote_repo" "$src:$incoming" </dev/null >/dev/null 2>&1; then
+                tip=$(git -C "$repo" rev-parse --verify "${incoming}^{commit}") || tip="invalid"
+                git -C "$repo" update-ref -d "$incoming" >/dev/null 2>&1 || true
+                break
+            fi
+        done
+    fi
+    if [[ -n "$tip" ]]; then
+        if [[ "$tip" != "$sha" ]]; then
+            _fail_job "$job_id" "$session_id" "deploy_worktree_not_isolated" "handoff SHA mismatch expected=$sha actual=$tip"
+            return 1
+        fi
+        if git -C "$repo" worktree add --detach "$wt" "$sha" >/dev/null 2>&1; then
+            log "  DEPLOY_HANDOFF_PULL_OK job=$job_id sha=$sha"
+            return 0
+        fi
+        _fail_job "$job_id" "$session_id" "deploy_worktree_not_isolated" "handoff worktree creation/ownership failed"
+        return 1
+    fi
+    log "  DEPLOY_HANDOFF_PULL_FAILED job=$job_id host=$host"
+    [[ "$max" =~ ^[1-9][0-9]{0,5}$ ]] || max=3
+    # Persist the attempt and state together; ordinary execution/model retry budgets are untouched.
+    attempt=$(db_exec "UPDATE pipeline_jobs SET
+        logs=COALESCE(logs,'[]'::jsonb) || jsonb_build_array(jsonb_build_object('event','deploy_handoff_wait','ts',NOW()::text)),
+        status='queued', phase='${DEPLOY_HANDOFF_WAIT_PHASE}', updated_at=NOW()
+        WHERE job_id='${job_id}' AND status='deploying'
+        RETURNING (SELECT count(*) FROM jsonb_array_elements(logs) e WHERE e->>'event'='deploy_handoff_wait');") || return 1
+    [[ "$attempt" =~ ^[0-9]+$ ]] || return 1
+    if (( attempt > max )); then
+        _fail_job "$job_id" "$session_id" "deploy_worktree_not_isolated" "handoff_missing attempts=$attempt/$max"
+    else
+        log "  DEPLOY_HANDOFF_REQUEUE job=$job_id attempt=$attempt/$max"
+        record_runner_event "$job_id" "deploy_handoff_requeued" "queued" "$DEPLOY_HANDOFF_WAIT_PHASE" "" "" "" "" "{\"attempt\":$attempt,\"max\":$max}"
+    fi
+    return 1
+}
+
 deploy_job() {
     local job_id="$1" project="$2" session_id="$3"
     local _job_instruction=""
@@ -9996,6 +10072,11 @@ deploy_job() {
     local expected_sha current_sha
     expected_sha=$(db_exec "SELECT COALESCE(commit_hash,'') FROM pipeline_jobs WHERE job_id='${job_id}';" 2>/dev/null | tr -d '[:space:]') || expected_sha=""
     if [[ "$project" == "AADS" ]]; then
+        if ! deploy_restore_missing_handoff "$job_id" "$session_id" "$main_workdir" "$worktree_dir" "$expected_sha"; then
+            _release_deploy_lock "$project" "$job_id"
+            promote_next_queued "$project"
+            return 1
+        fi
         if ! deploy_isolated_git_preflight "$job_id" "$project" "$session_id" "$main_workdir" "$worktree_dir" "$expected_sha"; then
             _release_deploy_lock "$project" "$job_id"
             promote_next_queued "$project"
