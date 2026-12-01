@@ -27,7 +27,15 @@ _fail_job() { echo "FAIL:$3:$4"; }
 '''
 
 
-def run(body, instruction='', **env):
+def with_section(instruction, raw=False):
+    """새 계약: 사전 검증 명령은 '## 검증 명령' 절에서만 추출된다. 절 없는 기존 입력은 절로 감싼다."""
+    if raw or re.search(r'^#{2,3}[ \t]*검증[ \t]*명령[ \t]*$', instruction, re.M):
+        return instruction
+    return '## 검증 명령\n' + instruction
+
+
+def run(body, instruction='', raw=False, **env):
+    instruction = with_section(instruction, raw)
     return subprocess.run(['bash', '-euc', FUNCTIONS + '\n' + STUB + '\n' + body],
                           input=instruction, text=True, capture_output=True,
                           env={**os.environ, **env})
@@ -61,7 +69,8 @@ def test_rc_table(command, rc, expected):
     assert result.stdout == expected
 
 
-def gate(tmp_path, instruction, **env):
+def gate(tmp_path, instruction, raw=False, **env):
+    instruction = with_section(instruction, raw)
     (tmp_path / 'target').touch(exist_ok=True)
     return run('pre_review_self_verify job session "$DIR" "$INST"; '
                'printf "PREFIX:%s" "$SELF_VERIFY_PREFIX"',
@@ -163,7 +172,7 @@ def test_busy_lock_fails_open_and_reaches_review(tmp_path):
         fcntl.flock(held, fcntl.LOCK_EX)
         result = run('pre_review_self_verify job session "$DIR" "$INST"; '
                      'echo AI_REVIEW; printf "%s" "$SELF_VERIFY_PREFIX"',
-                     DIR=str(tmp_path), INST='pytest target',
+                     DIR=str(tmp_path), INST='## 검증 명령\npytest target',
                      RUNNER_HEAVY_DIR=str(lane), PIPELINE_SELF_VERIFY_LOCK_WAIT_SEC='1',
                      PIPELINE_SELF_VERIFY_TIMEOUT_SEC='1')
     assert result.returncode == 0
@@ -281,9 +290,10 @@ def test_failure_summary_includes_recall_skip_reason(tmp_path):
     executable = bin_dir / 'pytest'
     executable.write_text('#!/bin/bash\nexit 1\n')
     executable.chmod(0o755)
-    result = run('if pre_review_self_verify job session "$DIR" "pytest target"; '
+    result = run('if pre_review_self_verify job session "$DIR" "$INST"; '
                  'then exit 9; fi; printf "SUMMARY:%s" "$SELF_VERIFY_PREFIX"',
-                 DIR=str(tmp_path), RUNNER_HEAVY_DIR=str(tmp_path / 'lane'),
+                 DIR=str(tmp_path), INST='## 검증 명령\npytest target',
+                 RUNNER_HEAVY_DIR=str(tmp_path / 'lane'),
                  PATH=f'{bin_dir}:{os.environ["PATH"]}')
     assert result.returncode == 0
     assert 'SUMMARY:[Runner self-verify]' in result.stdout
@@ -321,11 +331,12 @@ def test_bad_directory_fails_open(tmp_path, bad_lane):
     lane = tmp_path / 'lane'
     if bad_lane:
         lane.write_text('not a directory')
-    result = run('pre_review_self_verify job session "$DIR" "pytest target"; echo AI_REVIEW',
+    result = run('pre_review_self_verify job session "$DIR" "$INST"; echo AI_REVIEW',
                  DIR=str(tmp_path if bad_lane else tmp_path / 'missing'),
+                 INST='## 검증 명령\npytest target',
                  RUNNER_HEAVY_DIR=str(lane))
     assert result.returncode == 0
-    assert ('self_verify_skipped_bad_dir' if bad_lane else 'self_verify_skipped_missing_path') in result.stdout
+    assert 'self_verify_skipped_bad_dir' in result.stdout
     assert 'self_verify_lock_unavailable' not in result.stdout
     assert 'self_verify_failed' not in result.stdout
     assert 'AI_REVIEW' in result.stdout
@@ -499,9 +510,11 @@ def test_glob_option_argument_not_expanded(tmp_path):
     assert 'glob 매치 0건' not in result.stdout
 
 
-def test_prose_is_skipped_as_missing_path(tmp_path):
-    result = run(f'self_verify_extract {tmp_path}', 'pytest PASS(출력 첨부), 개선 전후 1개월 처리 시간 실측표')
-    assert result.stdout.startswith('skipped_missing_path\t')
+def test_prose_outside_section_is_ignored(tmp_path):
+    result = run(f'self_verify_extract {tmp_path}', 'pytest PASS(출력 첨부), 개선 전후 1개월 처리 시간 실측표\n## 검증 명령\n', raw=True)
+    assert result.stdout == ''
+    result = run(f'self_verify_extract {tmp_path}', 'pytest PASS(출력 첨부), 개선 전후', raw=True)
+    assert result.stdout == 'no_section\t\n'
 
 
 @pytest.mark.parametrize('command', ['pytest', 'python3 -m pytest', 'python -m pytest -k expression'])
@@ -510,19 +523,19 @@ def test_no_target_skipped(tmp_path, command):
     assert result.stdout.startswith('skipped_no_target\t')
 
 
-@pytest.mark.parametrize('heading', ['검증 명령', '검증명령', 'Verification commands'])
+@pytest.mark.parametrize('heading', ['검증 명령', '검증명령'])
 def test_section_restricts_candidates(tmp_path, heading):
     (tmp_path / 'inside').touch()
     (tmp_path / 'outside').touch()
-    instruction = f'pytest outside\n## {heading}\n`pytest inside`\n## 완료\npytest outside'
+    instruction = f'`pytest outside`\n## {heading}\n`pytest inside`\n## 완료\npytest outside'
     assert run(f'self_verify_extract {tmp_path}', instruction).stdout.splitlines() == ['command\tpytest inside']
 
 
 def test_missing_path_gate_proceeds_to_review(tmp_path):
-    result = gate(tmp_path, 'pytest missing')
+    # 새 계약: 절 안 명령은 경로 존재 여부로 걸러내지 않는다(test_section_missing_file_fails 참조).
+    result = gate(tmp_path, 'pytest missing', raw=True)
     assert result.returncode == 0
-    assert 'EVENT:self_verify_skipped_missing_path' in result.stdout
-    assert 'skipped_missing_path: pytest missing; AI 검수 진행' in result.stdout
+    assert 'EVENT:self_verify_skipped_no_section' in result.stdout
     assert 'self_verify_failed' not in result.stdout
 
 
@@ -566,7 +579,7 @@ def test_tsc_uses_changed_project_directory(tmp_path):
     compiler.chmod(0o755)
     result = run('actual_changed_files=frontend/src/x.tsx; '
                  'pre_review_self_verify job session "$DIR" "$INST"; printf "%s" "$SELF_VERIFY_PREFIX"',
-                 DIR=str(tmp_path), INST='`npx tsc --noEmit`',
+                 DIR=str(tmp_path), INST='## 검증 명령\n`npx tsc --noEmit`',
                  RUNNER_HEAVY_DIR=str(tmp_path / 'lane'))
     assert result.returncode == 0, result.stderr
     assert (project / 'ran-in').read_text().strip() == str(project)
@@ -627,3 +640,47 @@ def test_isolated_wrapper_dispatch_before_lock_and_maps_unavailable(tmp_path):
                              '--review-evidence-isolated', 'tests/unit'], capture_output=True, text=True)
     assert result.returncode == 2
     assert 'isolated-only' not in result.stdout
+
+
+# --- '## 검증 명령' 절 전용 추출 계약 ---
+def test_section_only_ignores_backticks_outside(tmp_path):
+    (tmp_path / 'a').touch()
+    inst = '`pytest outside`\n## 검증 명령\n`pytest a`\n'
+    result = run(f'self_verify_extract {tmp_path}', inst)
+    assert result.stdout.splitlines() == ['command\tpytest a']
+
+
+def test_no_section_prints_only_no_section(tmp_path):
+    result = run(f'self_verify_extract {tmp_path}', '`pytest a`\npytest b\n', raw=True)
+    assert result.stdout == 'no_section\t\n'
+    assert 'command\t' not in result.stdout
+
+
+def test_rework_and_background_lines_ignored_inside_section(tmp_path):
+    inst = ('## 검증 명령\nREWORK_OF: `pytest old`\nRESUBMIT_OF: `pytest old2`\n'
+            'AUTO_REWORK_OF: `pytest x`\nRETRY_OF_LINK: `pytest y`\n배경 `pytest z`\n`pytest ok`\n')
+    result = run(f'self_verify_extract {tmp_path}', inst)
+    assert result.stdout.splitlines() == ['command\tpytest ok']
+
+
+def test_section_ends_at_next_heading(tmp_path):
+    inst = '### 검증 명령\n`pytest in`\n## 완료 기준\n`pytest after`\n## 검증 명령\n`pytest again`\n'
+    result = run(f'self_verify_extract {tmp_path}', inst)
+    assert result.stdout.splitlines() == ['command\tpytest in', 'command\tpytest again']
+
+
+def test_pre_review_no_section_returns_zero_with_warning(tmp_path):
+    result = gate(tmp_path, '`pytest target`', raw=True)
+    assert result.returncode == 0
+    assert 'self_verify_skipped_no_section' in result.stdout
+    assert "PREFIX:[Runner self-verify] skipped: 지시서에 '## 검증 명령' 절 없음 — AI 검수 진행" in result.stdout
+
+
+def test_section_keeps_unsafe_and_limit(tmp_path):
+    for n in 'abcd':
+        (tmp_path / n).touch()
+    inst = '## 검증 명령\n`pytest a; rm -rf /`\n`pytest a`\n`pytest b`\n`pytest c`\n`pytest d`\n'
+    result = run(f'self_verify_extract {tmp_path}', inst)
+    lines = result.stdout.splitlines()
+    assert lines[0].startswith('skipped_unsafe\t')
+    assert [l for l in lines if l.startswith('command\t')] == ['command\tpytest a', 'command\tpytest b', 'command\tpytest c']
