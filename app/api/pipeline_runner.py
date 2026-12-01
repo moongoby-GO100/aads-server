@@ -452,6 +452,55 @@ def _in_prohibit_context(line: str, col: int, end_col: int) -> bool:
     )
 
 
+# 같은 줄(목록 항목)에 비쓰기 표현(보존·읽기만·참조·근거 등)이 있으면 경로가 앞/뒤 어디에 있든
+# 쓰기 대상에서 뺀다. 같은 줄에 쓰기 표현이 함께 있으면 기존처럼 쓰기로 둔다(미탐보다 오탐 허용).
+_NONWRITE_LINE_RE = re.compile(
+    r"보존|(?:변경|수정)\s*금지|(?:(?:수정|변경)하|바꾸|건드리|손대)지\s*(?:않|말)"
+    r"|읽기\s*만|읽기[ \t]+전용|참조|근거\s*[:：]|호출처|대조",
+)
+_WRITE_LINE_RE = re.compile(
+    r"(?:수정|변경|추가|편집|신규)\s*[:：]|고친다|고쳐|추가한다|변경한다|수정한다|수정함|수정하라|수정해|수정할"
+    r"|허용\s*파일|TARGET",
+    re.IGNORECASE,
+)
+
+
+def _in_nonwrite_line_context(line: str) -> bool:
+    """줄 단위 비쓰기 문맥인지(쓰기 표현이 함께 있으면 False)."""
+    if _WRITE_LINE_RE.search(line):
+        return False
+    return bool(_NONWRITE_LINE_RE.search(line))
+
+
+_LIST_MARK_RE = re.compile(r"^(\s*)(?:[-*]|\d+[.)])\s+")
+
+
+def _nonwrite_item_lines(lines: list[str]) -> set[int]:
+    """비쓰기 표현이 있는 목록 머리 줄을 따르는 들여쓰기 이어짐 줄 번호를 모은다.
+
+    항목의 끝은 다음 목록 표시·빈 줄·들여쓰기 감소(머리 줄 이하)로 판정한다.
+    """
+    out: set[int] = set()
+    i = 0
+    while i < len(lines):
+        m = _LIST_MARK_RE.match(lines[i])
+        if m and _in_nonwrite_line_context(lines[i]):
+            head_indent = len(m.group(1))
+            j = i + 1
+            while j < len(lines):
+                nxt = lines[j]
+                if not nxt.strip() or _LIST_MARK_RE.match(nxt):
+                    break
+                if len(nxt) - len(nxt.lstrip()) <= head_indent:
+                    break
+                out.add(j)
+                j += 1
+            i = j
+            continue
+        i += 1
+    return out
+
+
 def _is_exec_only_script(line: str, col: int, end_col: int, path: str) -> bool:
     """본문의 같은 구절에서 실행만 요청한 스크립트는 쓰기 추정에서 제외한다."""
     start, end = 0, len(line)
@@ -478,18 +527,21 @@ def _scan_instruction_paths(
     *,
     exclude_header_lines: bool = True,
     skipped: dict[str, str] | None = None,
+    nonwrite_context: bool = False,
 ) -> set[str]:
     """지시문 본문에서 경로처럼 생긴 토큰을 모은다.
 
     제외: 실행 명령 인자·명시 머리표 줄·루트 핸드오버, 금지/참조 문맥 절에서만 등장한 경로,
     TARGET 저장소가 선언돼 있을 때 저장소 근거 없이 다른 저장소로 추정된 경로.
-    `skipped` 를 주면 제외된 경로 → 사유("prohibit"|"other_repo")를 채운다(판단 근거 기록용).
+    `nonwrite_context` 는 legacy 판정(TARGET_FILES 미선언)에서만 켠다 — 명시 모드 결과는 바꾸지 않는다.
+    `skipped` 를 주면 제외된 경로 → 사유("prohibit"|"nonwrite_context"|"other_repo")를 채운다(판단 근거 기록용).
     """
     files: set[str] = set()
     dropped: dict[str, str] = {}
     lines = text.splitlines()
     header_lines = _header_excluded_lines(text) if exclude_header_lines else set()
     target_repo = _declared_target_repo(text)
+    cont_lines = _nonwrite_item_lines(lines) if nonwrite_context else set()
     matches = list(_TARGET_FILE_RE.finditer(text)) + list(_SPECIAL_TARGET_RE.finditer(text))
     for match in matches:
         line_idx = text.count("\n", 0, match.start())
@@ -513,6 +565,12 @@ def _scan_instruction_paths(
             line, match.start() - line_start, match.end() - line_start,
         ):
             dropped.setdefault(normalized, "prohibit")
+            continue
+        if nonwrite_context and (
+            (line_idx in cont_lines and not _WRITE_LINE_RE.search(line))
+            or _in_nonwrite_line_context(line)
+        ):
+            dropped.setdefault(normalized, "nonwrite_context")
             continue
         if (
             target_repo
@@ -579,7 +637,7 @@ class _WriteScope:
         else:
             kind = "본문 경로 추정"
         notes = []
-        for why, label in (("prohibit", "금지·참조 문맥"), ("other_repo", "타 저장소")):
+        for why, label in (("prohibit", "금지·참조 문맥"), ("nonwrite_context", "비쓰기 줄 문맥"), ("other_repo", "타 저장소")):
             n = sum(1 for _p, w in self.skipped if w == why)
             if n:
                 notes.append(f"{label} {n}건 제외")
@@ -716,6 +774,7 @@ def _parse_write_scope(instruction: str) -> _WriteScope:
     legacy_skipped: dict[str, str] = {}
     legacy = _scan_instruction_paths(
         text, exclude_header_lines=not error, skipped=legacy_skipped,
+        nonwrite_context=True,
     )
     if error or not write:
         return _WriteScope(
