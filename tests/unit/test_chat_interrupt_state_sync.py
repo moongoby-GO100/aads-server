@@ -39,12 +39,33 @@ class Conn:
     async def execute(self, sql, *args):
         count = 0
         if 'ilc:promote_completed' in sql:
+            # Verify all three SQL scope conditions are present (normalized whitespace)
+            normalized_sql = re.sub(r'\s+', ' ', sql)
+            has_null_check = '$2::uuid IS NULL' in normalized_sql
+            has_execution_scope = 's.applied_execution_id = $2::uuid' in normalized_sql
+            has_no_state_check = 'NOT EXISTS (SELECT 1 FROM chat_interrupt_states s WHERE s.message_id = m.id)' in normalized_sql
+            has_full_scope = has_null_check and has_execution_scope and has_no_state_check
+
             for mid, m in self.messages.items():
                 state = self.states.get(mid)
-                scoped = 'EXISTS' in sql and 'applied_execution_id' in sql
-                eligible = not scoped or args[1] is None or state is None or (
-                    state['session_id'] == args[0] and state['state'] in ('APPLIED', 'WORKING')
-                    and state.get('applied_execution_id') in (None, args[1]))
+                # Only apply scope restriction if all three SQL conditions are present
+                if has_full_scope:
+                    # With proper scope: execution_id=None means session-wide, else scoped to execution
+                    if args[1] is None:
+                        # Promote all in this session
+                        eligible = True
+                    elif state is None:
+                        # Legacy message without state row - promote
+                        eligible = True
+                    else:
+                        # Must have state row, correct session, correct state, and correct execution
+                        eligible = (state['session_id'] == args[0] and
+                                  state['state'] in ('APPLIED', 'WORKING') and
+                                  state.get('applied_execution_id') in (None, args[1]))
+                else:
+                    # Scope conditions missing - session-wide promotion (regression if SQL changed)
+                    eligible = True
+
                 if m['session_id'] == args[0] and m['role'] == 'user' and m['intent'] == 'interrupt_applied' and eligible:
                     m['intent'] = 'interrupt_completed'
                     count += 1
