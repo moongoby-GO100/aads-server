@@ -7282,7 +7282,87 @@ acct_repo_is_aads_server() {
     [[ "$origin_url" =~ ${AADS_SERVER_ORIGIN_RE:-[:/]moongoby-go100/aads-server(\.git)?/?$} ]]
 }
 
+
+# Standalone for remote runners, which may not have the API Python package.
+# Keep the support ladder identical to session_effort.resolve_for_provider.
+runner_effort_payload() {
+    python3 - "$@" <<'PYCODE'
+import json, sys
+requested, model, provider, previous = sys.argv[1:]
+ladder = ('low', 'medium', 'high', 'xhigh', 'max')
+m = model.removeprefix('codex:').removeprefix('litellm:').lower()
+supported = ()
+if provider == 'codex_cli':
+    supported = ladder[:-1]
+elif provider == 'claude_cli':
+    if any(k in m for k in ('fable-5','mythos-5','opus-5','sonnet-5','opus-4-8','opus-4-7')):
+        supported = ladder
+    elif any(k in m for k in ('opus-4-6','sonnet-4-6')):
+        supported = ('low','medium','high','max')
+    elif 'opus-4-5' in m:
+        supported = ladder[:3]
+elif provider == 'litellm' and m == 'gpt-6-sol':
+    # ReAct always uses tools: same rule as resolve_for_provider(has_tools=True).
+    supported = ladder
+value = None
+if requested in ladder and supported:
+    value = min(supported, key=lambda x: (abs(ladder.index(x)-ladder.index(requested)), ladder.index(x)))
+    if provider == 'litellm':
+        value = 'none'
+print(json.dumps(dict(model=model, provider=provider,
+    value=(value if value is not None else '미지원(모델 기본값)') if requested else '모델 기본값', sent=value,
+    fallback_from=previous if previous and previous != model else None), ensure_ascii=False))
+PYCODE
+}
+
+# 컨테이너 경로(container:<이름>)는 이미지에 구워진 /app/scripts/litellm_runner.py 를 docker exec 로 검사한다.
+# fail-closed: 컨테이너 없음·docker 오류(125 등)·grep 미발견은 모두 미지원으로 취급해 인자를 넘기지 않는다.
+runner_script_supports_effort() {
+    local script="$1"
+    if [[ "$script" == container:* ]]; then
+        docker exec "${script#container:}" grep -q -- '--reasoning-effort' /app/scripts/litellm_runner.py >/dev/null 2>&1
+    else
+        grep -q -- '--reasoning-effort' "$script"
+    fi
+}
+
+runner_prepare_effort() {
+    local job_id="$1" model="$2" provider="$3" previous="$4" script="${5:-}" requested="" payload="" sent="" safe_job safe_payload
+    runner_effort_args=()
+    safe_job=$(sql_escape "$job_id")
+    requested=$(_psql_cmd -At -c "SELECT COALESCE(to_jsonb(p)->>'reasoning_effort_requested', (SELECT e->>'value' FROM jsonb_array_elements(COALESCE(p.logs,'[]'::jsonb)) WITH ORDINALITY AS t(e,n) WHERE e->>'event'='effort_requested' ORDER BY n DESC LIMIT 1), '') FROM pipeline_jobs p WHERE job_id=$safe_job;" 2>/dev/null) || requested="__lookup_failed__"
+    if [[ "$requested" != "__lookup_failed__" ]]; then
+        payload=$(runner_effort_payload "$requested" "$model" "$provider" "$previous") || payload=""
+        sent=$(python3 -c 'import json,sys;print(json.loads(sys.argv[1])["sent"] or "")' "$payload" 2>/dev/null) || payload=""
+    fi
+    if [[ "$requested" == "__lookup_failed__" || -z "$payload" ]]; then
+        log "WARNING: effort lookup failed job=$job_id; using model default"
+        payload=$(python3 -c 'import json,sys; print(json.dumps(dict(model=sys.argv[1], provider=sys.argv[2], value="모델 기본값", sent=None, note="effort lookup failed", fallback_from=sys.argv[3] if sys.argv[3] and sys.argv[3] != sys.argv[1] else None), ensure_ascii=False))' "$model" "$provider" "$previous") || return 0
+        sent=""
+    elif [[ "$provider" == litellm && -n "$sent" && -n "$script" ]] && ! runner_script_supports_effort "$script"; then
+        payload=$(python3 -c 'import json,sys; p=json.loads(sys.argv[1]); p.update(sent=None, note="runner script unsupported"); print(json.dumps(p, ensure_ascii=False))' "$payload") || return 0
+        sent=""
+    fi
+    if [[ -n "$sent" ]]; then
+        case "$provider" in
+            claude_cli) runner_effort_args=(--effort "$sent") ;;
+            codex_cli) runner_effort_args=(-c "model_reasoning_effort=\"$sent\"") ;;
+            litellm) runner_effort_args=(--reasoning-effort "$sent") ;;
+        esac
+    fi
+    safe_payload=$(sql_escape "$payload")
+    # Dynamic SQL is needed so pre-migration schemas can still run jobs.
+    db_update "DO \$effort\$ BEGIN
+        IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='pipeline_jobs' AND column_name='reasoning_effort_applied') THEN
+            EXECUTE 'UPDATE pipeline_jobs SET reasoning_effort_applied=\$1 WHERE job_id=\$2' USING $safe_payload::jsonb, $safe_job;
+        END IF;
+        UPDATE pipeline_jobs SET logs=COALESCE((SELECT jsonb_agg(e) FROM jsonb_array_elements(COALESCE(logs,'[]'::jsonb)) e WHERE e->>'event' IS DISTINCT FROM 'effort_applied'),'[]'::jsonb) || jsonb_build_array(jsonb_build_object('event','effort_applied','ts',NOW(),'applied',$safe_payload::jsonb)) WHERE job_id=$safe_job;
+    END \$effort\$;" || log "WARNING: effort applied record failed job=$job_id"
+    log "effort_applied job=$job_id $payload"
+}
+
 run_job() {
+    local effort_previous_model=""
     local job_id="$1" project="$2" instruction="$3" session_id="$4" max_cycles="$5" job_model="${6:-auto}" job_size="${7:-M}" parallel_group="${8:-}"
 
     # 작업 시작마다 산출물 폴더 보장 (AADS-RUNNER-ARTIFACT-DIR-PER-JOB-20261116)
@@ -7776,6 +7856,7 @@ ${resume_brief}${safe_instruction}"
         local -a RUNNER_WORKER_GIT_ENV
         runner_worker_git_env
         local runner_kind="claude_cli"
+        local runner_effort_args=()
         local claude_json_output="text"
         _worker_nice_applied=false
         (( _worker_nice > 0 )) && _worker_nice_applied=true
@@ -7831,6 +7912,9 @@ ${resume_brief}${safe_instruction}"
             # codex:default -> 모델 미지정(Codex CLI 기본값), 그 외 -> -m 지정
             [[ "$codex_model_name" != "default" ]] && codex_args+=(-m "$codex_model_name")
             retry_execution_charge_or_abort "$job_id" "$session_id" "$project" "$parallel_group" "$instruction" "$current_model" || return 1
+            runner_prepare_effort "$job_id" "$effective_model" "codex_cli" "${effort_previous_model:-}"
+            codex_args+=("${runner_effort_args[@]}")
+            effort_previous_model="$effective_model"
             env "${RUNNER_WORKER_GIT_ENV[@]}" ${_worker_nice_cmd[@]+"${_worker_nice_cmd[@]}"} timeout "$MAX_RUNTIME" codex "${codex_args[@]}" "$safe_instruction" \
                 < /dev/null > "$output_file" 2> "$err_file" &
             local claude_pid=$!
@@ -7864,9 +7948,18 @@ ${resume_brief}${safe_instruction}"
             runner_kind="litellm_runner"
             log "  LITELLM_RUNNER job=$job_id model=$llm_model_name"
             retry_execution_charge_or_abort "$job_id" "$session_id" "$project" "$parallel_group" "$instruction" "$current_model" || return 1
+            local litellm_remote_script="" litellm_container=false
+            if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'aads-server'; then
+                litellm_container=true
+                litellm_remote_script="container:aads-server"
+            else
+                litellm_remote_script="/root/scripts/litellm_runner.py"
+            fi
+            runner_prepare_effort "$job_id" "$current_model" "litellm" "${effort_previous_model:-}" "$litellm_remote_script"
+            effort_previous_model="$current_model"
             # instruction을 temp file로 전달 (arg에 멀티라인/대용량 문자열 깨짐 방지)
             local instr_file="${ARTIFACT_DIR}/.litellm_instr_${job_id}.txt"
-            if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'aads-server'; then
+            if [[ "$litellm_container" == true ]]; then
                 # /app/scripts 는 마운트가 아니라 이미지에 구워진 경로다. 호스트
                 # scripts/ 에 쓴 파일은 컨테이너에서 절대 보이지 않는다 —
                 # 2026-09-14 확인: 모든 litellm_runner 작업이
@@ -7878,7 +7971,7 @@ ${resume_brief}${safe_instruction}"
                 local container_instr="/app/app/data/.litellm_instr_${job_id}.txt"
                 _worker_nice_applied=false  # 컨테이너 안 프로세스에는 호스트 nice 가 닿지 않는다
                 timeout "$MAX_RUNTIME" docker exec aads-server env "${RUNNER_WORKER_GIT_ENV[@]}" python3 /app/scripts/litellm_runner.py \
-                    --model "$llm_model_name" \
+                    --model "$llm_model_name" "${runner_effort_args[@]}" \
                     --instruction-file "$container_instr" \
                     --workdir "$workdir" \
                     > "$output_file" 2> "$err_file" &
@@ -7888,8 +7981,8 @@ ${resume_brief}${safe_instruction}"
                 export LITELLM_MASTER_KEY="${LITELLM_MASTER_KEY:-sk-litellm}"
                 local litellm_python="/root/aads-litellm-runner-venv/bin/python"
                 [[ -x "$litellm_python" ]] || litellm_python="python3"
-                env "${RUNNER_WORKER_GIT_ENV[@]}" ${_worker_nice_cmd[@]+"${_worker_nice_cmd[@]}"} timeout "$MAX_RUNTIME" "$litellm_python" /root/scripts/litellm_runner.py \
-                    --model "$llm_model_name" \
+                env "${RUNNER_WORKER_GIT_ENV[@]}" ${_worker_nice_cmd[@]+"${_worker_nice_cmd[@]}"} timeout "$MAX_RUNTIME" "$litellm_python" "$litellm_remote_script" \
+                    --model "$llm_model_name" "${runner_effort_args[@]}" \
                     --instruction-file "$instr_file" \
                     --workdir "$workdir" \
                     > "$output_file" 2> "$err_file" &
@@ -7937,6 +8030,9 @@ ${resume_brief}${safe_instruction}"
                 claude_root_env=(env IS_SANDBOX=1)
             fi
             retry_execution_charge_or_abort "$job_id" "$session_id" "$project" "$parallel_group" "$instruction" "$current_model" || return 1
+            runner_prepare_effort "$job_id" "$claude_cli_model" "claude_cli" "${effort_previous_model:-}"
+            claude_args+=("${runner_effort_args[@]}")
+            effort_previous_model="$claude_cli_model"
             if [[ -n "$slot_cred_file" ]]; then
                 # timeout 을 래퍼 안쪽에 두어야 한다. 바깥에 두면 래퍼만 죽고
                 # 실제 claude 자식이 고아로 남아 MAX_RUNTIME 이 무의미해진다.

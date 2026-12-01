@@ -6234,6 +6234,8 @@ class ToolExecutor:
 
         from app.core.db_pool import get_pool
 
+        from app.api.pipeline_runner import _validate_reasoning_effort
+        _validate_reasoning_effort(payload.get("reasoning_effort"))
         project = payload.get("project", "AADS")
         instruction = payload.get("instruction", "")
         session_id = payload.get("session_id", "")
@@ -6343,6 +6345,8 @@ class ToolExecutor:
                 reason,
                 tenant_id,
             )
+            from app.api.pipeline_runner import _store_runner_effort
+            await _store_runner_effort(conn, job_id, payload.get("reasoning_effort"), session_id, instruction, tenant_id)
             await record_resubmit_override(conn, job_id, override_reason)
             await conn.execute("SELECT pg_notify('pipeline_new_job', $1)", job_id)
         from app.services.spec_ref import check_spec_warning
@@ -6383,6 +6387,7 @@ class ToolExecutor:
                     "size": item.get("size", "M"),
                     "worker_model": item.get("worker_model", ""),
                     "worker_model_reason": item.get("worker_model_reason", ""),
+                    "reasoning_effort": item.get("reasoning_effort"),
                     "parallel_group": parallel_group,
                     "depends_on": depends_on,
                     "_mockup_gate_checked": True,
@@ -6425,6 +6430,7 @@ class ToolExecutor:
             **({"goal_id": inp["goal_id"]} if inp.get("goal_id") else {}),
             **({"worker_model": inp["worker_model"]} if inp.get("worker_model") else {}),
             **({"worker_model_reason": inp["worker_model_reason"]} if inp.get("worker_model_reason") else {}),
+            "reasoning_effort": inp.get("reasoning_effort"),
             **({"parallel_group": inp["parallel_group"]} if inp.get("parallel_group") else {}),
             **({"depends_on": inp["depends_on"]} if inp.get("depends_on") else {}),
         }

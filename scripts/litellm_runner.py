@@ -156,7 +156,7 @@ def _local_tools(workdir: str):
 # ── 핵심 에이전트 ─────────────────────────────────────────────────────────
 
 
-async def run_agent(model: str, instruction: str, workdir: str) -> str:
+async def run_agent(model: str, instruction: str, workdir: str, reasoning_effort: str | None = None) -> str:
     """LangGraph ReAct + MCP 에이전트 실행."""
 
     logger.info("Starting LiteLLM runner: model=%s workdir=%s", model, workdir)
@@ -168,6 +168,7 @@ async def run_agent(model: str, instruction: str, workdir: str) -> str:
         base_url=f"{_DEFAULT_BASE_URL}/v1",
         api_key=_MASTER_KEY,
         temperature=0.6 if "kimi" in model.lower() else 0,
+        **({"reasoning_effort": reasoning_effort} if reasoning_effort is not None and model == "gpt-6-sol" else {}),
     )
 
     # MCP 서버 연결 설정 (SSE transport)
@@ -282,6 +283,7 @@ def main() -> None:
     parser.add_argument("--workdir", "-w",
                         default="/app",
                         help="작업 디렉토리")
+    parser.add_argument("--reasoning-effort", choices=("low", "medium", "high", "xhigh", "max", "none"))
     parser.add_argument("--list-tools", action="store_true",
                         help="사용 가능한 MCP 도구 목록 출력 후 종료")
     args = parser.parse_args()
@@ -304,6 +306,7 @@ def main() -> None:
 
     result = asyncio.run(run_agent(
         model=args.model,
+        reasoning_effort=args.reasoning_effort,
         instruction=args.instruction,
         workdir=args.workdir,
     ))

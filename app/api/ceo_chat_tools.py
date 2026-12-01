@@ -1011,6 +1011,7 @@ TOOL_DEFINITIONS: List[Dict] = [
                     "type": "string",
                     "description": "직접 실행 모델. 기본 제출에서는 비워두세요. 이전 실패 재시도, 인증/호환성 문제 우회, 또는 CEO가 반드시 특정 모델을 지시한 경우에만 worker_model_reason과 함께 사용합니다.",
                 },
+                "reasoning_effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"], "description": "생략 시 제출 세션의 추론강도 사용"},
                 "worker_model_reason": {
                     "type": "string",
                     "description": "직접 모델 지정 사유. worker_model을 저장하려면 필수입니다.",
@@ -1049,6 +1050,7 @@ TOOL_DEFINITIONS: List[Dict] = [
                             "instruction": {"type": "string", "description": "작업 지시"},
                             "size": {"type": "string", "default": "M"},
                             "worker_model": {"type": "string", "description": "직접 실행 모델. 기본 제출에서는 비워둡니다."},
+                            "reasoning_effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"], "description": "생략 시 제출 세션의 추론강도 사용"},
                             "worker_model_reason": {"type": "string", "description": "직접 모델 지정 사유. worker_model 저장 시 필수입니다."},
                             "depends_on_key": {"type": "string", "description": "선행 작업의 key (완료 후 실행)"},
                         },
@@ -7146,12 +7148,20 @@ async def execute_tool(name: str, params: Dict[str, Any], dsn: str, chat_session
                     "size": params.get("size", "M"),
                     "worker_model": params.get("worker_model", ""),
                     "worker_model_reason": params.get("worker_model_reason", ""),
+                    "reasoning_effort": params.get("reasoning_effort"),
                     "parallel_group": params.get("parallel_group", ""),
                     "depends_on": params.get("depends_on", ""),
                 },
                 timeout=10,
             )
             return resp.text
+    elif name == "pipeline_runner_submit_batch":
+        from app.services.tool_executor import ToolExecutor, current_chat_session_id
+        token = current_chat_session_id.set(str(chat_session_id or params.get("session_id") or ""))
+        try:
+            return json.dumps(await ToolExecutor()._pipeline_runner_submit_batch(params), ensure_ascii=False)
+        finally:
+            current_chat_session_id.reset(token)
     elif name == "pipeline_runner_status":
         import httpx
         from urllib.parse import quote

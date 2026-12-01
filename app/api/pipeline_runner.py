@@ -1307,6 +1307,13 @@ class JobSubmitRequest(BaseModel):
     max_cycles: int = Field(3, ge=1, le=10, description="최대 검수 사이클")
     size: str = Field("M", description="작업 규모 (XS/S/M/L/XL) — 모델 자동 선택")
     worker_model: str = Field("", description="직접 모델 지정 (빈 문자열이면 size 기반 자동 선택)")
+    reasoning_effort: Optional[str] = None
+
+    @field_validator("reasoning_effort", mode="before")
+    @classmethod
+    def validate_reasoning_effort(cls, value):
+        return _validate_reasoning_effort(value)
+
     worker_model_reason: str = Field("", max_length=500, description="직접 모델 지정 사유")
     parallel_group: str = Field("", description="병렬 실행 그룹 — 같은 그룹 내 작업은 동시 실행")
     depends_on: str = Field("", description="의존 작업 job_id ��� 해당 작업 완료 후에만 실행")
@@ -1362,6 +1369,69 @@ class JobSubmitResponse(BaseModel):
             if data.get(key) is None:
                 data.pop(key, None)
         return data
+
+
+def _validate_reasoning_effort(value):
+    if value is not None and value not in ("low", "medium", "high", "xhigh", "max"):
+        raise HTTPException(status_code=400, detail="reasoning_effort: low|medium|high|xhigh|max")
+    return value
+
+
+async def _resolve_runner_effort(conn, explicit, session_id, instruction, tenant_id):
+    from app.services.session_effort import decide_auto_effort
+
+    _validate_reasoning_effort(explicit)
+    if explicit is not None:
+        return explicit, "explicit"
+    # to_jsonb keeps submissions compatible with pre-effort chat schemas too.
+    row = await conn.fetchrow(
+        "SELECT to_jsonb(s)->>'effort_mode' AS mode, "
+        "to_jsonb(s)->>'effort_manual' AS manual FROM chat_sessions s "
+        "WHERE id = $1::uuid AND tenant_id = $2::uuid",
+        uuid.UUID(str(session_id)), tenant_id,
+    )
+    if row and row["mode"]:
+        if row["mode"] == "manual" and row["manual"] in ("low", "medium", "high", "xhigh", "max"):
+            return row["manual"], "session"
+        return decide_auto_effort(intent="code_task", content=instruction)[0], "session"
+    return None, "default"
+
+
+async def _store_runner_effort(conn, job_id, explicit, session_id, instruction, tenant_id):
+    value, source = await _resolve_runner_effort(conn, explicit, session_id, instruction, tenant_id)
+    # Check before UPDATE: catching UndefinedColumn inside a transaction would poison it.
+    if await _pipeline_column_exists(conn, "reasoning_effort_requested") and await _pipeline_column_exists(conn, "reasoning_effort_source"):
+        await conn.execute(
+            "UPDATE pipeline_jobs SET reasoning_effort_requested=$2, reasoning_effort_source=$3 "
+            "WHERE job_id=$1 AND tenant_id=$4::uuid", job_id, value, source, tenant_id,
+        )
+    # Durable compatibility envelope; runners also read this on old schemas.
+    await conn.execute(
+        "UPDATE pipeline_jobs SET logs=COALESCE((SELECT jsonb_agg(e) FROM "
+        "jsonb_array_elements(COALESCE(logs,'[]'::jsonb)) e WHERE e->>'event' "
+        "IS DISTINCT FROM 'effort_requested' AND e->>'event' IS DISTINCT FROM 'effort_applied'),"
+        "'[]'::jsonb) || $2::jsonb WHERE job_id=$1 AND tenant_id=$3::uuid", job_id,
+        json.dumps([{"event": "effort_requested", "value": value, "source": source}]), tenant_id,
+    )
+    if await _pipeline_column_exists(conn, "reasoning_effort_applied"):
+        await conn.execute("UPDATE pipeline_jobs SET reasoning_effort_applied=NULL WHERE job_id=$1 AND tenant_id=$2::uuid", job_id, tenant_id)
+    return value, source
+
+
+def _runner_effort_view(row):
+    logs = _record_get(row, "logs") or []
+    if isinstance(logs, str):
+        logs = json.loads(logs)
+    requested = next((e for e in reversed(logs) if e.get("event") == "effort_requested"), {})
+    applied = next((e.get("applied") for e in reversed(logs) if e.get("event") == "effort_applied"), None)
+    stored_applied = _record_get(row, "reasoning_effort_applied")
+    if isinstance(stored_applied, str):
+        stored_applied = json.loads(stored_applied)
+    return {
+        "reasoning_effort_requested": requested.get("value", _record_get(row, "reasoning_effort_requested")),
+        "reasoning_effort_source": requested.get("source") or _record_get(row, "reasoning_effort_source") or "default",
+        "reasoning_effort_applied": stored_applied or applied,
+    }
 
 
 def _normalize_worker_model_override(worker_model: str, reason: str) -> tuple[str, str]:
@@ -2421,6 +2491,7 @@ async def submit_job(
     context: TenantContext = Depends(require_tenant_member),
 ):
     """작업 제출 — 같은 프로젝트에 running 작업이 있으면 queued 대기, 없으면 즉시 running."""
+    _validate_reasoning_effort(req.reasoning_effort)
     _enforce_owner_resolved_gate(req.instruction, req.project)
     from app.core.db_pool import get_pool
     pool = get_pool()
@@ -2492,6 +2563,7 @@ async def submit_job(
                         existing=existing,
                         tenant_id=tenant_id,
                     )
+                    await _store_runner_effort(conn, job_id, req.reasoning_effort, session_id, req.instruction, tenant_id)
                     return JobSubmitResponse(
                         job_id=job_id,
                         status="dedup_blocked",
@@ -2520,6 +2592,7 @@ async def submit_job(
                         tenant_id,
                         with_rdoc_block(gated_instruction, failed["job_id"]) if _design_handoff else None,
                     )
+                    await _store_runner_effort(conn, failed["job_id"], req.reasoning_effort, session_id, req.instruction, tenant_id)
                     await conn.execute("SELECT pg_notify('pipeline_new_job', $1)", failed["job_id"])
                     return JobSubmitResponse(
                         job_id=failed["job_id"],
@@ -2671,6 +2744,7 @@ async def submit_job(
                     auto_dependency_reason,
                     tenant_id,
                 )
+                await _store_runner_effort(conn, job_id, req.reasoning_effort, session_id, req.instruction, tenant_id)
                 await record_resubmit_override(conn, job_id, override_reason)
                 # P2-2: LISTEN/NOTIFY — 이벤트 드리븐 (asyncpg 소비자용)
                 await conn.execute("SELECT pg_notify('pipeline_new_job', $1)", job_id)
@@ -2799,6 +2873,7 @@ def _archived_job_item(data: dict, *, detail: bool) -> dict:
         "chat_session_id": data.get("chat_session_id"),
         "model": data.get("model") or "",
         "worker_model": data.get("worker_model") or "",
+        **_runner_effort_view(data),
         "actual_model": data.get("actual_model") or "",
         "size": data.get("size") or "M",
         "auth_recovery_state": data.get("auth_recovery_state") or "",
@@ -2938,6 +3013,10 @@ async def list_jobs(
                    error_detail, created_at, updated_at,
                    started_at, depends_on, chat_session_id, model, worker_model,
                    actual_model, size, runner_pid, runner_host,
+                   logs,
+                   to_jsonb(pipeline_jobs)->>'reasoning_effort_requested' AS reasoning_effort_requested,
+                   to_jsonb(pipeline_jobs)->>'reasoning_effort_source' AS reasoning_effort_source,
+                   to_jsonb(pipeline_jobs)->'reasoning_effort_applied' AS reasoning_effort_applied,
                    {auth_state_expr} AS auth_recovery_state,
                    {auth_metadata_expr} AS auth_recovery_metadata
             FROM pipeline_jobs
@@ -2967,6 +3046,7 @@ async def list_jobs(
                 "depends_on": _record_get(r, "depends_on"),
                 "model": _record_get(r, "model") or "",
                 "worker_model": _record_get(r, "worker_model") or "",
+                **_runner_effort_view(r),
                 "actual_model": _record_get(r, "actual_model") or "",
                 "size": _record_get(r, "size") or "M",
                 "auth_recovery_state": _record_get(r, "auth_recovery_state") or "",
@@ -3515,6 +3595,7 @@ async def get_job(
         "error_detail": _record_get(row, "error_detail"),
         "model": _record_get(row, "model") or "",
         "worker_model": _record_get(row, "worker_model") or "",
+        **_runner_effort_view(row),
         "actual_model": _record_get(row, "actual_model") or "",
         "actual_changed_files": _record_get(row, "actual_changed_files") or [],
         "size": _record_get(row, "size") or "M",
@@ -4788,6 +4869,13 @@ class BatchJobItem(BaseModel):
     instruction: str = Field(..., max_length=50000)
     size: str = Field("M")
     worker_model: str = Field("")
+    reasoning_effort: Optional[str] = None
+
+    @field_validator("reasoning_effort", mode="before")
+    @classmethod
+    def validate_reasoning_effort(cls, value):
+        return _validate_reasoning_effort(value)
+
     worker_model_reason: str = Field("", max_length=500)
     depends_on_key: str = Field("", description="이 배치 내 다른 작업의 key (자동으로 job_id 매핑)")
     goal_id: str = Field("", description="연결할 목표 UUID (선택) — 미지정 시 지시서 GOAL_ID, 세션 단일 마일스톤 순으로 본다")
@@ -4857,6 +4945,7 @@ async def submit_batch(
 
     _validate_batch_dependency_graph(req.jobs)
     for item in req.jobs:
+        _validate_reasoning_effort(item.reasoning_effort)
         _enforce_owner_resolved_gate(item.instruction, req.project)
 
     # 자동 parallel_group 생성 (미지정 시)
@@ -5015,6 +5104,7 @@ async def submit_batch(
                             _parallel_scope(pg),
                             tenant_id,
                         )
+                        await _store_runner_effort(conn, job_id, item.reasoning_effort, req.session_id, item.instruction, tenant_id)
                         results.append({
                             "key": item.key,
                             "job_id": job_id,
@@ -5049,6 +5139,7 @@ async def submit_batch(
                             tenant_id,
                         )
                         key_to_job_id[item.key] = failed["job_id"]
+                        await _store_runner_effort(conn, failed["job_id"], item.reasoning_effort, req.session_id, item.instruction, tenant_id)
                         await conn.execute("SELECT pg_notify('pipeline_new_job', $1)", failed["job_id"])
                         results.append({
                             "key": item.key,
@@ -5134,6 +5225,7 @@ async def submit_batch(
                         auto_dependency_reason,
                         tenant_id,
                     )
+                    await _store_runner_effort(conn, job_id, item.reasoning_effort, req.session_id, item.instruction, tenant_id)
                     await record_resubmit_override(conn, job_id, override_reasons[item.key])
                     # P2-2: LISTEN/NOTIFY
                     await conn.execute("SELECT pg_notify('pipeline_new_job', $1)", job_id)
