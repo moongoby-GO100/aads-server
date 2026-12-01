@@ -15,6 +15,12 @@ import os
 import re
 import shlex
 import sys
+import fcntl
+import selectors
+import signal
+import subprocess
+import time
+from datetime import datetime, timezone, timedelta
 
 MAX_COMMANDS = 4
 ALLOWED_PREFIXES = (
@@ -103,7 +109,147 @@ def classify(rc, expect=0):
     return "pass" if rc == expect else "fail"
 
 
+
+def is_frontend_build(args):
+    return tuple(args[:3]) in (("npm", "run", "build"), ("npx", "next", "build"))
+
+
+class BuildSignal(Exception):
+    def __init__(self, signum):
+        self.signum = signum
+
+
+def execute(worktree, rel, envs, args, timeout_sec=2400, lock_wait=180):
+    """Host build lock, then heavy slot; one deadline for both lock waits."""
+    frontend = is_frontend_build(args)
+    parent_pid = os.getppid()
+    started = time.monotonic()
+    build_started = None
+    proc = None
+    locks = []
+    handlers = {}
+    newline = True
+
+    def stage(name, **fields):
+        nonlocal newline
+        if not newline:
+            sys.stdout.write("\n")
+        stamp = datetime.now(timezone(timedelta(hours=9))).isoformat()
+        print(name, "kst=" + stamp,
+              " ".join(f"{key}={value}" for key, value in fields.items()), flush=True)
+        newline = True
+
+    def interrupted(signum, frame):
+        raise BuildSignal(signum)
+
+    def cleanup():
+        if proc is None:
+            return
+        # The leader can exit while descendants still own the output pipe.
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        time.sleep(2)
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+
+    rc = 125
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            handlers[sig] = signal.signal(sig, interrupted)
+        stage("build_verify_start")
+        cwd = os.path.join(worktree, rel)
+        if not os.path.isdir(cwd):
+            stage("build_verify_lane_unavailable", reason="directory")
+            return 125
+        lane = os.environ.get("RUNNER_HEAVY_DIR", "/run/aads-runner-heavy")
+        os.makedirs(lane, exist_ok=True)
+        paths = ([os.path.join(lane, "frontend-build.lock")] if frontend else [])
+        paths.append(os.path.join(lane, "slot-0"))
+        deadline = started + lock_wait
+        for path in paths:
+            lock = open(path, "a")
+            locks.append(lock)
+            while True:
+                if os.getppid() != parent_pid:
+                    raise BuildSignal(signal.SIGTERM)
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        stage("build_verify_lock_timeout" if frontend else
+                              "build_verify_lane_unavailable",
+                              wait_sec=f"{time.monotonic() - started:.3f}")
+                        return 125
+                    time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+        build_started = time.monotonic()
+        stage("build_verify_lock_acquired", wait_sec=f"{build_started - started:.3f}")
+        env = dict(os.environ, AADS_HEAVY_HELD="slot-0")
+        if envs:
+            key, value = envs.split("=", 1)
+            env[key] = value
+        proc = subprocess.Popen(args, cwd=cwd, env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            while selector.get_map():
+                if os.getppid() != parent_pid:
+                    raise BuildSignal(signal.SIGTERM)
+                if time.monotonic() - build_started >= timeout_sec:
+                    rc = 124
+                    break
+                for key, _ in selector.select(0.05):
+                    chunk = os.read(key.fd, 65536)
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                    else:
+                        sys.stdout.flush()
+                        sys.stdout.buffer.write(chunk)
+                        sys.stdout.buffer.flush()
+                        newline = chunk.endswith(b"\n")
+            else:
+                remaining = timeout_sec - (time.monotonic() - build_started)
+                try:
+                    rc = proc.wait(timeout=max(0, remaining))
+                except subprocess.TimeoutExpired:
+                    rc = 124
+    except BuildSignal as exc:
+        rc = 128 + exc.signum
+    except FileNotFoundError:
+        rc = 127
+    except OSError as exc:
+        stage("build_verify_lane_unavailable", reason=type(exc).__name__)
+        rc = 125
+    finally:
+        # Do not let a repeated termination signal interrupt group cleanup.
+        for sig in handlers:
+            signal.signal(sig, signal.SIG_IGN)
+        try:
+            cleanup()
+            if proc is not None and proc.stdout is not None:
+                proc.stdout.close()
+            stage("build_verify_end", rc=rc,
+                  wait_sec=f"{(build_started or time.monotonic()) - started:.3f}",
+                  build_sec=f"{time.monotonic() - build_started:.3f}" if build_started else "0.000")
+        finally:
+            for lock in reversed(locks):
+                lock.close()
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
+    return rc
+
+
 def main(argv):
+    if len(argv) == 3 and argv[1] == "is_frontend_build":
+        return 0 if is_frontend_build(json.loads(argv[2])) else 1
+    if len(argv) == 8 and argv[1] == "execute":
+        return execute(argv[2], argv[3], argv[4], json.loads(argv[5]),
+                       int(argv[6]), int(argv[7]))
     if len(argv) >= 3 and argv[1] == "extract":
         for kind, expect, cwd, env, args in parse(sys.stdin.read(), argv[2]):
             print("\t".join([kind, str(expect), cwd.replace("\t", " "), env or "-",

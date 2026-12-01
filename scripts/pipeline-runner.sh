@@ -5983,11 +5983,9 @@ pre_review_build_verify() {
         SELF_VERIFY_PREFIX="${SELF_VERIFY_PREFIX:-}[Runner build-verify] runner_build_verify.py 없음 — 지시서의 RUNNER_BUILD_VERIFY 를 실행하지 못함(러너 동기화 누락)"$'\n'
         return 0
     fi
-    local secs lock_wait kind expect rel envs argv_json cmd rc verdict out feedback summary="" line
-    secs="${PIPELINE_BUILD_VERIFY_TIMEOUT_SEC:-1200}"
-    [[ "$secs" =~ ^[1-9][0-9]{0,5}$ ]] || secs=1200
-    lock_wait="${PIPELINE_SELF_VERIFY_LOCK_WAIT_SEC:-180}"
-    [[ "$lock_wait" =~ ^[0-9]{1,6}$ ]] || lock_wait=180
+    local secs lock_wait kind expect rel envs argv_json cmd rc verdict out feedback summary="" line frontend
+    secs="${PIPELINE_BUILD_VERIFY_TIMEOUT_SEC:-2400}"
+    [[ "$secs" =~ ^[1-9][0-9]{0,5}$ ]] || secs=2400
     while IFS=$'\t' read -r kind expect rel envs argv_json; do
         [[ -n "$kind" ]] || continue
         [[ "$envs" == "-" ]] && envs=""
@@ -6000,30 +5998,25 @@ pre_review_build_verify() {
         mapfile -d '' -t argv < <(python3 -c 'import json,sys; sys.stdout.buffer.write(b"".join(x.encode()+b"\0" for x in json.loads(sys.argv[1])))' "$argv_json")
         cmd="${argv[*]}"
         [[ -n "$envs" ]] && cmd="$envs $cmd"
-        run_argv=("${argv[@]}")
-        [[ -n "$envs" ]] && run_argv=(env "$envs" "${argv[@]}")
+        frontend=false
+        lock_wait="${PIPELINE_SELF_VERIFY_LOCK_WAIT_SEC:-180}"
+        [[ "$lock_wait" =~ ^[0-9]{1,6}$ ]] || lock_wait=180
+        if python3 "$helper" is_frontend_build "$argv_json"; then
+            frontend=true
+            lock_wait="${PIPELINE_BUILD_VERIFY_LOCK_WAIT_SEC:-3600}"
+            [[ "$lock_wait" =~ ^[0-9]{1,6}$ ]] || lock_wait=3600
+        fi
         out=$(mktemp)
-        local acquired="${out}.acquired" dir_ready="${out}.dir-ready"
         rc=0
-        (
-            cd "$dir/$rel" || exit 1
-            lane="${RUNNER_HEAVY_DIR:-/run/aads-runner-heavy}"
-            mkdir -p "$lane" || exit 125
-            : >"$dir_ready"
-            exec 200>>"$lane/slot-0" || exit 125
-            flock -w "$lock_wait" 200 || exit 125
-            : >"$acquired"
-            export AADS_HEAVY_HELD=slot-0
-            timeout "$secs" "${run_argv[@]}"
-        ) >"$out" 2>&1 || rc=$?
-        if [[ ! -f "$dir_ready" || ! -f "$acquired" ]]; then
+        python3 "$helper" execute "$dir" "$rel" "$envs" "$argv_json" "$secs" "$lock_wait" >"$out" 2>&1 || rc=$?
+        if [[ "$frontend" == false && "$rc" == 125 ]] && grep -q '^build_verify_lane_unavailable ' "$out"; then
             record_runner_event "$jid" "build_verify_unavailable" || true
             summary+="[Runner build-verify] $cmd skipped: directory/lock unavailable; AI 검수 진행"$'\n'
-            rm -f "$out" "$acquired" "$dir_ready"
+            rm -f "$out"
             continue
         fi
-        rm -f "$acquired" "$dir_ready"
         verdict=$(python3 "$helper" classify "$rc" "$expect")
+        if [[ "$frontend" == true && ( "$rc" == 125 || "$rc" == 124 ) ]]; then verdict=fail; fi
         line="[Runner build-verify] $cmd rc=$rc expect=$expect verdict=$verdict"
         feedback="$line"$'\n'"$(tail -n 80 "$out")"
         rm -f "$out"
