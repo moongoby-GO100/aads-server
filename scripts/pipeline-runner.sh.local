@@ -22,7 +22,9 @@ with open(sys.argv[2], encoding="utf-8", errors="replace") as stream:
     if clipped:
         clean = clean[:5000] + "\n[... evidence truncated ...]\n" + clean[-4900:]
     while redact_text and len(json.dumps(clean, ensure_ascii=False)) > 11000:
-        clean = clean[:len(clean) // 2]
+        # Preserve both ends, including RESULT conclusions, on repeated cuts.
+        quarter = len(clean) // 4
+        clean = clean[:quarter] + clean[-quarter:] if quarter else ""
         clipped = True
     body["result_output_truncated"] = clipped
     body["result_output"] = clean

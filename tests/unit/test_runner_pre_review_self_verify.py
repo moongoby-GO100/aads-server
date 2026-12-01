@@ -772,3 +772,29 @@ def test_list_style_unsafe_command_is_not_executed(tmp_path):
     result = run(f'self_verify_extract {tmp_path}',
                  '## 검증 명령\n- pytest target; touch unsafe\n', raw=True)
     assert not result.stdout.startswith('command\t')
+
+
+@pytest.mark.parametrize('script_name', ['pipeline-runner.sh', 'pipeline-runner.sh.local'])
+@pytest.mark.parametrize('padding', [2000, 20000])
+def test_review_request_escaping_budget_preserves_result_tail(tmp_path, script_name, padding):
+    import json
+
+    secret = 'low' + '-value-' * 3
+    raw = ('RESULT HEAD\nPASSWORD=' + secret + '\n' + '\x01' * padding
+           + '\nPASSWORD=' + secret + '\nRESULT TAIL: verification complete')
+    output = tmp_path / 'worker-output.txt'
+    output.write_text(raw)
+    result = subprocess.run(
+        ['bash', '-c', 'source "$1"; review_body_with_current_result "$2" "$3"',
+         'test', str(ROOT / 'scripts' / script_name), '{"request_id":"current"}', str(output)],
+        capture_output=True, text=True, check=True)
+    payload = json.loads(result.stdout)
+    clean = payload['result_output']
+    assert payload['request_id'] == 'current'
+    assert payload['result_output_original_chars'] == len(raw)
+    assert payload['result_output_redacted_chars'] != len(raw)
+    assert payload['result_output_truncated'] is True
+    assert clean.startswith('RESULT HEAD\n')
+    assert clean.endswith('RESULT TAIL: verification complete')
+    assert secret not in clean
+    assert len(json.dumps(clean, ensure_ascii=False)) <= 11000

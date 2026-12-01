@@ -2466,7 +2466,9 @@ def prepare_result_evidence(result_output: Optional[str]) -> Optional[dict]:
     # JSON escaping (control characters, quotes) also consumes the budget.
     # Reserve 512 characters for the fixed untrusted-data framing.
     while len(json.dumps(payload, ensure_ascii=False, sort_keys=True)) > RESULT_EVIDENCE_BUDGET - 512:
-        payload["body"] = payload["body"][:len(payload["body"]) // 2]
+        # Keep RESULT conclusions at the tail through every escaping-budget cut.
+        quarter = len(payload["body"]) // 4
+        payload["body"] = payload["body"][:quarter] + payload["body"][-quarter:] if quarter else ""
         payload["delivered_chars"] = len(payload["body"])
         payload["truncated"] = True
     return payload
