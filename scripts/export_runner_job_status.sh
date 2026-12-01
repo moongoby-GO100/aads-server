@@ -9,6 +9,17 @@ UNION ALL
 SELECT a.job_id || '|' || (a.row_data->>'status') FROM pipeline_jobs_archive a
 WHERE a.job_id LIKE 'runner-%'
 AND NOT EXISTS (SELECT 1 FROM pipeline_jobs p WHERE p.job_id = a.job_id)"
+# 스위치(기본 0): 1 이면 job_id|status|phase|completed_epoch 4열을 내보낸다. 0 이면 위 SQL·아래 검증이 그대로다.
+# 소비자(reclaim_runner_worktrees.sh)가 4열을 읽을 수 있게 된 뒤에만 켠다(2열 파서는 4열을 invalid 로 버린다).
+export_completed=0
+[[ "${RUNNER_STATUS_EXPORT_COMPLETED:-0}" == 1 ]] && export_completed=1
+if (( export_completed )); then
+    sql="SELECT job_id || '|' || status || '|' || COALESCE(phase, '') || '|' || COALESCE(EXTRACT(EPOCH FROM completed_at)::bigint::text, '') FROM pipeline_jobs WHERE job_id LIKE 'runner-%'
+UNION ALL
+SELECT a.job_id || '|' || (a.row_data->>'status') || '|' || COALESCE(a.row_data->>'phase', '') || '|' || COALESCE(EXTRACT(EPOCH FROM (a.row_data->>'completed_at')::timestamptz)::bigint::text, '') FROM pipeline_jobs_archive a
+WHERE a.job_id LIKE 'runner-%'
+AND NOT EXISTS (SELECT 1 FROM pipeline_jobs p WHERE p.job_id = a.job_id)"
+fi
 pg_container="${PG_CONTAINER-aads-postgres}"
 psql_args=()
 if [[ -n "${PGHOST:-}" ]]; then
@@ -25,7 +36,16 @@ elif ! timeout 10 psql "${psql_args[@]}" -X -qAtc "$sql" > "$snapshot" 2>/dev/nu
     exit 1
 fi
 # Never distribute an empty or malformed snapshot.
-if [[ ! -s "$snapshot" ]] || ! awk '!/^runner-[0-9a-zA-Z_-]+\|[a-z][a-z0-9_]*$/ {bad=1} END {exit bad}' "$snapshot"; then
+snapshot_ok=0
+if [[ -s "$snapshot" ]]; then
+    if (( export_completed )); then
+        # 구분자는 리터럴 정규식의 [|] 로 쓴다(-v 로 넘기면 \| 가 | 로 바뀌어 OR 이 된다). epoch 는 최대 11자리.
+        if awk -F'[|]' '!/^runner-[0-9a-zA-Z_-]+[|][a-z][a-z0-9_]*[|][a-z0-9_]*[|][0-9]*$/ || length($4) > 11 {bad=1} END {exit bad}' "$snapshot"; then snapshot_ok=1; fi
+    elif awk '!/^runner-[0-9a-zA-Z_-]+\|[a-z][a-z0-9_]*$/ {bad=1} END {exit bad}' "$snapshot"; then
+        snapshot_ok=1
+    fi
+fi
+if (( ! snapshot_ok )); then
     echo '[runner-status] empty or invalid query result' >&2
     exit 1
 fi

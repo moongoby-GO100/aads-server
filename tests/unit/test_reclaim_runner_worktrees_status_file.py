@@ -174,3 +174,172 @@ esac''',
     assert remote.read_text() == ('runner-one|done\n' if not failure else 'old\n')
     if failure in ('query', 'invalid'):
         assert not calls.exists()
+
+
+# ── completed_epoch 4열 (RUNNER_STATUS_EXPORT_COMPLETED=1 로 내보낸 파일) ─────────────
+FIXED_NOW = 1_800_000_000
+
+
+def _fixed_clock(sandbox):
+    """스크립트의 date +%s 를 고정한다. 상태 파일 mtime 도 같은 시각으로 맞춘다."""
+    _, status, _, bin_dir = sandbox
+    (bin_dir / 'date').unlink()
+    (bin_dir / 'date').write_text(
+        '#!/bin/sh\n[ "$1" = "+%%s" ] && { echo %d; exit 0; }\nexec %s "$@"\n' % (FIXED_NOW, shutil.which('date')))
+    (bin_dir / 'date').chmod(0o755)
+    os.utime(status, (FIXED_NOW, FIXED_NOW))
+
+
+def _run_fixed(sandbox, rows):
+    sandbox[1].write_text(rows)
+    _fixed_clock(sandbox)
+    result = run(sandbox, now=FIXED_NOW)
+    assert '[reclaim-wt]' in result.stdout
+    return result
+
+
+def _candidates(result, sandbox):
+    return [p.name for p in sandbox[0] if f'DRY_RUN candidate={p}' in result.stdout]
+
+
+def test_two_column_file_keeps_error(sandbox):
+    result = _run_fixed(sandbox, 'runner-done|done\nrunner-error|error\nrunner-running|running\n')
+    assert 'status_source=file' in result.stdout
+    assert _candidates(result, sandbox) == []
+    assert 'invalid rows' not in result.stderr
+
+
+@pytest.mark.parametrize('age,expected', [(86399, []), (86400, ['aads-wt-runner-error']), (86401, ['aads-wt-runner-error'])])
+def test_four_column_error_boundary(sandbox, age, expected):
+    rows = f'runner-done|done|x|{FIXED_NOW - age}\nrunner-error|error|x|{FIXED_NOW - age}\nrunner-running|running|x|\n'
+    result = _run_fixed(sandbox, rows)
+    assert 'status_source=file' in result.stdout
+    assert _candidates(result, sandbox) == expected
+    assert 'invalid rows' not in result.stderr
+
+
+@pytest.mark.parametrize('epoch', ['', '0', str(FIXED_NOW + 3600), str(FIXED_NOW + 1)])
+def test_empty_zero_or_future_epoch_preserved(sandbox, epoch):
+    result = _run_fixed(sandbox, f'runner-error|error|x|{epoch}\n')
+    assert _candidates(result, sandbox) == []
+    assert 'invalid rows' not in result.stderr
+
+
+def test_mixed_two_and_four_columns(sandbox):
+    old = FIXED_NOW - 3 * 86400
+    result = _run_fixed(sandbox, f'runner-done|done\nrunner-error|error|x|{old}\nrunner-running|running|x|\n')
+    assert 'invalid rows' not in result.stderr
+    assert 'status_source=file' in result.stdout
+    assert _candidates(result, sandbox) == ['aads-wt-runner-error']
+
+
+@pytest.mark.parametrize('bad', ['runner-error|error|x|abc', 'runner-error|error|x|123456789012',
+                                 'runner-error|error|x|1|2', 'runner-error|error|x|-5'])
+def test_bad_epoch_counted_invalid_and_preserved(sandbox, bad):
+    result = _run_fixed(sandbox, f'runner-running|running|x|\n{bad}\n')
+    assert 'invalid rows=1' in result.stderr
+    assert _candidates(result, sandbox) == []
+
+
+def test_duplicate_id_does_not_keep_stale_epoch(sandbox):
+    old = FIXED_NOW - 3 * 86400
+    result = _run_fixed(sandbox, f'runner-error|error|x|{old}\nrunner-error|error\n')
+    assert _candidates(result, sandbox) == []
+
+
+@pytest.mark.parametrize('rows', [
+    'runner-done|done\nrunner-error|error\nrunner-running|running\n',
+    f'runner-done|done|x|{FIXED_NOW - 5 * 86400}\nrunner-error|error|x|\nrunner-running|running|x|\n',
+])
+def test_file_source_done_unchanged_by_epoch(sandbox, rows):
+    """파일 출처 done 은 완료 시각이 3일 전이어도 2열과 같이 보존된다(전체 모드의 기존 done 정책 유지)."""
+    result = _run_fixed(sandbox, rows)
+    assert _candidates(result, sandbox) == []
+    assert 'reclaimed=0' in result.stdout
+    assert 'status_source=file' in result.stdout
+
+
+def _immediate_file(sandbox, rows, *, stale=False, dirty=False):
+    """Exercise the actual script; redirect its sole immediate path into the fixture."""
+    paths, status, env, bin_dir = sandbox
+    status.write_text(rows)
+    _fixed_clock(sandbox)
+    if stale:
+        os.utime(status, (FIXED_NOW - 121 * 60,) * 2)
+    if dirty:
+        (paths[0] / 'artifact').write_text('retain me')
+    script = bin_dir.parent / 'immediate.sh'
+    source = SCRIPT.read_text()
+    assert 'path="/tmp/aads-wt-${only_job}"' in source
+    script.write_text(source.replace('path="/tmp/aads-wt-${only_job}"',
+                                    'path="' + str(paths[0]) + '"'))
+    result = subprocess.run(['/bin/bash', str(script)],
+                            env=env | {'RUNNER_WT_ONLY_JOB': 'runner-done',
+                                       'RUNNER_WT_ONLY_STATUS': 'done'},
+                            capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    assert 'immediate job=runner-done' in result.stdout
+    assert paths[0].is_dir()  # DRY_RUN
+    return result
+
+
+def test_immediate_done_old_file_candidate(sandbox):
+    result = _immediate_file(sandbox, f'runner-done|done|done|{FIXED_NOW - 61 * 60}\n')
+    assert 'reason=verified_done_file' in result.stdout
+    assert 'result=dry_run_candidate' in result.stdout
+    assert f'DRY_RUN candidate={sandbox[0][0]}' in result.stdout
+
+
+@pytest.mark.parametrize('kind', ['young', 'empty', 'future', 'error', 'stale', 'missing_row', 'two', 'missing_file'])
+def test_immediate_done_unverified_preserved(sandbox, kind):
+    stamp = str(FIXED_NOW - 61 * 60)
+    if kind == 'young':
+        stamp = str(FIXED_NOW - 59 * 60)
+    elif kind == 'empty':
+        stamp = ''
+    elif kind == 'future':
+        stamp = str(FIXED_NOW + 1)
+    status = 'error' if kind == 'error' else 'done'
+    row = f'runner-done|{status}|done|{stamp}\n'
+    if kind == 'missing_row':
+        row = 'runner-other|done|done|1\n'
+    elif kind == 'two':
+        row = 'runner-done|done\n'
+    elif kind == 'missing_file':
+        sandbox[2]['RUNNER_WT_STATUS_FILE'] = str(sandbox[1].parent / 'absent')
+    result = _immediate_file(sandbox, row, stale=kind == 'stale')
+    assert 'result=preserved_unverified_done reason=' in result.stdout
+    assert 'DRY_RUN candidate=' not in result.stdout
+
+
+@pytest.mark.parametrize('protection', ['dirty', 'marker', 'busy'])
+def test_immediate_done_file_common_protections(sandbox, protection):
+    if protection == 'marker':
+        (sandbox[0][0] / '.preserve').touch()
+    elif protection == 'busy':
+        (sandbox[3] / 'lsof').write_text('#!/bin/sh\nexit 0\n')
+    result = _immediate_file(sandbox, f'runner-done|done|done|{FIXED_NOW - 3660}\n',
+                             dirty=protection == 'dirty')
+    assert 'verified_done_file' in result.stdout
+    assert 'DRY_RUN candidate=' not in result.stdout
+
+
+def test_immediate_done_file_preserves_clean_unmerged_commit(sandbox):
+    paths, _, env, _ = sandbox
+    path = paths[0]
+    parent = git(path, 'rev-parse', 'HEAD')
+    tree = git(path, 'rev-parse', 'HEAD^{tree}')
+    unmerged = git(path, '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+                   'commit-tree', tree, '-p', parent, data='unmerged fixture\n')
+    git(path, 'update-ref', 'HEAD', unmerged)
+    assert git(path, 'status', '--porcelain') == ''
+    assert git(path, 'rev-list', '--count', 'origin/main..HEAD') == '1'
+    env['DRY_RUN'] = '0'
+
+    result = _immediate_file(
+        sandbox, f'runner-done|done|done|{FIXED_NOW - 61 * 60}\n')
+
+    assert path.is_dir()
+    assert f'preserved (not clean) path={path} dirty=0 unmerged=1' in result.stdout
+    assert 'immediate job=runner-done status=done result=preserved reason=verified_done_file' in result.stdout
+    assert 'reclaimed=0' in result.stdout

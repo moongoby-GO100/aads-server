@@ -17,8 +17,9 @@
 #   폴더에 .preserve 파일이 있으면 어떤 모드에서도 지우지 않는다.
 #   [최소 24시간 보존] error/cancelled/failed/rejected* 는 어떤 경로(시간 기준·수량 상한·즉시 회수)에서도
 #   '완료 시각 + retention(하한 24h)' 이 지나기 전에는 지우지 않는다. 파일 mtime 은 근거가 아니다(완료 이후에도 갱신됨).
-#   완료 시각을 모르면(DB 외 출처·빈 값·미래 값·즉시 모드에서 RUNNER_WT_ONLY_COMPLETED_AT 미전달) 보존한다.
-#   done 은 DB done + phase done + 완료 3600초 경과 + origin/main 포함 + clean + 미사용을 모두 확인할 때만 회수한다.
+#   완료 시각을 모르면(완료 시각 없는 출처·빈 값·미래 값·즉시 실패 모드에서 RUNNER_WT_ONLY_COMPLETED_AT 미전달) 보존한다.
+#   즉시 done 은 신선한 상태 파일의 done + 완료 최소 60분 경과 후 clean-only 검사를 적용한다.
+#   전체 모드 done 은 DB done + phase done + 완료 3600초 경과 + origin/main 포함 + clean + 미사용을 모두 확인할 때만 회수한다.
 set -euo pipefail
 
 repo="${RUNNER_WT_REPO:-/root/aads/aads-server}"
@@ -187,7 +188,7 @@ elif command -v psql >/dev/null 2>&1 && _budget_cap 10 && db_rows="$(timeout -k 
 fi
 if (( db_ready )); then
     status_source=db
-elif [[ -z "$only_job" && -n "${RUNNER_WT_STATUS_FILE:-}" ]]; then
+elif [[ -n "${RUNNER_WT_STATUS_FILE:-}" ]]; then
     status_max_age="${RUNNER_WT_STATUS_MAX_AGE_MIN:-120}"
     if [[ ! "$status_max_age" =~ ^[0-9]+$ ]]; then
         echo "[reclaim-wt] invalid RUNNER_WT_STATUS_MAX_AGE_MIN" >&2
@@ -200,8 +201,13 @@ elif [[ -z "$only_job" && -n "${RUNNER_WT_STATUS_FILE:-}" ]]; then
         if [[ "$status_mtime" =~ ^[0-9]+$ ]] && (( status_mtime > 0 && status_now - status_mtime <= 10#$status_max_age * 60 )); then
             invalid_rows=0
             while IFS= read -r row || [[ -n "$row" ]]; do
-                if [[ "$row" =~ ^(runner-[0-9a-zA-Z_-]+)\|([a-z][a-z0-9_]*)$ ]]; then
+                # 2열과 4열(job_id|status|phase|completed_epoch)을 모두 받는다.
+                if [[ "$row" =~ ^(runner-[0-9a-zA-Z_-]+)\|([a-z][a-z0-9_]*)(\|([a-z0-9_]*)\|([0-9]{0,11}))?$ ]]; then
+                    [[ -z "$only_job" || "${BASH_REMATCH[1]}" == "$only_job" ]] || continue
                     job_status["${BASH_REMATCH[1]}"]="${BASH_REMATCH[2]}"
+                    # 같은 id 가 다시 나오면 이전 완료 시각을 남기지 않는다.
+                    job_phase["${BASH_REMATCH[1]}"]="${BASH_REMATCH[4]:-}"
+                    job_completed["${BASH_REMATCH[1]}"]="${BASH_REMATCH[5]:-}"
                     db_ready=1
                 else
                     invalid_rows=$((invalid_rows + 1))
@@ -635,24 +641,55 @@ _completed_old_enough() {
     [[ "$stamp" =~ ^[0-9]{1,11}$ ]] || return 1
     (( 10#$stamp > 0 && at - 10#$stamp >= retention * 3600 ))
 }
-# DB 스냅샷의 완료 시각으로만 판정한다(파일 출처는 완료 시각이 없다).
+# 완료 시각은 DB 스냅샷 또는 상태 파일 4열(completed_epoch)에서만 온다. 파일 mtime 은 근거가 아니다.
 _failed_retention_ok() {
-    [[ "$status_source" == db ]] || return 1
+    # db 는 항상, file 은 4열 완료 시각이 있을 때만 판정한다. 없거나 비었거나 미래면 _completed_old_enough 가 보존한다.
+    case "$status_source" in
+        db) ;;
+        file) [[ -n "${job_completed[$1]:-}" ]] || return 1 ;;
+        *) return 1 ;;
+    esac
     _completed_old_enough "${job_completed[$1]:-}" "$now"
 }
 
 if [[ -n "$only_job" ]]; then
     path="/tmp/aads-wt-${only_job}"
     result=removed
+    done_reason=""
+    if [[ "$only_status" == done ]]; then
+        done_reason=file_unavailable_stale_or_missing_row
+        done_min_age="${RUNNER_WT_DONE_MIN_AGE_MIN:-60}"
+        if [[ ! "$done_min_age" =~ ^[0-9]{1,8}$ ]]; then
+            echo "[reclaim-wt] invalid RUNNER_WT_DONE_MIN_AGE_MIN" >&2
+            exit 2
+        fi
+        stamp="${job_completed[$only_job]:-}"
+        if [[ "$status_source" == file ]]; then
+            if [[ "${job_status[$only_job]:-}" != done ]]; then
+                done_reason=file_status_not_done
+            elif [[ ! "$stamp" =~ ^[0-9]{1,11}$ ]] || (( 10#$stamp == 0 )); then
+                done_reason=file_completion_unknown
+            else
+                done_age=$(( $(date +%s) - 10#$stamp ))
+                if (( done_age < 0 )); then
+                    done_reason=file_completion_future
+                elif (( done_age < 10#$done_min_age * 60 )); then
+                    done_reason=file_completion_recent
+                else
+                    done_reason=verified_done_file
+                fi
+            fi
+        fi
+    fi
     case "$only_status" in
         done|error|cancelled|rejected_done|failed) ;;
         *) result="preserved_status" ;;
     esac
     if [[ ! -d "$path" ]]; then
         result=absent
-    elif [[ "$only_status" == done ]]; then
+    elif [[ "$only_status" == done && "$done_reason" != verified_done_file ]]; then
         result=preserved_unverified_done
-    elif [[ "$result" == removed ]] && ! _completed_old_enough "$only_completed"; then
+    elif [[ "$result" == removed && "$only_status" != done ]] && ! _completed_old_enough "$only_completed"; then
         result=preserved_retention
     elif [[ "$result" == removed ]]; then
         if ! _validate_runner_worktree "$path"; then
@@ -668,7 +705,7 @@ if [[ -n "$only_job" ]]; then
     if (( budget_expired )) && [[ "$result" == preserved || "$result" == preserved_unverified ]]; then
         result=preserved_budget
     fi
-    echo "[reclaim-wt] immediate job=${only_job} status=${only_status:-none} result=${result} reclaimed=${reclaimed} freed=${freed}MB preserved_unclean=${preserved_unclean} skipped_active=${skipped_active} skipped_archive_failed=${skipped_archive_failed} archived=${archived}"
+    echo "[reclaim-wt] immediate job=${only_job} status=${only_status:-none} result=${result} reason=${done_reason:-caller_status} reclaimed=${reclaimed} freed=${freed}MB preserved_unclean=${preserved_unclean} skipped_active=${skipped_active} skipped_archive_failed=${skipped_archive_failed} archived=${archived}"
     exit 0
 fi
 
@@ -767,7 +804,7 @@ for path in "${wt_paths[@]}"; do
     case "$status" in
         done|error|cancelled|rejected|rejected_done|failed)
             # 출처와 무관하게 완료 시각 기준 최소 보존을 확인한다. 상태 파일 출처는 완료 시각이
-            # 없으므로 _failed_retention_ok 가 항상 1(보존)을 돌려준다 — 파일 mtime 은 근거가 아니다.
+            # 없으면 _failed_retention_ok 가 1(보존)을 돌려준다 — 파일 mtime 은 근거가 아니다.
             if ! _failed_retention_ok "$job_id"; then
                 skipped_recent=$((skipped_recent + 1))
                 echo "[reclaim-wt] preserved (completed within retention or unknown) path=$path"
