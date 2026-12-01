@@ -2,10 +2,19 @@
 
 - 프로젝트: AADS / kind: spec / document_key: `rdoc-storage-rule-spec`
 - version: 1.6.2 (새 판본 제안) / 작성일: 2026-12-01
-- 개정 대상: `22528b6c-b9e1-48e6-95f4-0361acf2bc24`
+- 개정 대상: `033fa0a1-1114-4fa5-8ad0-212fa7dd37dd` (등록 version 1.5.5, 제공 본문 머리말 1.6.2). 이전 개정 대상은 `22528b6c-b9e1-48e6-95f4-0361acf2bc24`다.
 - 상태: 등록 전 초안. 기존 판본·승인 포인터를 변경하지 않는다.
-- 작성 근거: 대표님 선택안과 저장소의 기존 한글 보완판. 대상 DB revision 전문은 제공·조회되지 않았으므로 저장소 파일과 대상 DB 판본의 동일성은 미확인이다. 서버 등록·검수 시 대상 원문과 대조하고, 누락이 있으면 승인하지 않는다.
-- 개정 요지: 원문 바이트 보존과 규범 효력 변경을 구분한다. 아래 허용 목록의 명명·갱신·등록 규칙만 새 판본의 제안으로 명시하며, 나머지 계약은 유지한다. 과거 관측은 현재 실측이 아니다.
+- 작성 근거: 대표님 선택안과 저장소의 기존 한글 보완판. 이번 대상 DB revision 본문은 지시서 canonical_body로 제공됐다. 수정 전 파일은 제공 본문의 427행과 대조했다. DB 직접 조회와 승인 상태 확인은 수행하지 않았다. 서버 등록·검수 시 대상 원문과 대조하고, 누락이 있으면 승인하지 않는다.
+- 개정 요지: 원문 바이트 보존과 규범 효력 변경을 구분한다. 아래 허용 목록의 명명·갱신·등록 규칙만 새 판본의 제안으로 명시하며, 나머지 계약은 유지한다. 과거 관측은 현재 실측이 아니다. 보존 메타의 revision 1 등록 기록은 2026-10-14 관측이고, 15.3의 head 부재는 2026-10-03 당시 서술이다. 서로 다른 시점의 기록이며 현재 head 부재나 재생성 근거로 쓰지 않는다.
+
+- 명명 근거: 2026-12-02 00:10 KST 생성 지시서 「정본 문서 자동 보완 — rdoc-storage-rule-spec (2/2회차)」의 [R-DOC 문서 저장 규칙 — 모든 프로젝트 공통], 식별자 `DOC_AUTO_FIX_OF: rdoc-storage-rule-spec rev=033fa0a1-1114-4fa5-8ad0-212fa7dd37dd round=2/2 fp=6153df4b6136a96c`. 이번 제출의 한글 제목·키 부착은 이 명시 지시를 따른다. 별도 CEO 최종 결정 일시·지시 ID 및 `l1-doc-storage-rule` revision은 제공되지 않아 확인하지 못했다. 승인 plan `plan:7d9f483b5dba` 1.3.0의 CEO 최종 결정 권한을 변경하거나 최종 결정이 완료됐다고 주장하지 않는다. N-1의 일반 규범 확정은 해당 근거 확인과 승인 전까지 대기한다.
+
+### 판본 이력 (파일 표기 기준, DB 승인 이력과 구분)
+
+- 1.5.0 (2026-10-20): 전체 이력 기준 최초추가 판정과 tenant fail-closed 추가.
+- 1.6.0 (2026-11-30): 목표·수용기준·리스크 및 한글 보완판 추가. 저장소 근거 `967354482`.
+- 1.6.1 (2026-12-01): 보존 검증을 1~16항 전체 비교로 확대. 저장소 근거 `eac269930`.
+- 1.6.2 (2026-12-01): 원문 바이트 보존과 N-1~N-3 규범 효력 구분. 저장소 근거 `927188a41`. 이번 2/2 보완은 이 초안의 명명 근거·등록 대상·검증 설명을 교정한다. DB 등록 version 1.5.5와 파일 표기 번호의 대응은 서버 등록 시 확인하며 중간 판본의 승인을 추정하지 않는다.
 
 ## 목표
 
@@ -19,8 +28,8 @@
 
 | ID | 수용기준 | 확인 근거와 판정 |
 |---|---|---|
-| AC-DOC-1 | 한글 화면 제목·H1·파일명 제목과 영문 kebab-case document_key를 사용하고 같은 키에 새 판본을 만든다. 기존 키·경로·판본은 보존한다. | 새 파일의 제목·키·기준 revision 식별자와 기존 파일 불변을 확인한다. |
-| AC-DOC-2 | 목표, 완료기준/수용기준, 리스크 절이 있고 기존 1~16항 원문을 보존하고 규범 효력 변경은 아래 허용 목록에 한정한다. | 아래 검증 명령으로 기존 두 파일 불변과 기존 보완판의 1~16항 전체 일치를 확인한다. 15.1~15.6·16.1~16.6도 비교한다. 원문 바이트 변경은 없으며 규범 효력 변경 허용 목록은 별도 표로 검토한다. |
+| AC-DOC-1 | 한글 화면 제목·H1·파일명 제목과 영문 kebab-case document_key를 사용하고 같은 키에 새 판본을 만든다. 기존 키·경로·판본은 보존한다. | 화면 표시 제목과 H1은 「문서 저장 규칙 — 효력구분 개정판」, 파일명의 한글 제목 부분은 「문서_저장_규칙_효력구분_개정판」이며 뒤의 영문 키는 식별 접미다. 제목·키·기준 revision 식별자와 기존 파일 불변을 확인한다. |
+| AC-DOC-2 | 목표, 완료기준/수용기준, 리스크 절이 있고 기존 1~16항 원문을 보존하고 규범 효력 변경은 아래 허용 목록에 한정한다. | 아래 검증 명령으로 기준 이력 원본의 1~16항 구조, 기준 보완판과 새 파일·현재 보존검증 판본의 1~16항 전체 일치, 현재 기존 파일 불변을 확인한다. 15.1~15.6·16.1~16.6도 비교한다. 원문 바이트 변경은 없으며 규범 효력 변경 허용 목록은 별도 표로 검토한다. |
 | AC-UI-1 | UI 대상은 6항 필수 항목 5개, 10항 설계 패키지와 8항 추적 정보를 갖춘다. | 누락은 미확인 또는 해당 없음과 사유를 기록한다. 이번 문서 보완은 화면 변경이 없어 UI 실행 검수 대상이 아니다. |
 | AC-UI-2 | 11항에 따라 기능·시각·접근성·성능을 각각 통과/불합격/평가불가로 판정한다. 하나라도 평가불가이면 전체 통과로 쓰지 않는다. | 실제 브라우저의 주요 행동·복구 흐름과 승인 시안 비교 증거가 있어야 한다. 시각 임계값이 승인 대기인 동안 시각 축은 평가불가이며 전체 통과를 금지한다. 기능별 승인권자가 임계값을 문서 revision에 확정한 뒤 동일 viewport·fixture로 재검수한다. 목표값 부재는 통과 근거가 아니다. |
 | AC-M5-1 | M5는 실제 수집된 7일 연속 `on_time` 측정으로만 완료 판정한다. | 16.3~16.4항에 따라 `report`의 날짜별 품질·연속일수 근거를 확인한다. `not_collected`, `late_backfill`, `partial_day`, `unverified_source`는 연속을 끊는다. 단위 테스트 통과만으로 M5 완료를 선언하지 않는다. |
@@ -32,11 +41,13 @@
 
 ## 검증 명령
 
+모든 명령은 저장소 루트에서 실행하며 각각 기대 종료코드는 0이다. 단위 테스트 래퍼의 exit 2는 실행 불가이며 통과로 간주하지 않는다. 새 파일의 단일 H1·키·한글 제목·후행 공백 검사도 아래 Python에 포함한다.
+
 ### 보존 검증 재현 방법
 
-기준 저장소 커밋은 `ca3c74b6367377fa73b33983e1cd486c163a69dd`이다. 기존 보완판 전체 SHA-256은 `8c9d1067ec83fff9b6696c11cccdc78027c8a5ee3936a1b52443ab5245d0d597`이다. 비교 기준은 기존 1.5.0 원본이 아니라 이미 개선된 기존 한글 보완판이다. 기존 원본과 보완판 파일 자체도 기준 커밋과 바이트가 같아야 한다.
+기준 저장소 커밋은 `ca3c74b6367377fa73b33983e1cd486c163a69dd`이다. 기존 보완판 전체 SHA-256은 `8c9d1067ec83fff9b6696c11cccdc78027c8a5ee3936a1b52443ab5245d0d597`이다. 비교 기준은 기존 1.5.0 원본이 아니라 이미 개선된 기존 한글 보완판이다. 현재 체크아웃에는 그 두 경로가 없으므로 복원·생성하지 않고 git show로 기준 원문을 읽는다. 현재 기존 보존검증 판본은 HEAD와 바이트가 같아야 하며 그 1~16항도 기준 원문과 비교한다. 과거 파일 부재를 현재 파일 불변 검사 통과로 표현하지 않는다.
 
-비교 범위는 첫 1항 제목부터 파일 끝까지이며 1~16항 전체와 모든 하위 절·SQL·품질·tenant 조건을 포함한다. 보존 원문의 바이트 변경 허용 구간은 없다. 이는 규범 효력까지 동일하다는 뜻이 아니다. 아래 규범 효력 변경 허용 목록은 별도로 검토한다. 메타데이터와 이 검증 설명은 비교 범위 밖이며 개정 사유를 별도로 검토한다. 15·16항의 각 하위 절에 변경을 주입하는 검사는 메모리에서만 실행하고 실제 파일은 바꾸지 않는다. 전체 일치 검사는 삭제·추가·순서 변경도 거부한다. 검증 실패 시 제외 구간을 넓히지 않고 원문을 복구한 뒤 재검증한다.
+비교 범위는 첫 1항 제목부터 파일 끝까지이며 1~16항 전체와 모든 하위 절·SQL·품질·tenant 조건을 포함한다. 보존 원문의 바이트 변경 허용 구간은 없다. 이는 규범 효력까지 동일하다는 뜻이 아니다. 아래 규범 효력 변경 허용 목록은 별도로 검토한다. 메타데이터와 이 검증 설명은 비교 범위 밖이며 개정 사유를 별도로 검토한다. 15·16항의 하위 절 목록도 확인한다. CHANGED 삽입은 바이트 동등 비교 이상의 검증력이 없으므로 제거하고 실제 원문 전체 비교를 판정 근거로 삼는다. 전체 일치 검사는 삭제·추가·순서 변경도 거부한다. 검증 실패 시 제외 구간을 넓히지 않고 원문을 복구한 뒤 재검증한다.
 
 이 검사는 저장소 보존만 증명한다. DB 대상 원문 대조 및 서버 등록·검수는 별도이며 자동 보완 한도 초기화나 검수 통과를 보장하지 않는다.
 
@@ -48,15 +59,19 @@ root = Path('docs/specs/rdoc-storage-rule')
 old = root / '문서 저장 규칙 명세 보완판_rdoc-storage-rule-spec.md'
 new = root / '20261201_AADS_문서_저장_규칙_효력구분_개정판-rdoc-storage-rule-spec.md'
 expected_sha = '8c9d1067ec83fff9b6696c11cccdc78027c8a5ee3936a1b52443ab5245d0d597'
-assert hashlib.sha256(old.read_bytes()).hexdigest() == expected_sha
-for path in (root / 'spec.md', old):
-    original = subprocess.check_output(['git', 'show', 'ca3c74b6367377fa73b33983e1cd486c163a69dd:' + str(path)])
-    assert path.read_bytes() == original, str(path)
+baseline = 'ca3c74b6367377fa73b33983e1cd486c163a69dd'
+def historical(path):
+    return subprocess.check_output(['git', 'show', baseline + ':' + str(path)])
+old_raw = historical(old)
+assert hashlib.sha256(old_raw).hexdigest() == expected_sha
+original_raw = historical(root / 'spec.md')
+current = root / '문서_저장_규칙_보존검증_개정판-rdoc-storage-rule-spec.md'
+assert current.read_bytes() == subprocess.check_output(['git', 'show', 'HEAD:' + str(current)])
 marker = b'\n## 1. '
 def body(raw):
     assert raw.count(marker) == 1
     return marker + raw.split(marker, 1)[1]
-left, right = body(old.read_bytes()), body(new.read_bytes())
+left, right = body(old_raw), body(new.read_bytes())
 def matches(candidate):
     return candidate == left
 assert matches(right), '1~16항 전체 보존 실패'
@@ -64,15 +79,15 @@ text = right.decode('utf-8')
 assert re.findall(r'^## (\d+)\.', text, re.M) == [str(i) for i in range(1, 17)]
 subsections = re.findall(r'^### ((?:15|16)\.\d+) .+$', text, re.M)
 assert subsections == [f'{n}.{i}' for n in (15, 16) for i in range(1, 7)]
-for number in subsections:
-    heading = re.search(r'^### ' + re.escape(number) + r' .+$', text, re.M)
-    pos = len(text[:heading.end()].encode('utf-8'))
-    mutated = right[:pos] + b'CHANGED' + right[pos:]
-    assert not matches(mutated), number + ' 변경 미탐지'
+assert body(current.read_bytes()) == left
+assert re.findall(rb'^## (\d+)\.', body(original_raw), re.M) == [str(i).encode() for i in range(1, 17)]
+assert 'document_key: `rdoc-storage-rule-spec`' in new.read_text()
+assert new.name == '20261201_AADS_문서_저장_규칙_효력구분_개정판-rdoc-storage-rule-spec.md'
+assert new.read_text().startswith('# 문서 저장 규칙 — 효력구분 개정판 (rdoc-storage-rule-spec)\n')
 assert len(re.findall(r'^# ', new.read_text(), re.M)) == 1
 for path in (new,):
     assert all(line == line.rstrip() for line in path.read_text().splitlines())
-print('PASS: 기존 두 파일 불변, 1~16항 전체 일치, 15·16항 하위 절 12개 변경 탐지')
+print('PASS: 기준 이력 보완판과 1~16항 전체 일치, 현재 기존 판본 불변, 하위 절 12개·제목·키 확인')
 print('본문 SHA-256:', hashlib.sha256(right).hexdigest())
 PYVERIFY
 ```
@@ -105,9 +120,9 @@ git diff --check
 
 | 허용 ID | 영향 조항 | 기존 서술 | 이 판본의 규범 제안 |
 |---|---|---|---|
-| N-1 | 2항 ASCII 권장·최종 결정 대기, 5항 파일명 결정 대기, 15.3 파일명 열·최종 결정 대기 및 새 head 변환 예 | ASCII 제목·날짜·프로젝트 토큰 중심의 권장안과 ASCII 파일명에서 키를 만드는 예 | ASCII 제목 제한을 한글 제목으로 대체하고 `YYYYMMDD_{PROJECT}_` 형식은 유지한다. 신규 문서는 화면 제목·H1·파일명의 제목 부분을 한글로 쓰고 영문 kebab-case document_key를 붙인다. 15.3의 `20261003_AADS_RDOC_STORAGE_RULE_PLAN.md` → `rdoc-storage-rule-plan` 변환 예는 과거 ASCII 파일명에만 적용되는 설명으로 보존하며, 신규 한글 파일명에서 키를 자동 생성하는 규칙으로 적용하지 않는다. 새 head의 키는 한글 제목의 기계적 변환이 아니라 15.1에 맞는 영문 주제어와 kind로 명시하고, 기존 head는 15.2에 따라 기존 키를 그대로 사용한다. 기존 파일은 개명·이동하지 않는다. reference·contract 위치 결정 상태는 바꾸지 않는다. |
+| N-1 | 2항 ASCII 권장·최종 결정 대기, 5항 파일명 결정 대기, 15.3 파일명 열·최종 결정 대기 및 새 head 변환 예 | ASCII 제목·날짜·프로젝트 토큰 중심의 권장안과 ASCII 파일명에서 키를 만드는 예 | 위 명명 근거의 이번 지시서 범위에서 ASCII 제목 제한을 한글 제목으로 대체하고 `YYYYMMDD_{PROJECT}_` 형식은 유지한다. 신규 문서는 화면 제목·H1·파일명의 제목 부분을 한글로 쓰고 영문 kebab-case document_key를 파일명 끝에 `-{document_key}.md`로 붙인다. 형식은 `YYYYMMDD_{PROJECT}_{한글_제목}-{document_key}.md`다. flow-rules R-DOC의 영문 키는 정본 식별자로도 유지하고, 이번 명시 지시에 따라 파일명에도 포함한다. 화면 제목·H1의 한글 표시 제목과 파일명 제목 부분은 같은 문서를 가리키며 영문 접미는 표시 제목의 일부가 아니다. CEO 최종 결정 권한은 유지하고 별도 결정 근거 미확인 동안 일반 규칙의 최종 확정을 주장하지 않는다. 15.3의 `20261003_AADS_RDOC_STORAGE_RULE_PLAN.md` → `rdoc-storage-rule-plan` 변환 예는 과거 ASCII 파일명에만 적용되는 설명으로 보존하며, 신규 한글 파일명에서 키를 자동 생성하는 규칙으로 적용하지 않는다. 새 head의 키는 한글 제목의 기계적 변환이 아니라 15.1에 맞는 영문 주제어와 kind로 명시하고, 기존 head는 15.2에 따라 기존 키를 그대로 사용한다. 기존 파일은 개명·이동하지 않는다. reference·contract 위치 결정 상태는 바꾸지 않는다. |
 | N-2 | 3항 4번, 15.3 갱신 행 | 같은 파일을 고치고 새 파일을 만들지 않음 | 이 개정처럼 기존 판본 보존이 요구된 작업은 별도 새 파일을 제출하고 같은 document_key의 새 revision으로 등록한다. 기존 key·경로·판본은 유지한다. |
-| N-3 | 3항 등록 절차의 작업 주체, 5항 CEO 직접 등록, 15.5 수동 draft 등록 설명 | 채팅 도구·정본관리자·CEO가 직접 등록하는 과거 절차 | 이번 제출의 등록은 서버가 push 이후 source_task_id=job_id로 수행한다. 작업자는 DOC_REVISION_FILE/DOC_CHANGE_SUMMARY만 제공하며 정본 테이블에 직접 쓰지 않는다. 승인 절차 자체는 변경하지 않고 기존 revision 수정·승인·archive도 수행하지 않는다. |
+| N-3 | 3항 등록 절차의 작업 주체, 5항 CEO 직접 등록, 15.5 수동 draft 등록 설명과 1.2.0 대상 제한의 시점 | 채팅 도구·정본관리자·CEO가 직접 등록하는 과거 절차 | 15.5의 “위 두 head에만”은 당시 1.2.0 plan·prd 개정의 후속 등록에 한정된 과거 서술이며 이번 spec 제출을 제한하지 않는다. 이번 제출 대상은 AADS의 기존 `rdoc-storage-rule-spec` head에 대한 새 revision 하나다. plan·prd 등록은 수행하지 않는다. 이번 제출의 등록은 서버가 push 이후 source_task_id=job_id로 수행한다. 작업자는 DOC_REVISION_FILE/DOC_CHANGE_SUMMARY만 제공하며 정본 테이블에 직접 쓰지 않는다. 승인 절차 자체는 변경하지 않고 기존 revision 수정·승인·archive도 수행하지 않는다. |
 
 허용 목록 밖의 규칙은 변경하지 않는다. 특히 15.1 새 키 규칙·15.2 기존 키 보존, 11항 UI QA, 16항 품질·tenant·M5 조건은 유지한다. 충돌이 있는 위 조항에는 표의 규범 제안을 적용하며, 아래에 보존된 ASCII 권장·수동 등록 서술을 현행 실행 지시로 읽지 않는다. 과거 날짜별 관측은 당시 기록으로만 참조한다.
 
