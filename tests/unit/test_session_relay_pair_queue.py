@@ -55,10 +55,11 @@ class Pool:
         if '(created_at, id)' in sql:
             assert "status='pending'" in sql and "status='queued'" in sql
             i = next(i for i, r in enumerate(pair) if r['id'] == args[2])
-            return sum((r['status'] == 'pending' and not r.get('old')) or (r['status'] == 'queued' and j < i)
+            return sum((r['status'] == 'pending' and not r.get('old')) or (r['status'] == 'queued' and r['origin'] == args[0] and r['target'] == args[1] and j < i)
                        for j, r in enumerate(pair))
         if "status='queued'" in sql:
-            return sum(r['status'] == 'queued' for r in pair)
+            assert relay._PAIR_RECENT_SQL in sql
+            return sum(r['status'] == 'queued' and not r.get('old') for r in pair)
         assert relay._PAIR_RECENT_SQL in sql
         return sum(r['status'] in ('pending', 'queued') and not r.get('old') for r in pair)
 
@@ -66,7 +67,11 @@ class Pool:
         self.queries.append(sql)
         if "WHERE status = 'queued'" in sql:
             assert 'created_at ASC, id ASC' in sql
-            return [r.copy() for r in self.rows if r['status'] == 'queued'][:1]
+            candidates = {}
+            for r in self.rows:
+                if r['status'] == 'queued' and not r.get('paused'):
+                    candidates.setdefault(r['target'], r)
+            return [r.copy() for r in sorted(candidates.values(), key=lambda r: r.get('order', self.rows.index(r)))][:args[0]]
         return []
 
     async def fetchrow(self, *args):
@@ -184,3 +189,51 @@ async def test_queue_before_context_migration(harness):
     assert (await relay.dispatch_queued_relays())['sent'] == 1
     await asyncio.sleep(0)
     assert '── 공유된 내용 ──' not in relay._run_relay.call_args.args[2]
+
+
+@pytest.mark.asyncio
+async def test_busy_targets_do_not_consume_delivery_batch(harness):
+    harness.rows.clear()
+    for i in range(5):
+        harness.rows.append(dict(id=str(i), origin=ORIGIN, target=str(i + 10),
+                                 question='질문', status='queued', goal_id=None, context=None))
+    relay._target_is_busy.side_effect = lambda target: int(target) < 13
+    assert (await relay.dispatch_queued_relays())['sent'] == 2
+    await asyncio.sleep(0)
+    assert [c.args[0] for c in relay._run_relay.call_args_list] == ['3', '4']
+
+
+@pytest.mark.asyncio
+async def test_oldest_target_is_examined_first(harness):
+    harness.rows.clear()
+    for target, order in [('a', 2), ('z', 1)]:
+        harness.rows.append(dict(id=target, origin=ORIGIN, target=target, order=order,
+                                 question='질문', status='queued', goal_id=None, context=None))
+    await relay.dispatch_queued_relays()
+    assert [c.args[0] for c in relay._target_is_busy.call_args_list] == ['z', 'a']
+    assert any('ORDER BY created_at ASC, sort_id ASC' in q for q in harness.queries)
+
+
+@pytest.mark.asyncio
+async def test_reverse_queued_does_not_block_but_same_direction_fifo_does(harness):
+    harness.rows.clear()
+    harness.rows.extend([
+        dict(id='reverse', origin=TARGET, target=ORIGIN, question='역방향', status='queued', goal_id=None, context=None),
+        dict(id='first', origin=ORIGIN, target=TARGET, question='먼저', status='queued', goal_id=None, context=None, paused=True),
+        dict(id='second', origin=ORIGIN, target=TARGET, question='나중', status='queued', goal_id=None, context=None),
+    ])
+    relay._target_is_busy.side_effect = lambda target: target == ORIGIN
+    assert (await relay.dispatch_queued_relays())['sent'] == 0
+    harness.rows[1]['status'] = 'answered'
+    assert (await relay.dispatch_queued_relays())['sent'] == 1
+    await asyncio.sleep(0)
+    assert relay._run_relay.call_args.args[0] == 'second'
+
+
+@pytest.mark.asyncio
+async def test_old_queued_does_not_fill_pair_queue(harness):
+    for i in range(5):
+        harness.rows.append(dict(id=str(i), origin=ORIGIN, target=TARGET, question=str(i),
+                                 status='queued', goal_id=None, old=True))
+    out = await relay.ask(ORIGIN, TARGET, '새 질문')
+    assert out['sent'] and out['queued']

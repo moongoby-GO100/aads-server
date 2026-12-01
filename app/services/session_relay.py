@@ -758,7 +758,7 @@ async def ask(origin_session_id: str, target: str, question: str,
             return {"sent": False, "error": "duplicate_question",
                     "message": "같은 질문이 이미 진행 중이거나 대기열에 있습니다."}
         queued_count = await conn.fetchval(
-            "SELECT count(*) FROM session_relay WHERE status='queued' "
+            "SELECT count(*) FROM session_relay WHERE status='queued' AND " + _PAIR_RECENT_SQL + " "
             "AND ((origin_session_id=$1::uuid AND target_session_id=$2::uuid) "
             "OR (origin_session_id=$2::uuid AND target_session_id=$1::uuid))",
             origin_session_id, tgt["id"],
@@ -859,6 +859,7 @@ async def ask(origin_session_id: str, target: str, question: str,
 # 턴이 돌 때만 일어나, 세션이 멈추면 23시간을 그대로 남았다).
 _RELAY_QUEUE_MAX_AGE_HOURS = max(1, int(os.getenv("SESSION_RELAY_QUEUE_MAX_AGE_HOURS", "6")))
 _RELAY_QUEUE_BATCH = max(1, int(os.getenv("SESSION_RELAY_QUEUE_BATCH", "3")))
+_RELAY_QUEUE_SCAN_LIMIT = max(1, int(os.getenv("SESSION_RELAY_QUEUE_SCAN_LIMIT", "50")))
 # 목표가 멈춘 동안에도 이보다 묵으면 버린다. 멈춘 채 버려진 목표에 대기
 # 질문·붙잡힌 회신이 영원히 쌓이지 않게 하는 상한이다.
 _RELAY_PAUSED_MAX_AGE_HOURS = max(
@@ -1148,28 +1149,37 @@ async def dispatch_queued_relays() -> Dict[str, int]:
     # 한 건이 그 대상에게 가는 다른 목표·목표 없는 질문을 전부 막는다.
     rows = await pool.fetch(
         """
-        SELECT DISTINCT ON (target_session_id)
-               id::text AS id, origin_session_id::text AS origin, target_session_id::text AS target,
-               question, to_jsonb(session_relay)->>'context' AS context, goal_id::text AS goal_id
-          FROM session_relay
-         WHERE status = 'queued'
-           AND NOT EXISTS (SELECT 1 FROM goals g WHERE g.id = session_relay.goal_id
-                           AND g.paused_at IS NOT NULL)
-         ORDER BY target_session_id, created_at ASC, id ASC
-         LIMIT $1
+        SELECT id, origin, target, question, context, goal_id FROM (
+            SELECT DISTINCT ON (target_session_id)
+                   id::text AS id, origin_session_id::text AS origin, target_session_id::text AS target,
+                   question, to_jsonb(session_relay)->>'context' AS context, goal_id::text AS goal_id,
+                   created_at, id AS sort_id
+              FROM session_relay
+             WHERE status = 'queued'
+               AND NOT EXISTS (SELECT 1 FROM goals g WHERE g.id = session_relay.goal_id
+                               AND g.paused_at IS NOT NULL)
+             ORDER BY target_session_id, created_at ASC, id ASC
+        ) candidates
+        ORDER BY created_at ASC, sort_id ASC
+        LIMIT $1
         """,
-        _RELAY_QUEUE_BATCH,
+        _RELAY_QUEUE_SCAN_LIMIT,
     )
+    questions_sent = 0
     for r in rows:
+        if questions_sent >= _RELAY_QUEUE_BATCH:
+            break
         if await _target_is_busy(r["target"]):
             continue
         async with _pair_guard(pool, r["origin"], r["target"]) as conn:
             # ask 와 같은 2시간 창의 pending 만 보호한다. 반대 방향도 같은 쌍이다.
             blocked = await conn.fetchval(
                 "SELECT count(*) FROM session_relay WHERE "
+                "((status='pending' AND " + _PAIR_RECENT_SQL + " AND "
                 "((origin_session_id=$1::uuid AND target_session_id=$2::uuid) "
-                "OR (origin_session_id=$2::uuid AND target_session_id=$1::uuid)) "
-                "AND ((status='pending' AND " + _PAIR_RECENT_SQL + ") OR (status='queued' AND "
+                "OR (origin_session_id=$2::uuid AND target_session_id=$1::uuid))) "
+                "OR (status='queued' AND origin_session_id=$1::uuid "
+                "AND target_session_id=$2::uuid AND "
                 "(created_at, id) < (SELECT created_at, id FROM session_relay WHERE id=$3::uuid)))",
                 r["origin"], r["target"], r["id"],
             )
@@ -1199,6 +1209,7 @@ async def dispatch_queued_relays() -> Dict[str, int]:
         _running.add(task)
         task.add_done_callback(_running.discard)
         sent += 1
+        questions_sent += 1
         logger.info("session_relay_queue_dispatched relay=%s target=%s",
                     r["id"][:8], r["target"][:8])
 
