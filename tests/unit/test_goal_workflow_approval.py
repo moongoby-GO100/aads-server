@@ -18,6 +18,8 @@ from app.services.goal_workflow_approval import (
     DEFAULT_GOAL_WORKFLOW_APPROVAL_TTL_DAYS,
     _apply_internal_patch,
     _change_set_body_hash,
+    _validate_assignment,
+    create_change_set,
     approval_preview,
     canonical_hash,
     decide_change_set,
@@ -126,7 +128,7 @@ class PatchConn:
     def __init__(self):
         self.current = {
             "title": "old", "description": "description", "status": "ready",
-            "priority": "P2", "progress": 0, "version": 1,
+            "priority": "P2", "progress": 0, "version": 1, "assignment_id": None,
         }
         self.update = None
 
@@ -611,3 +613,121 @@ def test_route_card_reuse_requires_eligible_decision_and_expiry(decision, unexpi
     assert bool(logs) is not reuse
     if logs:
         assert logs[0][0] == ('changeset_card_reissued',)
+
+
+class AssignmentPatchConn(PatchConn):
+    def __init__(self, *, project="AADS", active=True, tenant=TENANT):
+        super().__init__()
+        self.project, self.active, self.tenant = project, active, tenant
+        self.checked = False
+
+    async def fetchrow(self, sql, *args):
+        if "FROM project_role_assignments a" in sql:
+            self.checked = True
+            assert "g.id=w.goal_id" in sql and "a.project=g.project" in sql
+            assert "a.tenant_id=g.tenant_id" in sql and "a.active" in sql
+            assert "FOR SHARE OF a" in sql
+            assert args == (OTHER, CHANGE, TENANT)
+            return {"id": OTHER} if self.project == "AADS" and self.active and self.tenant == TENANT else None
+        result = await super().fetchrow(sql, *args)
+        if sql.startswith("UPDATE work_items"):
+            columns = sql.split(" SET ")[1].split(",version=")[0].split(",")
+            for column, value in zip(columns, args[4:]):
+                self.current[column.split("=")[0]] = value
+            self.current["version"] = args[2]
+        return result
+
+
+def apply_assignment(conn, value, base_version=1):
+    return asyncio.run(_apply_internal_patch(
+        conn, tenant_id=TENANT,
+        row={"target_id": CHANGE, "base_version": base_version, "target_version": base_version + 1},
+        patch=[{"op": "replace", "path": "/assignment_id", "value": value}],
+    ))
+
+
+def test_assignment_change_preserves_status_and_progress_and_increments_version():
+    conn = AssignmentPatchConn()
+    apply_assignment(conn, OTHER)
+    assert conn.checked
+    assert conn.current["assignment_id"] == OTHER
+    assert conn.current["status"] == "ready" and conn.current["progress"] == 0
+    assert conn.current["version"] == 2
+    assert "status=" not in conn.update[0] and "progress=" not in conn.update[0]
+
+
+@pytest.mark.parametrize("kwargs", [{"project": "OTHER"}, {"active": False}, {"tenant": OTHER}])
+def test_assignment_rejects_foreign_or_inactive_assignment(kwargs):
+    conn = AssignmentPatchConn(**kwargs)
+    with pytest.raises(HTTPException) as exc:
+        apply_assignment(conn, OTHER)
+    assert exc.value.status_code == 422
+    assert conn.update is None
+
+
+def test_assignment_stale_base_version_is_409():
+    conn = AssignmentPatchConn()
+    with pytest.raises(HTTPException) as exc:
+        apply_assignment(conn, OTHER, base_version=2)
+    assert exc.value.status_code == 409
+    assert conn.update is None and not conn.checked
+
+
+def test_assignment_null_unassigns_without_changing_status():
+    conn = AssignmentPatchConn()
+    conn.current["assignment_id"] = OTHER
+    apply_assignment(conn, None)
+    assert conn.current["assignment_id"] is None and conn.current["version"] == 2
+    assert conn.current["status"] == "ready" and conn.current["progress"] == 0
+    assert not conn.checked
+
+
+@pytest.mark.parametrize("value", ["not-a-uuid", "", 123, False, {}, []])
+def test_assignment_invalid_value_is_422(value):
+    conn = AssignmentPatchConn()
+    with pytest.raises(HTTPException) as exc:
+        apply_assignment(conn, value)
+    assert exc.value.status_code == 422 and conn.update is None
+
+
+def test_existing_title_status_patch_still_applies():
+    conn = AssignmentPatchConn()
+    asyncio.run(_apply_internal_patch(
+        conn, tenant_id=TENANT,
+        row={"target_id": CHANGE, "base_version": 1, "target_version": 2},
+        patch=[{"op": "replace", "path": "/title", "value": "new"},
+               {"op": "replace", "path": "/status", "value": "in_progress"}],
+    ))
+    assert conn.current["title"] == "new" and conn.current["status"] == "in_progress"
+    assert conn.current["version"] == 2 and not conn.checked
+
+
+def test_assignment_revalidated_at_execution_after_deactivation():
+    conn = AssignmentPatchConn()
+    asyncio.run(_validate_assignment(conn, tenant_id=TENANT, target_id=CHANGE, value=OTHER))
+    conn.active = False
+    with pytest.raises(HTTPException) as exc:
+        apply_assignment(conn, OTHER)
+    assert exc.value.status_code == 422 and conn.update is None
+
+
+def test_assignment_creation_rejects_invalid_target_before_insert(monkeypatch):
+    monkeypatch.setenv("GOAL_WORKFLOW_APPROVAL_ENABLED", "true")
+    conn = AssignmentPatchConn(project="OTHER")
+    conn.current.update(project="AADS")
+    original_fetchrow = conn.fetchrow
+
+    async def fetchrow(sql, *args):
+        if "FROM work_item_change_sets" in sql:
+            return None
+        return await original_fetchrow(sql, *args)
+
+    conn.fetchrow = fetchrow
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(create_change_set(
+            conn, tenant_id=TENANT, actor=actor(), target_id=CHANGE,
+            payload={"base_version": 1, "idempotency_key": "assignment-create", "patch": [
+                {"op": "replace", "path": "/assignment_id", "value": OTHER}],
+            },
+        ))
+    assert exc.value.status_code == 422 and conn.update is None

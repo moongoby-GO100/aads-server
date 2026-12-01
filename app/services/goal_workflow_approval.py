@@ -10,7 +10,7 @@ import json
 import os
 from collections.abc import Mapping, Sequence
 from typing import Any, Optional
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import structlog
 
@@ -101,6 +101,29 @@ async def append_event(
     )
 
 
+async def _validate_assignment(conn: Any, *, tenant_id: str, target_id: str, value: Any) -> None:
+    """Fence assignment validity against the target goal, including at execution."""
+    if value is None:
+        return
+    try:
+        if not isinstance(value, str):
+            raise ValueError("assignment must be a UUID string")
+        UUID(value)
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise _error(422, "invalid_assignment") from exc
+    assignment = await conn.fetchrow(
+        """SELECT a.id FROM project_role_assignments a
+             JOIN work_items w ON w.id=$2::uuid AND w.tenant_id=$3::uuid
+             JOIN goals g ON g.id=w.goal_id AND g.tenant_id=w.tenant_id
+            WHERE a.id=$1::uuid AND a.tenant_id=g.tenant_id
+              AND a.project=g.project AND a.active
+            FOR SHARE OF a""",
+        value, target_id, tenant_id,
+    )
+    if not assignment:
+        raise _error(422, "invalid_assignment")
+
+
 async def create_change_set(
     conn: Any, *, tenant_id: str, actor: ActorScope, target_id: str,
     payload: Mapping[str, Any],
@@ -132,6 +155,11 @@ async def create_change_set(
         if (existing_body_hash or existing["patch_hash"]) != (body_hash if existing_body_hash else patch_hash):
             raise _error(409, "idempotency_conflict")
         return _row_dict(existing)
+    for operation in patch:
+        if operation.get("path") == "/assignment_id" and operation["op"] in {"add", "replace"}:
+            await _validate_assignment(
+                conn, tenant_id=tenant_id, target_id=target_id, value=operation.get("value"),
+            )
     risk = "A3" if action_requires_mandatory_human(
         str(payload.get("action", "update")), str(payload.get("environment", "dev")),
         payload.get("risk_factors") or [],
@@ -471,7 +499,7 @@ async def request_outbox_retry(
 
 _MUTABLE_WORK_ITEM_FIELDS = {
     "/title": "title", "/description": "description", "/status": "status",
-    "/priority": "priority", "/progress": "progress",
+    "/priority": "priority", "/progress": "progress", "/assignment_id": "assignment_id",
 }
 
 
@@ -480,7 +508,7 @@ async def _apply_internal_patch(
 ) -> None:
     """Apply the ordered patch to a bounded work-item surface in one UPDATE."""
     current = await conn.fetchrow(
-        """SELECT title,description,status,priority,progress,version
+        """SELECT title,description,status,priority,progress,assignment_id::text AS assignment_id,version
              FROM work_items WHERE id=$1::uuid AND tenant_id=$2::uuid FOR UPDATE""",
         row["target_id"], tenant_id,
     )
@@ -521,10 +549,17 @@ async def _apply_internal_patch(
         changed_fields.add(field)
     if not changed_fields:
         raise _error(422, "patch_has_no_mutation")
+    if "assignment_id" in changed_fields:
+        await _validate_assignment(
+            conn, tenant_id=tenant_id, target_id=str(row["target_id"]), value=state["assignment_id"],
+        )
     ordered_fields = sorted(changed_fields)
     values = [state[field] for field in ordered_fields]
     # Patch values begin at $5; identity/version arguments occupy $1..$4.
-    field_updates = ",".join(f"{field}=${index + 5}" for index, field in enumerate(ordered_fields))
+    field_updates = ",".join(
+        f"{field}=${index + 5}" + ("::uuid" if field == "assignment_id" else "")
+        for index, field in enumerate(ordered_fields)
+    )
     completion_update = (
         ",completed_at=CASE WHEN status='completed' THEN COALESCE(completed_at,clock_timestamp()) "
         "ELSE completed_at END" if "status" in changed_fields else ""
