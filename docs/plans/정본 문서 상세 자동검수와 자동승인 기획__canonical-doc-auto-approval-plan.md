@@ -5,6 +5,8 @@
 
 판본 이력 추가: 1.4.1의 미확인 구현 메모를 검증한 1.4.2 — 승인 경로 구분(3절), blocker 정규화와 심판 대상 정정(4·6절), D3 경보 근거 정정(7절), AC별 기준 시각·대기열 코호트·취소율 판정 시점·전체 승인 소급 감사·감사 회귀 테스트·AC-4 관측 상한 보강(8절). 원본 revision_id: 22ba7534-5199-4689-b595-9e9d4d75f18a.
 
+판본 이력 추가: 1.4.3 — 1.4.2 재검수 6건 반영: 화면 사용자 흐름·복구 명세, 저장소별 품질·배포 증거, 과거 pass+blocker 감사 책임, 프로젝트별 집계, 감사 완료 시점, SQL 테넌트·프로젝트 범위 명시. 원본 revision_id: 7ca0dcfb-9c2d-4277-8776-a07267b4b9e7.
+
 ## 0. 목표
 - 대표님이 문서 내용을 직접 판단하지 않아도, 꼼꼼한 자동검수를 통과한 문서만 자동으로 승인되게 한다. 통과의 정의는 4절 기준값(두 회사 최신 검토 pass, reject 없음, blocker·major 0, 점수·항목 하한, 결정적 검사 통과)이다.
 - 통과하지 못한 문서는 사람 지시 없이 보완·판정·분할 경로로 넘기되, 어떤 경로도 검수 미통과 문서를 승인하지 않는다.
@@ -33,6 +35,13 @@
 - 승인 경로 확인(이번 저장소 읽기 조사): `app/services/mockup_review_service.py`의 `_approval_gate()`는 `approve_review()`가 호출하는 목업 자산 변조·참조·완전성 검사다. 정본 문서 자동승인은 `app/services/doc_auto_approval.py`의 `maybe_auto_approve()`와 `app/api/canonical_documents.py`의 `approve_revision_in_tx()` 경로다. 1.4.1 말미의 runner-710ea254 메모는 대상 지시서·보고서 원문과 열람 참조가 없어 이 계획의 단계로 연결할 증거가 없으며, 함수명 일치만으로 4절 단계나 승인 기준을 바꾸지 않는다. 해당 메모의 위치 확인은 위 코드로 종결하고 외부 보고서의 주장·구현 완료 여부는 이 계획의 근거로 채택하지 않는다. 이 메모로 인한 단계 추가·조항 변경은 없으며, 영향은 이 3절의 경계 명시뿐이다.
 - 바꾸지 않는 것: 웹 승인 API 의 사람 로그인 검사, 4절 자동승인 기준값.
 - 비목표: 사람이 직접 한 승인(처리자가 `system:` 이 아닌 승인)의 사후 감사. 감사 대상은 처리자 `system:doc-auto-approver` 의 승인뿐이다.
+
+### 3.1. 참고검토 화면 명세 (단계 3-화면)
+- 대상 사용자: 사람 로그인한 대표님과 정본 검토 권한이 있는 운영 담당자. 수정 요청·승인 취소는 서버 권한 검사에 통과한 사용자만 수행한다.
+- 첫 진입: 프로젝트의 정본 문서 화면에서 참고검토 목록으로 진입한다. 선택 프로젝트·관측 기간·자동승인 모드와 자동승인/보류 건수, 대표님 판단 필요 목록을 표시한다. 각 행은 문서 키·제목·판본·상태·지적 요약·처리 시각을 표시하고 문서 상세로 연결한다. 빈 목록과 조회 중 상태를 구별한다.
+- 반복 사용: 목록 확인 → 문서 상세에서 해당 판본 본문·회사별 검토·점수·보류 사유 확인 → 수정 요청 또는 승인 취소 → 목록으로 복귀해 서버 재조회로 결과 확인 순서다. 수정 요청은 대상 판본과 요청 내용을 확인한 뒤 제출하고 요청 식별자·처리 상태를 표시한다. 승인 취소는 대상 승인 판본과 영향을 확인한 뒤 archive를 요청하고 승인 표시가 사라졌는지 재조회한다. 대표님 판단 필요 행은 사유와 카드의 pending/승인/거절 상태를 표시하며, 카드 승인이 문서 승인이 아님을 표시한다.
+- 실패 복구: 조회 실패는 오류와 재시도 버튼을 표시하고 프로젝트·필터를 보존한다. 권한 만료는 재로그인 후 재조회한다. 수정 요청 실패는 입력을 보존하며, 응답 유실은 서버 상태·요청 식별자를 먼저 조회해 중복 제출을 막는다. 판본 충돌은 최신 본문·검토를 다시 읽고 재확인한다. 취소 실패 시 성공 표시를 하지 않고 현재 승인 상태를 재조회한 뒤 재시도한다. 로딩 중 중복 클릭을 막는다.
+- 범위/비범위: 위 목록·상세 연결·수정 요청·승인 취소·판단 필요 목록과 성공/빈 상태/오류 복구를 구현 범위로 한다. 승인 기준 편집, 일괄 취소, 사람 인증 우회는 포함하지 않는다. 승인된 기존 디자인 revision은 제공되지 않았으므로 특정 디자인 정본을 재사용했다고 주장하지 않는다. 본 절을 단계 3-화면의 신규 상호작용 명세로 삼으며, 기존 디자인 재사용을 채택할 경우 구현 전 document_key·version·revision_id와 적용 화면을 증거에 명시하고 본 절의 요구를 모두 충족한다.
 
 ## 4. 단계와 자동승인 기준값 (모두 push_only, 배포는 별도 승인)
 | 단계 | 러너 | 내용 | 선행 |
@@ -64,10 +73,10 @@
 - 즉시 중지 스위치(코드 확인: `auto_approve_mode()` 는 `DOC_AUTO_APPROVE`, `auto_resolve_mode()` 는 `DOC_AUTO_RESOLVE` 를 읽는다):
   - `DOC_AUTO_APPROVE=off` — 자동승인 정지. `shadow` — 판정만 기록하고 승인하지 않음. 미설정·이상한 값은 on. 이 스위치는 `maybe_auto_approve()` 가 읽는다. 순수 판정 함수 `evaluate()` 는 이 값을 읽지 않는다.
   - `DOC_AUTO_RESOLVE=off` — 6절 자동 처리 정지. 현재 동작: 자동 경로(`maybe_auto_resolve`·`schedule`)는 멈추지만 대표님이 이미 만들어진 카드를 승인했을 때의 제출 경로(`on_card_approved`)는 이 값을 읽지 않는다. 6절의 단계 6(a)에서 닫는다.
-  - 반영: 운영 env 에 넣고 API 블루그린 배포. 중지 검증: 반영 시각 이후 `SELECT count(*) FROM project_document_events WHERE action='approved' AND actor_id='system:doc-auto-approver' AND created_at > <반영시각>` 가 다음 매시 15분 판정(aads-doc-auto-approval-sweep) 뒤에도 0. 사람 승인은 처리자가 달라 이 집계에 섞이지 않는다.
-- 잘못된 승인 취소: 정본 화면의 승인 취소(archive). 반영 확인: `SELECT approved_revision_id FROM project_document_heads WHERE project_key=<P> AND document_key=<key>` 가 취소한 판본이 아니고, `approved_brief()`(호출 때마다 DB 조회) 결과에 그 key 가 없다.
+  - 반영: 운영 env 에 넣고 API 블루그린 배포. 중지 검증: 반영 시각 이후 `SELECT count(*) FROM project_document_events e JOIN project_document_heads h ON h.id=e.head_id WHERE h.tenant_id='2d701a8c-9596-4757-8588-faa4f7837112'::uuid AND h.project_key IN ('AADS','GO100','NTV2','ACCT') AND e.action='approved' AND e.actor_id='system:doc-auto-approver' AND e.created_at > <반영시각>` 가 다음 매시 15분 판정(aads-doc-auto-approval-sweep) 뒤에도 0. 사람 승인은 처리자가 달라 이 집계에 섞이지 않는다.
+- 잘못된 승인 취소: 정본 화면의 승인 취소(archive). 반영 확인: `SELECT h.approved_revision_id FROM project_document_heads h WHERE h.tenant_id='2d701a8c-9596-4757-8588-faa4f7837112'::uuid AND h.project_key IN ('AADS','GO100','NTV2','ACCT') AND h.project_key=<P> AND h.document_key=<key>` 가 취소한 판본이 아니고, `approved_brief()`(호출 때마다 DB 조회) 결과에 그 key 가 없다.
 - 일괄 점검·취소(중지 직후): 일괄 취소 API 는 없다. 대상 조회 → 문서별 archive 순서로 한다.
-  1. 대상 조회: `SELECT e.project_key, h.document_key, e.revision_id, e.created_at FROM project_document_events e JOIN project_document_heads h ON h.id=e.head_id WHERE e.action='approved' AND e.actor_id='system:doc-auto-approver' AND e.created_at >= <T0> AND h.approved_revision_id=e.revision_id ORDER BY e.created_at`
+  1. 대상 조회: `SELECT e.project_key, h.document_key, e.revision_id, e.created_at FROM project_document_events e JOIN project_document_heads h ON h.id=e.head_id WHERE h.tenant_id='2d701a8c-9596-4757-8588-faa4f7837112'::uuid AND h.project_key IN ('AADS','GO100','NTV2','ACCT') AND e.action='approved' AND e.actor_id='system:doc-auto-approver' AND e.created_at >= <T0> AND h.approved_revision_id=e.revision_id ORDER BY e.created_at`
   2. 위험 분류(8절 AC-6 감사 스크립트의 `violation`·`needs_review` 줄)가 있는 건부터 정본 화면 승인 취소 또는 `POST /api/v1/projects/{project}/documents/{key}/archive`.
   3. 확인: 위 조회의 `h.approved_revision_id=e.revision_id` 조건에서 취소한 건이 빠진다.
 - 배포 복구 두 단계를 구분한다.
@@ -83,7 +92,7 @@
   - invalid 로 판정된 지적은 `_issue_counts` 의 blocker·major·minor 집계에서만 빠진다. 지적 내용(digest)이 그대로일 때만 인정한다.
   - 회사별 최신 검토에 reject 가 있으면 `reject_present` 로 계속 보류된다. 점수 하한·항목 하한·두 회사 pass 요건도 그대로다. 따라서 심판으로 reject 판본이 승인되는 경로는 없다.
   - 심판으로 승인이 가능한 경우는 "두 회사 모두 최종 저장 verdict가 pass 이고 점수·항목 하한을 넘었지만 major 지적이 남아 보류된" 판본뿐이며, 고위험 문서는 심판 제외를 적용하지 않는다(`assess`).
-  - blocker가 있는 응답은 단계 1에서 reject로 저장되므로 심판이 그 blocker를 invalid로 보더라도 reject는 남고 승인되지 않는다. 과거의 비정상 pass+blocker 자료를 정상 승인 사례로 간주하지 않으며 재검토로 정규화한다.
+  - blocker가 있는 응답은 단계 1에서 reject로 저장되므로 심판이 그 blocker를 invalid로 보더라도 reject는 남고 승인되지 않는다. 과거의 비정상 pass+blocker 자료를 정상 승인 사례로 간주하지 않는다. 단계 6(c) 담당 러너가 감사에서 승인 당시 유효한 pass 검토에 blocker가 남은 자료를 심판 제외보다 먼저 검사해 `violation: pass_with_blocker`로 분류한다. 당시 원자료가 부족하면 `needs_review: blocker_history_missing`으로 남긴다. 측정 담당자가 문서별 재검토 요청과 후속 판본·검토 id를 기록하며 원 검토 행을 덮어쓰지 않는다. 완료 판정은 대상 전 건의 분류·담당자·후속 재검토 결과가 기록되고 미해결 violation이 0건인 때이며, 미확인 자료를 정상으로 세지 않는다.
   - 그러므로 8절 AC-6 의 위반 정의("승인 시점 최신 검토에 reject 가 있음")와 충돌하지 않는다. 심판 제외는 AC-6 감사에서도 같은 함수로 반영한다.
 
 | 경로 | 언제 | 하는 일 | 승인으로 이어지는 방법 |
@@ -116,12 +125,12 @@
 
 | AC | 기준 시각과 판정 시점 |
 |---|---|
-| AC-1 | 단계 1~6 각각의 러너 완료 및 해당 SHA의 main 반영 시점. 운영 관측 창과 무관 |
-| AC-2 | 단계 2·4·5·6 각각의 성공 배포를 확인해 T2·T4·T5·T6 확정 |
+| AC-1 | 단계 1~6(3-화면 포함) 각각의 러너 완료 및 해당 저장소 SHA의 main 반영 시점. 운영 관측 창과 무관 |
+| AC-2 | 단계 2·4·5·6 각각의 성공 배포를 확인해 T2·T4·T5·T6 확정. 단계 3-화면의 대시보드 성공 배포 시각 TUI도 별도로 확정 |
 | AC-3 | T0=T6, T1=T6+72시간. (a)·(c)는 T1에 집계, (b)는 T6+144시간에 최종 판정 |
 | AC-4 | T0=T4, T1=T4+72시간. 러너 제출·완료·판본 등록·재검수 모두 이 반개구간 안에서 확인 |
 | AC-5 | 단계 5 및 6(a·b) 구현의 고정 입력 테스트. T5·T6 이후 운영 관측은 보조 증거 |
-| AC-6 | 첫 자동승인 이벤트 시각 A0부터 T6+72시간까지 전량 1회 소급 감사. 이후 T6 기준 72시간 구간별 증분 감사 |
+| AC-6 | 첫 자동승인 이벤트 시각 A0부터 T6+72시간까지 전량 1회 소급 감사. 첫 증분 [T6+72시간,T6+144시간)까지 감사한 뒤 완료 판정; 이후 72시간 감사는 상시 운영 |
 | AC-6-테스트·AC-7·AC-9·AC-10 | 각 담당 단계의 고정 입력 테스트. AC-6-테스트·9·10은 단계 6, AC-7은 단계 2 |
 | AC-8 | T6+72시간 시점의 화면 또는 동일 구간으로 정합성을 확인한 응답 |
 
@@ -165,15 +174,15 @@ AC-3(c) 분자는 Q0의 `(tenant, project, document_key)`만 대상으로 문서
 
 | # | 기준 | 판정 방법 | 기대값 |
 |---|---|---|---|
-| AC-1 | 단계별 러너 품질 | 러너 결과의 단위 테스트 실행기 종료코드, AI 리뷰 verdict, `git merge-base --is-ancestor <sha> origin/main` | 종료코드 0, APPROVE, 포함 |
-| AC-2 | 운영 배포 | `SELECT id,status,release_sha,phase_completed_at FROM deploy_runs WHERE release_sha LIKE '<배포 SHA 12자리>%' AND status='success' ORDER BY id DESC LIMIT 1`, 두 슬롯 이미지 태그, `/api/v1/ops/health-check` | status=success 1행(그 행의 phase_completed_at = 해당 단계 T2·T4·T5·T6), 두 슬롯 모두 그 SHA·healthy, HTTP 200 |
-| AC-3 | 자동승인 실제 발생과 효과 | (a) `SELECT count(*) FROM project_document_events WHERE action='approved' AND actor_id='system:doc-auto-approver' AND created_at >= <T0> AND created_at < <T1>` (b) 취소율 = (a)의 고유 승인 event_id 중 그 승인 시각 이상·72시간 미만에 같은 head·판본의 `action='archived'` 이벤트가 있는 승인 건수 / (a). archive 행 중복은 승인 건당 한 번만 세며 최종 판정은 T0+144시간. (a)=0이면 N/A로 남기고 실제 승인 1건 이상 기준 미충족 (c) 위 절차의 고정 Q0를 분모로 한 승인 처리율 C/N. 모든 상태 근거와 안전한 종료 수치는 별도 기록하며 보류는 승인 처리에 합산하지 않음 | (a) 1건 이상(기준선 0건) (b) 20% 이하 (c) 50% 이상. (b)·(c)는 제안값이며 미달은 기준값 재검토 신호 |
+| AC-1 | 단계별 러너 품질 | API 단계는 aads-server, 단계 3-화면은 aads-dashboard에서 각각 러너 결과의 단위 테스트 실행기 종료코드·AI 리뷰 verdict·`git merge-base --is-ancestor <해당 저장소 sha> origin/main`을 확인하고 저장소명·전체 SHA·검증 시각을 기록 | 종료코드 0, APPROVE, 포함 |
+| AC-2 | 운영 배포 | `SELECT id,status,release_sha,phase_completed_at FROM deploy_runs WHERE release_sha LIKE '<배포 SHA 12자리>%' AND status='success' ORDER BY id DESC LIMIT 1`, 두 슬롯 이미지 태그, `/api/v1/ops/health-check` | status=success 1행(그 행의 phase_completed_at = 해당 단계 T2·T4·T5·T6), 두 슬롯 모두 그 SHA·healthy, HTTP 200. 단계 3-화면은 aads-dashboard의 별도 blue-green 배포 기록(id·저장소·전체 SHA·완료 시각 TUI), 두 대시보드 슬롯의 동일 이미지 digest·SHA·healthy, 라우팅된 참고검토 화면 HTTP 200 및 동작 확인을 모두 보존한다. API 배포 기록으로 대체하지 않는다 |
+| AC-3 | 자동승인 실제 발생과 효과 | (a) `SELECT count(*) FROM project_document_events e JOIN project_document_heads h ON h.id=e.head_id WHERE h.tenant_id='2d701a8c-9596-4757-8588-faa4f7837112'::uuid AND h.project_key IN ('AADS','GO100','NTV2','ACCT') AND e.action='approved' AND e.actor_id='system:doc-auto-approver' AND e.created_at >= <T0> AND e.created_at < <T1>` (b) 취소율 = (a)의 고유 승인 event_id 중 그 승인 시각 이상·72시간 미만에 같은 head·판본의 `action='archived'` 이벤트가 있는 승인 건수 / (a). archive 행 중복은 승인 건당 한 번만 세며 최종 판정은 T0+144시간. (a)=0이면 N/A로 남기고 실제 승인 1건 이상 기준 미충족 (c) 위 절차의 고정 Q0를 분모로 한 승인 처리율 C/N. 모든 상태 근거와 안전한 종료 수치는 별도 기록하며 보류는 승인 처리에 합산하지 않음 | (a) 1건 이상(기준선 0건) (b) 20% 이하 (c) 50% 이상. (b)·(c)는 제안값이며 미달은 기준값 재검토 신호 |
 | AC-4 | 보류→자동보완→재검수 | T0=T4, T1=T4+72시간. `pipeline_jobs.instruction ~ 'DOC_AUTO_FIX_OF:'`이며 created_at과 완료 시각이 모두 [T0,T1)에 있는 done 러너 1건 + source_task_id=job_id로 연결한 새 판본과 그 판본의 [T0,T1) 검토 행. 보류 입력이 없으면 운영 결과는 N/A로 남기고, 고정 입력 통합 테스트로 보류→제출→새 판본→재검수 연결을 증명하되 운영 실적 통과로 대신하지 않는다. 운영 1건 이상은 충족할 때까지 미충족이며 별도 72시간 연장 창의 결과를 보존한다 | 각 1건 이상 |
 | AC-5 | 6절 다섯 경로가 끝까지 처리됨 | 운영 관측이 아니라 고정 입력 테스트로 판정한다(관측 기간에 발생하지 않은 경로는 테스트로 증명하고, 운영 관측은 보조 자료로만 적는다). 경로별 테스트: adjudicate — 심판 기록 후 판정 결과, 심판 실패 시 승인 0(`test_adjudication_failure_falls_through_without_repeat`), 상한 소진 시 심판 미호출(단계 6(b) 신규). investigate·split — 러너 제출 1건 멱등(`test_investigate_submits_one_job_with_marker_and_is_idempotent`, `test_split_submits_open_items_instruction`), split 은 본 문서와 `-open-items` 문서 양쪽이 각각 교차검토 대상이 됨을 신규 테스트로 확인. ceo_card — 카드 승인(러너 제출 1건 `test_card_approval_submits_chosen_option_once`)·거절·무응답(제출 0 `test_no_answer_means_no_approval_and_no_submit`) 각각, 승인 뒤 새 판본이 교차검토 대상이 됨. none — 보류 사유가 일일 요약에 남음(`test_digest_needs_ceo_new_fields_and_auto_fixing_split`) | 테스트 전부 통과. 다섯 경로 각각 성공 또는 '안전한 보류'로 종료, 심판 실패·상한 소진 뒤 승인 0건 |
-| AC-6 | 미통과 판본 승인 0건(사후 감사) | 현재 `assess()` 는 이미 승인된 판본을 `already_approved`, 최신이 아닌 판본을 `not_latest_revision` 으로 건너뛰므로 승인 뒤에는 쓸 수 없다. 단계 6(c)에서 읽기 전용 감사 함수 `audit_approval(conn, event)`와 감사 스크립트를 만든다. 스크립트는 현재 파일이 아니라 신규 예정 산출물이며, 위치는 scripts 디렉터리, 파일명은 doc_auto_approval_audit.py다. 실행 인자는 `--since <A0> --until <A1>`로 한다. 아래 전체 소급 감사 절차를 따른다. 동작: 승인 이벤트 시각 이전의 검토·심판 행만 읽고, 승인 이벤트 시각에 이미 더 높은 revision이 존재했는지 먼저 검사해 있으면 `violation: not_latest_at_approval`로 판정한다. 그 후 head 사본을 승인 당시의 "최신·미승인"으로 바꿔 `evaluate()` 를 호출한다(DB 쓰기 없음, 심판 제외는 `adjudication_excluded_ids`·고위험 미적용을 `assess` 와 같이 반영). 검토는 `_latest_by_model` 과 같은 기준인 모델별 최신(attempt_failed 제외)으로 읽으므로 같은 회사 다른 모델의 reject 도 잡는다. 출력은 이벤트당 한 줄 JSON이며 필드는 event_id, project, document_key, revision_id, result(ok 또는 violation 또는 needs_review), reasons 배열이다. 승인 이후 새 판본·검토는 판정 입력에서 제외한다. 승인 당시 상태·목표 연결 등의 이력이 부족하면 needs_review로 기록하고 ok로 추정하지 않는다. 사전 필터 SQL: `SELECT e.id FROM project_document_events e WHERE e.action='approved' AND e.actor_id='system:doc-auto-approver' AND e.created_at >= <A0> AND e.created_at < <A1> AND EXISTS (SELECT 1 FROM (SELECT DISTINCT ON (r.reviewer_model) r.verdict FROM project_document_reviews r WHERE r.revision_id=e.revision_id AND r.created_at <= e.created_at AND r.verdict IN ('pass','reject') ORDER BY r.reviewer_model, r.created_at DESC, r.id DESC) l WHERE l.verdict='reject')` | 전체 소급 구간 사전 필터 0건, 감사 출력의 `violation` 0줄. `needs_review` 는 건별로 사유를 기록 |
-| AC-6-테스트 | 감사가 위반을 실제로 잡는지 | 위반 주입: 승인 당시 (1) 최신 reject 1건 (2) 한 회사만 pass (3) 점수 하한 미달 (4) 같은 회사 다른 모델의 reject 각각 violation. 정상 회귀: 정상 승인 1건과 정상 승인 뒤 새 판본이 생긴 1건은 각각 ok. 추가 음성: 승인 당시 이미 더 높은 revision이 있던 경우는 not_latest_at_approval로 violation. 모든 자료는 승인 이벤트 전후 시각을 고정하고 DB 쓰기 0도 확인 | 위반 4건 탐지·정상 2건 ok, 승인 당시 구판 승인 추가 1건 violation |
+| AC-6 | 미통과 판본 승인 0건(사후 감사) | 현재 `assess()` 는 이미 승인된 판본을 `already_approved`, 최신이 아닌 판본을 `not_latest_revision` 으로 건너뛰므로 승인 뒤에는 쓸 수 없다. 단계 6(c)에서 읽기 전용 감사 함수 `audit_approval(conn, event)`와 감사 스크립트를 만든다. 스크립트는 현재 파일이 아니라 신규 예정 산출물이며, 위치는 scripts 디렉터리, 파일명은 doc_auto_approval_audit.py다. 실행 인자는 `--since <A0> --until <A1>`로 한다. 아래 전체 소급 감사 절차를 따른다. 동작: 승인 이벤트 시각 이전의 검토·심판 행만 읽고, 승인 이벤트 시각에 이미 더 높은 revision이 존재했는지 먼저 검사해 있으면 `violation: not_latest_at_approval`로 판정한다. 그 후 head 사본을 승인 당시의 "최신·미승인"으로 바꿔 `evaluate()` 를 호출한다(DB 쓰기 없음, 심판 제외는 `adjudication_excluded_ids`·고위험 미적용을 `assess` 와 같이 반영). 검토는 `_latest_by_model` 과 같은 기준인 모델별 최신(attempt_failed 제외)으로 읽으므로 같은 회사 다른 모델의 reject 도 잡는다. 출력은 이벤트당 한 줄 JSON이며 필드는 event_id, project, document_key, revision_id, result(ok 또는 violation 또는 needs_review), reasons 배열이다. 승인 이후 새 판본·검토는 판정 입력에서 제외한다. 승인 당시 상태·목표 연결 등의 이력이 부족하면 needs_review로 기록하고 ok로 추정하지 않는다. 사전 필터 SQL: `SELECT e.id FROM project_document_events e JOIN project_document_heads h ON h.id=e.head_id WHERE h.tenant_id='2d701a8c-9596-4757-8588-faa4f7837112'::uuid AND h.project_key IN ('AADS','GO100','NTV2','ACCT') AND e.action='approved' AND e.actor_id='system:doc-auto-approver' AND e.created_at >= <A0> AND e.created_at < <A1> AND EXISTS (SELECT 1 FROM (SELECT DISTINCT ON (r.reviewer_model) r.verdict FROM project_document_reviews r WHERE r.revision_id=e.revision_id AND r.created_at <= e.created_at AND r.verdict IN ('pass','reject') ORDER BY r.reviewer_model, r.created_at DESC, r.id DESC) l WHERE l.verdict='reject')` | 전체 소급 구간 사전 필터 0건, 감사 출력의 `violation` 0줄. `needs_review` 는 건별로 사유를 기록 |
+| AC-6-테스트 | 감사가 위반을 실제로 잡는지 | 위반 주입: 승인 당시 (1) 최신 reject 1건 (2) 한 회사만 pass (3) 점수 하한 미달 (4) 같은 회사 다른 모델의 reject 각각 violation. 정상 회귀: 정상 승인 1건과 정상 승인 뒤 새 판본이 생긴 1건은 각각 ok. 추가 음성: 승인 당시 이미 더 높은 revision이 있던 경우는 not_latest_at_approval로 violation. 과거 pass+blocker 및 해당 원자료 유실 입력을 각각 추가해 violation과 needs_review 분류를 확인한다. 모든 자료는 승인 이벤트 전후 시각을 고정하고 DB 쓰기 0도 확인 | 위반 4건 탐지·정상 2건 ok, 승인 당시 구판 승인 추가 1건 violation, 과거 pass+blocker 1건 pass_with_blocker 및 원자료 부족 1건 blocker_history_missing 탐지 |
 | AC-7 | 음성 테스트(함수 계약 분리) | 문서 적격성은 `evaluate()` 로 확인한다: 마이그레이션 문서, 시크릿 잔존(`checks_failed:secret_patterns`), reject 1건(`test_reject_holds`), report 각각이 `approve` 아님. 중지는 `maybe_auto_approve()` 로 확인한다: `DOC_AUTO_APPROVE=off` 이면 `Decision('skip', reasons=['mode_off'])` 를 돌려주고 승인 이벤트·`approved_revision_id` 변경이 0건(`test_off_mode_touches_nothing`), shadow 는 기록만(`test_shadow_mode_judges_but_never_executes`) | 적격성 4경우 모두 approve 아님, off·shadow 에서 승인 쓰기 0 |
-| AC-8 | 참고검토 화면 | 대시보드 참고검토 화면 capture_screenshot. 캡처가 실패하면 `GET /api/v1/projects/{P}/documents/auto-approval-digest` 응답에서 `mode` 값, `counts.auto_approved` 가 AC-3(a) 건수와 같고 `auto_approved` 목록에 AC-3(a) 판본이 있음을 확인해 기록한다. HTTP 200 만으로는 대체하지 않는다 | 캡처 1장 또는 위 응답 내용 일치 |
+| AC-8 | 참고검토 화면 | TUI 이후 3.1절의 목록 확인→문서 검토→수정 요청→결과 재조회, 별도 승인 문서의 승인 취소→목록 반영, 판단 필요 목록·빈 상태·조회 실패 재시도·권한 만료·판본 충돌·응답 유실 복구를 고정 입력 브라우저 테스트로 검증하고 결과·대상 판본·요청 id를 보존한다. T6+72시간에는 화면 capture_screenshot을 남긴다. 캡처 실패 시 같은 테넌트의 AADS·GO100·NTV2·ACCT 각각 `GET /api/v1/projects/{P}/documents/auto-approval-digest` 응답을 같은 [T6,T6+72시간)으로 정합화하여 mode·프로젝트별 counts.auto_approved·목록을 보존한다. 기본 기간·페이지 제한이 다르면 전체 페이지를 수집하고 이벤트 시각으로 해당 구간을 재집계한다. 프로젝트별 건수의 합을 AC-3(a) 전체 건수와 비교하고 프로젝트별 판본 및 승인 event_id 집합도 대조한다. 구간·페이지 전체를 복원하지 못하면 측정 불가다. HTTP 200이나 API 응답으로 상호작용 테스트를 대체하지 않는다 | 상호작용·실패 복구 테스트 전부 통과 및 캡처 1장 또는 네 프로젝트 응답의 합계·목록 정합성 일치 |
 | AC-9 | 카드 승인 경로의 중지·상한 | 단계 6(a) 단위 테스트: `DOC_AUTO_RESOLVE=off` 상태와 `total_used` 4 상태 각각에서 `on_card_approved()` 가 러너 제출 0건이고 사유(`mode_off`·`total_limit`)를 돌려줌. 일일 상한 소진 상태에서는 제출되고 로그가 남음(예외 범위 고정) | 제출 0건 2경우, 예외 1경우 |
 | AC-10 | 심판 상한·D3 경보 | 단계 6(b)·(d) 단위 테스트: 문서당 심판 3회 도달 시 심판 모델 미호출 후 ceo_card, 하루 10회 도달 시 동일, D3 예약 건수 61건 입력에서 `d3_over_threshold=true`, 60건에서 false | 4경우 모두 기대대로 |
 
@@ -181,5 +190,5 @@ AC-3(c) 분자는 Q0의 `(tenant, project, document_key)`만 대상으로 문서
 AC-6 전체 소급 감사 절차(단계 6(c)의 필수 수용 범위):
 1. 대상 범위의 첫 자동승인을 `SELECT min(e.created_at) FROM project_document_events e JOIN project_document_heads h ON h.id=e.head_id WHERE e.action='approved' AND e.actor_id='system:doc-auto-approver' AND h.tenant_id='2d701a8c-9596-4757-8588-faa4f7837112'::uuid AND h.project_key IN ('AADS','GO100','NTV2','ACCT')`로 찾아 A0로 고정한다. 첫 이벤트가 T2 전이라도 그 시각을 쓴다. A1=T6+72시간이며 스크립트의 --since는 T6가 아니라 A0다. 승인 0건이면 감사 대상 0건으로 적고 AC-3(a) 미충족을 별도로 남긴다.
 2. A1에 [A0,A1)의 모든 승인 이벤트를 승인 취소·후속 개정 여부와 관계없이 감사한다. 사전 reject 필터는 보조 진단이며 필터를 통과한 이벤트만 감사해서는 안 된다. 대상 event_id 목록과 총수·중복 0·출력 행수 일치를 확인하고 JSONL·실행 인자·코드 SHA·각 결과 수를 같은 릴리스 증거 디렉터리에 보존한다. T2~T6 구간도 이 전량 감사에 포함된다.
-3. 이후 [A1,A1+72시간)부터 빈틈 없는 반개구간으로 증분 감사한다. T6 이전 승인도 누락 0, violation 0이어야 완료다. needs_review는 전 건 근거·담당자·판정 결과를 기록하고 미확인 상태를 ok로 세지 않는다. 결정적 검사 재실행 차이는 기존 원칙대로 별도 분류하며 자동 취소하지 않는다.
+3. 첫 증분 구간 [A1,A1+72시간)을 A1+72시간(=T6+144시간)에 전량 감사한다. AC-6 완료 범위는 [A0,A1) 소급 감사와 이 첫 증분 구간이며 두 구간의 event_id 총수·중복 0·출력 행수 일치가 필요하다. 이후 [A1+72시간,A1+144시간)부터 빈틈 없는 72시간 반개구간 감사는 상시 운영으로 계속하며 이번 완료 판정과 구분한다. T6 이전 승인도 누락 0, violation 0이어야 완료다. needs_review는 전 건 근거·담당자·판정 결과를 기록하고 미확인 상태를 ok로 세지 않는다. 결정적 검사 재실행 차이는 기존 원칙대로 별도 분류하며 자동 취소하지 않는다.
 4. AC-3(b)의 최종 취소율 증거는 T6+144시간에 확정한다. 승인 실적·처리율의 72시간 창이 끝났다는 이유로 취소율까지 조기 통과 처리하지 않는다.
