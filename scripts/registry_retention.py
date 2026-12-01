@@ -32,6 +32,11 @@ import urllib.request
 from pathlib import Path
 
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
+INDEX_TYPES = {'application/vnd.oci.image.index.v1+json',
+               'application/vnd.docker.distribution.manifest.list.v2+json'}
+IMAGE_TYPES = {'application/vnd.oci.image.manifest.v1+json',
+               'application/vnd.docker.distribution.manifest.v2+json'}
+ATTESTATION = 'attestation-manifest'
 ACCEPT = ', '.join(['application/vnd.docker.distribution.manifest.v2+json',
                     'application/vnd.oci.image.manifest.v1+json',
                     'application/vnd.docker.distribution.manifest.list.v2+json',
@@ -53,6 +58,47 @@ class Registry:
             body = response.read()
             return (json.loads(body) if body else None), response.headers
 
+    def image_created(self, prefix, manifest):
+        if manifest.get('schemaVersion') != 2 or 'manifests' in manifest:
+            raise ValueError('invalid image manifest')
+        config = manifest['config']['digest']
+        if not DIGEST.fullmatch(config) or not isinstance(manifest['layers'], list):
+            raise ValueError('invalid image manifest')
+        blob, _ = self.request(prefix + '/blobs/' + config)
+        created = dt.datetime.fromisoformat(blob['created'].replace('Z', '+00:00'))
+        if created.tzinfo is None:
+            raise ValueError('created must include timezone')
+        return created
+
+    def index_children(self, prefix, manifest):
+        """OCI 인덱스: linux/amd64 이미지 1개 + (선택) buildx attestation 1개만 허용한다.
+
+        그 외 구조(멀티 플랫폼, 자식 3개 이상, 알 수 없는 자식)는 도달 가능성을 장담할 수
+        없으므로 저장소 전체를 중단시킨다. (생성시각, 자식 digest 목록)을 돌려준다.
+        """
+        children = manifest.get('manifests')
+        if manifest.get('schemaVersion') != 2 or not isinstance(children, list) \
+                or not 1 <= len(children) <= 2:
+            raise ValueError('unsupported index: expected 1 image (+1 attestation)')
+        images, attestations = [], []
+        for child in children:
+            digest = child.get('digest', '')
+            if not DIGEST.fullmatch(digest) or child.get('mediaType') not in IMAGE_TYPES:
+                raise ValueError('unsupported index child')
+            platform = child.get('platform') or {}
+            kind = (child.get('annotations') or {}).get('vnd.docker.reference.type')
+            if kind == ATTESTATION:
+                attestations.append(digest)
+            elif kind is None and platform.get('os') == 'linux' \
+                    and platform.get('architecture') == 'amd64':
+                images.append(digest)
+            else:
+                raise ValueError('unsupported index child platform/type')
+        if len(images) != 1 or len(attestations) > 1:
+            raise ValueError('unsupported index: expected 1 image (+1 attestation)')
+        image, _ = self.request(prefix + '/manifests/' + images[0])
+        return self.image_created(prefix, image), images + attestations
+
     def inventory(self, repo):
         prefix = urllib.parse.quote(repo, safe='/')
         data, _ = self.request(prefix + '/tags/list')
@@ -65,17 +111,16 @@ class Registry:
             digest = headers.get('Docker-Content-Digest', '')
             if not DIGEST.fullmatch(digest):
                 raise ValueError('missing manifest digest')
-            if manifest.get('schemaVersion') != 2 or 'manifests' in manifest:
-                raise ValueError('unsupported manifest/index: child reachability unknown')
-            config = manifest['config']['digest']
-            if not DIGEST.fullmatch(config) or not isinstance(manifest['layers'], list):
-                raise ValueError('invalid image manifest')
-            blob, _ = self.request(prefix + '/blobs/' + config)
-            created = dt.datetime.fromisoformat(blob['created'].replace('Z', '+00:00'))
-            if created.tzinfo is None:
-                raise ValueError('created must include timezone')
-            entry = images.setdefault(digest, {'created': created, 'tags': []})
-            entry['tags'].append(tag)
+            if digest in images:
+                images[digest]['tags'].append(tag)
+                continue
+            if 'manifests' in manifest:
+                if manifest.get('mediaType') not in INDEX_TYPES:
+                    raise ValueError('unsupported manifest/index media type')
+                created, children = self.index_children(prefix, manifest)
+            else:
+                created, children = self.image_created(prefix, manifest), []
+            images[digest] = {'created': created, 'tags': [tag], 'children': children}
         return images
 
     def delete(self, repo, digest):
@@ -111,6 +156,9 @@ def plan(repo, images, protected):
             reasons.append('recent-10')
         if digest in protected or repo + '@' + digest in protected:
             reasons.append('protected-digest')
+        # 플랫폼 이미지 digest 로 보호를 적어 둔 경우도 그 인덱스를 지킨다.
+        if any(c in protected or repo + '@' + c in protected for c in image.get('children', [])):
+            reasons.append('protected-child-digest')
         if any(t in {'latest', 'stable', 'production'} or repo + ':' + t in protected
                for t in image['tags']):
             reasons.append('protected-tag')
@@ -273,7 +321,25 @@ def garbage_collect(info, envfile, names, timeout):
 def protection_matches(repo, images):
     return {value for digest, image in images.items()
             for value in [digest, repo + '@' + digest,
-                          *(repo + ':' + tag for tag in image['tags'])]}
+                          *(repo + ':' + tag for tag in image['tags']),
+                          *(c for c in image.get('children', [])),
+                          *(repo + '@' + c for c in image.get('children', []))]}
+
+
+def delete_plan(entries, images):
+    """삭제 순서: 인덱스(또는 단일 이미지) → 다른 보존 항목이 쓰지 않는 자식.
+
+    보존 항목 자체와 그 자식은 절대 지우지 않는다. 같은 자식을 두 번 지우지 않는다.
+    """
+    kept = {d for d, _, reasons in entries if reasons}
+    kept |= {c for d in kept for c in images[d].get('children', [])}
+    steps, seen = [], set()
+    for digest, _, reasons in entries:
+        if reasons:
+            continue
+        steps.append((digest, [c for c in images[digest].get('children', [])
+                               if c not in kept and not (c in seen or seen.add(c))]))
+    return steps
 
 
 def protection_repo(value):
@@ -321,16 +387,17 @@ def main(argv=None):
         for repo in repos:
             try:
                 images = active.inventory(repo)
-                plans[repo] = plan(repo, images, protected)
+                plans[repo] = (plan(repo, images, protected), images)
                 matched.update(protection_matches(repo, images))
             except Exception as error:
                 failed_repos.add(repo)
                 print(json.dumps(dict(repository=repo, action='repository-aborted',
                                       reason=str(error))), file=sys.stderr)
         # 계획은 삭제 여부 판정보다 먼저 출력한다(거부되더라도 후보를 볼 수 있게).
-        for repo, entries in plans.items():
+        for repo, (entries, images) in plans.items():
             for digest, tags, reasons in entries:
                 print(json.dumps(dict(repository=repo, digest=digest, tags=tags,
+                                      children=len(images[digest].get('children', [])),
                                       reasons=reasons, action='keep' if reasons else 'delete-candidate')))
         if not args.apply:
             return 1 if failed_repos else 0
@@ -339,18 +406,20 @@ def main(argv=None):
             raise ValueError('unmatched protection entries; refusing all deletes: '
                              + ', '.join(sorted(pending)))
         failed = bool(failed_repos)
-        for repo, entries in plans.items():
-            for digest, tags, reasons in entries:
-                if reasons:
-                    continue
+        for repo, (entries, images) in plans.items():
+            for digest, children in delete_plan(entries, images):
                 try:
                     active.delete(repo, digest)
+                    print(json.dumps(dict(repository=repo, digest=digest, action='deleted')))
+                    for child in children:
+                        active.delete(repo, child)
+                        print(json.dumps(dict(repository=repo, digest=child, parent=digest,
+                                              action='deleted-child')))
                 except Exception as error:
                     failed = True
                     print(json.dumps(dict(repository=repo, action='repository-aborted',
                                           reason=str(error))), file=sys.stderr)
                     break
-                print(json.dumps(dict(repository=repo, digest=digest, action='deleted')))
         return 1 if failed else 0
     if args.recover:
         with open(args.lock, 'a') as lock:

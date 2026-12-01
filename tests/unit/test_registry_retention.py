@@ -362,3 +362,133 @@ def test_docstring_has_no_dead_flag_or_line_continuation():
     assert '\\\n' not in doc
     cron = next(line for line in doc.splitlines() if line.startswith('0 3 * * 0'))
     assert '--apply' in cron and '-k' not in cron.split('python3')[0]
+
+
+# --- OCI 인덱스 지원 (2026-12-01, 42 레지스트리 실측: 모든 태그가 amd64+attestation 인덱스) ---
+
+OCI_INDEX = 'application/vnd.oci.image.index.v1+json'
+OCI_IMAGE = 'application/vnd.oci.image.manifest.v1+json'
+
+
+def idx(i):
+    return 'sha256:' + f'{0xA000 + i:064x}'
+
+
+def img(i):
+    return 'sha256:' + f'{0xB000 + i:064x}'
+
+
+def att(i):
+    return 'sha256:' + f'{0xC000 + i:064x}'
+
+
+class FakeIndexRegistry(m.Registry):
+    """태그 t0..t11 → 인덱스 idx(i) → [이미지 img(i) linux/amd64, attestation att(i)]."""
+
+    def __init__(self, url='', count=12, children=None, shared_image=False):
+        self.deleted = []
+        self.count = count
+        self.children = children
+        self.shared_image = shared_image
+
+    def child_list(self, i):
+        if self.children is not None:
+            return self.children(i)
+        image = img(0) if self.shared_image else img(i)
+        return [
+            {'mediaType': OCI_IMAGE, 'digest': image,
+             'platform': {'os': 'linux', 'architecture': 'amd64'}},
+            {'mediaType': OCI_IMAGE, 'digest': att(i),
+             'platform': {'os': 'unknown', 'architecture': 'unknown'},
+             'annotations': {'vnd.docker.reference.type': 'attestation-manifest'}},
+        ]
+
+    def request(self, path, method='GET'):
+        if path == '_catalog':
+            return {'repositories': ['aads-server']}, {}
+        if path.endswith('/tags/list'):
+            return {'tags': [f't{i}' for i in range(self.count)]}, {}
+        ref = path.rsplit('/', 1)[1]
+        if '/manifests/t' in path:
+            i = int(ref[1:])
+            return ({'schemaVersion': 2, 'mediaType': OCI_INDEX, 'manifests': self.child_list(i)},
+                    {'Docker-Content-Digest': idx(i)})
+        if '/manifests/' in path:
+            n = int(ref.split(':')[1], 16) - 0xB000
+            return ({'schemaVersion': 2, 'mediaType': OCI_IMAGE,
+                     'config': {'digest': digest(n)}, 'layers': []}, {})
+        n = int(ref.split(':')[1], 16)
+        return {'created': f'2026-11-{n + 1:02d}T00:00:00Z'}, {}
+
+    def delete(self, repo, value):
+        self.deleted.append(value)
+
+
+def test_index_created_from_amd64_child_config():
+    images = FakeIndexRegistry().inventory('aads-server')
+    assert set(images) == {idx(i) for i in range(12)}
+    assert images[idx(3)]['children'] == [img(3), att(3)]
+    assert images[idx(3)]['created'].day == 4
+    rows = m.plan('aads-server', images, set())
+    assert {d for d, _, r in rows if not r} == {idx(0), idx(1)}
+
+
+def test_index_delete_plan_removes_index_then_children(monkeypatch, tmp_path):
+    client = FakeIndexRegistry()
+    argv, gc_calls = _apply_env(monkeypatch, tmp_path, client, 'aads-server:t11')
+    assert m.main(argv) == 0
+    for i in (0, 1):
+        pos = client.deleted.index(idx(i))
+        assert client.deleted[pos + 1:pos + 3] == [img(i), att(i)]
+    assert len(client.deleted) == 6
+    assert not any(v in client.deleted for i in range(2, 12) for v in (idx(i), img(i), att(i)))
+    assert len(gc_calls) == 1
+
+
+def test_child_shared_with_kept_index_is_not_deleted(monkeypatch, tmp_path):
+    client = FakeIndexRegistry(shared_image=True)
+    argv, _ = _apply_env(monkeypatch, tmp_path, client, 'aads-server:t11')
+    assert m.main(argv) == 0
+    assert img(0) not in client.deleted
+    assert {idx(0), idx(1), att(0), att(1)} <= set(client.deleted)
+
+
+def test_protected_child_digest_protects_index(monkeypatch, tmp_path):
+    client = FakeIndexRegistry()
+    argv, _ = _apply_env(monkeypatch, tmp_path, client, 'aads-server@' + img(0))
+    assert m.main(argv) == 0
+    assert idx(0) not in client.deleted and img(0) not in client.deleted
+    assert idx(1) in client.deleted
+
+
+@pytest.mark.parametrize('children', [
+    lambda i: [],
+    lambda i: [{'mediaType': OCI_IMAGE, 'digest': img(i),
+                'platform': {'os': 'linux', 'architecture': 'arm64'}}],
+    lambda i: [{'mediaType': OCI_IMAGE, 'digest': img(i),
+                'platform': {'os': 'linux', 'architecture': 'amd64'}},
+               {'mediaType': OCI_IMAGE, 'digest': att(i),
+                'platform': {'os': 'linux', 'architecture': 'arm64'}}],
+    lambda i: [{'mediaType': OCI_IMAGE, 'digest': img(i),
+                'platform': {'os': 'linux', 'architecture': 'amd64'}}] * 3,
+    lambda i: [{'mediaType': OCI_INDEX, 'digest': img(i),
+                'platform': {'os': 'linux', 'architecture': 'amd64'}}],
+])
+def test_unexpected_index_structure_aborts_repository(monkeypatch, tmp_path, capsys, children):
+    client = FakeIndexRegistry(children=children)
+    monkeypatch.setattr(m, 'Registry', lambda url: client)
+    assert m.main([]) == 1
+    err = capsys.readouterr().err
+    assert 'repository-aborted' in err and 'unsupported index' in err
+    assert client.deleted == []
+
+
+def test_dry_run_reports_children_without_mutation(monkeypatch, capsys):
+    client = FakeIndexRegistry()
+    monkeypatch.setattr(m, 'Registry', lambda url: client)
+    monkeypatch.setattr(m, 'command', lambda *a, **k: pytest.fail('container mutation'))
+    assert m.main([]) == 0
+    out = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert sum(r['action'] == 'delete-candidate' for r in out) == 2
+    assert all(r['children'] == 2 for r in out)
+    assert client.deleted == []
