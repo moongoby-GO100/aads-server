@@ -55,6 +55,21 @@ REQUIRED_SECTIONS = {
 REQUIRED_SECTIONS["spec"] = REQUIRED_SECTIONS["plan"] = REQUIRED_SECTIONS["prd"]
 REQUIRED_SECTIONS["architecture"] = REQUIRED_SECTIONS["design"]
 
+def revision_rubric_instruction(kind):
+    """검사 상수에서 문서 작성 안내를 생성한다(판정 기준은 변경하지 않는다)."""
+    groups = REQUIRED_SECTIONS.get((kind or "").strip().lower())
+    if groups is None:
+        return ""
+    sections = "\n".join(f"- {name} (제목 허용 단어: {', '.join(words)})" for name, words in groups)
+    return (
+        "문서 종류별 필수 절 안내:\n" + sections + "\n"
+        "완료기준 절에는 명령·수치·테스트 표지가 있어야 한다. TODO·TBD·미정·??? 금지.\n"
+        "검증 전에 RESULT.md에 모든 DOC_REVISION_FILE 경로를 기록한다.\n"
+        "자체 검증(이 테스트 파일만 실행):\n"
+        "`bash scripts/run_unit_tests.sh tests/unit/test_doc_revision_rubric_selfcheck.py`\n"
+    )
+
+
 _HEADING = re.compile(r"^(#{1,6})[ \t]*(.+?)[ \t]*#*[ \t]*$")
 _PLACEHOLDER = re.compile(r"\b(?:TODO|TBD)\b|미정|\?\?\?")
 _PATH = re.compile(r"(?<![A-Za-z0-9_./-])((?:app|scripts|tests|migrations)/[A-Za-z0-9_./-]*)")
