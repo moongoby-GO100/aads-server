@@ -507,3 +507,52 @@ def test_monitored_service_description_reports_actual_insert():
     name = 'migrations/20261116_monitored_services_acct_fb_public.sql'
     assert '데이터 변경: monitored_services INSERT' in a.describe_migration(
         {'file': name}, (ROOT / name).read_text())
+
+
+def _obys_mapping_violations(root):
+    """inventory() 214행과 동일 — 게이트가 적용하지 않는 파일을 건너뛴다."""
+    marked = []
+    violations = []
+    for path in sorted((root / 'migrations').glob('*.sql')):
+        name = 'migrations/' + path.name
+        if path.name.endswith('.verify.sql') or 'rollback' in path.name:
+            continue
+        head = a.header_comments(path.read_text())
+        for line in head:
+            if '적용 DB: obys' in line or '업무 DB obys' in line:
+                marked.append(path.name)
+                break
+        if path.name in marked and a.migration_target(name) != 'acct_business':
+            violations.append((name, a.migration_target(name)))
+    return marked, violations
+
+
+def test_obys_mapping_positive():
+    marked, violations = _obys_mapping_violations(ROOT)
+    assert violations == []
+    assert '20261130_obys_notifications.sql' in marked
+
+
+def test_obys_mapping_negative(tmp_path):
+    (tmp_path / 'migrations').mkdir()
+    (tmp_path / 'migrations/20991231_obys_fake.sql').write_text(
+        '-- 적용 DB: obys (업무 DB)\nSELECT 1;\n')
+    marked, violations = _obys_mapping_violations(tmp_path)
+    assert ('migrations/20991231_obys_fake.sql', 'aads') in violations
+
+
+def test_obys_mapping_excludes_rollback_and_verify(tmp_path):
+    (tmp_path / 'migrations').mkdir()
+    (tmp_path / 'migrations/x_rollback.sql').write_text(
+        '-- 적용 DB: obys (업무 DB)\nSELECT 1;\n')
+    (tmp_path / 'migrations/y.verify.sql').write_text(
+        '-- 적용 DB: obys (업무 DB)\nSELECT 1;\n')
+    (tmp_path / 'migrations/z.sql').write_text(
+        '-- 적용 DB: obys (업무 DB)\nSELECT 1;\n')
+    marked, violations = _obys_mapping_violations(tmp_path)
+    assert 'z.sql' in marked
+    assert 'x_rollback.sql' not in marked
+    assert 'y.verify.sql' not in marked
+    assert ('migrations/z.sql', 'aads') in violations
+    assert not any('x_rollback' in v[0] for v in violations)
+    assert not any('y.verify' in v[0] for v in violations)

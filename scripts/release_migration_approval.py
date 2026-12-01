@@ -54,6 +54,7 @@ MIGRATION_TARGETS = {
     'migrations/20261104_obys_backfill_approval.sql': 'acct_business',
     'migrations/20261105_obys_attendance_self_entry.sql': 'acct_business',
     'migrations/20261105_obys_app_install_status.sql': 'acct_business',
+    'migrations/20261130_obys_notifications.sql': 'acct_business',
 }
 VALID_TARGETS = {'aads', 'acct_business'}
 
