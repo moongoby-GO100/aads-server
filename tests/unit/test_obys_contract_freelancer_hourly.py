@@ -68,6 +68,7 @@ def test_attendance_draft_withholding_600_minutes(monkeypatch):
     monkeypatch.setattr(svc, "_payroll_attendance_rows", lambda *a: [
         {"id": "a1", "work_date": "2026-11-02", "worked_minutes": 600, "status": "approved"}])
     monkeypatch.setattr(svc, "_payroll_default_present_rows", lambda *a: [])
+    monkeypatch.setattr(svc, "_payroll_pending_request_counts", lambda *a: {})
     captured = {}
 
     def fake_save(request, user, server_fields):
@@ -108,6 +109,7 @@ def _run_draft(monkeypatch, existing):
     monkeypatch.setattr(svc, "_payroll_attendance_rows", lambda *a: [
         {"id": "a1", "work_date": "2026-11-02", "worked_minutes": 600, "status": "approved"}])
     monkeypatch.setattr(svc, "_payroll_default_present_rows", _no_default_rows)
+    monkeypatch.setattr(svc, "_payroll_pending_request_counts", lambda *a: {})
     captured = {}
 
     def fake_save(request, user, server_fields):

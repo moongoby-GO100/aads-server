@@ -11703,6 +11703,38 @@ async def _db_fetch_payroll_attendance(business_id: str, employee_email: str, fi
         await conn.close()
 
 
+async def _db_fetch_payroll_pending_requests(business_id: str, employee_email: str, first_day: date, next_first_day: date) -> dict[str, int]:
+    """직원이 올린 처리 전(pending) 근무·정정 신청을 kind 별 건수로 센다. 신청·원본 근무일 중 하나가 해당 월이면 센다."""
+    import asyncpg
+
+    conn = await asyncpg.connect(_db_url(), timeout=5)
+    try:
+        rows = await conn.fetch(
+            "SELECT kind, count(*) AS n FROM obys_attendance_corrections "
+            "WHERE business_id = $1 AND lower(employee_email) = $2 AND status = 'pending' "
+            "AND ((requested->>'work_date' >= $3 AND requested->>'work_date' < $4) "
+            "OR (original->>'work_date' >= $3 AND original->>'work_date' < $4)) "
+            "GROUP BY kind",
+            business_id, employee_email.strip().lower(), first_day.isoformat(), next_first_day.isoformat(),
+        )
+        return {str(row["kind"]): int(row["n"]) for row in rows}
+    finally:
+        await conn.close()
+
+
+def _payroll_pending_request_counts(business_id: str, employee_email: str, month: str) -> dict[str, int]:
+    year, mon = int(month[:4]), int(month[5:7])
+    first_day = date(year, mon, 1)
+    next_first_day = date(year + (mon == 12), mon % 12 + 1, 1)
+    try:
+        counts = _run_db(_db_fetch_payroll_pending_requests(business_id, employee_email, first_day, next_first_day)) if _db_available() else None
+    except Exception:
+        counts = None
+    if not isinstance(counts, dict):
+        raise HTTPException(status_code=503, detail="근무·정정 신청 저장소를 읽을 수 없어 급여 초안을 만들 수 없습니다")
+    return counts
+
+
 async def _db_fetch_payroll_schedules(business_id: str, employee_email: str, first_day: date, next_first_day: date) -> list[dict[str, Any]]:
     import asyncpg
 
@@ -11896,6 +11928,15 @@ def payroll_draft_from_attendance(payload: dict[str, Any], user: dict[str, Any])
         raise HTTPException(status_code=400, detail="근태 기반 초안은 시급제·일급제 계약만 만들 수 있습니다")
     if rate <= 0:
         raise HTTPException(status_code=409, detail="계약서에 단가가 없어 급여 초안을 만들 수 없습니다")
+
+    pending = _payroll_pending_request_counts(business_id, email, month)
+    pending_new, pending_fix = int(pending.get("new_entry", 0)), int(pending.get("correction", 0))
+    if pending_new + pending_fix > 0:
+        raise HTTPException(
+            status_code=409,
+            detail=f"처리되지 않은 근무·정정 신청 {pending_new + pending_fix}건(근무 신청 {pending_new}건, 정정 {pending_fix}건)이 있어 "
+                   "급여 초안을 만들 수 없습니다. 근태현황에서 반영 또는 반려하십시오",
+        )
 
     attendance = [row for row in _payroll_attendance_rows(business_id, email, month)
                   if employee_work_date_allowed(employee, row.get("work_date", ""))]

@@ -241,6 +241,7 @@ def test_post_separation_attendance_rows_excluded(monkeypatch, kind):
         {"id": "before", "work_date": "2026-11-05", "status": "approved", "worked_minutes": 60},
         {"id": "after", "work_date": "2026-11-06", "status": "pending", "worked_minutes": 120}])
     monkeypatch.setattr(svc, "_payroll_default_present_rows", lambda *a: [])
+    monkeypatch.setattr(svc, "_payroll_pending_request_counts", lambda *a: {})
     captured = {}
     def save(payload, user, **kwargs):
         captured.update(payload=payload, **kwargs)
@@ -332,6 +333,7 @@ def _use_default_schedules(monkeypatch, schedules, attendance):
             scope.setattr(svc, "_run_db", lambda coro: schedules)
             return real(*args)
     monkeypatch.setattr(svc, "_payroll_default_present_rows", default_rows)
+    monkeypatch.setattr(svc, "_payroll_pending_request_counts", lambda *a: {})
     monkeypatch.setattr(svc, "_payroll_attendance_rows", lambda *a: attendance)
     captured = {}
 

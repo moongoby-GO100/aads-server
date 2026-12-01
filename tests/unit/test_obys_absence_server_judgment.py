@@ -170,6 +170,7 @@ def test_restore_marker_keeps_normal_record_and_payroll_475(monkeypatch):  # 급
     monkeypatch.setattr(svc, "_derive_current_employment", lambda *a, **k: {"employment": {"wage_type": "hourly", "wage": 12000}})
     monkeypatch.setattr(svc, "_payroll_attendance_rows", lambda *a: [{**r, "work_date": "2026-11-05"} for r in live])
     monkeypatch.setattr(svc, "_payroll_default_present_rows", lambda *a: [])
+    monkeypatch.setattr(svc, "_payroll_pending_request_counts", lambda *a: {})
     monkeypatch.setattr(svc, "_save_payroll_record", lambda request, user, server_fields: ({**request, **server_fields}, True))
     monkeypatch.setattr(svc, "_audit_payroll", lambda *a: True)
     draft = svc.payroll_draft_from_attendance({"payroll_month": "2026-11", "employee_request_id": "j"}, {})
