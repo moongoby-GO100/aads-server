@@ -10,8 +10,10 @@ import pytest
 from fastapi import FastAPI
 
 from tests.unit.test_obys_attendance_auto_checkin import (
-    MODULE, NODE, ROOT, _Client, _auto_body, checkin_api, geofence_api,
+    MODULE, NODE, ROOT, _Client, _auto_body, geofence_api,
 )
+import tests.unit.test_obys_attendance_auto_checkin as _checkin_m
+checkin_api = _checkin_m.checkin_api
 _spec = importlib.util.spec_from_file_location("checkout_attendance_default", ROOT / "app/services/obys_attendance_default.py")
 attendance_default = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(attendance_default)
