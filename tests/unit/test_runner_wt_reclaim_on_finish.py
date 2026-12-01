@@ -26,7 +26,7 @@ RUNNER = ROOT / "scripts" / "pipeline-runner.sh"
 SYNC = ROOT / "scripts" / "sync_pipeline_runner_remote.sh"
 LAUNCHER = ROOT / "scripts" / "runner_sync_launcher.sh"
 
-TERMINAL = ["done", "error", "cancelled", "rejected_done", "failed"]
+TERMINAL = ["error", "cancelled", "rejected_done", "failed"]
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -94,6 +94,7 @@ def _immediate(
     detail="",
     is_rework: int | str | None = None,
     phase_env=True,
+    completed_age: int | None = 90000,
 ):
     if is_rework is None:
         rework_flag = "1" if is_request_changes_failure(status, phase, detail) else "0"
@@ -111,6 +112,9 @@ def _immediate(
         "RUNNER_WT_ONLY_IS_REWORK": rework_flag,
         "DRY_RUN": "1" if dry_run else "0",
     }
+    if completed_age is not None:
+        # 실패 계열은 완료 후 최소 24h 보존: 호출자가 완료 시각을 넘기지 않으면 보존된다.
+        env["RUNNER_WT_ONLY_COMPLETED_AT"] = str(int(time.time()) - completed_age)
     if not phase_env:
         env.pop("RUNNER_WT_ONLY_PHASE")
     return subprocess.run(
@@ -149,7 +153,7 @@ def test_uncommitted_change_is_preserved_without_archiving_for_done(repo, make_w
     job_id, path = make_wt()
     (path / "README").write_text("edited\n")
 
-    proc = _immediate(repo, tmp_path, job_id, "done")
+    proc = _immediate(repo, tmp_path, job_id, "rejected_done")
 
     assert path.is_dir()
     assert (path / "README").read_text() == "edited\n"
@@ -242,7 +246,7 @@ def test_untracked_file_is_preserved(repo, make_wt, tmp_path):
     job_id, path = make_wt()
     (path / "new.txt").write_text("x\n")
 
-    proc = _immediate(repo, tmp_path, job_id, "done")
+    proc = _immediate(repo, tmp_path, job_id, "rejected_done")
 
     assert path.is_dir()
     assert _result(proc) == "preserved"
@@ -253,7 +257,7 @@ def test_ignored_file_is_preserved_like_the_existing_guard(repo, make_wt, tmp_pa
     job_id, path = make_wt()
     (path / "build.cache").write_text("x\n")
 
-    proc = _immediate(repo, tmp_path, job_id, "done")
+    proc = _immediate(repo, tmp_path, job_id, "rejected_done")
 
     assert path.is_dir()
     assert _result(proc) == "preserved"
@@ -274,7 +278,7 @@ def test_regenerable_ignored_caches_do_not_block_reclaim(repo, make_wt, tmp_path
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text("x\n")
 
-    proc = _immediate(repo, tmp_path, job_id, "done")
+    proc = _immediate(repo, tmp_path, job_id, "rejected_done")
 
     assert not path.exists()
     assert _result(proc) == "removed"
@@ -287,7 +291,7 @@ def test_cache_allowlist_does_not_hide_other_ignored_or_untracked_files(repo, ma
     (path / ".ruff_cache" / "a").write_text("x\n")
     (path / ".vault.key").write_text("secret\n")
 
-    proc = _immediate(repo, tmp_path, job_id, "done")
+    proc = _immediate(repo, tmp_path, job_id, "rejected_done")
 
     assert (path / ".vault.key").read_text() == "secret\n"
     assert _result(proc) == "preserved"
@@ -296,7 +300,7 @@ def test_cache_allowlist_does_not_hide_other_ignored_or_untracked_files(repo, ma
     (path2 / ".ruff_cache").mkdir()
     (path2 / ".ruff_cache" / "a").write_text("x\n")
     (path2 / "new.txt").write_text("x\n")
-    assert _result(_immediate(repo, tmp_path, job2, "done")) == "preserved"
+    assert _result(_immediate(repo, tmp_path, job2, "rejected_done")) == "preserved"
     assert path2.is_dir()
 
 
@@ -306,7 +310,7 @@ def test_unmerged_commit_is_preserved_without_bundling_for_done(repo, make_wt, t
     _git(path, "add", "feature.txt")
     _git(path, "commit", "-qm", "unpushed work")
 
-    proc = _immediate(repo, tmp_path, job_id, "done")
+    proc = _immediate(repo, tmp_path, job_id, "rejected_done")
 
     assert path.is_dir()
     assert _result(proc) == "preserved"
@@ -334,7 +338,7 @@ def test_merged_commit_does_not_count_as_unmerged(repo, make_wt, tmp_path):
     _git(path, "commit", "-qm", "pushed work")
     _git(repo, "update-ref", "refs/remotes/origin/main", _git(path, "rev-parse", "HEAD").strip())
 
-    proc = _immediate(repo, tmp_path, job_id, "done")
+    proc = _immediate(repo, tmp_path, job_id, "rejected_done")
 
     assert not path.exists()
     assert _result(proc) == "removed"
@@ -355,7 +359,7 @@ def test_non_terminal_status_is_never_reclaimed(repo, make_wt, tmp_path, status)
 def test_active_process_in_worktree_preserves_it(repo, make_wt, tmp_path):
     job_id, path = make_wt()
 
-    proc = _immediate(repo, tmp_path, job_id, "done", busy_path=str(path))
+    proc = _immediate(repo, tmp_path, job_id, "rejected_done", busy_path=str(path))
 
     assert path.is_dir()
     assert _result(proc) == "preserved"
@@ -365,7 +369,7 @@ def test_active_process_in_worktree_preserves_it(repo, make_wt, tmp_path):
 def test_dry_run_removes_nothing_and_reports_candidate(repo, make_wt, tmp_path):
     job_id, path = make_wt()
 
-    proc = _immediate(repo, tmp_path, job_id, "done", dry_run=True)
+    proc = _immediate(repo, tmp_path, job_id, "rejected_done", dry_run=True)
 
     assert path.is_dir()
     assert _result(proc) == "dry_run_candidate"
@@ -373,12 +377,12 @@ def test_dry_run_removes_nothing_and_reports_candidate(repo, make_wt, tmp_path):
 
 
 def test_missing_worktree_and_invalid_job_id(repo, tmp_path):
-    proc = _immediate(repo, tmp_path, f"runner-{uuid.uuid4().hex[:8]}", "done")
+    proc = _immediate(repo, tmp_path, f"runner-{uuid.uuid4().hex[:8]}", "rejected_done")
     assert proc.returncode == 0
     assert _result(proc) == "absent"
 
     for bad in ("../etc", "runner-a b", "notrunner-1", "runner-$(id)"):
-        bad_proc = _immediate(repo, tmp_path, bad, "done")
+        bad_proc = _immediate(repo, tmp_path, bad, "rejected_done")
         assert bad_proc.returncode == 2, bad
         assert "invalid RUNNER_WT_ONLY_JOB" in bad_proc.stderr
 
@@ -389,7 +393,7 @@ def test_unregistered_directory_is_not_touched(repo, tmp_path):
     path.mkdir()
     (path / "keep.txt").write_text("x")
     try:
-        proc = _immediate(repo, tmp_path, job_id, "done")
+        proc = _immediate(repo, tmp_path, job_id, "rejected_done")
         assert (path / "keep.txt").exists()
         assert _result(proc) == "preserved_unverified"
     finally:
@@ -482,10 +486,27 @@ source {run_dir}/pipeline-runner.sh
     return run
 
 
+def _completed_over_24h() -> dict:
+    # 현재 러너 훅은 RUNNER_WT_ONLY_COMPLETED_AT 을 넘기지 않는다(허용 범위 밖). 24h 이상 지난 완료만 시뮬레이션한다.
+    return {"RUNNER_WT_ONLY_COMPLETED_AT": str(int(time.time()) - 90000)}
+
+
+def test_runner_hook_without_completion_time_preserves_failed_worktree(harness, make_wt, tmp_path):
+    """러너가 완료 시각을 넘기지 않으면(시간 불명) 실패 작업은 즉시 회수·아카이브되지 않는다."""
+    job_id, path = make_wt()
+    (path / "README").write_text("edited\n")
+
+    out = harness(f"_reclaim_finished_worktree {job_id}", status="error")
+
+    assert path.is_dir()
+    assert "result=preserved_retention" in out
+    assert not (tmp_path / "archive").exists()
+
+
 def test_runner_hook_removes_clean_terminal_worktree(harness, make_wt):
     job_id, path = make_wt()
 
-    out = harness(f"_reclaim_finished_worktree {job_id}", status="done")
+    out = harness(f"_reclaim_finished_worktree {job_id}", status="rejected_done", extra_env=_completed_over_24h())
 
     assert not path.exists()
     assert f"WORKTREE_RECLAIM job={job_id}" in out
@@ -496,7 +517,7 @@ def test_runner_hook_archives_then_removes_dirty_error_worktree(harness, make_wt
     job_id, path = make_wt()
     (path / "README").write_text("edited\n")
 
-    out = harness(f"_reclaim_finished_worktree {job_id}", status="error")
+    out = harness(f"_reclaim_finished_worktree {job_id}", status="error", extra_env=_completed_over_24h())
 
     assert not path.exists()
     assert "result=removed" in out
@@ -521,7 +542,7 @@ def test_runner_hook_preserves_dirty_done_worktree(harness, make_wt):
     job_id, path = make_wt()
     (path / "README").write_text("edited\n")
 
-    out = harness(f"_reclaim_finished_worktree {job_id}", status="done")
+    out = harness(f"_reclaim_finished_worktree {job_id}", status="rejected_done")
 
     assert path.is_dir()
     assert "result=preserved" in out
@@ -533,7 +554,7 @@ def test_runner_hook_bundles_then_removes_unmerged_error_worktree(harness, make_
     _git(path, "add", "f.txt")
     _git(path, "commit", "-qm", "work")
 
-    out = harness(f"_reclaim_finished_worktree {job_id}", status="error")
+    out = harness(f"_reclaim_finished_worktree {job_id}", status="error", extra_env=_completed_over_24h())
 
     assert not path.exists()
     assert "result=removed" in out
@@ -569,7 +590,7 @@ def test_missing_reclaimer_warns_once_with_telegram_and_error_book(harness, make
     body = "\n".join(f"_reclaim_finished_worktree {j}" for j, _ in jobs)
     body += "\n_warn_reclaimer_unavailable \"$(_reclaimer_script_path)\"\n"
 
-    out = harness(body, status="done", install_reclaimer=False)
+    out = harness(body, status="rejected_done", install_reclaimer=False)
 
     assert all(p.is_dir() for _, p in jobs)
     assert out.count("WARN STALE_WORKTREE_CLEANUP: reclaimer unavailable") == 1
@@ -907,3 +928,11 @@ def test_rework_candidate_sql_matches_python_predicate():
     assert "%stale_base%" in runner_code
     assert "%fetch_fail%" in runner_code
 
+
+
+def test_done_is_never_reclaimed_by_immediate_mode(repo, make_wt, tmp_path):
+    """done 은 DB 에서 완료 3600초·phase done 등을 확인하는 시간별 경로만 회수한다(즉시 모드는 보존)."""
+    job_id, path = make_wt()
+    proc = _immediate(repo, tmp_path, job_id, "done")
+    assert path.is_dir()
+    assert _result(proc) == "preserved_unverified_done"

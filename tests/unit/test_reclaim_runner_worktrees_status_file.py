@@ -1,7 +1,7 @@
 """Status fallback with isolated registered Git metadata and read-only Git probes.
 
 No add/commit/worktree commands are executed: fixtures use Git plumbing and
-write linked-worktree registration directly. The worktree-list probe is mocked.
+write linked-worktree registration directly. Git validates the actual registration.
 """
 import os
 import shutil
@@ -42,13 +42,10 @@ def sandbox(tmp_path):
         paths.append(path)
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir()
-    for name in ('sed', 'tail', 'date', 'find', 'timeout', 'du', 'awk', 'stat', 'grep'):
+    for name in ('python3', 'mktemp', 'rm', 'sed', 'tail', 'date', 'find', 'timeout', 'du', 'awk', 'stat', 'grep'):
         (bin_dir / name).symlink_to(shutil.which(name))
-    listing = '\n'.join(f'worktree {p}\n' for p in paths)
-    # Only the listing is mocked; rev-parse/status/merge-base use real Git.
-    (bin_dir / 'git').write_text(
-        '#!/bin/sh\ncase " $* " in *" worktree list "*) cat <<\'ROWS\'\n'
-        + listing + '\nROWS\n;; *) exec ' + shutil.which('git') + ' "$@" ;; esac\n')
+    # Forward to real Git, including the registration listing.
+    (bin_dir / 'git').write_text('#!/bin/sh\nexec ' + shutil.which('git') + ' "$@"\n')
     (bin_dir / 'cat').symlink_to(shutil.which('cat'))
     for name in ('docker', 'psql', 'lsof'):
         (bin_dir / name).write_text('#!/bin/sh\nexit 1\n')
@@ -67,10 +64,12 @@ def sandbox(tmp_path):
     return paths, status, env, bin_dir
 
 
-def run(sandbox, recent=False, **updates):
+def run(sandbox, recent=False, now=None, **updates):
+    """now 를 주면 파일 mtime 을 그 고정 epoch 기준으로 만든다(스크립트 date 스텁과 같은 값을 넘겨야 한다)."""
+    base = time.time() if now is None else now
     paths, _, env, _ = sandbox
     for i, path in enumerate(paths):
-        stamp = time.time() - (600 if recent else 30 * 3600) - i * 60
+        stamp = base - (600 if recent else 30 * 3600) - i * 60
         os.utime(path / '.git', (stamp, stamp))
         os.utime(path, (stamp, stamp))
     result = subprocess.run(['/bin/bash', str(SCRIPT)], env=env | updates,
@@ -81,12 +80,26 @@ def run(sandbox, recent=False, **updates):
 
 
 def test_fallback_terminal_candidates(sandbox):
+    """상태 파일은 완료 시각이 없다 — 실패(error)는 mtime 이 30h 여도 후보가 될 수 없다."""
     result = run(sandbox)
     assert 'status_source=file' in result.stdout
-    for name in ('done', 'error'):
-        assert f'DRY_RUN candidate={sandbox[0][0].parent}/aads-wt-runner-{name}' in result.stdout
-    assert f'DRY_RUN candidate={sandbox[0][2]}' not in result.stdout
-    print(result.stdout)
+    assert 'DRY_RUN candidate=' not in result.stdout
+    assert 'reclaimed=0' in result.stdout
+    assert 'preserved (completed within retention or unknown)' in result.stdout
+
+
+@pytest.mark.parametrize('cap', ['0', '1'])
+@pytest.mark.parametrize('recent', [False, True])
+@pytest.mark.parametrize('status', ['error', 'cancelled', 'failed', 'rejected_done'])
+def test_file_source_unknown_completion_always_preserved(sandbox, status, recent, cap):
+    """회귀(reclaim.status_file_unknown_completion_bypass): 시간 불명은 파일 출처에서도 보존."""
+    paths, statusfile, _, _ = sandbox
+    statusfile.write_text(f'runner-done|done\nrunner-error|{status}\nrunner-running|running\n')
+    result = run(sandbox, recent=recent, RUNNER_WT_MAX_KEEP=cap)
+    assert 'status_source=file' in result.stdout
+    assert 'DRY_RUN candidate=' not in result.stdout
+    assert 'reclaimed=0' in result.stdout
+    assert 'unknown_completion_failure_candidate' not in result.stdout + result.stderr
 
 
 @pytest.mark.parametrize('kind', ['missing', 'empty', 'stale', 'invalid'])
@@ -109,8 +122,8 @@ def test_unusable_snapshot_preserves_all(sandbox, kind):
 
 def test_cap_uses_snapshot(sandbox):
     result = run(sandbox, recent=True, RUNNER_WT_MAX_KEEP='1')
-    assert f'DRY_RUN candidate={sandbox[0][1]}' in result.stdout
-    assert 'over_cap=1' in result.stdout
+    assert 'DRY_RUN candidate=' not in result.stdout
+    assert 'over_cap=1' not in result.stdout
     assert f'DRY_RUN candidate={sandbox[0][2]}' not in result.stdout
 
 
@@ -118,7 +131,7 @@ def test_mixed_rows_and_database_priority(sandbox):
     sandbox[1].write_text('bad\nrunner-done|done\n')
     result = run(sandbox)
     assert 'invalid rows=1' in result.stderr
-    assert f'DRY_RUN candidate={sandbox[0][0]}' in result.stdout
+    assert f'DRY_RUN candidate={sandbox[0][0]}' not in result.stdout
     psql = sandbox[3] / 'psql'
     psql.write_text("#!/bin/sh\nprintf 'runner-done|running\\n'\n")
     result = run(sandbox)
