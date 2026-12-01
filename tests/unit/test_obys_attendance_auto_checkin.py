@@ -202,6 +202,7 @@ def checkin_api(geofence_api):
     scope.update(
         _clock_identity=lambda u: {"email": u["email"], "masked": "s***@example.com", "name": "직원"},
         _clock_business=AsyncMock(return_value={"id": "biz", "name": "가게"}),
+        _clock_employee_name=AsyncMock(return_value="직원"),
         _clock_now=lambda: datetime(2026, 11, 30, 9, tzinfo=ZoneInfo("Asia/Seoul")), time=time,
         run_in_threadpool=AsyncMock(return_value=True), finance_svc=SimpleNamespace(attendance_employee_allowed=None),
         _clock_lock=AsyncMock(), _clock_judge=AsyncMock(return_value=(branches[0], "consented", verdict)),
@@ -230,6 +231,17 @@ def test_auto_record_memo_and_audit(checkin_api):
     assert "auto_open" in db.fetchrow.call_args.args[9]
     assert scope["_attendance_audit"].call_args.args[-1]["trigger"] == "auto_open"
     scope["_clock_lock"].assert_awaited_once()
+
+
+def test_checkin_saves_approved_roster_name(checkin_api):
+    from app.api import obys_workspaces as api
+
+    client, db, _, scope, _ = checkin_api
+    scope["_clock_employee_name"] = api._clock_employee_name
+    db.fetchrow.side_effect = [{"employee_name": "김영주"}, {"id": "record"}]
+    assert client.post("/biz/attendance/check-in", json=_auto_body()).status_code == 201
+    assert db.fetchrow.await_args_list[0].args[0] == api.ABSENCE_EMPLOYEE_ROSTER_SQL
+    assert "김영주" in db.fetchrow.await_args_list[1].args
 
 
 @pytest.mark.parametrize("changes", [

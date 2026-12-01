@@ -3476,6 +3476,21 @@ def _clock_identity(user: dict[str, Any]) -> dict[str, str]:
             "name": str(user.get("name") or "").strip()[:100] or local}
 
 
+async def _clock_employee_name(connection, business_id: str, identity: dict[str, str],
+                               user: dict[str, Any]) -> str:
+    """기록에 남길 직원 이름. 해당 사업자의 승인 직원 목록 → JWT name → 이메일 앞부분.
+
+    직원 목록 쿼리는 결근 처리와 같은 ABSENCE_EMPLOYEE_ROSTER_SQL 이다(business_id 로 격리).
+    """
+    email = identity["email"].strip().lower()
+    row = await connection.fetchrow(ABSENCE_EMPLOYEE_ROSTER_SQL, business_id, email)
+    roster_name = str((row["employee_name"] if row is not None else "") or "").strip()[:100]
+    if roster_name:
+        return roster_name
+    jwt_name = str(user.get("name") or "").strip()[:100]
+    return jwt_name or email.partition("@")[0]
+
+
 async def _clock_business(user: dict[str, Any], business_id: str) -> dict[str, Any]:
     try:
         return await _business(user, business_id)
@@ -3577,6 +3592,7 @@ async def attendance_clock_state(
                  ORDER BY work_date DESC, start_at DESC LIMIT 31""",
             business_id, identity["email"],
         )
+        identity["name"] = await _clock_employee_name(connection, business_id, identity, current_user)
     finally:
         await connection.close()
     open_row = next((row for row in rows if row["source"] == "pwa" and row["check_out_at"] is None
@@ -3746,6 +3762,7 @@ async def attendance_check_in(
             )
             if already_open is not None:
                 raise HTTPException(status_code=409, detail="오늘 이미 출근이 기록되어 있습니다. 퇴근을 먼저 기록하십시오")
+            identity["name"] = await _clock_employee_name(connection, business_id, identity, current_user)
             row = await connection.fetchrow(
                 f"""INSERT INTO yeoljeong_attendance_records
                       (business_id,employee_email,employee_email_masked,employee_name,branch,
