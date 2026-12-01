@@ -761,3 +761,13 @@ def test_oversized_canonical_body_goes_to_human_without_automatic_work():
                              resolve_history={'jobs': []}, mode='on')
     assert out.path == 'ceo_card'
     assert out.reasons == ['canonical_body_too_large']
+
+
+def test_revision_file_wording_in_helper_and_revise_instruction():
+    for instruction in (fix.revision_file_instruction(),
+                        res.build_revise_instruction("AADS", HEAD, REVISION, "fb")):
+        assert "기존 파일 경로를 갱신" in instruction
+        assert "RESULT 는 docs" in instruction
+        assert "기존 판본은 고치지 않고" not in instruction
+        assert "DOC_REVISION_FILE: <저장소 상대경로>" in instruction
+        assert "DOC_CHANGE_SUMMARY: <변경 사유 10자 이상>" in instruction

@@ -10,7 +10,7 @@
 
 | 파일 | 분류 | 내용 |
 |---|---|---|
-| `docs/specs/rdoc-storage-rule/spec.md` | 수정 | 1.1.0 → 1.2.0. 3항 2번 한 줄과 15항(RDOC-NAMING) 신설. 1~14항 의미 불변 |
+| `docs/specs/rdoc-storage-rule/문서_저장_규칙_보존검증_개정판-rdoc-storage-rule-spec.md (당시 경로 docs/specs/rdoc-storage-rule/spec.md, ca3c74b6 에서 조회)` | 수정 | 1.1.0 → 1.2.0. 3항 2번 한 줄과 15항(RDOC-NAMING) 신설. 1~14항 의미 불변 |
 | `docs/plans/20261003_AADS_RDOC_STORAGE_RULE_PLAN.md` | 수정(최소) | 88행 `spec(1.1.0)` → `spec(1.2.0)` 한 줄. 승인본 원문 앞부분 불변 |
 | `docs/prd/20261003_AADS_RDOC_STORAGE_RULE_PRD.md` | 수정(최소) | 33행 spec 참조 한 줄. 승인본 원문 앞부분 불변 |
 | `tests/unit/test_rdoc_docs.py` | 수정 | spec 버전 1.2.0, 15항 테스트 4건 추가 |

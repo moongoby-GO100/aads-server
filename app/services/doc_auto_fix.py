@@ -267,7 +267,7 @@ def revision_file_instruction() -> str:
         'DOC_REVISION_FILE: <저장소 상대경로>\n'
         'DOC_CHANGE_SUMMARY: <변경 사유 10자 이상>\n'
         '정본 등록은 서버가 source_task_id=job_id 로 수행한다. 정본 테이블에 직접 쓰지 않는다. '
-        '기존 판본은 고치지 않고 승인·archive 도 하지 않는다.\n'
+        'DB 의 기존 판본(row)은 고치지 않고 승인·archive 도 하지 않는다. 저장소에서는 같은 document_key 의 기존 파일 경로를 갱신하고 새 파일을 만들지 않는다. 기존 파일이 없을 때만 새 경로를 만든다. RESULT 는 docs/ 아래에 커밋하지 않는다.\n'
     )
 
 

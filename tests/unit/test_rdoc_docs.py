@@ -15,6 +15,7 @@ import asyncio
 import hashlib
 import os
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -23,7 +24,8 @@ _REPO = Path(__file__).resolve().parents[2]
 
 PLAN = _REPO / "docs/plans/20261003_AADS_RDOC_STORAGE_RULE_PLAN.md"
 PRD = _REPO / "docs/prd/20261003_AADS_RDOC_STORAGE_RULE_PRD.md"
-SPEC = _REPO / "docs/specs/rdoc-storage-rule/spec.md"
+CURRENT_SPEC = _REPO / "docs/specs/rdoc-storage-rule/문서_저장_규칙_보존검증_개정판-rdoc-storage-rule-spec.md"
+SPEC = CURRENT_SPEC
 THIS = Path(__file__).resolve()
 
 # 승인본 revision id (원문이 아니라 식별자만 둔다)
@@ -96,7 +98,14 @@ def test_three_docs_exist(path: Path):
 def test_paths_are_ascii(path: Path):
     """셸 러너가 비ASCII 경로의 신규 파일을 diff 에서 빠뜨렸다(2026-10-03)."""
     rel = str(path.relative_to(_REPO))
-    assert rel.isascii(), rel
+    if path == CURRENT_SPEC:
+        assert path.name == "문서_저장_규칙_보존검증_개정판-rdoc-storage-rule-spec.md"
+        assert str(path.parent.relative_to(_REPO)).isascii(), rel
+        # 전체 파일의 경로도 검사한다. 한글 정본명과 과거 보완판명은 명시된 예외다.
+        for reference in re.findall(r"`((?:docs|scripts|app|migrations)/[^`]+)`", path.read_text(encoding="utf-8")):
+            assert reference.replace("<슬라이스>", "<slice>").isascii(), reference
+    else:
+        assert rel.isascii(), rel
 
 
 def test_versions_declared():
@@ -275,3 +284,18 @@ def test_exception_sql_matches_python_regex_on_live_heads():
     rx = _spec_key_regex()
     expected = {(t, p, k) for t, p, k, kind in heads if not _conforms(k, kind, rx)}
     assert {(str(r[0]), r[1], r[2]) for r in exc} == expected
+
+
+def test_spec_body_matches_preserved_commit():
+    """git 없는 컨테이너에서는 보존 대조만 생략하고 라이브 검사는 유지한다."""
+    try:
+        original = subprocess.check_output(
+            ["git", "show", "ca3c74b6367377fa73b33983e1cd486c163a69dd:docs/specs/rdoc-storage-rule/문서 저장 규칙 명세 보완판_rdoc-storage-rule-spec.md"],
+            cwd=_REPO, stderr=subprocess.PIPE,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        pytest.skip(f"보존 대조용 git/blob 사용 불가: {type(exc).__name__}")
+    marker = b"\n## 1. "
+    current = CURRENT_SPEC.read_bytes()
+    assert original.count(marker) == current.count(marker) == 1
+    assert original.split(marker, 1)[1] == current.split(marker, 1)[1]

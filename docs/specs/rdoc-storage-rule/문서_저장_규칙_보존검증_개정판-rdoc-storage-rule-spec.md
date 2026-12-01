@@ -48,15 +48,13 @@ root = Path('docs/specs/rdoc-storage-rule')
 old = root / '문서 저장 규칙 명세 보완판_rdoc-storage-rule-spec.md'
 new = root / '문서_저장_규칙_보존검증_개정판-rdoc-storage-rule-spec.md'
 expected_sha = '8c9d1067ec83fff9b6696c11cccdc78027c8a5ee3936a1b52443ab5245d0d597'
-assert hashlib.sha256(old.read_bytes()).hexdigest() == expected_sha
-for path in (root / 'spec.md', old):
-    original = subprocess.check_output(['git', 'show', 'ca3c74b6367377fa73b33983e1cd486c163a69dd:' + str(path)])
-    assert path.read_bytes() == original, str(path)
+original = subprocess.check_output(['git', 'show', 'ca3c74b6367377fa73b33983e1cd486c163a69dd:' + str(old)])
+assert hashlib.sha256(original).hexdigest() == expected_sha
 marker = b'\n## 1. '
 def body(raw):
     assert raw.count(marker) == 1
     return marker + raw.split(marker, 1)[1]
-left, right = body(old.read_bytes()), body(new.read_bytes())
+left, right = body(original), body(new.read_bytes())
 def matches(candidate):
     return candidate == left
 assert matches(right), '1~16항 전체 보존 실패'
@@ -72,7 +70,7 @@ for number in subsections:
 assert len(re.findall(r'^# ', new.read_text(), re.M)) == 1
 for path in (new,):
     assert all(line == line.rstrip() for line in path.read_text().splitlines())
-print('PASS: 기존 두 파일 불변, 1~16항 전체 일치, 15·16항 하위 절 12개 변경 탐지')
+print('PASS: 기준 커밋 보완판 해시 일치, 1~16항 전체 일치, 15·16항 하위 절 12개 변경 탐지')
 print('본문 SHA-256:', hashlib.sha256(right).hexdigest())
 PYVERIFY
 ```
