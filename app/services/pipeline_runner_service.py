@@ -146,10 +146,27 @@ def _is_read_only_done(instruction: str, git_diff: str, result_output: str, revi
     """읽기전용 완료 조건: 마커 + 변경(untracked 포함) 0건 + 출력 있음."""
     return (
         not (git_diff or "").strip()
-        and not ("DOC_AUTO_RESOLVE_OF" in instruction and revisions)
+        and not re.search(r"(?m)^DOC_AUTO_(?:FIX|RESOLVE)_OF:", instruction)
         and _is_read_only_instruction(instruction)
         and bool((result_output or "").strip())
     )
+
+
+def _doc_removed_lines(result: str) -> set[str]:
+    """One parser for exact baseline-line declarations with a nonempty reason."""
+    removed = set()
+    for line in (result or "").splitlines():
+        if line.startswith("DOC_REMOVED_LINE: "):
+            original, separator, reason = line[len("DOC_REMOVED_LINE: "):].rpartition(" | ")
+            if separator and original.strip() and reason.strip():
+                removed.add(original.strip())
+    return removed
+
+
+def _doc_uncovered_lines(baseline: str, contents: list[str], result: str) -> list[str]:
+    present = {line.strip() for content in contents for line in content.splitlines() if line.strip()}
+    declared = _doc_removed_lines(result)
+    return sorted({line.strip() for line in baseline.splitlines() if line.strip()} - present - declared)
 
 
 # AADS-290: 프로젝트별 litellm_runner.py 경로 매핑
@@ -2427,12 +2444,73 @@ class PipelineCJob:
                 "parse_error": str(e),
             }
 
+    async def _doc_baseline_line_gate(self) -> dict | None:
+        """Fail closed before LLM review for marked document revisions."""
+        if not re.search(r"(?m)^DOC_AUTO_(?:FIX|RESOLVE)_OF:", self.instruction):
+            return None
+        reason = "baseline_unavailable"
+        try:
+            markers = re.findall(
+                r"(?m)^DOC_AUTO_(?:FIX|RESOLVE)_OF: (\S+) rev=(\S+)", self.instruction,
+            )
+            if len(markers) != 1:
+                raise ValueError("ambiguous_marker")
+            key, revision_id = markers[0]
+            from app.core.db_pool import get_pool
+            async with get_pool().acquire() as conn:
+                baseline = await conn.fetchval(
+                    "SELECT r.content FROM pipeline_jobs j "
+                    "JOIN project_document_revisions r ON r.tenant_id=j.tenant_id "
+                    "AND r.project_key=upper(j.project) "
+                    "JOIN project_document_heads h ON h.id=r.head_id "
+                    "AND h.tenant_id=r.tenant_id AND h.project_key=r.project_key "
+                    "WHERE j.job_id=$1 AND upper(j.project)=$2 "
+                    "AND r.id=$3::uuid AND h.document_key=$4",
+                    self.job_id, self.project.upper(), revision_id, key,
+                )
+            if baseline is None:
+                raise ValueError("baseline_not_found_or_tenant_mismatch")
+            reason = "artifact_unavailable"
+            paths = re.findall(r"(?m)^DOC_REVISION_FILE: ([^\n]+)$", self.result_output)
+            if not paths:
+                raise ValueError("missing_revision_file")
+            # Read the job worktree, never a shared main checkout. JSON preserves full text.
+            script = (
+                "import json,pathlib; "
+                f"root=pathlib.Path('/tmp/aads-wt-{self.job_id}').resolve(); "
+                f"paths={paths!r}; "
+                "files=[(root / p).resolve() for p in paths]; "
+                "assert all(not pathlib.Path(p).is_absolute() and root in f.parents "
+                "for p,f in zip(paths,files)); "
+                "print(json.dumps([f.read_text(encoding='utf-8') for f in files]))"
+            )
+            raw = await self._ssh_command(
+                "python3 -c " + shlex.quote(script), max_output_chars=_MAX_REVIEW_DIFF_CHARS,
+            )
+            contents = json.loads(raw)
+            if not isinstance(contents, list) or len(contents) != len(paths) or not all(isinstance(c, str) for c in contents):
+                raise ValueError("invalid_artifact_payload")
+            missing = _doc_uncovered_lines(baseline, contents, self.result_output)
+            if not missing:
+                self._log("doc_baseline_line_coverage", "PASS: all baseline lines covered or declared")
+                return None
+            reason = "undeclared_missing_lines"
+            detail = json.dumps(missing, ensure_ascii=False)
+        except Exception as exc:
+            detail = type(exc).__name__
+        feedback = f"DOC_BASELINE_LINE_COVERAGE: {reason}: {detail}"
+        self._log("doc_baseline_line_coverage", feedback)
+        return {"verdict": "FAIL", "summary": feedback, "feedback": feedback}
+
     async def _ai_review_with_retry(self) -> dict:
         """AI 검수를 최대 _MAX_REVIEW_PARSE_RETRIES회 시도.
 
         LLM 호출/JSON 파싱이 계속 실패(DELEGATED)해도 첫 실패에 바로 review_hold로
         넘기지 않고, 지수 백오프로 재시도한 뒤에만 호출부가 review_hold를 판단하게 한다.
         """
+        gate = await self._doc_baseline_line_gate()
+        if gate:
+            return gate
         review = {"verdict": "DELEGATED", "summary": "검수 미실행", "feedback": ""}
         for attempt in range(1, _MAX_REVIEW_PARSE_RETRIES + 1):
             review = await self._ai_review()
