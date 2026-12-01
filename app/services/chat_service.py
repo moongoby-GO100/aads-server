@@ -7602,6 +7602,11 @@ async def with_background_completion(
                     assistant_message_id,
                     reason="completion_guard_marked_completed",
                 )
+                try:
+                    await _interrupt_lifecycle.promote_applied_messages_completed(conn, exec_row["session_id"], str(execution_uuid))
+                    await _interrupt_lifecycle.mark_done(conn, exec_row["session_id"], str(execution_uuid))
+                except Exception as _done_err:
+                    logger.warning("interrupt_done_state_failed session=%s error=%s", str(exec_row["session_id"])[:8], str(_done_err)[:160])
                 logger.info(
                     "completion_guard_marked_completed session=%s execution=%s assistant=%s content_len=%s saw_done=%s tool_count=%s last_tool=%s queue_drops=%s",
                     str(exec_row["session_id"])[:8],
@@ -12757,18 +12762,10 @@ async def _save_and_update_session(
                 # just been saved, so record the terminal state where it is durable.
                 # Only 'interrupt_applied' is promoted: a still-queued interrupt may
                 # belong to the next turn and must keep waiting.
-                await conn.execute(
-                    """
-                    UPDATE chat_messages
-                    SET intent = 'interrupt_completed',
-                        edited_at = NOW()
-                    WHERE session_id = $1
-                      AND role = 'user'
-                      AND COALESCE(intent, '') = 'interrupt_applied'
-                    """,
-                    sid,
-                )
                 try:
+                    await _interrupt_lifecycle.promote_applied_messages_completed(
+                        conn, sid, str(_execution_uuid) if _execution_uuid else None
+                    )
                     await _interrupt_lifecycle.mark_done(conn, sid, str(_execution_uuid) if _execution_uuid else None)
                 except Exception as _done_err:
                     logger.warning("interrupt_done_state_failed session=%s error=%s", str(sid)[:8], str(_done_err)[:160])
@@ -14183,6 +14180,7 @@ async def send_message_stream(
         _stream_id = str(uuid.uuid4())[:8]
         _execution_id_str: Optional[str] = None
         _saved_user_message_id: Optional[uuid.UUID] = None
+        _recovered_interrupt_ids: list[uuid.UUID] = []
 
         # ★ EARLY SSE: DB/첨부파일 처리 전 즉시 HTTP 응답 시작 — 버블 지연 150~500ms 해소
         yield f'data: {json.dumps({"type": "heartbeat"})}\n\n'
@@ -14529,6 +14527,7 @@ async def send_message_stream(
                             """,
                             _orphan_ids,
                         )
+                        _recovered_interrupt_ids = _orphan_ids
                         logger.info(
                             "orphan_interrupts_recovered session=%s count=%s",
                             session_id[:8],
@@ -14619,6 +14618,13 @@ async def send_message_stream(
                 requested_model=model_override,
                 response_mode=response_mode,
             )
+            if _recovered_interrupt_ids:
+                try:
+                    await _interrupt_lifecycle.mark_applied(
+                        conn, sid, _recovered_interrupt_ids, execution_id=_execution_id_str
+                    )
+                except Exception as _recovered_err:
+                    logger.warning("interrupt_recovered_state_failed session=%s error=%s", sid_short, str(_recovered_err)[:160])
             _current_execution_id.set(_execution_id_str)
             _current_execution_owner_epoch.set(
                 _execution_owner_epochs.get(str(_execution_id_str))
@@ -17743,7 +17749,7 @@ async def retract_user_message(message_id: str, tenant_id: Optional[str] = None)
         )
 
         # ④ 이 지시에 딸려 대기 중인 추가지시도 함께 무른다.
-        cancelled = await conn.execute(
+        cancelled = await conn.fetch(
             """
             UPDATE chat_messages
                SET intent = 'interrupt_cancelled', edited_at = NOW()
@@ -17754,11 +17760,16 @@ async def retract_user_message(message_id: str, tenant_id: Optional[str] = None)
                AND NOT EXISTS (
                    SELECT 1 FROM chat_turn_executions te WHERE te.user_message_id = chat_messages.id
                )
+            RETURNING id
             """,
             session_id,
             ["queued_interrupt", "interrupt_needs_confirm", "interrupt_confirmed"],
             msg["created_at"],
         )
+        try:
+            await _interrupt_lifecycle.mark_cancelled(conn, session_id, [row["id"] for row in cancelled])
+        except Exception as _cancel_err:
+            logger.warning("interrupt_cancel_state_failed session=%s error=%s", str(session_id)[:8], str(_cancel_err)[:160])
 
     def _n(result: str) -> int:
         try:
@@ -17798,14 +17809,14 @@ async def retract_user_message(message_id: str, tenant_id: Optional[str] = None)
         "message_retracted session=%s message=%s hidden=%d executions=%d "
         "interrupts_cancelled=%d tools_ran=%d relay_cleared=%s",
         str(session_id)[:8], str(mid)[:8], hidden_count, len(execution_ids),
-        _n(cancelled), len(tools_ran), relay_cleared,
+        len(cancelled), len(tools_ran), relay_cleared,
     )
     return {
         "retracted": True,
         "session_id": str(session_id),
         "hidden_messages": hidden_count,
         "stopped_executions": len(execution_ids),
-        "cancelled_interrupts": _n(cancelled),
+        "cancelled_interrupts": len(cancelled),
         # 되돌릴 수 없는 것. 화면이 이것을 그대로 보여준다.
         "tools_already_run": tools_ran,
         "relay_memory_cleared": relay_cleared,

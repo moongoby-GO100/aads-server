@@ -392,6 +392,26 @@ async def mark_working(conn: Any, session_id: Any, execution_id: Optional[str] =
     )
 
 
+async def promote_applied_messages_completed(conn: Any, session_id: Any, execution_id: Optional[str]) -> int:
+    """Complete messages applied by this execution, including legacy messages."""
+    return await _execute_state(
+        conn,
+        """
+        -- ilc:promote_completed
+        UPDATE chat_messages m SET intent = 'interrupt_completed', edited_at = NOW()
+         WHERE m.session_id = $1 AND m.role = 'user'
+           AND COALESCE(m.intent, '') = 'interrupt_applied'
+           AND ($2::uuid IS NULL
+                OR EXISTS (SELECT 1 FROM chat_interrupt_states s
+                            WHERE s.message_id = m.id AND s.session_id = $1
+                              AND s.state IN ('APPLIED', 'WORKING')
+                              AND (s.applied_execution_id IS NULL OR s.applied_execution_id = $2::uuid))
+                OR NOT EXISTS (SELECT 1 FROM chat_interrupt_states s WHERE s.message_id = m.id))
+        """,
+        session_id, _uuid(execution_id),
+    )
+
+
 async def mark_done(conn: Any, session_id: Any, execution_id: Optional[str] = None) -> int:
     """턴 저장 완료 시점. 이 실행이 반영한 지시만 DONE 으로 올린다."""
     return await _execute_state(
