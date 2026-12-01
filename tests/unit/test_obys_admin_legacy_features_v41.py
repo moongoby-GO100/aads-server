@@ -454,14 +454,14 @@ globalThis.__out = {
 
 def test_load_live_route_skips_workspace_api_for_moved_screens():
     lines = {p: next(s.strip() for s in ADMIN.splitlines() if s.strip().startswith(p)) for p in (
-        "const MANAGER_READ_ROUTES=", "function canReadRouteV41(", "async function loadLiveRoute(")}
+        "const MANAGER_READ_ROUTES=", "function canReadRouteV41(", "function resetRouteStateV41(", "function recoverRouteV41(", "async function loadLiveRoute(")}
     code = "const assert=require('node:assert/strict');const state={readRole:'owner',route:'month-close',businessId:'b1',requestId:4};" \
-        "const history={replaceState(){}};let rendered=0,paths=[];function renderPageV41(){rendered+=1}" \
+        "const history={replaceState(){}};let rendered=0,paths=[],toasts=0;const side={classList:{remove(){}}},backdrop=side;function showToast(){toasts+=1}function renderPageV41(){rendered+=1}" \
         "async function workspaceApi(p){paths.push(p);return {records:[]}}" \
         "globalThis.ObysAdminExtras={has:r=>r==='month-close'};" + "\n".join(lines.values()) + \
         "\nloadLiveRoute().then(()=>{assert.equal(rendered,1);assert.equal(paths.length,0);assert.equal(state.requestId,5);" \
         "assert.equal(state.route,'month-close');state.readRole='member';state.route='basic-settings';" \
-        "globalThis.ObysAdminExtras={has:()=>true};return loadLiveRoute()}).then(()=>{assert.equal(state.route,'home');console.log('ok')})" \
+        "globalThis.ObysAdminExtras={has:()=>true};return loadLiveRoute()}).then(()=>{assert.equal(state.route,'home');assert.equal(toasts,1);console.log('ok')})" \
         ".catch(e=>{console.error(e);process.exitCode=1})"
     assert _node(code).strip() == "ok"
 
@@ -474,5 +474,6 @@ def test_render_page_dispatches_moved_screens_before_generic_tables():
     ctx = next(s.strip() for s in ADMIN.splitlines() if s.strip().startswith("function extraContextV41("))
     for key in ("businessId:state.businessId", "role:state.readRole", "financeApi:financeApiV41", "goRoute:goRouteV41", "onExpired:clearAuthAndOpenLogin"):
         assert key in ctx
-    assert 'state.route=configs[initial]||extraRouteV41(initial)?initial:"home";' in ADMIN
+    assert 'if(!Object.hasOwn(configs,route)&&!extraRouteV41(route)){recoverRouteV41();return}' in ADMIN
+    assert 'routeFromHashV41();startWorkspaceV41().catch(handleStartupError);' in ADMIN
     assert "if(configs[state.route]?.register)openRegisterV41();" in ADMIN

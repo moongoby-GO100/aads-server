@@ -27,6 +27,7 @@ def test_role_navigation_and_payroll_execute():
         'const MANAGER_READ_ROUTES=', 'function canReadRouteV41(',
         'function peopleWorkLinksV41(', 'function renderNav(', 'function payrollMoneyV41(',
         'function payrollDisplayV41(', 'function liveRow(',
+        'function resetRouteStateV41(', 'function recoverRouteV41(',
         'async function loadLiveRoute(',
     ])
     code = '''const assert=require('node:assert/strict');
@@ -51,11 +52,11 @@ for(const value of [null,undefined,'',' ',true,[], 'NaN','Infinity'])assert.equa
 assert.equal(payrollDisplayV41({{}}).실수령,'미집계');
 assert.equal(payrollDisplayV41({{raw:{{total_deductions:300000}}}}).공제,'300,000원');
 const other={{columns:['직원']}};assert.equal(liveRow({{display:{{직원:'유지'}}}},other).직원,'유지');
-const paths=[];const history={{replaceState(){{}}}},document={{getElementById:()=>null}};
+const paths=[];const history={{replaceState(){{}}}},document={{getElementById:()=>null}};let toasts=0;const side={{classList:{{remove(){{}}}}}},backdrop=side;function showToast(){{toasts++}};
 function renderPageV41(){{}};function renderSessionRecovery(){{throw Error('unexpected session failure')}};
 async function workspaceApi(path){{paths.push(path);return {{records:[],metrics:[]}}}}
 Object.assign(state,{{readRole:'member',route:'payroll',businessId:'b',requestId:0}});
-loadLiveRoute().then(()=>{{assert.equal(state.route,'home');assert.equal(paths.length,2);assert(paths.every(p=>p.includes('/home/')))}}).catch(e=>{{console.error(e);process.exitCode=1}});
+loadLiveRoute().then(()=>{{assert.equal(state.route,'home');assert.equal(toasts,1);assert.equal(paths.length,2);assert(paths.every(p=>p.includes('/home/')))}}).catch(e=>{{console.error(e);process.exitCode=1}});
 
 '''
     subprocess.run(['node', '-e', code], check=True, capture_output=True, text=True)
@@ -80,7 +81,7 @@ def test_membership_source_and_permission_retry_execute():
         'function handleStartupError(',
         'function renderSessionRecovery(',
     ])
-    source += '\nasync function startWorkspaceV41(){' + HTML.split('async function startWorkspaceV41(){', 1)[1].split('    const initial=', 1)[0]
+    source += '\nasync function startWorkspaceV41(){' + HTML.split('async function startWorkspaceV41(){', 1)[1].split('    routeFromHashV41();startWorkspaceV41()', 1)[0]
     menu = re.search(r'const menu=(\[.*?\n    \]);', HTML, re.S).group(1)
     code = '''const assert=require('node:assert/strict');
 const state={route:'attendance'},nav={innerHTML:''},page={innerHTML:''};
