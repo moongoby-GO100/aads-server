@@ -119,6 +119,8 @@ class FakeConnection:
         return [{c: r.get(c) for c in cols} for r in sorted(rows, key=lambda r: r["work_date"], reverse=True)]
 
     async def fetchval(self, sql, business_id, email, *dates):
+        if "FROM obys_attendance_month_closes" in sql:
+            return None
         if "SUM(worked_minutes)" in sql:
             week_start, week_end = dates
             return sum(r["worked_minutes"] for r in self.db.rows.values()

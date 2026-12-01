@@ -105,6 +105,7 @@ ACCT_MIGRATION_ALLOWLIST=(
     20261008_obys_clobe_mcp_store.sql
     20261014_obys_journal_source_clobe.sql
     20261105_obys_attendance_self_entry.sql
+    20261201_obys_attendance_month_close.sql
     20261105_obys_app_install_status.sql
 )
 # 인증 DB(AUTH_PG_DB)에만 적용하는 마이그레이션. 업무 DB 목록과 섞지 않는다 — 대상 DB 가 다르기 때문이다.
@@ -1024,6 +1025,9 @@ migration_probe_sql() { # prints SQL returning t when the migration is already a
         20261030_obys_work_schedules.sql)
             # 근무 일정 테이블 + 활성 일정 유일 인덱스 + (역할이 있으면) 런타임 역할의 읽기·쓰기 권한.
             echo "/*probe*/ SELECT to_regclass('public.yeoljeong_work_schedules') IS NOT NULL AND to_regclass('public.idx_obys_work_schedules_active') IS NOT NULL AND (NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='acct_business_runtime_r5') OR has_table_privilege('acct_business_runtime_r5','public.yeoljeong_work_schedules','SELECT,INSERT,UPDATE'));"
+            ;;
+        20261201_obys_attendance_month_close.sql)
+            echo "/*probe*/ SELECT to_regclass('public.obys_attendance_month_closes') IS NOT NULL AND to_regclass('public.idx_obys_month_close_confirmed') IS NOT NULL AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='obys_attendance_corrections' AND column_name='applied') AND (NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='acct_business_runtime_r5') OR (has_table_privilege('acct_business_runtime_r5','public.obys_attendance_month_closes','SELECT,INSERT,UPDATE') AND NOT has_table_privilege('acct_business_runtime_r5','public.obys_attendance_month_closes','DELETE')));"
             ;;
         20261105_obys_attendance_self_entry.sql)
             # 정정 신청 kind 컬럼 + 두 CHECK 제약 + record_id NULL 허용 + 대기 중 신규 신청 유일 인덱스.

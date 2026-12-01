@@ -1,0 +1,341 @@
+"""월 확정·해제, 쓰기 fence, 수정 반영 승인 회귀."""
+import inspect
+import json
+from contextlib import asynccontextmanager
+from datetime import date, datetime, time
+from unittest.mock import AsyncMock
+from zoneinfo import ZoneInfo
+
+import pytest
+from fastapi import HTTPException
+
+from app.services import obys_attendance_month_close as svc
+from app.services import obys_attendance_corrections as corrections
+from app.api import obys_workspaces as ws
+
+
+class DB:
+    def __init__(self):
+        self.history = []
+        self.pending = 0
+        self.open = 0
+        self.payroll = False
+        self.records = [{'id': 'r1', 'employee_email': 'me@x.test', 'work_date': date(2025, 1, 5), 'status': 'pending'}]
+        self.queries = []
+        self.closed = set()
+
+    @asynccontextmanager
+    async def transaction(self):
+        yield
+
+    async def execute(self, sql, *args):
+        self.queries.append((sql, args))
+        if sql.startswith('INSERT INTO obys_attendance_month_closes'):
+            self.history.append(dict(id=args[0], tenant_id=args[1], business_id=args[2], month=args[3],
+                                     status='confirmed', confirmed_by=args[4], confirmed_at=datetime(2025, 2, 1), snapshot=json.loads(args[5]), version=1))
+        if sql.startswith('UPDATE obys_attendance_month_closes'):
+            self.history[0].update(status='reopened', reopened_by=args[1], reopen_reason=args[2], version=2)
+
+    async def fetchval(self, sql, *args):
+        self.queries.append((sql, args))
+        if 'count(*) FROM obys_attendance_corrections' in sql:
+            return self.pending
+        if 'yeoljeong_payroll_statements' in sql:
+            return self.payroll
+        if 'FROM obys_attendance_month_closes' in sql:
+            return next((month for month in args[1] if (args[0], month) in self.closed), None)
+        raise AssertionError(sql)
+
+    async def fetchrow(self, sql, *args):
+        self.queries.append((sql, args))
+        if 'AS unapproved_records' in sql:
+            return dict(records=len(self.records), open_records=self.open,
+                        unapproved_records=sum(r['status'] not in ('approved', 'rejected') for r in self.records))
+        if 'FROM obys_attendance_month_closes' in sql:
+            return next((r for r in self.history if r['status'] == 'confirmed'), None)
+        raise AssertionError(sql)
+
+    async def fetch(self, sql, *args):
+        self.queries.append((sql, args))
+        if sql.startswith('SELECT * FROM obys_attendance_month_closes'):
+            return self.history
+        if sql.startswith('UPDATE yeoljeong_attendance_records'):
+            rows = [r for r in self.records if r['status'] not in ('approved', 'rejected')]
+            for r in rows:
+                r['status'] = 'approved'
+            return rows
+        raise AssertionError(sql)
+
+
+@pytest.fixture
+def db(monkeypatch):
+    monkeypatch.setattr(ws, '_attendance_audit', AsyncMock())
+    monkeypatch.setattr(ws, '_recompute_attendance_week', AsyncMock())
+    monkeypatch.setattr(ws.upload_svc, '_actor', lambda u: 'admin@x.test')
+    return DB()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('field', ['pending', 'open'])
+async def test_blockers(db, field):
+    setattr(db, field, 2)
+    with pytest.raises(HTTPException) as err:
+        await svc.confirm(db, 'tenant', 'biz', '2025-01', {}, 1)
+    assert err.value.status_code == 409 and '2건' in err.value.detail
+    assert not db.history
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('month', [datetime.now(ZoneInfo('Asia/Seoul')).strftime('%Y-%m'), '9998-12'])
+async def test_unfinished_month(db, month):
+    with pytest.raises(HTTPException, match='끝난 달'):
+        await svc.confirm(db, 'tenant', 'biz', month, {}, 1)
+
+
+@pytest.mark.asyncio
+async def test_confirm_and_duplicate(db):
+    result = await svc.confirm(db, 'tenant', 'biz', '2025-01', {}, 1)
+    assert result['status'] == 'confirmed'
+    assert db.records[0]['status'] == 'approved'
+    assert db.history[0]['snapshot']['auto_approved_ids'] == ['r1']
+    assert db.history[0]['snapshot']['record_count'] == 1
+    assert [c.args[3] for c in ws._attendance_audit.await_args_list] == ['attendance.month_confirm_approve', 'attendance.month_confirmed']
+    ws._recompute_attendance_week.assert_awaited_once()
+    with pytest.raises(HTTPException) as err:
+        await svc.confirm(db, 'tenant', 'biz', '2025-01', {}, 0)
+    assert err.value.status_code == 409
+    assert len(db.history) == 1
+
+
+@pytest.mark.asyncio
+async def test_expected_count_changed(db):
+    with pytest.raises(HTTPException, match='확정 대상이 바뀌었습니다'):
+        await svc.confirm(db, 'tenant', 'biz', '2025-01', {}, 0)
+    assert not db.history and db.records[0]['status'] == 'pending'
+
+
+@pytest.mark.asyncio
+async def test_reopen_and_preserve_history(db):
+    await svc.confirm(db, 'tenant', 'biz', '2025-01', {}, 1)
+    with pytest.raises(HTTPException) as err:
+        await svc.reopen(db, 'tenant', 'biz', '2025-01', {}, ' ')
+    assert err.value.status_code == 400
+    db.payroll = True
+    with pytest.raises(HTTPException, match='확정된 급여명세'):
+        await svc.reopen(db, 'tenant', 'biz', '2025-01', {}, '정정')
+    db.payroll = False
+    result = await svc.reopen(db, 'tenant', 'biz', '2025-01', {}, '정정')
+    assert result['status'] == 'open' and result['history'][0]['status'] == 'reopened'
+    assert db.history[0]['version'] == 2 and db.records[0]['status'] == 'approved'
+    await svc.confirm(db, 'tenant', 'biz', '2025-01', {}, 0)
+    assert len(db.history) == 2
+
+
+@pytest.mark.asyncio
+async def test_reopen_open_month(db):
+    with pytest.raises(HTTPException) as err:
+        await svc.reopen(db, 'tenant', 'biz', '2025-01', {}, '정정')
+    assert err.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_fence_dates_business_and_advisory_lock(db):
+    db.closed.add(('biz', '2025-01'))
+    await svc.assert_month_open(db, 'other', date(2025, 1, 2))
+    await svc.assert_month_open(db, 'biz', date(2025, 2, 1))
+    with pytest.raises(HTTPException, match='2025-01 근태는 확정'):
+        await svc.assert_month_open(db, 'biz', date(2025, 2, 1), date(2025, 1, 2))
+    sql, args = db.queries[-2]
+    assert 'pg_advisory_xact_lock(hashtextextended($1,0))' in sql
+    assert args == ('correction:biz',)
+
+
+@pytest.mark.parametrize('fn', [ws.create_attendance_record, ws.update_attendance_record, ws.delete_attendance_record,
+    ws.apply_attendance_absence, ws.attendance_check_out, ws._save_work_schedule, ws.delete_work_schedule,
+    ws._retire_excluded_schedule_days, corrections.create_request, corrections.create_new_entry,
+    corrections.approve, corrections.approve_new_entry])
+def test_every_write_uses_fence(fn):
+    assert 'await assert_month_open(' in inspect.getsource(fn)
+
+
+@pytest.mark.parametrize('kind', ['correction', 'new_entry'])
+def test_decision_merge_and_reason(kind):
+    requested = dict(work_date='2025-01-05', start_at='09:00', end_at='18:00', break_minutes=60)
+    request = dict(kind=kind, requested=requested, reason='누락')
+    values = corrections.decision_values(request, corrections.DecisionIn(version=1, reason='조정', start_at='10:00', break_minutes=0))
+    assert values['start_at'] == '10:00:00' and values['break_minutes'] == 0
+    with pytest.raises(HTTPException) as err:
+        corrections.decision_values(request, corrections.DecisionIn(version=1, reason='가', start_at='10:00'))
+    assert err.value.status_code == 400
+    baseline = corrections.decision_values(request, corrections.DecisionIn(version=1, reason='확인'))
+    assert baseline['start_at'] == '09:00:00' and baseline['break_minutes'] == 60
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('role', ['viewer', 'member'])
+async def test_non_admin_cannot_confirm(role):
+    from app.api.obys_attendance_corrections import _month_operation, MonthConfirmIn
+    user = {'tenant_id': '00000000-0000-0000-0000-000000000001', 'email': 'u@x.test',
+            'current_membership': {'tenant_id': '00000000-0000-0000-0000-000000000001', 'status': 'active', 'role': role}}
+    with pytest.raises(HTTPException) as err:
+        await _month_operation(user, 'biz', '2025-01', 'confirm', MonthConfirmIn(expected_unapproved=0))
+    assert err.value.status_code == 403
+
+
+def test_payroll_unconfirmed_blocks(monkeypatch):
+    from tests.unit.test_obys_payroll_draft_pending_requests import _install, _draft
+    from app.services import yeoljeong_finance_service as finance
+    _install(monkeypatch, [])
+    monkeypatch.setattr(finance, '_payroll_month_confirmed', lambda *args: False)
+    with pytest.raises(HTTPException, match='근태가 확정되지 않았습니다'):
+        _draft()
+    monkeypatch.setattr(finance, '_payroll_month_confirmed', lambda *args: True)
+    assert _draft()['gross_pay'] == 10000
+
+
+def test_payroll_unreadable_month_store(monkeypatch):
+    from app.services import yeoljeong_finance_service as finance
+    monkeypatch.setattr(finance, '_db_available', lambda: False)
+    with pytest.raises(HTTPException) as err:
+        finance._payroll_month_confirmed('tenant', 'biz', '2025-01')
+    assert err.value.status_code == 503
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation', ['create', 'update_into_closed', 'update_from_closed', 'delete', 'absence', 'schedule', 'schedule_update', 'schedule_delete'])
+async def test_closed_month_writes_rejected(db, monkeypatch, operation):
+    db.closed.add(('biz', '2025-01'))
+    db.close = AsyncMock()
+    original_fetchval = db.fetchval
+    async def fetchval(sql, *args):
+        if sql.startswith('SELECT work_date FROM'):
+            return date(2025, 1, 5)
+        return await original_fetchval(sql, *args)
+    db.fetchval = fetchval
+    original_fetchrow = db.fetchrow
+    async def fetchrow(sql, *args):
+        if 'SELECT employee_email,work_date FROM yeoljeong_attendance_records' in sql:
+            return {'employee_email': 'me@x.test', 'work_date': date(2025, 1, 5)}
+        return await original_fetchrow(sql, *args)
+    db.fetchrow = fetchrow
+    monkeypatch.setattr(ws, '_require_attendance_admin', lambda u: None)
+    monkeypatch.setattr(ws, '_business', AsyncMock(return_value={'id': 'biz', 'name': '사업자'}))
+    monkeypatch.setattr(ws, '_schedule_business', AsyncMock())
+    monkeypatch.setattr(ws.upload_svc, '_connect', AsyncMock(return_value=db))
+    payload = ws.AttendanceRecordIn(employee_email='me@x.test', employee_name='직원', work_date='2025-01-05',
+                                    start_at='09:00', end_at='18:00', break_minutes=60)
+    schedule = ws.WorkScheduleIn(employee_email='me@x.test', employee_name='직원', work_date='2025-01-05',
+                                start_time='09:00', end_time='18:00', break_minutes=60)
+    with pytest.raises(HTTPException) as err:
+        if operation == 'create':
+            await ws.create_attendance_record('biz', payload, {})
+        elif operation.startswith('update'):
+            if operation == 'update_from_closed':
+                payload.work_date = '2025-02-01'
+            await ws.update_attendance_record('biz', 'r1', payload, {})
+        elif operation == 'delete':
+            await ws.delete_attendance_record('biz', 'r1', {})
+        elif operation == 'absence':
+            await ws.apply_attendance_absence(db, 'biz', {}, 'me@x.test', date(2025, 1, 5), 'mark-absent')
+        elif operation == 'schedule_delete':
+            await ws.delete_work_schedule('biz', 's1', {})
+        elif operation == 'schedule_update':
+            schedule.work_date = date(2025, 2, 1)
+            await ws._write_work_schedules('biz', [schedule], {}, 's1')
+        else:
+            await ws._write_work_schedules('biz', [schedule], {})
+    assert err.value.status_code == 409 and '확정되었습니다' in err.value.detail
+    assert not any(sql.lstrip().startswith(('INSERT', 'UPDATE', 'DELETE')) for sql, _ in db.queries)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation', ['create_request', 'create_new', 'approve', 'approve_new'])
+async def test_closed_month_requests_rejected(db, operation):
+    db.closed.add(('biz', '2025-01'))
+    values = dict(work_date='2025-01-05', start_at='09:00', end_at='18:00', break_minutes=60, reason='누락')
+    payload = corrections.CorrectionIn(**values)
+    request = {'requested': json.loads(payload.model_dump_json(exclude={'reason', 'supersedes_id'})), 'reason': '누락'}
+    with pytest.raises(HTTPException) as err:
+        if operation == 'create_request':
+            await corrections.create_request(db, 'tenant', 'biz', 'r1', {}, payload, {'work_date': '2025-02-05'})
+        elif operation == 'create_new':
+            await corrections.create_new_entry(db, 'tenant', 'biz', {}, corrections.NewEntryIn(**values))
+        elif operation == 'approve':
+            await corrections.approve(db, 'tenant', 'biz', 'r1', {'work_date': date(2025, 2, 5)}, request, {})
+        else:
+            await corrections.approve_new_entry(db, 'tenant', 'biz', request, 'admin@x.test')
+    assert err.value.status_code == 409
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['correction', 'new_entry'])
+async def test_overridden_values_written_and_applied_saved(monkeypatch, kind):
+    from tests.unit.test_obys_attendance_corrections import DB as CorrectionDB
+    from tests.unit.test_obys_attendance_self_entry import DB as EntryDB
+    conn = CorrectionDB() if kind == 'correction' else EntryDB()
+    conn.request = dict(id='c1', kind=kind, record_id='r', employee_email='me@example.com', status='pending', version=1,
+                        original=corrections.snapshot(conn.record) if kind == 'correction' else {},
+                        requested=dict(work_date='2026-11-02', start_at='09:00', end_at='18:00', break_minutes=60), reason='누락')
+    monkeypatch.setattr(corrections, 'assert_month_open', AsyncMock())
+    monkeypatch.setattr(ws, '_clock_identity', lambda u: {'email': 'me@example.com'})
+    monkeypatch.setattr(ws, '_clock_business', AsyncMock())
+    monkeypatch.setattr(ws, '_require_attendance_admin', lambda u: None)
+    monkeypatch.setattr(ws.upload_svc, '_tenant', lambda u: 'tenant')
+    monkeypatch.setattr(ws.upload_svc, 'tenant_session_for_user', lambda u: {'permissions': {'can_manage_settings': True}})
+    monkeypatch.setattr(ws.upload_svc, '_require_business', AsyncMock())
+    monkeypatch.setattr(ws.upload_svc, '_connect', AsyncMock(return_value=conn))
+    monkeypatch.setattr(ws, '_attendance_audit', AsyncMock())
+    monkeypatch.setattr(ws, '_recompute_attendance_week', AsyncMock())
+    await corrections.run({}, 'biz', 'approve', correction_id='c1',
+                          payload=corrections.DecisionIn(version=1, reason='시간 정정', start_at='10:00', break_minutes=0))
+    applied = next(c.args for c in conn.execute.await_args_list if 'SET applied=' in c.args[0])
+    assert json.loads(applied[2])['start_at'] == '10:00:00'
+    assert json.loads(applied[2])['break_minutes'] == 0
+    if kind == 'correction':
+        write = next(c.args for c in conn.execute.await_args_list if c.args[0].startswith('UPDATE yeoljeong_attendance_records'))
+        assert write[4] == time(10) and write[6] == 0
+    else:
+        assert conn.attendance_inserts[0][6] == time(10) and conn.attendance_inserts[0][8] == 0
+
+
+@pytest.mark.parametrize('reason', [None, '', ' ', '가'])
+def test_override_requires_reason_400(reason):
+    body = {'version': 1, 'start_at': '10:00'}
+    if reason is not None:
+        body['reason'] = reason
+    with pytest.raises(HTTPException) as err:
+        corrections.DecisionIn(**body)
+    assert err.value.status_code == 400
+
+
+def test_migration_registered_in_both_gates(monkeypatch):
+    import importlib.util
+    from pathlib import Path
+    name = 'migrations/20261201_obys_attendance_month_close.sql'
+    for script, attribute in [('check_migration_txn', 'KNOWN_ACCT_BUSINESS_MIGRATIONS'),
+                              ('release_migration_approval', 'MIGRATION_TARGETS')]:
+        path = Path('scripts') / (script + '.py')
+        spec = importlib.util.spec_from_file_location(script, path)
+        module = importlib.util.module_from_spec(spec)
+        import sys
+        monkeypatch.setitem(sys.modules, script, module)
+        spec.loader.exec_module(module)
+        if script == 'check_migration_txn':
+            assert name in getattr(module, attribute)
+        else:
+            assert module.migration_target(name) == 'acct_business'
+
+
+def test_migration_preserves_history_and_rollback_refuses_data():
+    from pathlib import Path
+    migration = Path('migrations/20261201_obys_attendance_month_close.sql').read_text()
+    rollback = Path('migrations/rollback/20261201_obys_attendance_month_close.sql').read_text()
+    assert "current_database() <> 'obys'" in migration and "current_database() <> 'obys'" in rollback
+    assert 'tenant_id UUID NOT NULL' in migration
+    assert "WHERE status='confirmed'" in migration
+    assert 'ADD COLUMN IF NOT EXISTS applied JSONB NULL' in migration
+    assert 'GRANT SELECT,INSERT,UPDATE' in migration
+    assert 'DROP ' not in migration and 'TRUNCATE ' not in migration and 'DELETE' not in migration
+    guard = rollback.index('IF EXISTS (SELECT 1 FROM public.obys_attendance_month_closes)')
+    assert guard < rollback.index('REVOKE SELECT,INSERT,UPDATE') < rollback.index('DROP COLUMN applied')
+    assert 'WHERE applied IS NOT NULL' in rollback and "RAISE EXCEPTION 'month close/applied history exists" in rollback

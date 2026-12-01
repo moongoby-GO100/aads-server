@@ -60,6 +60,7 @@ class DB:
 @pytest.fixture
 def db(monkeypatch):
     db=DB()
+    monkeypatch.setattr(svc, "assert_month_open", AsyncMock())
     monkeypatch.setattr(svc.ws,'_clock_identity',lambda u:{'email':'me@example.com'})
     monkeypatch.setattr(svc.ws,'_clock_business',AsyncMock())
     monkeypatch.setattr(svc.ws,'_require_attendance_admin',lambda u:None)

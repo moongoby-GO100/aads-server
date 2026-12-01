@@ -33,6 +33,8 @@ class DB:
         self.committed = True
 
     async def fetchval(self, sql, *args):
+        if "FROM obys_attendance_month_closes" in sql:
+            return None
         if 'FROM yeoljeong_attendance_records' in sql:
             return self.live_record
         if 'FROM obys_attendance_corrections' in sql:

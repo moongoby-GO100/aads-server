@@ -47,6 +47,9 @@ def release(tmp_path):
     (tmp_path / "scripts/apply_release_migrations.sh").write_text(script)
     (tmp_path / "scripts/release_migration_approval.py").write_bytes(
         (ROOT / "scripts/release_migration_approval.py").read_bytes())
+    # The application runner invokes this production scanner before planning/apply.
+    (tmp_path / 'scripts/release_migration_destructive.py').write_bytes(
+        (ROOT / 'scripts/release_migration_destructive.py').read_bytes())
     ledger = tmp_path / "ledger.txt"
     ledger.write_text("")
     calls = tmp_path / "calls.txt"
@@ -229,6 +232,7 @@ def test_actual_release_inventory_defers_obys_and_keeps_aads_pending(release, mo
         "20261030_goal_work_item_sync.sql",
         "20261030_obys_work_schedules.sql",
         "20261102_obys_attendance_corrections.sql",
+        "20261201_obys_attendance_month_close.sql",
         "20261030_spec_first_stale_events.sql",
         "20261102_design_intake_questions_chat_session.sql",
     )
@@ -268,6 +272,7 @@ def test_actual_release_inventory_defers_obys_and_keeps_aads_pending(release, mo
     assert [x["file"] for x in approval.inventory(release.root, {}, "acct_business")] == [
         "migrations/20261030_obys_work_schedules.sql",
         "migrations/20261102_obys_attendance_corrections.sql",
+        "migrations/20261201_obys_attendance_month_close.sql",
     ]
 
 

@@ -167,6 +167,14 @@ class Connection:
             row.update(zip(keys, args[2:]))
         return row
 
+    async def fetchval(self, sql, *args):
+        if 'FROM obys_attendance_month_closes' in sql:
+            return None
+        assert 'SELECT work_date FROM yeoljeong_work_schedules' in sql
+        row = next((r for r in self.rows if r['business_id'] == args[0] and r['id'] == args[1]
+                    and not r.get('deleted_at')), None)
+        return row['work_date'] if row else None
+
     async def execute(self, *args):
         return "INSERT 0 1"
 

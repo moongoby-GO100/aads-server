@@ -51,6 +51,8 @@ async def stateful(client, monkeypatch):
             current.reset(token)
 
     async def execute(sql, *args):
+        if args and args[0] == 'correction:biz-a':
+            return 'SELECT 1'  # 열린 월 fixture; 아래 직원 잠금 경합 검증은 그대로 유지
         if 'pg_advisory_xact_lock' not in sql:
             return await original_execute(sql, *args)
         tx = current.get()

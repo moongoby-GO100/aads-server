@@ -7,6 +7,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 from pydantic import BaseModel, Field, model_validator
 from app.api import obys_workspaces as ws
+from app.services.obys_attendance_month_close import assert_month_open
 
 
 class CorrectionIn(BaseModel):
@@ -51,12 +52,18 @@ class NewEntryIn(BaseModel):
 
 class DecisionIn(BaseModel):
     model_config = {"extra": "forbid"}
+    work_date: date | None = None
+    start_at: time | None = None
+    end_at: time | None = None
+    break_minutes: int | None = Field(default=None, ge=0, lt=1440)
     version: int = Field(ge=1)
-    reason: str = Field(min_length=1, max_length=1000)
+    reason: str = Field(default="", max_length=1000)
 
     @model_validator(mode="after")
     def validate_reason(self):
         self.reason = self.reason.strip()
+        if any(getattr(self, key) is not None for key in ('work_date', 'start_at', 'end_at', 'break_minutes')) and len(self.reason) < 2:
+            raise HTTPException(400, '수정 반영 사유를 2자 이상 입력하십시오')
         if not self.reason:
             raise ValueError("처리 사유가 필요합니다")
         return self
@@ -155,7 +162,10 @@ async def run(user, business_id, operation, *, record_id=None, correction_id=Non
                 request = await create_request(conn, tenant, business_id, record_id, identity, payload, before)
             else:
                 if operation == "approve":
-                    await approve(conn, tenant, business_id, record_id, record, request, before)
+                    applied = decision_values(request, payload)
+                    effective = {**dict(request), 'requested': applied}
+                    await approve(conn, tenant, business_id, record_id, record, effective, before)
+                    await conn.execute("UPDATE obys_attendance_corrections SET applied=$2::jsonb WHERE id=$1 AND tenant_id=$3 AND business_id=$4", request['id'], json.dumps(applied), tenant, business_id)
                 request = await conn.fetchrow(
                     "UPDATE obys_attendance_corrections SET status=$4,version=version+1,decided_by=$5,decided_at=now(),decision_reason=$6 WHERE id=$1 AND tenant_id=$2 AND business_id=$3 RETURNING *",
                     correction_id, tenant, business_id, {"approve": "approved", "reject": "rejected", "withdraw": "withdrawn"}[operation], identity["email"], payload.reason)
@@ -175,6 +185,7 @@ async def run(user, business_id, operation, *, record_id=None, correction_id=Non
 
 async def approve(conn, tenant, business_id, record_id, record, request, before):
     requested = CorrectionIn(**decoded(request["requested"]), reason=request["reason"])
+    await assert_month_open(conn, business_id, record["work_date"], requested.work_date)
     if attendance_revision(before) != attendance_revision(request["original"]):
         raise HTTPException(409, "원본 근태가 변경되었습니다. 새 정정 버전으로 신청하십시오")
     months = sorted({record["work_date"].strftime("%Y-%m"), requested.work_date.strftime("%Y-%m")})
@@ -202,6 +213,7 @@ async def approve(conn, tenant, business_id, record_id, record, request, before)
 
 
 async def create_request(conn, tenant, business_id, record_id, identity, payload, before):
+    await assert_month_open(conn, business_id, before["work_date"], payload.work_date)
     if await conn.fetchval("SELECT EXISTS(SELECT 1 FROM obys_attendance_corrections WHERE business_id=$1 AND record_id=$2 AND status='pending')", business_id, record_id):
         raise HTTPException(409, "처리 대기 중인 정정 요청이 있습니다")
     if payload.supersedes_id:
@@ -224,6 +236,7 @@ NEW_ENTRY_STATUS = {"approve": "approved", "reject": "rejected", "withdraw": "wi
 
 async def create_new_entry(conn, tenant, business_id, identity, payload):
     """원본 근태 없는 신규 근무 신청. 신청자는 항상 로그인 직원 본인이다."""
+    await assert_month_open(conn, business_id, payload.work_date)
     if await conn.fetchval(
         "SELECT EXISTS(SELECT 1 FROM yeoljeong_attendance_records WHERE business_id=$1 "
         "AND lower(employee_email)=$2 AND work_date=$3 AND start_at=$4 AND deleted_at IS NULL)",
@@ -246,7 +259,9 @@ async def decide_new_entry(conn, tenant, business_id, operation, request, identi
     """승인은 manual 근태 1건을 만들고 주간을 재계산한다. 반려·철회는 근태를 만들지 않는다."""
     created_id, created = None, None
     if operation == "approve":
-        created = await approve_new_entry(conn, tenant, business_id, request, identity["email"])
+        applied = decision_values(request, payload)
+        created = await approve_new_entry(conn, tenant, business_id, {**dict(request), 'requested': applied}, identity["email"])
+        await conn.execute("UPDATE obys_attendance_corrections SET applied=$2::jsonb WHERE id=$1 AND tenant_id=$3 AND business_id=$4", request['id'], json.dumps(applied), tenant, business_id)
         created_id = str(created["id"])
         created = ws._json_value(dict(created))
     updated = await conn.fetchrow(
@@ -258,6 +273,7 @@ async def decide_new_entry(conn, tenant, business_id, operation, request, identi
 
 async def approve_new_entry(conn, tenant, business_id, request, approver):
     requested = NewEntryIn(**decoded(request["requested"]), reason=request["reason"])
+    await assert_month_open(conn, business_id, requested.work_date)
     applicant = email(request["employee_email"])
     month = requested.work_date.strftime("%Y-%m")
     locked = await conn.fetch(
@@ -302,3 +318,18 @@ async def approve_new_entry(conn, tenant, business_id, request, approver):
         raise HTTPException(409, "같은 직원·근무일·시작시각 근태가 이미 있습니다")
     await ws._recompute_attendance_week(conn, business_id, applicant, requested.work_date)
     return row
+
+
+def decision_values(request, payload):
+    values = dict(decoded(request['requested']))
+    overrides = {key: getattr(payload, key) for key in ('work_date', 'start_at', 'end_at', 'break_minutes')
+                 if getattr(payload, key) is not None}
+    if overrides and len(payload.reason.strip()) < 2:
+        raise HTTPException(400, '수정 반영 사유를 2자 이상 입력하십시오')
+    values.update(overrides)
+    model = NewEntryIn if request.get('kind') == 'new_entry' else CorrectionIn
+    try:
+        validated = model(**values, reason=request['reason'])
+    except ValueError as exc:
+        raise HTTPException(400, '수정 반영값을 확인하십시오') from exc
+    return json.loads(validated.model_dump_json(exclude={'reason', 'supersedes_id'}))

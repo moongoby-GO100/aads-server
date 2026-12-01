@@ -30,6 +30,7 @@ MIG_AUTH = "20261014_obys_auth_password_recovery.sql"
 MIG_CORRECTIONS = "20261102_obys_attendance_corrections.sql"
 MIG_SCHEDULES = "20261030_obys_work_schedules.sql"
 MIG_SELF_ENTRY = "20261105_obys_attendance_self_entry.sql"
+MIG_MONTH_CLOSE = "20261201_obys_attendance_month_close.sql"
 MIG_APP_INSTALL = "20261105_obys_app_install_status.sql"
 
 HARNESS = r'''#!/bin/bash
@@ -157,10 +158,10 @@ fake_cmd() {
       sql="$(cat)"
       if [[ $sql == */\*identity\*/* ]]; then echo t
       elif [[ $sql == */\*probe\*/* ]]; then
-        if [[ $sql == *idx_obys_correction_new_entry_pending* ]]; then key=selfentry; elif [[ $sql == *obys_app_install_status* ]]; then key=appinstall; elif [[ $sql == *obys_attendance_corrections* ]]; then key=corrections; elif [[ $sql == *yeoljeong_work_schedules* ]]; then key=schedules; elif [[ $sql == *yeoljeong_journal_vouchers_source_type_check* ]]; then key=journal; elif [[ $sql == *obys_password_reset_requests* ]]; then key=auth; elif [[ $sql == *idx_yeoljeong_attendance_pwa_open* ]]; then key=gps; elif [[ $sql == *clobe_mcp_connection* ]]; then key=clobe_store; elif [[ $sql == *obys_clobe_company_link* ]]; then key=clobe; else key=hrdoc; fi
+        if [[ $sql == *idx_obys_month_close_confirmed* ]]; then key=monthclose; elif [[ $sql == *idx_obys_correction_new_entry_pending* ]]; then key=selfentry; elif [[ $sql == *obys_app_install_status* ]]; then key=appinstall; elif [[ $sql == *obys_attendance_corrections* ]]; then key=corrections; elif [[ $sql == *yeoljeong_work_schedules* ]]; then key=schedules; elif [[ $sql == *yeoljeong_journal_vouchers_source_type_check* ]]; then key=journal; elif [[ $sql == *obys_password_reset_requests* ]]; then key=auth; elif [[ $sql == *idx_yeoljeong_attendance_pwa_open* ]]; then key=gps; elif [[ $sql == *clobe_mcp_connection* ]]; then key=clobe_store; elif [[ $sql == *obys_clobe_company_link* ]]; then key=clobe; else key=hrdoc; fi
         if [[ -f "$D/applied.$key" ]]; then echo t; else echo f; fi
       else
-        if [[ $sql == *selfentry_t* ]]; then key=selfentry; elif [[ $sql == *appinstall_t* ]]; then key=appinstall; elif [[ $sql == *corrections_t* ]]; then key=corrections; elif [[ $sql == *schedules_t* ]]; then key=schedules; elif [[ $sql == *journal_t* ]]; then key=journal; elif [[ $sql == *obys_password_reset_requests* ]]; then key=auth; elif [[ $sql == *attendance_t* ]]; then key=gps; elif [[ $sql == *clobe_mcp_t* ]]; then key=clobe_store; elif [[ $sql == *obys_clobe* ]]; then key=clobe; else key=hrdoc; fi
+        if [[ $sql == *monthclose_t* ]]; then key=monthclose; elif [[ $sql == *selfentry_t* ]]; then key=selfentry; elif [[ $sql == *appinstall_t* ]]; then key=appinstall; elif [[ $sql == *corrections_t* ]]; then key=corrections; elif [[ $sql == *schedules_t* ]]; then key=schedules; elif [[ $sql == *journal_t* ]]; then key=journal; elif [[ $sql == *obys_password_reset_requests* ]]; then key=auth; elif [[ $sql == *attendance_t* ]]; then key=gps; elif [[ $sql == *clobe_mcp_t* ]]; then key=clobe_store; elif [[ $sql == *obys_clobe* ]]; then key=clobe; else key=hrdoc; fi
         echo "MIGAPPLY $key" >> "$D/ssh.log"
         if [[ ${FAKE_MIG_FAIL:-} == "$key" ]]; then return 1; fi
         touch "$D/applied.$key"
@@ -269,6 +270,7 @@ class Box:
             f"migrations/{MIG_CORRECTIONS}": MIG_BODY.format(t="corrections_t"),
             f"migrations/{MIG_SCHEDULES}": MIG_BODY.format(t="schedules_t"),
             f"migrations/{MIG_SELF_ENTRY}": MIG_BODY.format(t="selfentry_t"),
+            f"migrations/{MIG_MONTH_CLOSE}": MIG_BODY.format(t="monthclose_t"),
             f"migrations/{MIG_APP_INSTALL}": MIG_BODY.format(t="appinstall_t"),
             "migrations/20260901_unrelated_aads.sql": "DROP TABLE aads_thing;\n",
             "deploy/obys/requirements.obys.lock": "fastapi==0.115\n",
@@ -361,7 +363,7 @@ def test_happy_path_builds_once_migrates_with_backup_first_and_switches_port(box
     assert res["new"]["image_reused"] is False
     assert res["backups"]["pg_dump"] == "/root/acct-release-backups/obys_pre_x.dump,/root/acct-release-backups/obys_auth_pre_x.dump"
     assert res["backups"]["apache_vhost"].startswith("/root/fb-cutover-backups/")
-    assert res["migrations"]["applied"] == [MIG_CORRECTIONS, MIG_SCHEDULES, MIG_GPS, MIG_HRDOC, MIG_CLOBE, MIG_CLOBE_STORE, MIG_JOURNAL, MIG_SELF_ENTRY, MIG_APP_INSTALL, MIG_AUTH]
+    assert res["migrations"]["applied"] == [MIG_CORRECTIONS, MIG_SCHEDULES, MIG_GPS, MIG_HRDOC, MIG_CLOBE, MIG_CLOBE_STORE, MIG_JOURNAL, MIG_SELF_ENTRY, MIG_MONTH_CLOSE, MIG_APP_INSTALL, MIG_AUTH]
     assert res["cutover_kst"].endswith("KST")
     assert res["rollback_command"].endswith("rollback acct-app-candidate-r8 77")
     assert "/root/acct-release-backups/obys_pre_x.dump" in proc.stdout and "/root/acct-release-backups/obys_auth_pre_x.dump" in proc.stdout
@@ -951,12 +953,13 @@ def test_already_applied_migrations_are_skipped_without_backup(box):
     (box.fake / "applied.clobe_store").touch()
     (box.fake / "applied.journal").touch()
     (box.fake / "applied.selfentry").touch()
+    (box.fake / "applied.monthclose").touch()
     (box.fake / "applied.appinstall").touch()
     (box.fake / "applied.auth").touch()
     proc = box.run()
     assert proc.returncode == 0, proc.stdout + proc.stderr
     res = box.result(proc)
-    assert res["migrations"]["applied"] == [] and res["migrations"]["already_applied"] == [MIG_CORRECTIONS, MIG_SCHEDULES, MIG_GPS, MIG_HRDOC, MIG_CLOBE, MIG_CLOBE_STORE, MIG_JOURNAL, MIG_SELF_ENTRY, MIG_APP_INSTALL, MIG_AUTH]
+    assert res["migrations"]["applied"] == [] and res["migrations"]["already_applied"] == [MIG_CORRECTIONS, MIG_SCHEDULES, MIG_GPS, MIG_HRDOC, MIG_CLOBE, MIG_CLOBE_STORE, MIG_JOURNAL, MIG_SELF_ENTRY, MIG_MONTH_CLOSE, MIG_APP_INSTALL, MIG_AUTH]
     assert "OP pg_backup" not in box.log() and "MIGAPPLY hrdoc" not in box.log()
     assert res["backups"]["pg_dump"] == ""
 
@@ -970,13 +973,13 @@ def test_only_the_pending_migration_is_applied(box):
 
 def test_gps_migration_is_in_the_allowlist_and_applied_alone_when_it_is_the_only_pending_one(box):
     assert box.run("--call", "migration_allowed", MIG_GPS).returncode == 0
-    for key in ("corrections", "schedules", "hrdoc", "clobe", "clobe_store", "journal", "selfentry", "appinstall", "auth"):
+    for key in ("corrections", "schedules", "hrdoc", "clobe", "clobe_store", "journal", "selfentry", "monthclose", "appinstall", "auth"):
         (box.fake / f"applied.{key}").touch()
     proc = box.run()
     assert proc.returncode == 0, proc.stdout + proc.stderr
     res = box.result(proc)
     assert res["migrations"]["applied"] == [MIG_GPS]
-    assert res["migrations"]["already_applied"] == [MIG_CORRECTIONS, MIG_SCHEDULES, MIG_HRDOC, MIG_CLOBE, MIG_CLOBE_STORE, MIG_JOURNAL, MIG_SELF_ENTRY, MIG_APP_INSTALL, MIG_AUTH]
+    assert res["migrations"]["already_applied"] == [MIG_CORRECTIONS, MIG_SCHEDULES, MIG_HRDOC, MIG_CLOBE, MIG_CLOBE_STORE, MIG_JOURNAL, MIG_SELF_ENTRY, MIG_MONTH_CLOSE, MIG_APP_INSTALL, MIG_AUTH]
     log = box.log()
     assert log.index("OP pg_backup") < log.index("MIGAPPLY gps") < log.index("OP start_candidate")
 
@@ -1591,7 +1594,7 @@ def test_journal_source_clobe_migration_is_allowlisted_last_among_business_migra
     assert box.run("--call", "migration_db", MIG_JOURNAL).stdout.strip() == "obys"
     script = SCRIPT.read_text(encoding="utf-8")
     block = re.search(r"ACCT_MIGRATION_ALLOWLIST=\(\n(.*?)\n\)", script, re.S).group(1).split()
-    assert block == [MIG_CORRECTIONS, MIG_SCHEDULES, MIG_GPS, MIG_HRDOC, MIG_CLOBE, MIG_CLOBE_STORE, MIG_JOURNAL, MIG_SELF_ENTRY, MIG_APP_INSTALL]
+    assert block == [MIG_CORRECTIONS, MIG_SCHEDULES, MIG_GPS, MIG_HRDOC, MIG_CLOBE, MIG_CLOBE_STORE, MIG_JOURNAL, MIG_SELF_ENTRY, MIG_MONTH_CLOSE, MIG_APP_INSTALL]
 
 
 def test_journal_source_clobe_probe_requires_the_validated_clobe_constraint():
@@ -2047,6 +2050,7 @@ migration_probe_sql "$1"
 
 @pytest.mark.parametrize("name,needle", [
     (MIG_SELF_ENTRY, "idx_obys_correction_new_entry_pending"),
+    (MIG_MONTH_CLOSE, "idx_obys_month_close_confirmed"),
     (MIG_APP_INSTALL, "has_table_privilege('acct_business_runtime_r5','public.obys_app_install_status'"),
 ])
 def test_20261105_obys_migrations_are_allowlisted_scanned_and_probed_on_business_db(name, needle):

@@ -69,6 +69,8 @@ class FakeConnection:
         self.closed = True
 
     async def execute(self, sql, *args):
+        if "pg_advisory_xact_lock" in sql:
+            return None
         if "INSERT INTO yeoljeong_attendance_weekly" in sql:
             email, business_id, week_start, worked, flag = args
             assert "ON CONFLICT (employee_email,business_id,week_start)" in sql
@@ -160,7 +162,13 @@ class FakeConnection:
             return db._project(row)
         raise AssertionError(f"unexpected SQL: {sql}")
 
-    async def fetchval(self, sql, business_id, email, week_start, week_end):
+    async def fetchval(self, sql, *args):
+        if "FROM obys_attendance_month_closes" in sql:
+            return None
+        if sql.startswith("SELECT work_date FROM yeoljeong_attendance_records"):
+            row = self.db.rows.get(args[1])
+            return row['work_date'] if row and row['business_id'] == args[0] and row['deleted_at'] is None else None
+        business_id, email, week_start, week_end = args
         assert "SUM(worked_minutes)" in sql and "deleted_at IS NULL" in sql and "status<>'rejected'" in sql
         return sum(r["worked_minutes"] for r in self.db.rows.values()
                    if r["business_id"] == business_id and r["employee_email"] == email

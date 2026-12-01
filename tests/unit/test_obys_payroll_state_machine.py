@@ -343,6 +343,7 @@ def fake_attendance(monkeypatch, rows):
     monkeypatch.setattr(svc, "_payroll_attendance_rows", fake)
     monkeypatch.setattr(svc, "_payroll_default_present_rows", lambda *a: [])
     monkeypatch.setattr(svc, "_payroll_pending_request_counts", lambda *a: {})
+    monkeypatch.setattr(svc, "_payroll_month_confirmed", lambda *a: True)
     return seen
 
 

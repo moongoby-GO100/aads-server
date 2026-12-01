@@ -119,7 +119,7 @@ def checkout_api(checkin_api):
     db.fetchval.return_value = None
     verdict = scope["_clock_judge"].return_value[2]
     verdict["result"] = "outside"
-    scope.update(datetime=datetime, timedelta=timedelta, attendance_default=attendance_default,
+    scope.update(assert_month_open=AsyncMock(), datetime=datetime, timedelta=timedelta, attendance_default=attendance_default,
                  ABSENCE_SCHEDULE_DAY_SQL="schedule-read", CLOCK_OPEN_WINDOW=timedelta(hours=24),
                  _clock_now=lambda: now, attendance_worked_minutes=lambda *a: 540,
                  attendance_night_minutes=lambda *a: 0, combined_geofence=lambda *a: "outside",

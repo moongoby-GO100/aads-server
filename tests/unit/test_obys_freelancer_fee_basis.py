@@ -257,6 +257,7 @@ def test_hourly_uses_attendance_minutes_with_33_withholding_only(monkeypatch):
     monkeypatch.setattr(svc, "_payroll_attendance_rows", _rows({"work_date": "2026-11-02", "worked_minutes": 600}))
     monkeypatch.setattr(svc, "_payroll_default_present_rows", lambda *a: [])
     monkeypatch.setattr(svc, "_payroll_pending_request_counts", lambda *a: {})
+    monkeypatch.setattr(svc, "_payroll_month_confirmed", lambda *a: True)
     draft = svc.payroll_draft_from_attendance(
         {"payroll_month": "2026-11", "employee_request_id": "join-mia", "business_id": "biz-mia"}, ADMIN)
     assert draft["gross_pay"] == 125000
@@ -275,6 +276,7 @@ def test_daily_uses_distinct_approved_days(monkeypatch):
         {"work_date": "2026-11-03", "worked_minutes": 480}))
     monkeypatch.setattr(svc, "_payroll_default_present_rows", lambda *a: [])
     monkeypatch.setattr(svc, "_payroll_pending_request_counts", lambda *a: {})
+    monkeypatch.setattr(svc, "_payroll_month_confirmed", lambda *a: True)
     draft = svc.payroll_draft_from_attendance(
         {"payroll_month": "2026-11", "employee_request_id": "join-mia", "business_id": "biz-mia"}, ADMIN)
     assert draft["gross_pay"] == 160000
@@ -287,6 +289,7 @@ def test_legacy_hourly_signed_contract_still_computes_from_attendance(monkeypatc
     monkeypatch.setattr(svc, "_payroll_attendance_rows", _rows({"work_date": "2026-11-02", "worked_minutes": 600}))
     monkeypatch.setattr(svc, "_payroll_default_present_rows", lambda *a: [])
     monkeypatch.setattr(svc, "_payroll_pending_request_counts", lambda *a: {})
+    monkeypatch.setattr(svc, "_payroll_month_confirmed", lambda *a: True)
     draft = svc.payroll_draft_from_attendance(
         {"payroll_month": "2026-11", "employee_request_id": "join-mia", "business_id": "biz-mia"}, ADMIN)
     assert draft["gross_pay"] == 130000 and draft["tax_withholding"] == 4290
@@ -327,6 +330,7 @@ def test_attendance_draft_refuses_monthly_and_lump(monkeypatch):
     monkeypatch.setattr(svc, "_payroll_attendance_rows", _rows({"work_date": "2026-11-02", "worked_minutes": 600}))
     monkeypatch.setattr(svc, "_payroll_default_present_rows", lambda *a: [])
     monkeypatch.setattr(svc, "_payroll_pending_request_counts", lambda *a: {})
+    monkeypatch.setattr(svc, "_payroll_month_confirmed", lambda *a: True)
     with pytest.raises(HTTPException) as exc:
         svc.payroll_draft_from_attendance(
             {"payroll_month": "2026-11", "employee_request_id": "join-mia", "business_id": "biz-mia"}, ADMIN)

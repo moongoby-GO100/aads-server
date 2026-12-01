@@ -51,6 +51,7 @@ def _install(monkeypatch, requests, fail=None, unavailable=False):
             scope.setattr(svc, "_db_available", lambda: not unavailable)
             return real(*args)
     monkeypatch.setattr(svc, "_payroll_pending_request_counts", counts_with_db)
+    monkeypatch.setattr(svc, "_payroll_month_confirmed", lambda *a: True)
     monkeypatch.setattr(svc, "_db_available", lambda: False)
     monkeypatch.setattr(svc, "_run_db", lambda coro: asyncio.new_event_loop().run_until_complete(coro))
     monkeypatch.setattr(svc, "_tenant_id", lambda user: "fixture")

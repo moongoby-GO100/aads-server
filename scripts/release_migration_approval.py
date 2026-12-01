@@ -53,6 +53,7 @@ MIGRATION_TARGETS = {
     'migrations/20261102_obys_attendance_corrections.sql': 'acct_business',
     'migrations/20261104_obys_backfill_approval.sql': 'acct_business',
     'migrations/20261105_obys_attendance_self_entry.sql': 'acct_business',
+    'migrations/20261201_obys_attendance_month_close.sql': 'acct_business',
     'migrations/20261105_obys_app_install_status.sql': 'acct_business',
     'migrations/20261130_obys_notifications.sql': 'acct_business',
 }

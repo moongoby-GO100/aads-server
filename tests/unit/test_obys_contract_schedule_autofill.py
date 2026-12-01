@@ -48,9 +48,13 @@ class Connection:
                          signed_at='2026-10-01', contract_payload=self.terms)]
         return [dict(employee_email='staff@example.test', work_date=date(2026, 10, 26))]
 
+    async def fetchval(self, sql, *args):
+        assert 'FROM obys_attendance_month_closes' in sql
+        return None
+
     async def execute(self, sql, *args):
         assert 'pg_advisory_xact_lock' in sql
-        assert args[0] == 'obys-schedule:biz-a:staff@example.test'
+        assert args[0] in {'obys-schedule:biz-a:staff@example.test', 'correction:biz-a'}
         return 'SELECT 1'
 
     async def close(self):

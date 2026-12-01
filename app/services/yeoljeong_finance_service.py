@@ -11722,6 +11722,27 @@ async def _db_fetch_payroll_pending_requests(business_id: str, employee_email: s
         await conn.close()
 
 
+async def _db_payroll_month_confirmed(tenant, business_id, month):
+    import asyncpg
+    conn = await asyncpg.connect(_db_url(), timeout=5)
+    try:
+        return await conn.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM obys_attendance_month_closes WHERE tenant_id=$1 "
+            "AND business_id=$2 AND month=$3 AND status='confirmed')", tenant, business_id, month)
+    finally:
+        await conn.close()
+
+
+def _payroll_month_confirmed(tenant, business_id, month):
+    try:
+        result = _run_db(_db_payroll_month_confirmed(tenant, business_id, month)) if _db_available() else None
+    except Exception:
+        result = None
+    if not isinstance(result, bool):
+        raise HTTPException(503, '근태 월 확정 저장소를 읽을 수 없습니다')
+    return result
+
+
 def _payroll_pending_request_counts(business_id: str, employee_email: str, month: str) -> dict[str, int]:
     year, mon = int(month[:4]), int(month[5:7])
     first_day = date(year, mon, 1)
@@ -11928,6 +11949,9 @@ def payroll_draft_from_attendance(payload: dict[str, Any], user: dict[str, Any])
         raise HTTPException(status_code=400, detail="근태 기반 초안은 시급제·일급제 계약만 만들 수 있습니다")
     if rate <= 0:
         raise HTTPException(status_code=409, detail="계약서에 단가가 없어 급여 초안을 만들 수 없습니다")
+
+    if not _payroll_month_confirmed(_tenant_id(user), business_id, month):
+        raise HTTPException(409, f'{month} 근태가 확정되지 않았습니다. 근태현황에서 월 확정 후 급여 초안을 만드십시오')
 
     pending = _payroll_pending_request_counts(business_id, email, month)
     pending_new, pending_fix = int(pending.get("new_entry", 0)), int(pending.get("correction", 0))

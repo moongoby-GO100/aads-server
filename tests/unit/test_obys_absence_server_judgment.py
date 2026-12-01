@@ -56,6 +56,8 @@ class FakeDb:
         raise AssertionError(sql)
 
     async def fetchval(self, sql, *args):
+        if "FROM obys_attendance_month_closes" in sql:
+            return None
         self.queries.append((sql, args))
         if sql == api._ABSENCE_INSERT_SQL:
             (biz, email, _mask, name, branch, day, start, end, brk, worked, status, memo, actor) = args
@@ -90,6 +92,8 @@ class FakeDb:
 
     async def execute(self, sql, *args):
         self.queries.append((sql, args))
+        if "hashtextextended" in sql and str(args[0] if args else "").startswith("correction:"):
+            return None  # 월 확정 이력 없음; 기존 날짜 잠금 검증은 유지
         if sql == api.ABSENCE_DAY_LOCK_SQL:  # 트랜잭션 끝(release_locks)까지 보유
             lock = self.locks.setdefault(args[0], asyncio.Lock())
             await lock.acquire()
@@ -171,6 +175,7 @@ def test_restore_marker_keeps_normal_record_and_payroll_475(monkeypatch):  # 급
     monkeypatch.setattr(svc, "_payroll_attendance_rows", lambda *a: [{**r, "work_date": "2026-11-05"} for r in live])
     monkeypatch.setattr(svc, "_payroll_default_present_rows", lambda *a: [])
     monkeypatch.setattr(svc, "_payroll_pending_request_counts", lambda *a: {})
+    monkeypatch.setattr(svc, "_payroll_month_confirmed", lambda *a: True)
     monkeypatch.setattr(svc, "_save_payroll_record", lambda request, user, server_fields: ({**request, **server_fields}, True))
     monkeypatch.setattr(svc, "_audit_payroll", lambda *a: True)
     draft = svc.payroll_draft_from_attendance({"payroll_month": "2026-11", "employee_request_id": "j"}, {})
