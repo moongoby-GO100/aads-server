@@ -29,7 +29,7 @@ _fail_job() { echo "FAIL:$3:$4"; }
 
 def with_section(instruction, raw=False):
     """새 계약: 사전 검증 명령은 '## 검증 명령' 절에서만 추출된다. 절 없는 기존 입력은 절로 감싼다."""
-    if raw or re.search(r'^#{2,3}[ \t]*검증[ \t]*명령[ \t]*$', instruction, re.M):
+    if raw or re.search(r'^#{2,3}[ \t]*검증(?:[ \t]*명령)?(?:[ \t]*\(.*\))?[ \t]*$', instruction, re.M):
         return instruction
     return '## 검증 명령\n' + instruction
 
@@ -673,7 +673,7 @@ def test_pre_review_no_section_returns_zero_with_warning(tmp_path):
     result = gate(tmp_path, '`pytest target`', raw=True)
     assert result.returncode == 0
     assert 'self_verify_skipped_no_section' in result.stdout
-    assert "PREFIX:[Runner self-verify] skipped: 지시서에 '## 검증 명령' 절 없음 — AI 검수 진행" in result.stdout
+    assert "PREFIX:[Runner self-verify] skipped: 지시서에 '## 검증 명령' 또는 '## 검증' 절 없음 — AI 검수 진행" in result.stdout
 
 
 def test_section_keeps_unsafe_and_limit(tmp_path):
@@ -684,3 +684,18 @@ def test_section_keeps_unsafe_and_limit(tmp_path):
     lines = result.stdout.splitlines()
     assert lines[0].startswith('skipped_unsafe\t')
     assert [l for l in lines if l.startswith('command\t')] == ['command\tpytest a', 'command\tpytest b', 'command\tpytest c']
+
+
+# --- 절 제목 확장: '## 검증', '### 검증', '## 검증 (설명)' ---
+@pytest.mark.parametrize('heading', ['## 검증', '### 검증', '## 검증 (결과·종료코드를 RESULT 에 그대로 적는다)', '## 검증 명령'])
+def test_heading_variants_recognized(tmp_path, heading):
+    inst = f'{heading}\n- `bash scripts/run_unit_tests.sh tests/unit/x.py`\n'
+    result = run(f'self_verify_extract {tmp_path}', inst, raw=True)
+    assert result.stdout.splitlines() == ['command\tbash scripts/run_unit_tests.sh tests/unit/x.py']
+
+
+@pytest.mark.parametrize('heading', ['## 검증 기준', '## 검증기준', '## 검증 결과'])
+def test_other_words_after_verify_not_section(tmp_path, heading):
+    inst = f'{heading}\n`pytest tests/unit/x.py`\n'
+    result = run(f'self_verify_extract {tmp_path}', inst, raw=True)
+    assert result.stdout == 'no_section\t\n'

@@ -5548,7 +5548,7 @@ self_verify_extract() {
 import glob, os, re, shlex, sys
 workdir = sys.argv[1]
 lines = sys.stdin.readlines()
-header = re.compile(r"^#{2,3}[ \t]*검증[ \t]*명령[ \t]*$")
+header = re.compile(r"^#{2,3}[ \t]*검증(?:[ \t]*명령)?(?:[ \t]*\(.*\))?[ \t]*$")
 heading = re.compile(r"^#")
 skip_line = re.compile(r"^\s*(?:REWORK_OF:|RESUBMIT_OF:|AUTO_REWORK_OF:|RETRY_OF_LINK:|배경)")
 selected = []
@@ -5790,7 +5790,7 @@ pre_review_self_verify() {
         [[ -n "$kind" ]] || continue
         if [[ "$kind" == no_section ]]; then
             record_runner_event "$jid" "self_verify_skipped_no_section" || true
-            summary+="[Runner self-verify] skipped: 지시서에 '## 검증 명령' 절 없음 — AI 검수 진행"$'\n'
+            summary+="[Runner self-verify] skipped: 지시서에 '## 검증 명령' 또는 '## 검증' 절 없음 — AI 검수 진행"$'\n'
             SELF_VERIFY_PREFIX="$summary"
             return 0
         fi
