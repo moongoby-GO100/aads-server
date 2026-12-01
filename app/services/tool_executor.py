@@ -6209,6 +6209,11 @@ class ToolExecutor:
                 )
             except HTTPException as exc:
                 return {"status_code": exc.status_code, "detail": exc.detail}
+            from app.services.goal_failure_retry import check_resubmit_cap, record_resubmit_override
+            try:
+                _, override_reason = await check_resubmit_cap(conn, tenant_id, instruction)
+            except HTTPException as exc:
+                return {"status_code": exc.status_code, "detail": exc.detail}
             existing = await conn.fetchrow(
                 """
                 SELECT job_id, status, phase
@@ -6271,6 +6276,7 @@ class ToolExecutor:
                 reason,
                 tenant_id,
             )
+            await record_resubmit_override(conn, job_id, override_reason)
             await conn.execute("SELECT pg_notify('pipeline_new_job', $1)", job_id)
         from app.services.spec_ref import check_spec_warning
         import re

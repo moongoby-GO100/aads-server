@@ -2466,6 +2466,8 @@ async def submit_job(
                 )
                 if not session_tenant:
                     raise HTTPException(status_code=404, detail="세션을 찾을 수 없습니다")
+                from app.services.goal_failure_retry import check_resubmit_cap, record_resubmit_override
+                _, override_reason = await check_resubmit_cap(conn, tenant_id, req.instruction)
                 try:
                     gated_instruction, _design_handoff = await apply_design_gate(conn, tenant_id, req.instruction)
                 except DesignHandoffRejected as exc:
@@ -2669,6 +2671,7 @@ async def submit_job(
                     auto_dependency_reason,
                     tenant_id,
                 )
+                await record_resubmit_override(conn, job_id, override_reason)
                 # P2-2: LISTEN/NOTIFY — 이벤트 드리븐 (asyncpg 소비자용)
                 await conn.execute("SELECT pg_notify('pipeline_new_job', $1)", job_id)
                 relinked_orphans = await _relink_superseded_orphans(
@@ -3492,6 +3495,9 @@ async def get_job(
         async with pool.acquire() as conn:
             archived = await _fetch_archived_job(conn, job_id, _tenant_id(context))
         if archived:
+            from app.services.goal_failure_retry import resubmit_depth
+            async with pool.acquire() as conn:
+                archived["resubmit_depth"] = await resubmit_depth(conn, _tenant_id(context), archived["instruction"], job_id=job_id)
             return archived
         raise HTTPException(status_code=404, detail="작업을 찾을 수 없습니다")
 
@@ -3525,6 +3531,8 @@ async def get_job(
         "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
     }
     async with pool.acquire() as conn:
+        from app.services.goal_failure_retry import resubmit_depth
+        result["resubmit_depth"] = await resubmit_depth(conn, _tenant_id(context), row["instruction"], job_id=job_id)
         health_probe = await _runner_health_probe(conn, row)
         runner_events = []
         if await conn.fetchval("SELECT to_regclass('public.pipeline_runner_events') IS NOT NULL"):
@@ -4899,6 +4907,10 @@ async def submit_batch(
                 )
                 if not session_tenant:
                     raise HTTPException(status_code=404, detail="세션을 찾을 수 없습니다")
+                from app.services.goal_failure_retry import check_resubmit_cap, record_resubmit_override
+                override_reasons = {}
+                for item in req.jobs:
+                    _, override_reasons[item.key] = await check_resubmit_cap(conn, tenant_id, item.instruction)
                 gated_instructions = {}
                 for item in req.jobs:
                     try:
@@ -5122,6 +5134,7 @@ async def submit_batch(
                         auto_dependency_reason,
                         tenant_id,
                     )
+                    await record_resubmit_override(conn, job_id, override_reasons[item.key])
                     # P2-2: LISTEN/NOTIFY
                     await conn.execute("SELECT pg_notify('pipeline_new_job', $1)", job_id)
 

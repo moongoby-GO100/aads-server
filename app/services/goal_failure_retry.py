@@ -116,6 +116,58 @@ def parse_retry_link(instruction: str | None) -> str | None:
     return match.group(1) if match else None
 
 
+
+_RESUBMIT_PARENT = re.compile(r"^[ \t]*(?:RESUBMIT_OF|AUTO_REWORK_OF|REWORK_OF|RETRY_OF_LINK):[ \t]*(runner-[0-9a-f]{8})\b", re.M | re.I)
+_OVERRIDE = re.compile(r"^[ \t]*RESUBMIT_CAP_OVERRIDE:[ \t]*(.*)$", re.M | re.I)
+ADJUDICATION_GUIDANCE = "재제출 상한에 도달했습니다. 자동 재작업을 중단하고 사람의 판정이 필요합니다."
+
+
+def resubmit_max_depth() -> int:
+    return 2
+
+
+async def resubmit_depth(conn, tenant_id: str, instruction: str, *, job_id: str = "") -> int:
+    """Follow tenant-scoped parent links; broken or cyclic chains fail closed."""
+    depth, seen = 0, {job_id} if job_id else set()
+    while True:
+        match = _RESUBMIT_PARENT.search(instruction or "")
+        if not match:
+            return depth
+        parent = match.group(1)
+        if parent in seen:
+            return resubmit_max_depth() + 1
+        seen.add(parent)
+        depth += 1
+        row = await conn.fetchrow(
+            "SELECT instruction FROM pipeline_jobs WHERE job_id = $1 AND tenant_id = $2::uuid",
+            parent, tenant_id,
+        )
+        if not row:
+            return max(depth, resubmit_max_depth() + 1)
+        instruction = row["instruction"] or ""
+        if depth > 100:
+            return depth
+
+
+async def check_resubmit_cap(conn, tenant_id: str, instruction: str) -> tuple[int, str]:
+    from fastapi import HTTPException
+    override = _OVERRIDE.search(instruction or "")
+    reason = override.group(1).strip() if override else ""
+    if override and len(reason) < 10:
+        raise HTTPException(status_code=409, detail={"code": "invalid_resubmit_cap_override", "message": "상한 예외 사유를 10자 이상 입력하세요."})
+    depth = await resubmit_depth(conn, tenant_id, instruction)
+    if depth > resubmit_max_depth() and not reason:
+        raise HTTPException(status_code=409, detail={"code": "resubmit_cap_exceeded", "message": ADJUDICATION_GUIDANCE, "resubmit_depth": depth})
+    return depth, reason
+
+
+async def record_resubmit_override(conn, job_id: str, reason: str) -> None:
+    if reason:
+        await conn.execute(
+            "UPDATE pipeline_jobs SET logs = COALESCE(logs, '[]'::jsonb) || jsonb_build_array(jsonb_build_object('ts', NOW()::text, 'event', 'resubmit_cap_override', 'reason', $2::text)) WHERE job_id = $1",
+            job_id, reason,
+        )
+
 async def lineage_root(conn, tenant_id: str, failed_task_id: str) -> str:
     """재작업 사슬의 뿌리 job id. 재작업이 다시 실패해도 같은 계보이므로 새 예산이 생기지 않는다.
 

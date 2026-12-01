@@ -348,6 +348,26 @@ async def maybe_submit_auto_rework(conn, job_id: str) -> dict | None:
                 )
                 logger.info("pipeline_auto_rework.no_progress", job_id=job_id, reason=reason)
                 return {"skipped": "no_progress", "parent": job_id, "reason": reason}
+        from app.services.goal_failure_retry import ADJUDICATION_GUIDANCE, resubmit_depth, resubmit_max_depth
+
+        depth = await resubmit_depth(conn, row["tenant_id"], instruction, job_id=job_id)
+        if depth >= resubmit_max_depth():
+            recorded = await conn.fetchval(
+                "SELECT COALESCE(logs, '[]'::jsonb) @> '[{\"event\":\"resubmit_cap_exceeded\"}]'::jsonb FROM pipeline_jobs WHERE job_id = $1",
+                job_id,
+            )
+            if not recorded:
+                await conn.execute(
+                    "UPDATE pipeline_jobs SET logs = COALESCE(logs, '[]'::jsonb) || jsonb_build_array(jsonb_build_object('ts', NOW()::text, 'event', 'resubmit_cap_exceeded', 'depth', $2::int)) WHERE job_id = $1",
+                    job_id, depth,
+                )
+                if row["chat_session_id"]:
+                    await conn.execute(
+                        "INSERT INTO chat_messages (session_id,role,content,intent,cost,tokens_in,tokens_out,attachments,sources,tools_called) VALUES($1::uuid,'assistant',$2,'runner_notification',0,0,0,'[]'::jsonb,'[]'::jsonb,'[]'::jsonb)",
+                        row["chat_session_id"], f"{job_id}: {ADJUDICATION_GUIDANCE}",
+                    )
+                    await conn.execute("UPDATE chat_sessions SET message_count=message_count+1, updated_at=NOW() WHERE id=$1::uuid", row["chat_session_id"])
+            return {"skipped": "resubmit_cap_exceeded", "parent": job_id, "depth": depth}
         issues = extract_issues(feedback)
         if row["phase"] != "review_failed":
             issues = [f"배포 게이트 원인: {(row['error_detail'] or row['phase'])[:_MAX_ISSUE_CHARS]}"]
