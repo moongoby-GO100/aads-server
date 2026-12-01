@@ -1,6 +1,7 @@
 """AADS stale approval recovery keeps the review and approval gates intact."""
 
 import asyncio
+import re
 import subprocess
 from pathlib import Path
 
@@ -165,12 +166,18 @@ def test_rebased_worktree_survives_review_and_approval_wait():
     # 회수기는 종료 상태만 회수하며 그 밖의 상태(승인 대기·배포 중·review_hold)는 보존한다.
     assert "reclaim_runner_worktrees.sh" in old_cleanup
     reclaimer = (ROOT / "scripts/reclaim_runner_worktrees.sh").read_text(encoding="utf-8")
-    terminal = "done|error|cancelled|rejected|rejected_done|failed) ;;"
-    assert terminal in reclaimer
-    for live in ("running", "awaiting_approval", "deploying", "review_hold"):
-        assert live not in terminal
-    assert '*) skipped_active=$((skipped_active + 1)); continue ;;' in reclaimer
-    assert reclaimer.index(terminal) < reclaimer.index('*) skipped_active=')
+    status_case = reclaimer.split('case "$status" in', 1)[1].split("\n    esac", 1)[0]
+    terminal_arm = re.match(r"\s*([^\n)]+)\)(.*?)\n\s*;;", status_case, re.S)
+    assert terminal_arm is not None
+    assert set(terminal_arm[1].strip().split("|")) == {
+        "done", "error", "cancelled", "rejected", "rejected_done", "failed",
+    }
+    # All terminal states still pass the completion-time retention gate.
+    assert 'if ! _failed_retention_ok "$job_id"; then' in terminal_arm[2]
+    assert "continue" in terminal_arm[2]
+    assert '*) skipped_active=$((skipped_active + 1)); continue ;;' in status_case
+    after_status = reclaimer.split('case "$status" in', 1)[1].split("\n    esac", 1)[1]
+    assert after_status.lstrip().startswith('_reclaim_path "$path" "$job_id"')
 
 
 # 러너는 호스트에서 돌고 호스트에는 jq 가 있다(/usr/bin/jq). 그러나 이 테스트를
@@ -302,6 +309,7 @@ def test_deploy_job_already_present_skips_actual_push(isolated_case, tmp_path):
     # deploy_job 은 락 대기를 acquire_deploy_lock_with_requeue 에 위임한다(M6).
     script = "\n".join((_function("classify_push_state"), _function("acquire_deploy_lock_with_requeue"),
                          _function("already_present_decision"), _function("is_deploy_only_instruction"),
+                         _function("deploy_restore_missing_handoff"),
                          _function("deploy_job")))
     stub = r'''
 set -eo pipefail

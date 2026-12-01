@@ -112,7 +112,18 @@ def test_isolated_static_preserves_legacy_preflight_and_routes_aads_only():
     assert 'local job_id="$1" project="$2" session_id="$3" main_workdir="$4"' in legacy
     assert "merge --ff-only origin/main" in legacy
     assert "deploy_preflight_file_conflict" in legacy
-    assert 'if [[ "$project" == "AADS" ]]; then\n        if ! deploy_isolated_git_preflight' in script
+    deploy = _extract_function(script, "deploy_job")
+    aads_branch = deploy.split('if [[ "$project" == "AADS" ]]; then', 1)[1].split(
+        'elif ! deploy_git_preflight', 1)[0]
+    restore = 'deploy_restore_missing_handoff "$job_id" "$session_id" "$main_workdir" "$worktree_dir" "$expected_sha"'
+    preflight = 'deploy_isolated_git_preflight "$job_id" "$project" "$session_id" "$main_workdir" "$worktree_dir" "$expected_sha"'
+    assert f"if ! {restore}; then" in aads_branch
+    assert f"if ! {preflight}; then" in aads_branch
+    assert aads_branch.index(restore) < aads_branch.index(preflight)
+    for gate in (restore, preflight):
+        failure = aads_branch.split(f"if ! {gate}; then", 1)[1].split("fi", 1)[0]
+        assert '_release_deploy_lock "$project" "$job_id"' in failure
+        assert "return 1" in failure
     assert 'elif ! deploy_git_preflight "$job_id" "$project" "$session_id" "$main_workdir"' in script
     assert "worktree list --porcelain" in isolated
     assert "status --porcelain --untracked-files=all" in isolated
