@@ -6,7 +6,7 @@ SOURCE_REVISION: 14
 SOURCE_VERSION: 1.0.13
 SOURCE_SHA256: b3d9adf34b4e2de167b0223089c9e56e33ce4abb7dd6c9790d4dc851b05896d6
 
-분할 판본. 미해결 백필 관련 내용은 [미해결 범위 검토 초안](<오비서 수집 미해결 범위 검토 초안__acct-clobe-dual-collection-prd-20261003-open-items.md>)에 보존하며, open-items는 승인 또는 실행 근거가 아니다. 원문과 검수 결과의 동일성은 서버 정본과 대조해야 한다.
+분할 판본. 미해결 백필 관련 내용은 [미해결 범위 검토 초안](<20261202_AADS_오비서 수집 미해결 범위 검토 초안.md>)에 보존하며, open-items는 승인 또는 실행 근거가 아니다. 원문과 검수 결과의 동일성은 서버 정본과 대조해야 한다.
 
 
 | 항목 | 내용 |
