@@ -21,6 +21,11 @@
 #
 # 긴급 우회 (CEO 승인 필요): ALLOW_FORCE_PUSH=1 git push
 
+if [ "${AADS_RUNNER_PHASE:-}" = "worker" ]; then
+    echo "러너 워커 단계 push 금지 — 승인 후 러너가 push 합니다" >&2
+    exit 1
+fi
+
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; NC='\033[0m'
 
 if [ "${ALLOW_FORCE_PUSH:-}" = "1" ]; then

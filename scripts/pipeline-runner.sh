@@ -3791,6 +3791,37 @@ requeue_scope_violations() {
     return 1
 }
 
+# Applied only to worker children, preserving any inherited Git config entries.
+runner_worker_git_env() {
+    local count="${GIT_CONFIG_COUNT:-0}"
+    [[ "$count" =~ ^[0-9]+$ ]] || count=0
+    RUNNER_WORKER_GIT_ENV=("AADS_RUNNER_PHASE=worker" "GIT_CONFIG_COUNT=$((count + 3))"
+        "GIT_CONFIG_KEY_${count}=remote.origin.pushurl" "GIT_CONFIG_VALUE_${count}=no-push://worker-phase-blocked"
+        "GIT_CONFIG_KEY_$((count + 1))=url.no-push://blocked/.pushInsteadOf" "GIT_CONFIG_VALUE_$((count + 1))=git@github.com:"
+        "GIT_CONFIG_KEY_$((count + 2))=url.no-push://blocked/.pushInsteadOf" "GIT_CONFIG_VALUE_$((count + 2))=https://github.com/")
+    local i key value
+    for ((i=0; i<count; i++)); do
+        key="GIT_CONFIG_KEY_${i}"; value="GIT_CONFIG_VALUE_${i}"
+        RUNNER_WORKER_GIT_ENV+=("${key}=${!key-}" "${value}=${!value-}")
+    done
+}
+
+runner_record_worker_remote_head() {
+    local job="$1" repo="$2" base="$3" head remote
+    [[ -n "$repo" ]] || return 0
+    head=$(git -C "$repo" rev-parse --verify HEAD 2>/dev/null) || return 0
+    [[ "$head" != "$base" ]] || return 0
+    remote=$(timeout 15 git -C "$repo" ls-remote origin refs/heads/main 2>/dev/null | awk 'NR==1 {print $1}') || return 0
+    [[ "$remote" =~ ^[0-9a-f]{40}$ ]] || return 0
+    if ! git -C "$repo" cat-file -e "${remote}^{commit}" 2>/dev/null; then
+        timeout 15 git -C "$repo" fetch --quiet --no-tags origin refs/heads/main 2>/dev/null || return 0
+    fi
+    if git -C "$repo" merge-base --is-ancestor "$head" "$remote" 2>/dev/null; then
+        record_runner_event "$job" "worker_commit_reached_remote" "running" "claude_code_work" "" "" "" "" "{\"worker_head\":\"${head}\",\"remote_main\":\"${remote}\"}"
+    fi
+    return 0
+}
+
 # HEAD 변경만으로 워커 산출물임을 증명하지 못한다. 재큐잉이 경로를 새 main으로
 # 재생성하면 이전 실행의 base와 다른 clean HEAD가 생긴다. 공용 main에 이미 포함된
 # HEAD나 base와 무관한 HEAD를 채택하지 않는다. 전체 attempt fencing의 대체는 아니다.
@@ -7742,6 +7773,8 @@ ${resume_brief}${safe_instruction}"
         local attempt_started_ms
         attempt_started_ms=$(date +%s%3N 2>/dev/null || date +%s000)
         record_runner_event "$job_id" "model_attempt_started" "running" "claude_code_work" "$current_model" "$effective_model" "$job_size" "" "{\"attempt\":$((attempt+1)),\"total_attempts\":${total_attempts},\"cycle\":${cycle_num},\"token_slot\":\"${token_slot}\"}"
+        local -a RUNNER_WORKER_GIT_ENV
+        runner_worker_git_env
         local runner_kind="claude_cli"
         local claude_json_output="text"
         _worker_nice_applied=false
@@ -7798,7 +7831,7 @@ ${resume_brief}${safe_instruction}"
             # codex:default -> 모델 미지정(Codex CLI 기본값), 그 외 -> -m 지정
             [[ "$codex_model_name" != "default" ]] && codex_args+=(-m "$codex_model_name")
             retry_execution_charge_or_abort "$job_id" "$session_id" "$project" "$parallel_group" "$instruction" "$current_model" || return 1
-            ${_worker_nice_cmd[@]+"${_worker_nice_cmd[@]}"} timeout "$MAX_RUNTIME" codex "${codex_args[@]}" "$safe_instruction" \
+            env "${RUNNER_WORKER_GIT_ENV[@]}" ${_worker_nice_cmd[@]+"${_worker_nice_cmd[@]}"} timeout "$MAX_RUNTIME" codex "${codex_args[@]}" "$safe_instruction" \
                 < /dev/null > "$output_file" 2> "$err_file" &
             local claude_pid=$!
         # Antigravity Runner 분기 (antigravity: 접두사) — job worktree 를 workspace 로 relay /antigravity-stream 호출.
@@ -7820,7 +7853,7 @@ ${resume_brief}${safe_instruction}"
             retry_execution_charge_or_abort "$job_id" "$session_id" "$project" "$parallel_group" "$instruction" "$current_model" || return 1
             local agy_instr_file="${ARTIFACT_DIR}/.agy_instr_${job_id}.txt"
             printf '%s' "$safe_instruction" > "$agy_instr_file"
-            ${_worker_nice_cmd[@]+"${_worker_nice_cmd[@]}"} timeout "$MAX_RUNTIME" python3 "$RUNNER_ANTIGRAVITY_EXEC" \
+            env "${RUNNER_WORKER_GIT_ENV[@]}" ${_worker_nice_cmd[@]+"${_worker_nice_cmd[@]}"} timeout "$MAX_RUNTIME" python3 "$RUNNER_ANTIGRAVITY_EXEC" \
                 --local-cli --model "$agy_model_name" --workspace "$workdir" \
                 --instruction-file "$agy_instr_file" --session-id "$job_id" \
                 < /dev/null > "$output_file" 2> "$err_file" &
@@ -7844,7 +7877,7 @@ ${resume_brief}${safe_instruction}"
                 printf '%s' "$safe_instruction" > "$instr_file"
                 local container_instr="/app/app/data/.litellm_instr_${job_id}.txt"
                 _worker_nice_applied=false  # 컨테이너 안 프로세스에는 호스트 nice 가 닿지 않는다
-                timeout "$MAX_RUNTIME" docker exec aads-server python3 /app/scripts/litellm_runner.py \
+                timeout "$MAX_RUNTIME" docker exec aads-server env "${RUNNER_WORKER_GIT_ENV[@]}" python3 /app/scripts/litellm_runner.py \
                     --model "$llm_model_name" \
                     --instruction-file "$container_instr" \
                     --workdir "$workdir" \
@@ -7855,7 +7888,7 @@ ${resume_brief}${safe_instruction}"
                 export LITELLM_MASTER_KEY="${LITELLM_MASTER_KEY:-sk-litellm}"
                 local litellm_python="/root/aads-litellm-runner-venv/bin/python"
                 [[ -x "$litellm_python" ]] || litellm_python="python3"
-                ${_worker_nice_cmd[@]+"${_worker_nice_cmd[@]}"} timeout "$MAX_RUNTIME" "$litellm_python" /root/scripts/litellm_runner.py \
+                env "${RUNNER_WORKER_GIT_ENV[@]}" ${_worker_nice_cmd[@]+"${_worker_nice_cmd[@]}"} timeout "$MAX_RUNTIME" "$litellm_python" /root/scripts/litellm_runner.py \
                     --model "$llm_model_name" \
                     --instruction-file "$instr_file" \
                     --workdir "$workdir" \
@@ -7915,7 +7948,7 @@ ${resume_brief}${safe_instruction}"
                 #    auth source is set and takes precedence over your claude.ai login"
                 # 이 다섯 개를 지우지 않으면 슬롯 자격증명이 살아 있어도 전량 실패한다.
                 # 셸 자체를 unset 하지 않는 이유는 뒤따르는 레거시 폴백 시도를 망가뜨리지 않기 위함이다.
-                CLAUDE_OAUTH_SLOT="$token_slot" \
+                env "${RUNNER_WORKER_GIT_ENV[@]}" CLAUDE_OAUTH_SLOT="$token_slot" \
                 CLAUDE_SLOT_CREDENTIALS_FILE="$slot_cred_file" \
                 ${_worker_nice_cmd[@]+"${_worker_nice_cmd[@]}"} \
                 env -u CLAUDE_CODE_OAUTH_TOKEN \
@@ -7926,7 +7959,7 @@ ${resume_brief}${safe_instruction}"
                     timeout "$MAX_RUNTIME" "$RUNNER_CLAUDE_CLI_BIN" "${claude_args[@]}" "$safe_instruction" \
                     < /dev/null > "$output_file" 2> "$err_file" &
             else
-                ${claude_root_env[@]+"${claude_root_env[@]}"} \
+                env "${RUNNER_WORKER_GIT_ENV[@]}" ${claude_root_env[@]+"${claude_root_env[@]}"} \
                     ${_worker_nice_cmd[@]+"${_worker_nice_cmd[@]}"} \
                     timeout "$MAX_RUNTIME" "$RUNNER_CLAUDE_CLI_BIN" "${claude_args[@]}" "$safe_instruction" \
                     < /dev/null > "$output_file" 2> "$err_file" &
@@ -7941,6 +7974,7 @@ ${resume_brief}${safe_instruction}"
         # pipeline_jobs.runner_pid on BASHPID so watchdog tracks the whole job.
 
         wait_runner_cli_process "$job_id" "$claude_pid" "$output_file" "$err_file" "$current_model" "$effective_model" "$job_size" "$((attempt+1))" "$total_attempts" "$cycle_num" "$runner_kind" "$cli_started_ms" "0" || exit_code=$?
+        runner_record_worker_remote_head "$job_id" "$worktree_dir" "$pre_exec_sha"
         runner_children_cpu_ms; _cpu_end_ms="$RUNNER_CPU_MS"
         # 모델 종료 직후 취소 확인 — 감시 루프가 죽인 경우도 여기서 후처리·폴백 없이 끝난다.
         if _cancel_abort_if_terminal "$job_id" "$project" "$parallel_group"; then
@@ -8008,13 +8042,14 @@ ${resume_brief}${safe_instruction}"
                     return 1
                 fi
                 exit_code=0
-                ${_worker_nice_cmd[@]+"${_worker_nice_cmd[@]}"} timeout "$MAX_RUNTIME" codex "${codex_args[@]}" "$safe_instruction" \
+                env "${RUNNER_WORKER_GIT_ENV[@]}" ${_worker_nice_cmd[@]+"${_worker_nice_cmd[@]}"} timeout "$MAX_RUNTIME" codex "${codex_args[@]}" "$safe_instruction" \
                     < /dev/null > "$output_file" 2> "$err_file" &
                 claude_pid=$!
                 local retry_started_ms
                 retry_started_ms=$(date +%s%3N 2>/dev/null || date +%s000)
                 record_runner_event "$job_id" "cli_process_started" "running" "claude_code_work" "$current_model" "$effective_model" "$job_size" "0" "{\"attempt\":$((attempt+1)),\"total_attempts\":${total_attempts},\"cycle\":${cycle_num},\"runner_kind\":\"codex_cli\",\"pid\":${claude_pid},\"worker_pid\":${claude_pid},\"worker_start_ticks\":$(runner_json_int_or_null "$(runner_proc_start_ticks "$claude_pid")"),\"nice_requested\":${_worker_nice},\"nice_applied\":${_worker_nice_applied},\"executor_host\":\"${RUNNER_HOSTNAME}\",\"retry\":${_codex_retry},\"workdir\":\"${workdir}\"}"
                 wait_runner_cli_process "$job_id" "$claude_pid" "$output_file" "$err_file" "$current_model" "$effective_model" "$job_size" "$((attempt+1))" "$total_attempts" "$cycle_num" "codex_cli" "$retry_started_ms" "$_codex_retry" || exit_code=$?
+                runner_record_worker_remote_head "$job_id" "$worktree_dir" "$pre_exec_sha"
                 runner_children_cpu_ms; _cpu_end_ms="$RUNNER_CPU_MS"
             done
             if [[ $_codex_retry -ge 12 && $exit_code -ne 0 ]]; then
