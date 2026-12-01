@@ -13254,6 +13254,18 @@ async def _process_deferred_reactions_once(max_rows: int = 3) -> int:
                 """
                 UPDATE chat_deferred_reactions
                 SET status = 'failed',
+                    error_message = 'auto next_step lease expired; not redelivered',
+                    claimed_by = NULL, lease_expires_at = NULL,
+                    updated_at = NOW()
+                WHERE status = 'claimed' AND lease_expires_at <= NOW()
+                  AND dedupe_key LIKE 'next_step:%'
+                  AND dedupe_key NOT LIKE 'next_step:approval:%'
+                """
+            )
+            await conn.execute(
+                """
+                UPDATE chat_deferred_reactions
+                SET status = 'failed',
                     error_message = COALESCE(error_message, 'deferred reaction retry budget exhausted'),
                     lease_expires_at = NULL,
                     updated_at = NOW()
@@ -13272,7 +13284,9 @@ async def _process_deferred_reactions_once(max_rows: int = 3) -> int:
                            OR q.updated_at <= NOW() - INTERVAL '1 minute')
                       AND (
                         q.status = 'pending'
-                        OR (q.status = 'claimed' AND q.lease_expires_at <= NOW())
+                        OR (q.status = 'claimed' AND q.lease_expires_at <= NOW()
+                            AND (q.dedupe_key IS NULL OR q.dedupe_key NOT LIKE 'next_step:%'
+                                 OR q.dedupe_key LIKE 'next_step:approval:%'))
                       )
                       -- 그 대화가 지금 답하고 있으면 다시 집지 않는다.
                       --
@@ -13489,7 +13503,7 @@ async def _process_deferred_reactions_once(max_rows: int = 3) -> int:
                             UPDATE chat_deferred_reactions
                             SET status = 'completed', completed_at = NOW(),
                                 lease_expires_at = NULL, error_message = NULL, updated_at = NOW()
-                            WHERE id = $1 AND completed_at IS NULL
+                            WHERE id = $1 AND completed_at IS NULL AND status = 'claimed'
                             """,
                             uuid.UUID(deferred_id),
                         )
