@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 import structlog
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Header
 
 # 승인 결정은 **사람만** 부른다 — 테넌트 멤버 인증을 요구한다.
 from typing import Any as _Any
@@ -1719,6 +1719,91 @@ async def _decide_recipe_registration_card(
     }
 
 
+async def resolve_card_actor(conn, *, context, route, session_id=None):
+    from app.services.goal_work_hierarchy import resolve_actor_scope
+    from app.services.goal_workflow_approval import is_ceo_approval_actor
+    from app.services.work_recipe.registration import is_human_principal
+
+    user = context.get("user") or {}
+    user_id = str(user.get("user_id") or user.get("id") or "")
+    if not user_id or not is_human_principal(context):
+        raise HTTPException(403, detail="human_approval_required")
+    if route["required_role"] == "ceo":
+        # The displayed AI conversation is never the human CEO's identity.
+        # Resolve every candidate with the canonical workspace predicate.
+        # Choose deterministically among qualified sessions, independent of activity.
+        sessions = await conn.fetch(
+            """SELECT s.id::text AS session_id FROM chat_sessions s
+                WHERE s.tenant_id=$1::uuid AND s.user_id=$2
+                ORDER BY s.id""",
+            _tenant_id(context), user_id,
+        )
+        for session in sessions:
+            actor = await resolve_actor_scope(
+                conn, tenant_id=_tenant_id(context), user_id=user_id,
+                actor_session_id=session["session_id"], internal_admin=False,
+            )
+            if is_ceo_approval_actor(actor) and actor.owner_verified:
+                return actor
+        raise HTTPException(403, detail="ceo_approval_required")
+    return await resolve_actor_scope(
+        conn, tenant_id=_tenant_id(context), user_id=user_id,
+        actor_session_id=session_id, internal_admin=False,
+    )
+
+
+async def _sync_changeset_card(conn, *, context, row, decision, reason, session_id=None):
+    from app.services.changeset_card_decision import card_route, sync_card_decision
+
+    def error_text(exc):
+        return str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
+
+    route = None
+    actor_error = None
+    try:
+        async with conn.transaction():
+            tenant_id = _tenant_id(context)
+            if str(row["tenant_id"]) != tenant_id:
+                raise HTTPException(403, detail="tenant_mismatch")
+            route = await card_route(conn, tenant_id=tenant_id, request_id=str(row["id"]))
+            if not route:
+                if row.get("gate_source") == "goal_workflow":
+                    raise HTTPException(409, detail="approval_route_not_found")
+                return None
+            actor, actor_error = None, None
+            try:
+                async with conn.transaction():
+                    actor = await resolve_card_actor(conn, context=context, route=route, session_id=session_id)
+            except Exception as exc:
+                actor_error = error_text(exc)
+                logger.warning("changeset_card_sync_failed", request_id=str(row["id"]),
+                               route_id=str(route["id"]), required_role=route["required_role"], error=actor_error)
+            # Rejection still reaches sync when resolving a human session fails.
+            user = context.get("user") or {}
+            result = await sync_card_decision(
+                conn, tenant_id=tenant_id, request_id=str(row["id"]), decision=decision,
+                actor=actor, user_id=str(user.get("user_id") or user.get("id") or ""),
+                reason=reason, actor_error=actor_error,
+            )
+            return result
+    except Exception as exc:
+        error = error_text(exc)
+        logger.warning("changeset_card_sync_failed", request_id=str(row["id"]),
+                       route_id=str(route["id"]) if route else None,
+                       required_role=route["required_role"] if route else None, error=error)
+        state = None
+        if route:
+            try:
+                current = await conn.fetchrow(
+                    "SELECT * FROM work_item_change_sets WHERE id=$1::uuid AND tenant_id=$2::uuid",
+                    route["change_set_id"], _tenant_id(context),
+                )
+                state = current["state"] if current else None
+            except Exception:
+                pass  # The database may itself be unavailable; do not invent a state.
+        return {"state": state, "error": error, "actor_error": actor_error}
+
+
 @router.post("/approvals/{request_id}/decide")
 async def approvals_decide(
     request_id: str,
@@ -1732,6 +1817,7 @@ async def approvals_decide(
                                 description="single 이 아닐 때 허용 횟수"),
     confirm_high_risk: bool = Query(False, description="레시피 등록 카드: WRITE_EXTERNAL 이상 승인 재확인"),
     context: TenantContext = Depends(require_tenant_member),
+    chat_session_id: Optional[str] = Header(None, alias="X-Chat-Session-ID"),
 ):
     """승인 또는 거절.
 
@@ -1868,7 +1954,7 @@ async def approvals_decide(
              WHERE a.id = eff.id
             RETURNING a.id::text, a.action_type, a.decision, a.max_executions,
                       a.approval_scope->>'scope' AS scope,
-                      a.requested_by, a.action_summary, a.tenant_id::text AS tenant_id,
+                      a.requested_by, a.action_summary, a.gate_source, a.tenant_id::text AS tenant_id,
                       a.approval_scope::text AS scope_json
             """,
             request_id, decision, reason, decided_by,
@@ -1880,6 +1966,18 @@ async def approvals_decide(
 
     if not row:
         raise HTTPException(status_code=404, detail="대기 중인 요청이 아닙니다 (이미 처리됐거나 없음)")
+
+    changeset_result = None
+    try:
+        async with get_pool().acquire() as conn:
+            changeset_result = await _sync_changeset_card(
+                conn, context=context, row=dict(row), decision=decision, reason=reason,
+                session_id=chat_session_id if isinstance(chat_session_id, str) else None,
+            )
+    except Exception as exc:
+        logger.warning("changeset_card_sync_failed", request_id=request_id,
+                       route_id=None, required_role=None, error=str(exc))
+        changeset_result = {"error": str(exc)}
 
     # critical 은 위에서 미션 범위로 낮춰졌을 수 있다. 기록도 대화 알림도
     # **실제로 부여된 범위**를 써야 한다 — 요청한 범위를 적으면 대표님이
@@ -2001,6 +2099,8 @@ async def approvals_decide(
         "max_executions": row["max_executions"] if decision == "approved" else 0,
         "reaction_dispatch": reaction_dispatch,
     }
+    if changeset_result is not None:
+        resp["change_set"] = changeset_result
     if owner_result is not None:
         resp["owner_session"] = owner_result
     if vault_result is not None:

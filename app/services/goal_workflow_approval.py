@@ -217,9 +217,15 @@ async def route_change_set(
             "approval_request_ids": approvals, "required_routes": routes}
 
 
+def is_ceo_approval_actor(actor: ActorScope) -> bool:
+    """Use the canonical workspace scope and the same normalized CEO role."""
+    return actor.workspace_kind == "ceo_integrated" and actor.role_key.strip().lower() == "ceo"
+
+
 async def decide_change_set(
     conn: Any, *, tenant_id: str, change_set_id: str, actor: ActorScope,
     approve: bool, reason: str, bulk: bool = False,
+    approval_request_id: str | None = None, human_card: bool = False,
 ) -> dict[str, Any]:
     """Record a manual decision idempotently without executing inline."""
     row = await conn.fetchrow(
@@ -228,25 +234,26 @@ async def decide_change_set(
     )
     if not row:
         raise _error(404, "change_set_not_found")
-    if bulk and row["risk_tier"] == "A3":
-        raise _error(400, "bulk_not_allowed")
-    if str(row["requested_by"]) == actor.session_id:
-        raise _error(403, "self_approval_denied")
     desired = "approved" if approve else "rejected"
     if row["state"] in {"rejected", desired}:
         return _row_dict(row)
+    if bulk and row["risk_tier"] == "A3":
+        raise _error(400, "bulk_not_allowed")
+    if not human_card and str(row["requested_by"]) == actor.session_id:
+        raise _error(403, "self_approval_denied")
     if row["state"] not in {"pending", "approved"}:
         raise _error(409, "approval_already_decided")
     route = await conn.fetchrow(
         """SELECT r.* FROM work_item_change_set_approval_routes r
             WHERE r.tenant_id=$1::uuid AND r.change_set_id=$2::uuid
               AND r.state='pending'
+              AND ($4::uuid IS NULL OR r.approval_request_id=$4::uuid)
               AND NOT EXISTS (SELECT 1 FROM work_item_change_set_approval_decisions d
                  WHERE d.tenant_id=r.tenant_id AND d.change_set_id=r.change_set_id
                    AND d.actor_session_id=$3::uuid)
             ORDER BY CASE r.required_role WHEN 'ceo' THEN 1 WHEN 'project_lead' THEN 2 ELSE 3 END
             FOR UPDATE LIMIT 1""",
-        tenant_id, change_set_id, actor.session_id,
+        tenant_id, change_set_id, actor.session_id, approval_request_id,
     )
     # Legacy/fake adapters may return the change-set row for an unrecognised
     # fetchrow call.  Only a row carrying the explicit route contract may be
@@ -258,6 +265,8 @@ async def decide_change_set(
     route_obj = _row_dict(route) if route and "required_role" in route else None
     if route_obj is None and route:
         route = None
+    if route is None and approval_request_id:
+        raise _error(409, "approval_route_not_found")
     if route is None:
         has_routes = bool(await conn.fetchval(
             """SELECT EXISTS(SELECT 1 FROM work_item_change_set_approval_routes
@@ -269,8 +278,12 @@ async def decide_change_set(
     required_role = str(route_obj["required_role"]) if route_obj else (
         "ceo" if row["risk_tier"] == "A3" else "project_lead"
     )
+    if str(row["requested_by"]) == actor.session_id and not (
+        required_role == "ceo" and human_card and actor.owner_verified
+    ):
+        raise _error(403, "self_approval_denied")
     if required_role == "ceo":
-        if actor.workspace_kind not in {"ceo", "ceo_integrated"} or actor.role_key.strip().lower() != "ceo":
+        if not is_ceo_approval_actor(actor):
             raise _error(403, "ceo_approval_required")
         # A service principal (internal_admin) may operate any session, so the
         # session role alone does not prove the CEO is the one deciding.
@@ -296,10 +309,15 @@ async def decide_change_set(
         )
         if not independent_lead:
             raise _error(403, "project_lead_self_assigned_denied")
-    elif required_role == "independent_reviewer" and actor.role_key.strip().lower() not in {
-        "independent_reviewer", "independent reviewer", "reviewer", "qa",
-    }:
-        raise _error(403, "independent_review_required")
+    elif required_role == "independent_reviewer":
+        reviewer = await conn.fetchval(
+            """SELECT EXISTS(SELECT 1 FROM project_role_assignments
+                 WHERE tenant_id=$1::uuid AND project=$2 AND session_id=$3::uuid AND active
+                   AND lower(role_key) IN ('qa','reviewer','independent_reviewer','independent reviewer'))""",
+            tenant_id, row["project"], actor.session_id,
+        )
+        if not reviewer:
+            raise _error(403, "independent_review_required")
     if route:
         await conn.execute(
             """INSERT INTO work_item_change_set_approval_decisions
