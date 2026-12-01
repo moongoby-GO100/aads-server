@@ -267,7 +267,7 @@ async def test_genspark_size_limit_and_required_keys():
 
 
 def test_handlers_mapping():
-    assert runner.HANDLERS['project_created'] is generate.handle_generate
+    assert runner.HANDLERS['project_created'] is runner.handle_new_screen
     assert runner.HANDLERS['new_screen_requested'] is runner.handle_new_screen
     assert runner.HANDLERS['manual'] is runner.handle_manual
     assert runner.HANDLERS['deploy_succeeded'] is audit.handle_deploy_audit
@@ -354,12 +354,13 @@ async def test_new_screen_blocked_without_writes(project, payload, sessions):
 
 
 @pytest.mark.asyncio
-async def test_project_created_has_no_gate(project):
+async def test_project_created_requires_brief(project):
     write(project, 'a.css', ':root { --color-primary: #fff; }\n')
     conn = GateConn({})
-    await runner.HANDLERS['project_created'](trigger('t-1', project_root='.'),
-                                             writer_for(conn), RunBudget())
-    assert len(conn.rows) == 1
+    with pytest.raises(runner.BriefBlocked, match='design_brief_unconfirmed'):
+        await runner.HANDLERS['project_created'](trigger('t-1', project_root='.'),
+                                                 writer_for(conn), RunBudget())
+    assert conn.rows == []
 
 
 class RunConn(GateConn):
@@ -412,12 +413,12 @@ async def test_blocked_run_is_not_a_duplicate_after_confirmation(project, monkey
                 'payload': payload}
     conn = RunConn({'s1': (PROJECT, None, None)}, row())
     pool = SimpleNamespace(acquire=lambda: _Acquire(conn))
-    first = await runner.process_one(pool, TENANT, Config(enabled=True))
+    first = await runner.process_one(pool, TENANT, Config(enabled=True, pilot_scopes=frozenset({(TENANT, PROJECT)})))
     assert (first['status'], first['reason']) == ('blocked', 'design_brief_unconfirmed')
     assert conn.runs[-1]['status'] != 'succeeded' and conn.rows == []
     conn.sessions['s1'] = (PROJECT, None, 'ts')
     conn.trigger_row = row()
-    second = await runner.process_one(pool, TENANT, Config(enabled=True))
+    second = await runner.process_one(pool, TENANT, Config(enabled=True, pilot_scopes=frozenset({(TENANT, PROJECT)})))
     assert second['status'] == 'succeeded' and len(conn.rows) == 1
 
 

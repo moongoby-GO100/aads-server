@@ -18,15 +18,17 @@ async def enqueue_trigger(conn, tenant_id, project_key, event_type, dedupe_key, 
     """, tenant_id, project_key, event_type, dedupe_key, json.dumps(payload or {}))
 
 
-async def claim_next(conn, tenant_id):
+async def claim_next(conn, tenant_id, project_keys=None):
     return await conn.fetchrow("""
         UPDATE design_agent_triggers SET status='claimed', claimed_at=now(),
             attempts=attempts+1
         WHERE id = (SELECT id FROM design_agent_triggers
-            WHERE tenant_id=$1 AND status='queued' ORDER BY created_at, id
+            WHERE tenant_id=$1 AND status='queued'
+              AND ($2::text[] IS NULL OR project_key = ANY($2::text[]))
+            ORDER BY created_at, id
             FOR UPDATE SKIP LOCKED LIMIT 1)
         RETURNING *
-    """, tenant_id)
+    """, tenant_id, project_keys)
 
 
 async def mark_done(conn, tenant_id, trigger_id, skipped=False):

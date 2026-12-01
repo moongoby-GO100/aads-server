@@ -30,7 +30,7 @@ async def run(monkeypatch, names, payload=None, event='manual', blocked=None):
     handler = AsyncMock()
     monkeypatch.setitem(runner.HANDLERS, event, handler)
     result = await runner.process_one(SimpleNamespace(acquire=lambda: conn),
-                                      't', Config(enabled=True))
+                                      't', Config(enabled=True, pilot_scopes=frozenset({('t', 'p')})))
     return result, conn, handler
 
 

@@ -170,7 +170,7 @@ async def test_runner_records_terminal_run(monkeypatch, blocked):
     handler = AsyncMock()
     monkeypatch.setitem(runner.HANDLERS, 'manual', handler)
     pool = SimpleNamespace(acquire=lambda: conn)
-    result = await runner.process_one(pool, 't', Config(enabled=True))
+    result = await runner.process_one(pool, 't', Config(enabled=True, pilot_scopes=frozenset({('t', 'p')})))
     assert result['status'] == (blocked or 'succeeded')
     assert handler.await_count == (0 if blocked else 1)
     assert 'pg_advisory_xact_lock' in conn.execute.call_args_list[0].args[0]
@@ -187,7 +187,7 @@ async def test_handler_denial_retained_in_run(monkeypatch):
         await writer.write('project_document_heads', {})
 
     monkeypatch.setitem(runner.HANDLERS, 'manual', denied)
-    result = await runner.process_one(SimpleNamespace(acquire=lambda: conn), 't', Config(enabled=True))
+    result = await runner.process_one(SimpleNamespace(acquire=lambda: conn), 't', Config(enabled=True, pilot_scopes=frozenset({('t', 'p')})))
     assert result['status'] == 'failed'
     audits = [c.args[3] for c in conn.execute.call_args_list if 'SET writes=' in c.args[0]]
     assert json.loads(audits[-1])[0]['denied']
@@ -230,7 +230,7 @@ async def test_runner_real_budget_gate(monkeypatch, duplicate, cost, expected):
     handler = AsyncMock()
     monkeypatch.setitem(runner.HANDLERS, 'manual', handler)
     result = await runner.process_one(SimpleNamespace(acquire=lambda: conn),
-                                     't', Config(enabled=True))
+                                     't', Config(enabled=True, pilot_scopes=frozenset({('t', 'p')})))
     assert result == {'id': 'run', 'status': expected}
     assert handler.await_count == (1 if expected == 'succeeded' else 0)
 
@@ -240,7 +240,7 @@ async def test_no_queued_trigger_creates_no_run():
     conn = Connection()
     conn.fetchrow.return_value = None
     assert await runner.process_one(SimpleNamespace(acquire=lambda: conn),
-                                    't', Config(enabled=True)) is None
+                                    't', Config(enabled=True, pilot_scopes=frozenset({('t', 'p')}))) is None
     conn.fetchval.assert_not_called()
 
 
@@ -255,7 +255,7 @@ async def test_runner_budget_exception_records_call_count(monkeypatch):
             budget.record_call()
 
     monkeypatch.setitem(runner.HANDLERS, 'manual', over_limit)
-    result = await runner.process_one(SimpleNamespace(acquire=lambda: conn), 't', Config(enabled=True))
+    result = await runner.process_one(SimpleNamespace(acquire=lambda: conn), 't', Config(enabled=True, pilot_scopes=frozenset({('t', 'p')})))
     assert result['status'] == 'blocked_budget'
     update = next(c for c in conn.execute.call_args_list if 'llm_calls=$4' in c.args[0])
     assert update.args[4] == 15

@@ -120,7 +120,7 @@ async def test_approved_hash_and_replacement():
 def setup_routes(monkeypatch, conn):
     from app.api import pipeline_runner as api
     from app.core import db_pool
-    from app.services import goal_submit_gate
+    from app.services import goal_submit_gate, goal_autolink
 
     @asynccontextmanager
     async def acquire():
@@ -129,6 +129,8 @@ def setup_routes(monkeypatch, conn):
     monkeypatch.setattr(db_pool, 'get_pool', lambda: SimpleNamespace(acquire=acquire))
     monkeypatch.setattr(goal_submit_gate, 'evaluate_submit_goal_pair', AsyncMock(
         return_value=SimpleNamespace(allowed=True, goal_id='', milestone_id='')))
+    # This suite isolates the design gate; work-item binding has its own tests.
+    monkeypatch.setattr(goal_autolink, 'enforce_submission_binding', AsyncMock())
     monkeypatch.setattr(api, '_enforce_owner_resolved_gate', lambda *a: None)
     monkeypatch.setattr(api, '_run_mockup_gate', AsyncMock(return_value={'allowed': True}))
     monkeypatch.setattr(api, '_run_batch_mockup_gate', AsyncMock())
@@ -138,11 +140,12 @@ def setup_routes(monkeypatch, conn):
     return api
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize('batch', [False, True])
 @pytest.mark.parametrize('draft', [False, True])
-def test_submission_http_409(monkeypatch, batch, draft):
+async def test_submission_http_409(monkeypatch, batch, draft):
     from fastapi import FastAPI
-    from fastapi.testclient import TestClient
+    from httpx import ASGITransport, AsyncClient
     conn = FakeConn()
     conn.failed = True  # Rejection must happen before the retry UPDATE too.
     api = setup_routes(monkeypatch, conn)
@@ -160,7 +163,8 @@ def test_submission_http_409(monkeypatch, batch, draft):
                                                         instruction=instruction),
                                     context={'tenant': {'id': TENANT}})
 
-    response = TestClient(app).post('/submit')
+    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+        response = await client.post('/submit')
     assert response.status_code == 409
     assert response.json()['detail']['code'] == (
         'design_draft_injection' if draft else 'design_approval_missing')

@@ -69,7 +69,7 @@ async def handle_new_screen(trigger, writer, budget):
     return await handle_generate(trigger, writer, budget)
 
 
-HANDLERS = {'project_created': handle_generate, 'deploy_succeeded': handle_deploy_audit,
+HANDLERS = {'project_created': handle_new_screen, 'deploy_succeeded': handle_deploy_audit,
             'manual': handle_manual, 'screen_change_requested': noop,
             'new_screen_requested': handle_new_screen}
 
@@ -80,12 +80,15 @@ async def process_one(pool, tenant_id, config=None):
         return {'status': 'blocked_disabled'}
     if not tenant_id:
         raise ValueError('Tenant is required')
+    projects = config.projects_for(tenant_id)
+    if not projects:
+        return {'status': 'blocked_out_of_scope'}
     async with pool.acquire() as conn:
         async with conn.transaction():
             # Serialize daily budget and duplicate checks within each tenant.
             await conn.execute('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
                                str(tenant_id))
-            trigger = await claim_next(conn, tenant_id)
+            trigger = await claim_next(conn, tenant_id, projects)
             if not trigger:
                 return None
             handler = trigger['event_type']
