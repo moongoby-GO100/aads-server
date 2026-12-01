@@ -113,15 +113,16 @@ def test_isolated_static_preserves_legacy_preflight_and_routes_aads_only():
     assert "merge --ff-only origin/main" in legacy
     assert "deploy_preflight_file_conflict" in legacy
     deploy = _extract_function(script, "deploy_job")
-    aads_branch = deploy.split('if [[ "$project" == "AADS" ]]; then', 1)[1].split(
-        'elif ! deploy_git_preflight', 1)[0]
+    before_aads, after_aads = deploy.split('if [[ "$project" == "AADS" ]]; then', 1)
+    aads_branch = after_aads.split('elif ! deploy_git_preflight', 1)[0]
     restore = 'deploy_restore_missing_handoff "$job_id" "$session_id" "$main_workdir" "$worktree_dir" "$expected_sha"'
     preflight = 'deploy_isolated_git_preflight "$job_id" "$project" "$session_id" "$main_workdir" "$worktree_dir" "$expected_sha"'
-    assert f"if ! {restore}; then" in aads_branch
+    assert f"if ! {restore}; then" in before_aads
+    assert f"if ! {restore}; then" not in aads_branch
     assert f"if ! {preflight}; then" in aads_branch
-    assert aads_branch.index(restore) < aads_branch.index(preflight)
-    for gate in (restore, preflight):
-        failure = aads_branch.split(f"if ! {gate}; then", 1)[1].split("fi", 1)[0]
+    assert f"if ! {preflight}; then" not in before_aads
+    for gate, section in ((restore, before_aads), (preflight, aads_branch)):
+        failure = section.split(f"if ! {gate}; then", 1)[1].split("fi", 1)[0]
         assert '_release_deploy_lock "$project" "$job_id"' in failure
         assert "return 1" in failure
     assert 'elif ! deploy_git_preflight "$job_id" "$project" "$session_id" "$main_workdir"' in script

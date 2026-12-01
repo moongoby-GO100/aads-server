@@ -7044,7 +7044,7 @@ claim_approved_job() {
     db_exec "UPDATE pipeline_jobs SET status='deploying', phase='deploying', updated_at=NOW()
              WHERE job_id = (
                 SELECT job_id FROM pipeline_jobs
-                WHERE (status='approved' OR (project='AADS' AND status='queued'
+                WHERE (status='approved' OR (status='queued'
                     AND phase='deploy_handoff_wait'
                     AND logs @> '[{\"event\":\"deploy_handoff_wait\"}]'::jsonb
                     AND updated_at < NOW() - INTERVAL '30 seconds')) $filter
@@ -10224,12 +10224,12 @@ deploy_job() {
 
     local expected_sha current_sha
     expected_sha=$(db_exec "SELECT COALESCE(commit_hash,'') FROM pipeline_jobs WHERE job_id='${job_id}';" 2>/dev/null | tr -d '[:space:]') || expected_sha=""
+    if ! deploy_restore_missing_handoff "$job_id" "$session_id" "$main_workdir" "$worktree_dir" "$expected_sha"; then
+        _release_deploy_lock "$project" "$job_id"
+        promote_next_queued "$project"
+        return 1
+    fi
     if [[ "$project" == "AADS" ]]; then
-        if ! deploy_restore_missing_handoff "$job_id" "$session_id" "$main_workdir" "$worktree_dir" "$expected_sha"; then
-            _release_deploy_lock "$project" "$job_id"
-            promote_next_queued "$project"
-            return 1
-        fi
         if ! deploy_isolated_git_preflight "$job_id" "$project" "$session_id" "$main_workdir" "$worktree_dir" "$expected_sha"; then
             _release_deploy_lock "$project" "$job_id"
             promote_next_queued "$project"

@@ -1,3 +1,5 @@
+import os
+import subprocess
 from pathlib import Path
 
 
@@ -149,3 +151,87 @@ def test_aads_target_routing_is_fail_closed_for_execution_deploy_and_rollback():
         assert 'fail_invalid_aads_target "$job_id" "$session_id"' in body, (
             f"{fn} 에 TARGET fail-closed 가드가 없다"
         )
+
+
+# --- 위임 호스트 배포 인계 재대기: 전 프로젝트 확장 ---
+
+def _fn(name: str) -> str:
+    script = _runner_script()
+    start = script.index(name + "() {")
+    return script[start:script.index("\n}\n", start) + 3]
+
+
+_HANDOFF_HARNESS = r"""
+log() { echo "$*"; }
+_fail_job() { echo "FAIL $*"; }
+record_runner_event() { echo "EVENT $*"; }
+runner_artifact_ssh_alias() { echo peer; }
+hostname() { echo local; }
+db_exec() {
+    if [[ "$*" == SELECT* ]]; then echo "$JOB_HOST"; else echo "$ATTEMPT"; fi
+}
+ssh() { return 1; }
+timeout() { shift; "$@"; }
+git() { case "$3" in show-ref) return 1 ;; fetch) return 1 ;; *) echo "GIT $3" >> "$CALL_LOG"; return 99 ;; esac; }
+RUNNER_HOST_NAME=local
+RUNNER_HOSTNAME=local
+DEPLOY_HANDOFF_WAIT_PHASE=deploy_handoff_wait
+"""
+
+
+def _run_restore(tmp_path, *, host="peer", attempt=1, wt_exists=False):
+    wt = Path("/tmp/aads-wt-runner-policytest")
+    if wt_exists:
+        wt = tmp_path / "exists"
+        wt.mkdir()
+    script = tmp_path / "h.sh"
+    script.write_text(
+        _HANDOFF_HARNESS + _fn("deploy_restore_missing_handoff") + "\n"
+        + f"deploy_restore_missing_handoff runner-policytest sess /repo {wt} " + "0" * 39 + "1\n"
+    )
+    return subprocess.run(
+        ["bash", str(script)], capture_output=True, text=True,
+        env={**os.environ, "JOB_HOST": host, "ATTEMPT": str(attempt),
+             "CALL_LOG": str(tmp_path / "calls"), "RUNNER_DEPLOY_HANDOFF_WAIT_MAX": "3"},
+    )
+
+
+def test_handoff_missing_requeues_without_failing_job(tmp_path):
+    r = _run_restore(tmp_path, attempt=1)
+    assert r.returncode == 1
+    assert "DEPLOY_HANDOFF_REQUEUE" in r.stdout
+    assert "FAIL " not in r.stdout
+
+
+def test_handoff_missing_over_limit_fails_once(tmp_path):
+    r = _run_restore(tmp_path, attempt=4)
+    assert r.stdout.count("FAIL ") == 1
+    assert "handoff_missing attempts=4/3" in r.stdout
+
+
+def test_handoff_same_host_is_noop(tmp_path):
+    r = _run_restore(tmp_path, host="local")
+    assert r.returncode == 0
+    assert "FAIL " not in r.stdout and "REQUEUE" not in r.stdout
+    assert not (tmp_path / "calls").exists()
+
+
+def test_handoff_existing_worktree_is_noop(tmp_path):
+    r = _run_restore(tmp_path, wt_exists=True)
+    assert r.returncode == 0
+    assert r.stdout == ""
+    assert not (tmp_path / "calls").exists()
+
+
+def test_claim_handoff_wait_is_not_limited_to_aads():
+    claim = _fn("claim_approved_job")
+    assert "project='AADS'" not in claim
+    assert "phase='deploy_handoff_wait'" in claim
+
+
+def test_deploy_job_restores_handoff_before_aads_block():
+    deploy = _fn("deploy_job")
+    restore = deploy.index("if ! deploy_restore_missing_handoff")
+    aads = deploy.index('if [[ "$project" == "AADS" ]]; then', restore)
+    assert restore < aads
+    assert deploy.count("deploy_restore_missing_handoff") == 1
