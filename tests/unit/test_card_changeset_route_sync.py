@@ -435,3 +435,54 @@ def test_actor_error_and_executed_rejection_keep_top_level_state(monkeypatch):
     assert result['error'] == 'change_set_already_executed'
     assert result['actor_error'] == 'actor unavailable'
     assert 'result' not in result
+
+
+def lead_card_conn():
+    conn = Conn()
+    conn.row['risk_tier'] = 'A2'
+    conn.routes = conn.routes[:1]
+    conn.routes[0]['required_role'] = 'project_lead'
+    conn.reviewer = False
+    return conn
+
+
+def test_human_ceo_escalates_project_lead_without_assignment(monkeypatch):
+    import app.services.goal_workflow_approval as module
+    logs = []
+
+    class Logger:
+        def info(self, *args, **kwargs):
+            logs.append((args, kwargs))
+
+    monkeypatch.setattr(module.structlog, 'get_logger', lambda *a: Logger())
+    conn = lead_card_conn()
+    result = run(card_call(conn, session=REQUESTER))
+    assert result['state'] == conn.routes[0]['state'] == 'approved'
+    audit = json.loads(conn.decisions[0][-1])
+    assert audit['escalation'] == 'ceo_over_project_lead'
+    assert audit['decider_user_id'] == CEO.user_id
+    assert audit['requester_session_id'] == REQUESTER
+    assert any(a == ('changeset_project_lead_ceo_escalation',) for a, k in logs)
+
+
+@pytest.mark.parametrize('kwargs', [{}, {'human_card': True}, {'approval_request_id': 'ceo-card'}])
+def test_ceo_tool_cannot_escalate_project_lead(kwargs):
+    conn = lead_card_conn()
+    with pytest.raises(HTTPException) as exc:
+        run(decide_change_set(conn, tenant_id=TENANT, change_set_id=conn.row['id'],
+                             actor=CEO, approve=True, reason='tool', **kwargs))
+    assert exc.value.status_code == 403
+    assert exc.value.detail['code'] == 'project_lead_approval_required'
+    assert conn.routes[0]['state'] == 'pending'
+
+
+@pytest.mark.parametrize('actor', [replace(CEO, owner_verified=False),
+                                    replace(CEO, role_key='developer'),
+                                    replace(CEO, workspace_kind='project')])
+def test_non_ceo_card_cannot_escalate_project_lead(actor):
+    conn = lead_card_conn()
+    with pytest.raises(HTTPException) as exc:
+        run(sync(conn, actor))
+    assert exc.value.status_code == 403
+    assert conn.routes[0]['state'] == 'pending'
+    assert not conn.decisions

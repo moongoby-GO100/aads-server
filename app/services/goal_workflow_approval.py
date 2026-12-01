@@ -12,6 +12,8 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Optional
 from uuid import uuid4
 
+import structlog
+
 from fastapi import HTTPException
 
 from app.core.goal_work_hierarchy_policy import (
@@ -180,10 +182,18 @@ async def route_change_set(
         approval = await conn.fetchrow(
             """SELECT id::text FROM agent_permission_requests
                WHERE tenant_id=$1::uuid AND work_key=$2 AND gate_source='goal_workflow'
+                 AND ((decision='pending' AND (expires_at IS NULL OR expires_at > now()))
+                      OR (decision='approved' AND expires_at > now()))
                ORDER BY created_at DESC LIMIT 1""",
             tenant_id, f"goal-workflow:{change_set_id}:{route}",
         )
         if not approval:
+            prior_card = await conn.fetchrow(
+                """SELECT id::text FROM agent_permission_requests
+                   WHERE tenant_id=$1::uuid AND work_key=$2 AND gate_source='goal_workflow'
+                   ORDER BY created_at DESC LIMIT 1""",
+                tenant_id, f"goal-workflow:{change_set_id}:{route}",
+            )
             approval = await conn.fetchrow(
         """INSERT INTO agent_permission_requests
            (tenant_id,work_key,origin,action_type,action_summary,risk_level,decision,
@@ -201,12 +211,19 @@ async def route_change_set(
         }),
         ttl_days,
             )
+            if prior_card:
+                structlog.get_logger(__name__).info(
+                    "changeset_card_reissued", change_set_id=change_set_id, route=route,
+                    previous_request_id=str(prior_card["id"]), request_id=str(approval["id"]),
+                )
         approvals.append(str(approval["id"]))
         await conn.execute(
             """INSERT INTO work_item_change_set_approval_routes
                (tenant_id,project,change_set_id,route_key,required_role,approval_request_id)
                VALUES($1::uuid,$2,$3::uuid,$4,$4,$5::uuid)
-               ON CONFLICT (tenant_id,change_set_id,route_key) DO NOTHING""",
+               ON CONFLICT (tenant_id,change_set_id,route_key) DO UPDATE
+                 SET approval_request_id=EXCLUDED.approval_request_id
+                 WHERE work_item_change_set_approval_routes.state='pending' """,
             tenant_id, row["project"], change_set_id, route, approval["id"],
         )
     await conn.execute(
@@ -282,6 +299,7 @@ async def decide_change_set(
         required_role == "ceo" and human_card and actor.owner_verified
     ):
         raise _error(403, "self_approval_denied")
+    escalation = False
     if required_role == "ceo":
         if not is_ceo_approval_actor(actor):
             raise _error(403, "ceo_approval_required")
@@ -297,7 +315,10 @@ async def decide_change_set(
             tenant_id, row["project"], actor.session_id,
         )
         if not lead:
-            raise _error(403, "project_lead_approval_required")
+            escalation = bool(approval_request_id and human_card and actor.owner_verified
+                              and is_ceo_approval_actor(actor))
+            if not escalation:
+                raise _error(403, "project_lead_approval_required")
         # The requester must not be able to appoint the very lead who approves
         # their change set; NULL assigned_by (system/CEO seed) stays allowed.
         independent_lead = await conn.fetchval(
@@ -307,7 +328,7 @@ async def decide_change_set(
                    AND assigned_by IS DISTINCT FROM $4::uuid)""",
             tenant_id, row["project"], actor.session_id, str(row["requested_by"]),
         )
-        if not independent_lead:
+        if lead and not independent_lead:
             raise _error(403, "project_lead_self_assigned_denied")
     elif required_role == "independent_reviewer":
         reviewer = await conn.fetchval(
@@ -318,6 +339,21 @@ async def decide_change_set(
         )
         if not reviewer:
             raise _error(403, "independent_review_required")
+    if escalation:
+        try:
+            audit = json.loads(reason)
+        except (ValueError, TypeError):
+            audit = {"reason": reason}
+        if not isinstance(audit, dict):
+            audit = {"reason": reason}
+        audit.update(escalation="ceo_over_project_lead", decider_user_id=actor.user_id,
+                     requester_session_id=str(row["requested_by"]))
+        reason = json.dumps(audit, ensure_ascii=False)
+        structlog.get_logger(__name__).info(
+            "changeset_project_lead_ceo_escalation", change_set_id=change_set_id,
+            request_id=approval_request_id, decider_user_id=actor.user_id,
+            requester_session_id=str(row["requested_by"]), decision=desired,
+        )
     if route:
         await conn.execute(
             """INSERT INTO work_item_change_set_approval_decisions

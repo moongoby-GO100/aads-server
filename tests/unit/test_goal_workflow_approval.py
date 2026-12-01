@@ -571,3 +571,43 @@ def test_goal_workflow_approval_ttl_days_fallback(monkeypatch):
     assert goal_workflow_approval_ttl_days() == 14
     monkeypatch.setenv("GOAL_WORKFLOW_APPROVAL_TTL_DAYS", "21")
     assert goal_workflow_approval_ttl_days() == 21
+
+
+@pytest.mark.parametrize('decision,unexpired,reuse', [
+    ('pending', False, False), ('rejected', True, False), ('denied', True, False),
+    ('approved', False, False), ('pending', True, True), ('pending', None, True),
+    ('approved', True, True), ('approved', None, False),
+])
+def test_route_card_reuse_requires_eligible_decision_and_expiry(decision, unexpired, reuse, monkeypatch):
+    import app.services.goal_workflow_approval as module
+    logs = []
+
+    class Logger:
+        def info(self, *args, **kwargs):
+            logs.append((args, kwargs))
+
+    monkeypatch.setattr(module.structlog, 'get_logger', lambda *a: Logger())
+
+    class ExistingCardConn(RouteInsertConn):
+        async def fetchrow(self, sql, *args):
+            if 'FROM agent_permission_requests' in sql:
+                if "decision='pending'" in sql:
+                    assert "expires_at IS NULL OR expires_at > now()" in sql
+                    assert "decision='approved' AND expires_at > now()" in sql
+                    eligible = ((decision == 'pending' and unexpired is not False)
+                                or (decision == 'approved' and unexpired is True))
+                    return {'id': 'old-card'} if eligible else None
+                return {'id': 'old-card'}
+            return await super().fetchrow(sql, *args)
+
+    conn = ExistingCardConn()
+    result = asyncio.run(route_change_set(conn, tenant_id=TENANT, change_set_id=CHANGE, actor=actor()))
+    assert len(conn.permission_inserts) == (0 if reuse else 1)
+    assert result['approval_request_id'] == ('old-card' if reuse else 'req-new-1')
+    sql, args = conn.route_inserts[0]
+    assert 'SET approval_request_id=EXCLUDED.approval_request_id' in sql
+    assert "approval_routes.state='pending'" in sql
+    assert args[-1] == result['approval_request_id']
+    assert bool(logs) is not reuse
+    if logs:
+        assert logs[0][0] == ('changeset_card_reissued',)

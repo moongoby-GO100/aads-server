@@ -1728,7 +1728,7 @@ async def resolve_card_actor(conn, *, context, route, session_id=None):
     user_id = str(user.get("user_id") or user.get("id") or "")
     if not user_id or not is_human_principal(context):
         raise HTTPException(403, detail="human_approval_required")
-    if route["required_role"] == "ceo":
+    if route["required_role"] in {"ceo", "project_lead"}:
         # The displayed AI conversation is never the human CEO's identity.
         # Resolve every candidate with the canonical workspace predicate.
         # Choose deterministically among qualified sessions, independent of activity.
@@ -1745,7 +1745,8 @@ async def resolve_card_actor(conn, *, context, route, session_id=None):
             )
             if is_ceo_approval_actor(actor) and actor.owner_verified:
                 return actor
-        raise HTTPException(403, detail="ceo_approval_required")
+        if route["required_role"] == "ceo":
+            raise HTTPException(403, detail="ceo_approval_required")
     return await resolve_actor_scope(
         conn, tenant_id=_tenant_id(context), user_id=user_id,
         actor_session_id=session_id, internal_admin=False,
