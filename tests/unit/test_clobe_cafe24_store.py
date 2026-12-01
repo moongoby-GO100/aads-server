@@ -209,10 +209,13 @@ def test_every_other_clobe_route_still_requires_authentication(obys_client, meth
 def test_only_the_exact_callback_path_is_exempt():
     from app import yeoljeong_main
 
-    # 면제는 정확 경로 둘뿐이다: 클로브 콜백, 직원 가입 화면의 사업자·근무지 목록(읽기 전용).
+    # 면제는 정확 경로뿐이다: 클로브 콜백, /login, 가입 화면 조회 2종, 초대 public-resolve.
     assert yeoljeong_main._AUTH_EXEMPT_EXACT_PATHS == {
         CALLBACK,
+        "/login",
         "/api/v1/yeoljeong-finance/public/join-workplaces",
+        "/api/v1/yeoljeong-finance/public/join-email-check",
+        "/api/v1/yeoljeong-finance/employees/invites/public-resolve",
     }
     assert not any(p.startswith("/api/v1/integrations") for p in yeoljeong_main._AUTH_EXEMPT_PREFIXES)
 

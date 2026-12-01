@@ -158,5 +158,47 @@ class InviteSignupTests(unittest.TestCase):
             self.assertFalse(any('DELETE FROM' in sql for sql in writes))
 
 
+# ── ACCT 운영 앱(app.yeoljeong_main) 인증 미들웨어 통과 ─────────────────
+_PUBLIC_RESOLVE = "/api/v1/yeoljeong-finance/employees/invites/public-resolve"
+
+
+def _acct_client():
+    from fastapi.testclient import TestClient
+    from app import yeoljeong_main
+
+    return TestClient(yeoljeong_main.app, raise_server_exceptions=False)
+
+
+def test_acct_public_resolve_wrong_token_is_404_not_401():
+    from app.services import yeoljeong_finance_service as svc
+
+    with patch.object(svc, "_read", lambda _name: []):
+        res = _acct_client().get(_PUBLIC_RESOLVE, params={"token": "wrong"})
+    assert res.status_code == 404
+    assert res.json()["detail"] == "초대를 찾을 수 없습니다"
+
+
+def test_acct_public_resolve_valid_invite_returns_allowlist_only():
+    from app.services import yeoljeong_finance_service as svc
+
+    invite = {
+        "token": "good-token", "status": "pending", "name": "홍길동", "email": "hong@example.com",
+        "phone": "01012345678", "tenant_id": "t-1", "invite_id": "i-1",
+        "expires_at": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+    }
+    with patch.object(svc, "_read", lambda _name: [invite]):
+        res = _acct_client().get(_PUBLIC_RESOLVE, params={"token": "good-token"})
+    assert res.status_code == 200
+    body = res.json()["invite"]
+    assert set(body) <= {"business_name", "branch", "branch_labels", "name", "email_masked", "phone_masked"}
+    assert "token" not in body and "email" not in body and "phone" not in body
+
+
+def test_acct_resolve_and_accept_still_require_login():
+    client = _acct_client()
+    assert client.get("/api/v1/yeoljeong-finance/employees/invites/resolve", params={"token": "x"}).status_code == 401
+    assert client.post("/api/v1/yeoljeong-finance/employees/invites/accept", json={"token": "x"}).status_code == 401
+
+
 if __name__ == '__main__':
     unittest.main()
