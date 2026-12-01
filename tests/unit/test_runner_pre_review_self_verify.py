@@ -120,9 +120,9 @@ def test_unsafe_is_not_executed(tmp_path):
 
 
 def test_functions_synced_and_gate_precedes_review():
-    other = (ROOT / 'scripts/pipeline-runner.sh.local').read_text()
-    for name in NAMES:
-        assert function(SRC, name) == function(other, name)
+    import filecmp
+    assert filecmp.cmp(ROOT / 'scripts/pipeline-runner.sh',
+                       ROOT / 'scripts/pipeline-runner.sh.local', shallow=False)
     assert SRC.index('if ! pre_review_self_verify') < SRC.index("SET phase='ai_review'")
 
 
@@ -174,12 +174,12 @@ def test_busy_lock_fails_open_and_reaches_review(tmp_path):
                      'echo AI_REVIEW; printf "%s" "$SELF_VERIFY_PREFIX"',
                      DIR=str(tmp_path), INST='## 검증 명령\npytest target',
                      RUNNER_HEAVY_DIR=str(lane), PIPELINE_SELF_VERIFY_LOCK_WAIT_SEC='1',
-                     PIPELINE_SELF_VERIFY_TIMEOUT_SEC='1')
+                     PIPELINE_SELF_VERIFY_LOCK_BUDGET_SEC='1', PIPELINE_SELF_VERIFY_TIMEOUT_SEC='1')
     assert result.returncode == 0
     assert 'self_verify_lock_unavailable' in result.stdout
     assert 'self_verify_failed' not in result.stdout
     assert 'AI_REVIEW' in result.stdout
-    assert 'skipped: lock unavailable' in result.stdout
+    assert 'NOT RUN: lock unavailable' in result.stdout
 
 
 def test_lock_wait_is_outside_test_timeout(tmp_path):
@@ -306,7 +306,8 @@ def test_flock_error_fails_open(tmp_path):
     executable = bin_dir / 'flock'
     executable.write_text('#!/bin/bash\nexit 42\n')
     executable.chmod(0o755)
-    result = gate(tmp_path, 'pytest target', PATH=f'{bin_dir}:{os.environ["PATH"]}')
+    result = gate(tmp_path, 'pytest target', PATH=f'{bin_dir}:{os.environ["PATH"]}',
+                  PIPELINE_SELF_VERIFY_LOCK_BUDGET_SEC='1')
     assert result.returncode == 0
     assert 'self_verify_lock_unavailable' in result.stdout
     assert 'self_verify_failed' not in result.stdout
@@ -699,3 +700,75 @@ def test_other_words_after_verify_not_section(tmp_path, heading):
     inst = f'{heading}\n`pytest tests/unit/x.py`\n'
     result = run(f'self_verify_extract {tmp_path}', inst, raw=True)
     assert result.stdout == 'no_section\t\n'
+
+
+def test_busy_lock_respects_total_budget_and_records_attempts(tmp_path):
+    import fcntl
+    import time
+    (tmp_path / 'target').touch()
+    lane = tmp_path / 'lane'
+    lane.mkdir()
+    with (lane / 'slot-0').open('w') as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        t0 = time.monotonic()
+        result = run('pre_review_self_verify job session "$DIR" "$INST"; printf "%s" "$SELF_VERIFY_PREFIX"',
+                     DIR=str(tmp_path), INST='## 검증 명령\npytest target', RUNNER_HEAVY_DIR=str(lane),
+                     PIPELINE_SELF_VERIFY_LOCK_WAIT_SEC='30', PIPELINE_SELF_VERIFY_LOCK_BUDGET_SEC='2')
+        elapsed = time.monotonic() - t0
+    assert result.returncode == 0
+    assert elapsed < 6
+    assert 'NOT RUN: lock unavailable after' in result.stdout
+    assert '작업자 결함 아님' in result.stdout
+    m = re.search(r'EVENT:self_verify_lock_unavailable:(\{.*\})', result.stdout)
+    assert m and json.loads(m.group(1))['attempts'] >= 1
+
+
+def test_lock_released_within_budget_runs_verification(tmp_path):
+    import fcntl
+    import threading
+    lane = tmp_path / 'lane'
+    lane.mkdir()
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    executable = bin_dir / 'pytest'
+    executable.write_text('#!/bin/bash\nexit 0\n')
+    executable.chmod(0o755)
+    with (lane / 'slot-0').open('w') as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        timer = threading.Timer(1.0, lambda: fcntl.flock(held, fcntl.LOCK_UN))
+        timer.start()
+        try:
+            result = gate(tmp_path, 'pytest target', PATH=f'{bin_dir}:{os.environ["PATH"]}',
+                          PIPELINE_SELF_VERIFY_LOCK_WAIT_SEC='1', PIPELINE_SELF_VERIFY_LOCK_BUDGET_SEC='10')
+        finally:
+            timer.join()
+    assert 'self_verify_pass' in result.stdout
+    assert 'lock_unavailable' not in result.stdout
+
+
+@pytest.mark.parametrize('line', ['- bash scripts/run_unit_tests.sh t', '1. pytest t', '2) pytest t', '* pytest t'])
+def test_list_style_commands_extracted(tmp_path, line):
+    (tmp_path / 't').touch()
+    result = run(f'self_verify_extract {tmp_path}', f'## 검증 명령\n{line}\n', raw=True)
+    assert result.stdout.startswith('command\t')
+
+
+def test_zero_lock_budget_attempts_once(tmp_path):
+    import fcntl
+    lane = tmp_path / 'lane'
+    lane.mkdir()
+    (tmp_path / 'target').touch()
+    with (lane / 'slot-0').open('w') as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        result = run('pre_review_self_verify job session "$DIR" "$INST"; printf "%s" "$SELF_VERIFY_PREFIX"',
+                     DIR=str(tmp_path), INST='## 검증 명령\npytest target', RUNNER_HEAVY_DIR=str(lane),
+                     PIPELINE_SELF_VERIFY_LOCK_WAIT_SEC='30', PIPELINE_SELF_VERIFY_LOCK_BUDGET_SEC='0')
+    match = re.search(r'EVENT:self_verify_lock_unavailable:(\{.*\})', result.stdout)
+    assert match and json.loads(match.group(1))['attempts'] == 1
+    assert 'NOT RUN: lock unavailable after' in result.stdout
+
+
+def test_list_style_unsafe_command_is_not_executed(tmp_path):
+    result = run(f'self_verify_extract {tmp_path}',
+                 '## 검증 명령\n- pytest target; touch unsafe\n', raw=True)
+    assert not result.stdout.startswith('command\t')

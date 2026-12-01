@@ -5575,7 +5575,8 @@ for line in lines:
     chunks = re.findall(r"`([^`\n]+)`", line)
     backticked = bool(chunks)
     if not chunks:
-        chunks = [line.strip()]
+        # 백틱 없는 줄: 줄머리 목록 표지(- * + 1. 1))를 떼고 명령 후보로 본다.
+        chunks = [re.sub(r"^(?:[-*+]|\d+[.)])[ \t]+", "", line.strip())]
     for candidate in chunks:
         candidate = candidate.strip()
         if not candidate or candidate in seen:
@@ -5785,6 +5786,8 @@ pre_review_self_verify() {
     [[ "$secs" =~ ^[1-9][0-9]{0,5}$ ]] || secs=900
     lock_wait="${PIPELINE_SELF_VERIFY_LOCK_WAIT_SEC:-180}"
     [[ "$lock_wait" =~ ^[0-9]{1,6}$ ]] || lock_wait=180
+    local lock_budget="${PIPELINE_SELF_VERIFY_LOCK_BUDGET_SEC:-900}" lock_try lock_attempts=0 lock_waited=0 lock_start lock_left
+    [[ "$lock_budget" =~ ^[0-9]{1,6}$ ]] || lock_budget=900
     local -a argv=()
     while IFS=$'\t' read -r kind cmd; do
         [[ -n "$kind" ]] || continue
@@ -5885,23 +5888,40 @@ for path in paths:
         out=$(mktemp)
         local acquired="${out}.acquired" dir_ready="${out}.dir-ready"
         rc=0
+        lock_start=$SECONDS
+        lock_attempts=0
         # Use the same slot files as heavy-lane shims. Holding slot zero
         # serializes this gate with workers; nested shims must not reacquire it.
-        (
-            cd "$run_cwd" || exit 1
-            lane="${RUNNER_HEAVY_DIR:-/run/aads-runner-heavy}"
-            mkdir -p "$lane" || exit 125
-            : >"$dir_ready"
-            exec 200>>"$lane/slot-0" || exit 125
-            flock -w "$lock_wait" 200 || exit 125
-            : >"$acquired"
-            export AADS_HEAVY_HELD=slot-0
-            if (( is_tsc )) && { [[ "${argv[0]}" == npx ]] || (( ! has_project )); } && [[ ! -x "$binary" ]]; then
-                echo "TypeScript compiler unavailable"
-                exit 127
-            fi
-            timeout "$secs" "${run_argv[@]}"
-        ) >"$out" 2>&1 || rc=$?
+        # 잠금은 총 예산(lock_budget) 안에서만 재시도한다. 모든 시도의 대기는 남은 예산 이하.
+        while :; do
+            lock_left=$(( lock_budget - (SECONDS - lock_start) ))
+            lock_try=$lock_wait
+            (( lock_try > lock_left )) && lock_try=$lock_left
+            if (( lock_attempts == 0 && lock_try < 1 )); then lock_try=1; fi
+            (( lock_try >= 1 )) || break
+            lock_attempts=$(( lock_attempts + 1 ))
+            rc=0
+            (
+                cd "$run_cwd" || exit 1
+                lane="${RUNNER_HEAVY_DIR:-/run/aads-runner-heavy}"
+                mkdir -p "$lane" || exit 125
+                : >"$dir_ready"
+                exec 200>>"$lane/slot-0" || exit 125
+                flock -w "$lock_try" 200 || exit 125
+                : >"$acquired"
+                export AADS_HEAVY_HELD=slot-0
+                if (( is_tsc )) && { [[ "${argv[0]}" == npx ]] || (( ! has_project )); } && [[ ! -x "$binary" ]]; then
+                    echo "TypeScript compiler unavailable"
+                    exit 127
+                fi
+                timeout "$secs" "${run_argv[@]}"
+            ) >"$out" 2>&1 || rc=$?
+            [[ -f "$dir_ready" && ! -f "$acquired" ]] || break
+            lock_left=$(( lock_budget - (SECONDS - lock_start) ))
+            (( lock_left > 0 )) || break
+            sleep 1
+        done
+        lock_waited=$(( SECONDS - lock_start ))
         if [[ ! -f "$dir_ready" ]]; then
             record_runner_event "$jid" "self_verify_skipped_bad_dir" || true
             summary+="[Runner self-verify] skipped: bad directory; AI 검수 진행"$'\n'
@@ -5910,8 +5930,9 @@ for path in paths:
         fi
         rm -f "$dir_ready"
         if [[ ! -f "$acquired" ]]; then
-            record_runner_event "$jid" "self_verify_lock_unavailable" || true
-            summary+="[Runner self-verify] skipped: lock unavailable (wait=${lock_wait}s); AI 검수 진행"$'\n'
+            metadata=$(python3 -c 'import json,sys; print(json.dumps({"waited_s":int(sys.argv[1]), "attempts":int(sys.argv[2])}))' "$lock_waited" "$lock_attempts")
+            record_runner_event "$jid" "self_verify_lock_unavailable" "" "" "" "" "" "" "$metadata" || true
+            summary+="[Runner self-verify] NOT RUN: lock unavailable after ${lock_waited}s (러너 인프라 사유 — 작업자 결함 아님); AI 검수 진행"$'\n'
             rm -f "$out"
             break
         fi
