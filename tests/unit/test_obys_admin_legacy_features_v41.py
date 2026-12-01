@@ -72,7 +72,11 @@ def test_moved_screen_names_are_business_names_not_internal_names():
     out = _node(f"const menu={_menu()};console.log(JSON.stringify(menu.flatMap(g=>g.items.map(x=>x[0]))))")
     routes_block = EXTRAS.split("const ROUTES = {", 1)[1].split("\n  };", 1)[0]
     titles = re.findall(r'title: "([^"]+)"', routes_block)
-    assert len(titles) == len(MOVED)
+    moved_names = {name for _, name in MOVED.values()}
+    assert moved_names <= set(titles)
+    # 이전 화면 외에 같은 ROUTES 에 있는 화면은 계정과목 마스터(e3d7b2c55, 2026-11-24)뿐이다.
+    assert sorted(set(titles) - moved_names) == ["계정과목"]
+    assert len(titles) == len(set(titles))
     tab_labels = re.findall(r'\["[A-Za-z]+", "([^"]+)"\]', routes_block)
     assert len(tab_labels) == 8
     for text in json.loads(out) + titles + tab_labels:
