@@ -162,6 +162,38 @@ BANNED_WORDS = re.compile(
     r"\b(DELETE|UPDATE|TRUNCATE|DROP (TABLE|COLUMN|INDEX|SCHEMA|VIEW|FUNCTION|TYPE|SEQUENCE|CONSTRAINT)|"
     r"ALTER COLUMN|RENAME|SET NOT NULL|SET DATA TYPE|ALTER TYPE)\b")
 
+# DO 블록 면제(좁은 권한 부여 문법). 범용 분할기·문자열 가리기는 두지 않는다:
+# 본문 전체가 아래 문법에 fullmatch 할 때만 안전하다. 허용 리터럴은 GUARD 의 롤 이름 한 곳뿐이다.
+_G_IDENT = r"[a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)?"
+_G_PRIV = (r"(?:SELECT|INSERT|UPDATE|DELETE|TRUNCATE|REFERENCES|TRIGGER|USAGE|EXECUTE|"
+           r"ALL(?: PRIVILEGES)?)")
+_G_ON = r"(?:TABLE |SEQUENCE |ALL TABLES IN SCHEMA |ALL SEQUENCES IN SCHEMA )?"
+_G_LIST = rf"{_G_IDENT}(?: ?, ?{_G_IDENT})*"
+_G_PRIVS = rf"{_G_PRIV}(?: ?, ?{_G_PRIV})*"
+_G_STMT = (rf"(?:GRANT {_G_PRIVS} ON {_G_ON}{_G_LIST} TO {_G_LIST} ?;"
+           rf"|REVOKE {_G_PRIVS} ON {_G_ON}{_G_LIST} FROM {_G_LIST} ?;)")
+_G_STMTS = rf"(?:{_G_STMT} ?)+"
+_G_GUARD = (rf"IF EXISTS ?\( ?SELECT 1 FROM pg_roles WHERE rolname ?= ?'[a-z0-9_]+' ?\) "
+            rf"THEN {_G_STMTS}END IF ?;")
+_GRANT_DO_BODY = re.compile(rf"BEGIN (?:{_G_GUARD}|{_G_STMTS}) ?END ?;?",
+                            re.IGNORECASE | re.ASCII)
+_GRANT_DO_MAX_BODY = 8192
+
+
+def _is_grant_only_do(st: dict) -> bool:
+    """DO $태그$ … $태그$ 한 덩어리이고 본문 전체가 GRANT/REVOKE 문법이면 True."""
+    bodies = st["bodies"]
+    if len(bodies) != 1 or st["shape"] != "DO $BODY$":
+        return False
+    body = bodies[0]
+    if len(body) > _GRANT_DO_MAX_BODY:
+        return False
+    m = re.fullmatch(r"DO\s+(\$[A-Za-z_]*\$)(.*)\1", st["text"],
+                     re.DOTALL | re.IGNORECASE)
+    if not m or m.group(2) != body:
+        return False
+    return _GRANT_DO_BODY.fullmatch(re.sub(r"\s+", " ", body, flags=re.ASCII).strip()) is not None
+
 
 def classify_statement(st: dict) -> str | None:
     """None 이면 안전, 아니면 사유."""
@@ -207,6 +239,8 @@ def classify_statement(st: dict) -> str | None:
             return "INSERT 안의 변경문"
         return None
     if s.startswith("DO "):
+        if _is_grant_only_do(st):
+            return None
         for body in st["bodies"]:
             hit = BANNED_WORDS.search(_norm(re.sub(r"--[^\n]*", " ", body)))
             if hit:

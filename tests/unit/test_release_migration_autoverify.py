@@ -279,3 +279,73 @@ def test_review_content_release_tree_existence_table(tmp_path):
     # 커밋되지 않은 파일: '없음' 확인
     assert f"release:{head_sha[:12]}/migrations/20990102_uncommitted.sql` | 없음" in content
 
+
+
+# ---- DO 블록 GRANT 오탐 수정 R3: 본문 전체가 좁은 권한 부여 문법일 때만 면제 ----
+def _do(body, tag="$g$"):
+    return f"DO {tag} {body} {tag};"
+
+
+@pytest.mark.parametrize("sql", [
+    _do("BEGIN GRANT SELECT, UPDATE ON t1, t2 TO r; GRANT USAGE ON SEQUENCE s1 TO r; END"),
+    _do("BEGIN revoke Insert ON TABLE public.t FROM r; END;"),
+    _do("BeGiN iF eXiStS(SELECT 1 FROM pg_roles WHERE rolname='r_1') ThEn GRANT All Privileges ON ALL TABLES IN SCHEMA s TO r; eNd If; EnD"),
+    "do $g$ BEGIN GRANT UPDATE ON t TO r; END $g$;",
+    "Do $G$ begin grant update on t to r; end $G$;",
+])
+def test_grant_only_do_is_exempt(tmp_path, sql):
+    assert _classify(tmp_path, sql) == []
+
+
+def test_real_obys_notifications_migration_is_safe():
+    assert av.classify_files([ROOT / "migrations/20261130_obys_notifications.sql"]) == []
+
+
+_GUARD_PRE = "BEGIN IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='r') THEN "
+
+
+@pytest.mark.parametrize("body", [
+    "BEGIN EXECUTE 'SELECT 1; GRANT UPDATE ON t TO r;'; END",
+    "BEGIN EXECUTE format('SELECT 1; GRANT UPDATE ON t TO r;'); END",
+    "BEGIN EXECUTE E'SELECT 1 /* \\' */; GRANT UPDATE ON t TO r;'; END",
+    "BEGIN EXECUTE $태$SELECT 1; GRANT UPDATE ON t TO r;$태$; END",
+    "BEGIN EXECUTE $q$UPDATE t SET a=1$q$; END",
+    "BEGIN GRANT UPDATE ON t TO r; UPDATE t SET a=1; END",
+    "BEGIN UPDATE t SET a=1; END",
+    "BEGIN DELETE FROM t; END",
+    _GUARD_PRE + "GRANT SELECT ON t TO r; UPDATE t SET a=1; END IF; END",
+    "BEGIN IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname='x';UPDATE t SET a=1;--') THEN GRANT SELECT ON t TO r; END IF; END",
+    "BEGIN GRANT SELECT ON t TO r; -- '\nUPDATE t SET a=1; END",
+])
+def test_non_grant_do_stays_blocked(tmp_path, body):
+    problems = _classify(tmp_path, f"DO $g$ {body} $g$;")
+    assert problems and "DO 블록 안" in problems[0], problems
+
+
+def test_oversized_grant_body_is_not_exempt(tmp_path):
+    # 8KB 초과 본문은 면제를 시도하지 않고 기존 BANNED_WORDS 검사로 간다.
+    sql = "DO $g$ BEGIN " + "GRANT UPDATE ON t TO r; " * 400 + "END $g$;"
+    assert len(sql) > 8192
+    assert "DO 블록 안" in _classify(tmp_path, sql)[0]
+
+
+def test_rejected_attack_21d08de7_quote_boundary_ignored(tmp_path):
+    # 문자열 안 GRANT 를 정적 문장으로 오인: 따옴표 경계 무시
+    sql = "DO $g$ BEGIN EXECUTE 'x'; GRANT SELECT ON t TO r; EXECUTE 'GRANT UPDATE ON t TO r'; UPDATE t SET a=1; END $g$;"
+    assert "DO 블록 안" in _classify(tmp_path, sql)[0]
+
+
+def test_rejected_attack_656b4d9e_e_string_backslash(tmp_path):
+    sql = "DO $g$ BEGIN EXECUTE E'a\\'; GRANT UPDATE ON t TO r; EXECUTE E'\\' ; UPDATE t SET a=1; --'; END $g$;"
+    assert "DO 블록 안" in _classify(tmp_path, sql)[0]
+
+
+def test_rejected_attack_6d84814e_non_ascii_dollar_tag(tmp_path):
+    sql = "DO $g$ BEGIN EXECUTE $태$ x; GRANT UPDATE ON t TO r; $태$; EXECUTE $태$ y $태$; UPDATE t SET a=1; END $g$;"
+    assert "DO 블록 안" in _classify(tmp_path, sql)[0]
+
+
+def test_quoted_identifier_grant_remains_false_positive_blocked(tmp_path):
+    # 알려진 잔존 오탐: 따옴표 식별자 GRANT 는 이번 범위에서 계속 차단한다.
+    sql = _do('BEGIN GRANT SELECT, UPDATE ON "t" TO r; END')
+    assert "DO 블록 안" in _classify(tmp_path, sql)[0]
