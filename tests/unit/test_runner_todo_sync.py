@@ -1,0 +1,326 @@
+"""Runner TODO lifecycle tests using an in-memory connection."""
+import ast
+import asyncio
+from functools import wraps
+import copy
+import json
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from app.services import runner_todo_sync as sync
+
+NOW = datetime.now(timezone.utc)
+SID = str(uuid4())
+
+
+def job(status='queued', **kwargs):
+    return dict(job_id='runner-1234abcd', chat_session_id=SID, instruction='TITLE: 테스트 업무',
+                status=status, phase=status, created_at=NOW-timedelta(hours=1),
+                updated_at=NOW, **kwargs)
+
+
+class Connection:
+    def __init__(self, jobs):
+        self.jobs = jobs
+        self.todos = []
+        self.writes = 0
+        self.locked = False
+
+    @asynccontextmanager
+    async def transaction(self):
+        yield self
+
+    @asynccontextmanager
+    async def acquire(self):
+        yield self
+
+    async def execute(self, sql, *args):
+        if 'pg_advisory_xact_lock' in sql:
+            self.locked = True
+            return
+        self.writes += 1
+        assert self.locked
+        if sql.startswith('INSERT'):
+            sid, title, status, source, meta = args
+            self.todos.append(dict(id=uuid4(), session_id=sid, title=title, status=status,
+                                   source=source, metadata=json.loads(meta), updated_at=NOW,
+                                   created_at=NOW))
+        elif sql.startswith('UPDATE'):
+            tid, title, status, meta = args
+            row = next(r for r in self.todos if r['id'] == tid)
+            row.update(title=title, status=status, metadata=json.loads(meta), updated_at=NOW)
+        else:
+            raise AssertionError(sql)
+
+    async def fetchval(self, sql, *args):
+        assert 'pg_try_advisory_xact_lock' in sql
+        self.locked = True
+        return True
+
+    async def fetchrow(self, sql, *args):
+        sid = args[0]
+        key, value = args[1:] if len(args) == 3 else ('card_id', args[1])
+        return next((copy.deepcopy(t) for t in self.todos if str(t['session_id']) == str(sid)
+                     and t['metadata'].get(key) == value), None)
+
+    async def fetch(self, sql, *args):
+        if 'FROM chat_todo_items' in sql:
+            return [copy.deepcopy(t) for t in self.todos if t['source'] == 'approved_card'
+                    and t['status'] in ('pending', 'in_progress')]
+        assert 'FROM pipeline_jobs' in sql
+        if 'status=ANY' in sql:
+            statuses, cutoff = args
+            return [copy.deepcopy(j) for j in self.jobs if j['chat_session_id'] is not None
+                    and (j['status'] in statuses or j['updated_at'] >= cutoff)]
+        if 'instruction ~' in sql:
+            return [copy.deepcopy(j) for j in self.jobs if str(j['chat_session_id']) == args[0]]
+        sid, cutoff = args
+        return [copy.deepcopy(j) for j in self.jobs if str(j['chat_session_id']) == sid
+                and (j['created_at'] <= cutoff if 'created_at <=' in sql else j['created_at'] > cutoff)]
+
+
+def run_async(func):
+    @wraps(func)
+    def run(*args, **kwargs):
+        return asyncio.run(func(*args, **kwargs))
+    return run
+
+
+@pytest.fixture
+def db(monkeypatch):
+    db = Connection([job()])
+    monkeypatch.setattr(sync, 'get_pool', lambda: db)
+    monkeypatch.setenv('RUNNER_TODO_SYNC_ENABLED', '1')
+    return db
+
+
+@run_async
+async def test_idempotent_queued(db):
+    await sync.sync_runner_todos()
+    await sync.sync_runner_todos()
+    assert len(db.todos) == 1
+    assert db.todos[0]['status'] == 'pending'
+    assert db.todos[0]['title'] == '[대기] 테스트 업무 (runner-1234abcd)'
+    assert db.writes == 1
+
+
+@run_async
+async def test_transitions(db):
+    for status, label, todo_status in [('running', '작업 중', 'in_progress'),
+                                      ('awaiting_approval', '승인 대기', 'in_progress'),
+                                      ('done', '완료', 'completed')]:
+        db.jobs[0].update(status=status, phase=status)
+        await sync.sync_runner_todos()
+        assert db.todos[0]['status'] == todo_status
+        assert db.todos[0]['title'].startswith(f'[{label}]')
+    audit = db.todos[0]['metadata']['audit']
+    assert len(audit) == 1
+    assert audit[0]['source'] == 'runner_todo_sync'
+
+
+@run_async
+async def test_review_failure_and_retry(db):
+    db.jobs[0].update(status='review_failed', phase='review_failed')
+    await sync.sync_runner_todos()
+    assert db.todos[0]['status'] == 'pending'
+    successor = job()
+    successor.update(job_id='runner-abcdef12', instruction='RETRY_OF_LINK: runner-1234abcd')
+    db.jobs.append(successor)
+    await sync.sync_runner_todos()
+    assert db.todos[0]['status'] == 'skipped'
+    assert db.todos[0]['metadata']['reason'] == '재작업 runner-abcdef12 로 이어짐'
+
+
+@pytest.mark.parametrize('status', ['rejected_done', 'cancelled', 'push_only_by_directive'])
+@run_async
+async def test_terminal(db, status):
+    db.jobs[0].update(status=status, phase=status)
+    await sync.sync_runner_todos()
+    assert db.todos[0]['status'] == ('completed' if status == 'push_only_by_directive' else 'skipped')
+
+
+@run_async
+async def test_lookback_and_null_session(db):
+    db.jobs[0].update(chat_session_id=None)
+    old = job('done')
+    old['updated_at'] = NOW-timedelta(hours=49)
+    db.jobs.append(old)
+    await sync.sync_runner_todos()
+    assert not db.todos
+
+
+@run_async
+async def test_heartbeat(db):
+    db.jobs[0].update(status='running', phase='claude_code_work')
+    await sync.sync_runner_todos()
+    db.todos[0]['updated_at'] = NOW-timedelta(minutes=31)
+    await sync.sync_runner_todos()
+    assert db.writes == 2
+    assert db.todos[0]['updated_at'] == NOW
+    assert 'audit' not in db.todos[0]['metadata']
+    await sync.sync_runner_todos()
+    assert db.writes == 2
+
+
+@run_async
+async def test_failed_after_day(db):
+    db.jobs[0].update(status='error', phase='error', updated_at=NOW-timedelta(hours=25))
+    await sync.sync_runner_todos()
+    assert db.todos[0]['status'] == 'failed'
+
+
+def card():
+    return dict(id=str(uuid4()), decision='approved', active=True,
+                action_summary='TITLE: 재작업 승인\nrunner-1234abcd', decided_at=NOW)
+
+
+@run_async
+async def test_card_submitted_after_decision(db):
+    db.jobs = []
+    rows = [card()]
+    await sync.ensure_approved_card_todos(db, SID, rows)
+    assert db.todos[0]['status'] == 'pending'
+    successor = job()
+    successor.update(job_id='runner-abcdef12', instruction='RETRY_OF_LINK: runner-1234abcd',
+                     created_at=NOW+timedelta(seconds=1))
+    db.jobs.append(successor)
+    await sync.sync_runner_todos()
+    assert db.todos[0]['status'] == 'completed'
+    assert db.todos[0]['metadata']['reason'] == '제출됨: runner-abcdef12'
+    await sync.ensure_approved_card_todos(db, SID, rows)
+    assert db.todos[0]['status'] == 'completed'
+
+
+@run_async
+async def test_existing_submission_and_prompt(db):
+    successor = job()
+    successor.update(job_id='runner-abcdef12', instruction='REWORK_OF: runner-1234abcd')
+    db.jobs.append(successor)
+    rows = [card()]
+    await sync.ensure_approved_card_todos(db, SID, rows)
+    assert db.todos[0]['status'] == 'skipped'
+    assert '중복 제출 금지' in db.todos[0]['metadata']['reason']
+    # Load the pure formatter without importing unrelated API dependencies.
+    tree = ast.parse(Path('app/api/project_docs.py').read_text())
+    func = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_next_step_decision_prompt')
+    namespace = {'re': __import__('re')}
+    exec(compile(ast.Module(body=[func], type_ignores=[]), '<prompt>', 'exec'), namespace)
+    assert '(이미 제출됨: runner-abcdef12)' in namespace[func.name](rows)
+
+
+@run_async
+async def test_card_age_and_manual_completion(db):
+    db.jobs = []
+    row = card()
+    row['decided_at'] = NOW-timedelta(hours=3)
+    await sync.ensure_approved_card_todos(db, SID, [row])
+    await sync.sync_runner_todos()
+    assert db.todos[0]['title'].startswith('[승인됨·미제출 2h+]')
+    db.todos[0]['status'] = 'completed'
+    await sync.sync_runner_todos()
+    assert db.todos[0]['status'] == 'completed'
+
+
+@run_async
+async def test_disabled(db, monkeypatch):
+    monkeypatch.setenv('RUNNER_TODO_SYNC_ENABLED', 'false')
+    await sync.sync_runner_todos()
+    await sync.ensure_approved_card_todos(db, SID, [card()])
+    assert db.writes == 0
+    assert not db.locked
+
+
+@pytest.mark.parametrize('link', ['RETRY_OF_LINK', 'REWORK_OF', 'AUTO_REWORK_OF'])
+@run_async
+async def test_retry_links_and_session_isolation(db, link):
+    db.jobs[0].update(status='error', phase='review_failed')
+    successor = job()
+    successor.update(job_id='runner-abcdef12', instruction=f'{link}: runner-1234abcd',
+                     chat_session_id=str(uuid4()))
+    db.jobs.append(successor)
+    await sync.sync_runner_todos()
+    assert db.todos[0]['status'] == 'pending'
+    successor['chat_session_id'] = SID
+    await sync.sync_runner_todos()
+    assert db.todos[0]['status'] == 'skipped'
+
+
+@pytest.mark.parametrize('flag', ['0', 'false', 'FALSE'])
+@run_async
+async def test_disable_values(db, monkeypatch, flag):
+    monkeypatch.setenv('RUNNER_TODO_SYNC_ENABLED', flag)
+    assert await sync.sync_runner_todos() == {'enabled': False}
+    assert db.writes == 0
+
+
+@pytest.mark.parametrize('existing', [True, False])
+@pytest.mark.parametrize('link', ['RETRY_OF_LINK', 'REWORK_OF', 'AUTO_REWORK_OF'])
+@run_async
+async def test_card_requires_successor_link(db, existing, link):
+    created_at = NOW-timedelta(seconds=1) if existing else NOW+timedelta(seconds=1)
+    db.jobs[0].update(instruction=f'{link}: runner-1234abcd', created_at=created_at)
+    unrelated = job()
+    unrelated.update(job_id='runner-abcdef12', instruction='본문 참고 runner-1234abcd', created_at=created_at)
+    db.jobs.append(unrelated)
+    assert await sync._card_successor(db, SID, {'runner-1234abcd'}, NOW, existing=existing) is None
+    unrelated['instruction'] = f'{link}: runner-1234abcd'
+    assert await sync._card_successor(db, SID, {'runner-1234abcd'}, NOW, existing=existing) == 'runner-abcdef12'
+
+
+@pytest.mark.parametrize('phase', ['rejected_done', 'cancelled'])
+@pytest.mark.parametrize('existing', [True, False])
+@run_async
+async def test_card_terminal_phase_overrides_done(db, phase, existing):
+    successor = job('done')
+    successor.update(job_id='runner-abcdef12', phase=phase, instruction='REWORK_OF: runner-1234abcd',
+                     created_at=NOW-timedelta(seconds=1) if existing else NOW+timedelta(seconds=1))
+    db.jobs = [successor]
+    assert sync.state_of(successor, [], NOW)[:2] == ('skipped', '반려' if phase == 'rejected_done' else '취소')
+    rows = [card()]
+    await sync.ensure_approved_card_todos(db, SID, rows)
+    assert 'already_submitted_job_id' not in rows[0]
+    await sync.sync_runner_todos()
+    todo = next(t for t in db.todos if t['source'] == 'approved_card')
+    assert todo['status'] == 'pending'
+
+
+@run_async
+async def test_approval_skips_busy_lock(db, monkeypatch):
+    async def busy(*args):
+        return False
+    monkeypatch.setattr(db, 'fetchval', busy)
+    await sync.ensure_approved_card_todos(db, SID, [card()])
+    assert not db.todos
+    assert db.writes == 0
+
+
+@pytest.mark.parametrize('terminal', ['completed', 'skipped', 'failed'])
+@pytest.mark.parametrize('submitted', [True, False])
+@run_async
+async def test_card_terminal_change_after_scan_is_preserved(db, monkeypatch, terminal, submitted):
+    db.jobs = []
+    await sync.ensure_approved_card_todos(db, SID, [card()])
+    if submitted:
+        successor = job()
+        successor.update(job_id='runner-abcdef12', instruction='REWORK_OF: runner-1234abcd',
+                         created_at=NOW+timedelta(seconds=1), chat_session_id=SID)
+        db.jobs = [successor]
+        await sync.sync_runner_todos()
+        # Restore the card to the scanned active state before injecting the race.
+        db.todos[0]['status'] = 'pending'
+    original = db.fetchrow
+    async def concurrent_completion(sql, *args):
+        if 'FOR UPDATE' in sql:
+            db.todos[0]['status'] = terminal
+            db.todos[0]['title'] = '사용자 결정'
+        return await original(sql, *args)
+    monkeypatch.setattr(db, 'fetchrow', concurrent_completion)
+    before = db.writes
+    await sync.sync_runner_todos()
+    assert db.todos[0]['status'] == terminal
+    assert db.todos[0]['title'] == '사용자 결정'
+    assert db.writes == before

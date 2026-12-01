@@ -1341,6 +1341,10 @@ async def lifespan(app: FastAPI):
             return _scheduler_add_job(_active_only_background_job(job_name, func), *args, **kwargs)
 
         scheduler.add_job = _add_active_only_job
+        # 러너 업무/승인 카드 TODO 를 전 세션에 동기화
+        from app.services.runner_todo_sync import sync_runner_todos
+        scheduler.add_job(sync_runner_todos, "interval", seconds=60,
+                          id="runner_todo_sync", max_instances=1, coalesce=True)
         # 2분마다 규칙 평가
         scheduler.add_job(_run_alert_evaluation, "interval", minutes=2, id="alert_eval")
         # 30초마다 자율복구 사이클

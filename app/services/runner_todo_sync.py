@@ -1,0 +1,171 @@
+"""Synchronize durable runner work and approved proposals with session TODOs."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import uuid
+from datetime import datetime, timedelta, timezone
+
+from app.core.db_pool import get_pool
+from app.services.chat_todo_service import _append_audit, _normalize_metadata
+
+ACTIVE = ('queued', 'running', 'awaiting_approval', 'claude_code_work', 'ai_review',
+          'revision', 'deploying', 'verifying')
+LINK = re.compile(r'^\s*(?:RETRY_OF_LINK|REWORK_OF|AUTO_REWORK_OF)\s*:\s*(runner-[0-9a-f]{8})\b', re.M)
+RUNNER_ID = re.compile(r'\brunner-[0-9a-f]{8}\b')
+
+
+def enabled():
+    return os.getenv('RUNNER_TODO_SYNC_ENABLED', '1').lower() not in ('0', 'false')
+
+
+def title_of(text, *, limit=None):
+    match = re.search(r'^\s*TITLE:\s*(.+)$', text or '', re.M)
+    title = match.group(1).strip() if match else next(
+        (s.strip() for s in (text or '').splitlines()
+         if s.strip() and not s.lstrip().startswith('#')), '러너 업무')[:60]
+    return title[:limit] if limit else title
+
+
+def state_of(job, jobs, now):
+    status, phase = job['status'], job.get('phase')
+    state = phase if phase in ('push_only_by_directive', 'rejected_done', 'cancelled') else status
+    reason = ''
+    if state in ('done', 'push_only_by_directive'):
+        return 'completed', '완료', reason
+    if state in ('rejected_done', 'cancelled'):
+        return 'skipped', '반려' if state == 'rejected_done' else '취소', state
+    if state in ('error', 'review_failed') or phase in ('error', 'review_failed'):
+        successor = next((j for j in jobs if j['job_id'] != job['job_id']
+                          and str(j['chat_session_id']) == str(job['chat_session_id'])
+                          and job['job_id'] in LINK.findall(j.get('instruction') or '')), None)
+        if successor:
+            reason = f"재작업 {successor['job_id']} 로 이어짐"
+            return 'skipped', '검수 실패·결정 필요', reason
+        return ('failed' if now - job['updated_at'] >= timedelta(hours=24) else 'pending',
+                '검수 실패·결정 필요', '24시간 결정 없음' if now - job['updated_at'] >= timedelta(hours=24) else '')
+    if state == 'queued':
+        return 'pending', '대기', reason
+    return 'in_progress', '승인 대기' if state == 'awaiting_approval' or phase == 'awaiting_approval' else '작업 중', reason
+
+
+async def _lock(conn, *, wait=True):
+    if not wait:
+        return await conn.fetchval("SELECT pg_try_advisory_xact_lock(hashtext('runner_todo_sync'))")
+    await conn.execute("SELECT pg_advisory_xact_lock(hashtext('runner_todo_sync'))")
+
+
+async def _save(conn, *, session_id, key, value, title, status, source, metadata, now, heartbeat=False, preserve_terminal=False):
+    row = await conn.fetchrow(
+        "SELECT * FROM chat_todo_items WHERE session_id=$1 AND metadata->>$2=$3 ORDER BY created_at LIMIT 1 FOR UPDATE",
+        uuid.UUID(str(session_id)), key, value)
+    old = dict(row) if row else None
+    if preserve_terminal and old and old['status'] in ('completed', 'skipped', 'failed'):
+        return
+    merged = _normalize_metadata(old.get('metadata') if old else {})
+    merged.update(metadata)
+    if old and old['status'] != status:
+        merged = _append_audit(merged, action='status_change', source='runner_todo_sync',
+                               detail={'from': old['status'], 'to': status, 'reason': merged.get('reason', '')})
+    if not old:
+        await conn.execute(
+            "INSERT INTO chat_todo_items(session_id,title,status,source,metadata,completed_at) VALUES($1,$2,$3,$4,$5::jsonb,"
+            "CASE WHEN $3 IN ('completed','skipped','failed') THEN NOW() ELSE NULL END)",
+            uuid.UUID(str(session_id)), title, status, source, json.dumps(merged, ensure_ascii=False))
+        return
+    if (old['title'] != title or old['status'] != status or merged != _normalize_metadata(old['metadata'])
+            or (heartbeat and now - old['updated_at'] >= timedelta(minutes=30))):
+        await conn.execute(
+            "UPDATE chat_todo_items SET title=$2,status=$3,metadata=$4::jsonb,updated_at=NOW(), "
+            "completed_at=CASE WHEN $3 IN ('completed','skipped','failed') THEN COALESCE(completed_at,NOW()) ELSE NULL END WHERE id=$1",
+            old['id'], title, status, json.dumps(merged, ensure_ascii=False))
+
+
+async def _card_successor(conn, session_id, ids, decided_at, *, existing):
+    if not ids:
+        return None
+    rows = await conn.fetch(
+        "SELECT job_id,instruction,status,phase,created_at FROM pipeline_jobs WHERE chat_session_id=$1 "
+        "AND created_at " + ('<=' if existing else '>') + " $2 ORDER BY created_at,job_id",
+        str(session_id), decided_at)
+    for row in rows:
+        if row['job_id'] in ids:
+            continue
+        state = row['phase'] if row.get('phase') in ('push_only_by_directive', 'rejected_done', 'cancelled') else row['status']
+        if state in ('rejected_done', 'cancelled'):
+            continue
+        if existing and state not in (*ACTIVE, 'done', 'push_only_by_directive'):
+            continue
+        if ids.intersection(LINK.findall(row['instruction'] or '')):
+            return row['job_id']
+    return None
+
+
+async def ensure_approved_card_todos(conn, session_id, rows):
+    """Called inside the approval path; annotate rows for the decision prompt."""
+    if not enabled():
+        return
+    now = datetime.now(timezone.utc)
+    async with conn.transaction():
+        if not await _lock(conn, wait=False):
+            return
+        for row in rows:
+            if row['decision'] != 'approved' or not row['active']:
+                continue
+            text = str(row['action_summary'])
+            decided_at = row.get('decided_at') or now
+            ids = set(RUNNER_ID.findall(text))
+            successor = await _card_successor(conn, session_id, ids, decided_at, existing=True)
+            if successor:
+                row['already_submitted_job_id'] = successor
+            # Preserve a model-completed card on repeated approval callbacks.
+            old = await conn.fetchrow(
+                "SELECT * FROM chat_todo_items WHERE session_id=$1 AND metadata->>'card_id'=$2 LIMIT 1",
+                uuid.UUID(str(session_id)), str(row['id']))
+            if old:
+                continue
+            await _save(conn, session_id=session_id, key='card_id', value=str(row['id']),
+                        title=f'[승인됨·미제출] {title_of(text, limit=60)}',
+                        status='skipped' if successor else 'pending', source='approved_card', now=now,
+                        metadata={'card_id': str(row['id']), 'kind': 'approved_card',
+                                  'runner_ids': sorted(ids), 'decided_at': decided_at.isoformat(),
+                                  'card_title': title_of(text, limit=60),
+                                  'reason': f'이미 제출됨: {successor} — 중복 제출 금지' if successor else ''})
+
+
+async def sync_runner_todos(*, lookback_hours=48) -> dict:
+    if not enabled():
+        return {'enabled': False}
+    now = datetime.now(timezone.utc)
+    async with get_pool().acquire() as conn:
+        async with conn.transaction():
+            await _lock(conn)
+            jobs = [dict(r) for r in await conn.fetch(
+                "SELECT job_id,chat_session_id,instruction,status,phase,updated_at,created_at FROM pipeline_jobs "
+                "WHERE chat_session_id IS NOT NULL AND (status=ANY($1::text[]) OR updated_at >= $2)",
+                list(ACTIVE), now - timedelta(hours=lookback_hours))]
+            for job in jobs:
+                # Successors may be outside the lookback; do not create TODOs for them.
+                linked = await conn.fetch(
+                    "SELECT job_id,chat_session_id,instruction FROM pipeline_jobs WHERE chat_session_id=$1 "
+                    "AND instruction ~ $2 ORDER BY created_at,job_id",
+                    str(job['chat_session_id']), r'(RETRY_OF_LINK|REWORK_OF|AUTO_REWORK_OF)\s*:\s*' + job['job_id']) if job['status'] in ('error', 'review_failed') or job.get('phase') in ('error', 'review_failed') else []
+                status, label, reason = state_of(job, [dict(j) for j in linked], now)
+                await _save(conn, session_id=job['chat_session_id'], key='runner_job_id', value=job['job_id'],
+                            title=f"[{label}] {title_of(job.get('instruction'))} ({job['job_id']})",
+                            status=status, source='runner_job', now=now, heartbeat=job['status'] in ACTIVE,
+                            metadata={'runner_job_id': job['job_id'], 'runner_phase': job.get('phase'),
+                                      'runner_status': job['status'], 'kind': 'runner_job', 'reason': reason})
+            cards = await conn.fetch("SELECT * FROM chat_todo_items WHERE source='approved_card' AND status IN ('pending','in_progress')")
+            for card in cards:
+                meta = _normalize_metadata(card['metadata'])
+                decided_at = datetime.fromisoformat(meta['decided_at'])
+                successor = await _card_successor(conn, card['session_id'], set(meta['runner_ids']), decided_at, existing=False)
+                label = '승인됨·미제출 2h+' if now - decided_at >= timedelta(hours=2) else '승인됨·미제출'
+                if successor:
+                    meta['reason'] = f'제출됨: {successor}'
+                await _save(conn, session_id=card['session_id'], key='card_id', value=meta['card_id'],
+                            title=f"[{label}] {meta['card_title']}", status='completed' if successor else card['status'],
+                            source='approved_card', metadata=meta, now=now, preserve_terminal=True)
+    return {'enabled': True, 'jobs': len(jobs), 'cards': len(cards)}

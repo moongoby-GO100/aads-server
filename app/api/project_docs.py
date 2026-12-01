@@ -1377,6 +1377,8 @@ def _next_step_decision_prompt(rows: list[dict]) -> str:
             if not re.search(r"^REMEDIATION_PURPOSE: failed_link_retry[ \t\r]*$", summary, re.MULTILINE):
                 summary = summary[:1000]
             lines.append(f"{i}. {summary}")
+            if row.get("already_submitted_job_id"):
+                lines.append(f"(이미 제출됨: {row['already_submitted_job_id']})")
         lines.extend([
             "", "위 승인 항목을 모두 수행하고 항목별 결과를 보고하세요. "
             "이미 끝난 항목은 다시 실행하지 말고 완료 근거를 확인하세요. "
@@ -1515,7 +1517,7 @@ async def _notify_chat_of_approval_decision(
                         SELECT source_message_id
                         FROM agent_permission_requests WHERE id = $2::uuid
                     )
-                    SELECT r.id::text AS id, r.action_summary, r.decision,
+                    SELECT r.id::text AS id, r.action_summary, r.decision, r.decided_at,
                            r.expires_at > NOW() AS active,
                            r.source_message_id::text AS source_message_id
                     FROM agent_permission_requests r, anchor a
@@ -1527,6 +1529,11 @@ async def _notify_chat_of_approval_decision(
                     """,
                     sid, request_id,
                 )]
+                try:
+                    from app.services.runner_todo_sync import ensure_approved_card_todos
+                    await ensure_approved_card_todos(conn, sid, proposal_rows)
+                except Exception as exc:
+                    logger.warning("approval_todo_sync_failed", request_id=request_id, error=str(exc))
                 if proposal_rows:
                     proposal_key = proposal_rows[0]["source_message_id"] or request_id
                 remaining = any(
