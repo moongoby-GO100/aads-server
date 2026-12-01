@@ -66,7 +66,7 @@ def env(monkeypatch):
 
     async def fake_actor(conn, *, tenant_id, user_id, actor_session_id, internal_admin=False):
         return gwh.ActorScope(tenant_id=tenant_id, session_id=actor_session_id, role_key="CTO",
-                              project=conn.sess_project, workspace_kind="project", user_id=user_id)
+                              project=conn.sess_project, workspace_kind="project", user_id=user_id, owner_verified=True)
 
     calls = {"cs": [], "route": [], "item": []}
 
@@ -216,3 +216,109 @@ def test_malformed_session_rejected_before_any_query(env, name, inp, bad_session
     res = _run(name, _NoQueryConn(), inp, mp, session=bad_session)
     assert res["error"] == "execute_session_required"
     assert calls["cs"] == [] and calls["item"] == []
+
+
+def test_decide_schema_and_dispatch():
+    from app.services import tool_registry as tr
+    from app.services.tool_executor import ToolExecutor
+    schema = tr._TOOLS["work_item_change_set_decide"]["input_schema"]
+    assert set(schema["required"]) == {"change_set_id", "decision"}
+    assert schema["properties"]["decision"]["enum"] == ["approve", "reject"]
+    assert "work_item_change_set_decide" in tr._GROUPS["action"]
+    assert hasattr(ToolExecutor, "_work_item_change_set_decide")
+
+
+def test_decide_delegates_with_session_actor(env):
+    from app.services import goal_workflow_approval as gwa
+    mp, _ = env
+    calls = []
+    async def decide(conn, **kwargs):
+        calls.append(kwargs)
+        return {"id": TARGET, "state": "approved"}
+    mp.setattr(gwa, "decide_change_set", decide)
+    result = _run("_work_item_change_set_decide", FakeConn(),
+                  {"change_set_id": TARGET, "decision": "approve", "reason": "좋음"}, mp)
+    assert result == {"id": TARGET, "state": "approved"}
+    assert calls[0]["actor"].session_id == SESSION
+    assert calls[0]["actor"].owner_verified is False
+    assert calls[0]["tenant_id"] == TENANT and calls[0]["change_set_id"] == TARGET
+    assert calls[0]["approve"] is True and calls[0]["reason"] == "좋음"
+    assert "approval_request_id" not in calls[0]
+
+
+def test_decide_reject_requires_reason(env):
+    from app.services import goal_workflow_approval as gwa
+    mp, _ = env
+    async def unexpected(*args, **kwargs):
+        raise AssertionError("decision must not be called")
+    mp.setattr(gwa, "decide_change_set", unexpected)
+    result = _run("_work_item_change_set_decide", _NoQueryConn(),
+                  {"change_set_id": TARGET, "decision": "reject"}, mp)
+    assert result["error"] == "reason_required"
+
+
+def test_decide_preserves_service_error(env):
+    from fastapi import HTTPException
+    from app.services import goal_workflow_approval as gwa
+    mp, _ = env
+    async def denied(*args, **kwargs):
+        raise HTTPException(status_code=403, detail={"code": "self_approval_denied"})
+    mp.setattr(gwa, "decide_change_set", denied)
+    result = _run("_work_item_change_set_decide", FakeConn(),
+                  {"change_set_id": TARGET, "decision": "approve"}, mp)
+    assert result["error"] == "self_approval_denied"
+    assert "self_approval_denied" in result["message"]
+
+
+class DecisionConn(FakeConn):
+    def __init__(self, role):
+        super().__init__()
+        self.role = role
+        self.row = {"id": TARGET, "state": "pending", "risk_tier": "A3",
+                    "requested_by": GOAL, "project": "AADS"}
+
+    async def fetchrow(self, sql, *args):
+        if "JOIN chat_workspaces" in sql:
+            return {"session_id": SESSION, "role_key": "CEO" if self.role == "ceo" else "CTO",
+                    "project": "CEO" if self.role == "ceo" else "AADS",
+                    "workspace_name": "[CEO] 통합지시" if self.role == "ceo" else "AADS",
+                    "display_name": "", "user_id": self.user_id}
+        if "SELECT * FROM work_item_change_sets" in sql:
+            return self.row
+        if "SELECT r.* FROM work_item_change_set_approval_routes" in sql:
+            return {"id": MILESTONE, "required_role": self.role, "approval_request_id": GOAL}
+        if "UPDATE work_item_change_sets SET state" in sql:
+            return {**self.row, "state": args[1]}
+        return await super().fetchrow(sql, *args)
+
+    async def fetchval(self, sql, *args):
+        if "FROM project_role_assignments" in sql:
+            return True
+        if "work_item_change_set_approval_routes" in sql:
+            return "NOT EXISTS" in sql
+        return await super().fetchval(sql, *args)
+
+
+def test_decide_real_ceo_integrated_session_denied_without_human_verification(monkeypatch):
+    monkeypatch.setenv("GOAL_WORK_HIERARCHY_ENABLED", "true")
+    monkeypatch.setenv("GOAL_WORKFLOW_APPROVAL_ENABLED", "true")
+    conn = DecisionConn("ceo")
+    result = _run("_work_item_change_set_decide", conn,
+                  {"change_set_id": TARGET, "decision": "approve"}, monkeypatch)
+    assert result["error"] == "ceo_owner_verification_required"
+    assert conn.writes == []
+
+
+def test_decide_real_project_lead_route_succeeds(monkeypatch):
+    from app.services import goal_workflow_approval as gwa
+    monkeypatch.setenv("GOAL_WORK_HIERARCHY_ENABLED", "true")
+    monkeypatch.setenv("GOAL_WORKFLOW_APPROVAL_ENABLED", "true")
+    async def append_event(*args, **kwargs):
+        pass
+    monkeypatch.setattr(gwa, "append_event", append_event)
+    conn = DecisionConn("project_lead")
+    result = _run("_work_item_change_set_decide", conn,
+                  {"change_set_id": TARGET, "decision": "approve"}, monkeypatch)
+    assert result["state"] == "approved"
+    assert sum("INSERT INTO work_item_change_set_approval_decisions" in sql for sql in conn.writes) == 1
+    assert sum("UPDATE work_item_change_set_approval_routes" in sql for sql in conn.writes) == 1

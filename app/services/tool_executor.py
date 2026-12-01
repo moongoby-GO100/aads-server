@@ -1252,6 +1252,7 @@ class ToolExecutor:
             "work_item_bind_job":     self._work_item_bind_job,
             "work_item_review":       self._work_item_review,
             "work_item_change_set_execute": self._work_item_change_set_execute,
+            "work_item_change_set_decide": self._work_item_change_set_decide,
             "work_item_change_set_create": self._work_item_change_set_create,
             "work_item_create": self._work_item_create,
             # AADS-190: 내보내기 + 스케줄러
@@ -5901,6 +5902,72 @@ class ToolExecutor:
 
     def _work_item_write_fail(self, code: str, **extra: Any) -> Dict[str, Any]:
         return {"error": code, "message": self._WORK_ITEM_WRITE_MESSAGES.get(code, code), **extra}
+
+    async def _work_item_change_set_decide(self, inp: Dict[str, Any]) -> Any:
+        """현재 채팅 세션의 행위자로 승인 경로에 결정만 기록한다."""
+        from dataclasses import replace
+        from fastapi import HTTPException
+        from app.core.db_pool import get_pool
+        from app.core.goal_work_hierarchy_policy import goal_work_hierarchy_enabled, workflow_approval_enabled
+        from app.services.goal_work_hierarchy import resolve_actor_scope
+        from app.services.goal_workflow_approval import decide_change_set
+
+        def fail(code: str) -> Dict[str, Any]:
+            messages = {
+                "self_approval_denied": "자기 변경안은 결정할 수 없습니다",
+                "ceo_owner_verification_required": "CEO 경로는 대표님 승인 카드로만 결정할 수 있습니다",
+                "ceo_approval_required": "CEO 승인 권한이 필요합니다",
+                "project_lead_approval_required": "프로젝트 리드 승인이 필요합니다",
+                "project_lead_self_assigned_denied": "요청자가 배정한 리드는 결정할 수 없습니다",
+                "independent_review_required": "독립 검토자 승인이 필요합니다",
+                "approval_route_not_eligible": "결정할 수 있는 승인 경로가 없습니다",
+                "approval_already_decided": "이미 결정된 변경안입니다",
+                "change_set_not_found": "변경안을 찾을 수 없습니다",
+                "reason_required": "반려 사유가 필요합니다",
+                "invalid_request": "요청 인자가 올바르지 않습니다",
+            }
+            return {"error": code, "message": f"{messages.get(code, '변경안 결정을 처리할 수 없습니다')} ({code})"}
+
+        if not goal_work_hierarchy_enabled():
+            return fail("goal_work_hierarchy_disabled")
+        if not workflow_approval_enabled():
+            return fail("goal_workflow_approval_disabled")
+        try:
+            change_set_id = str(uuid.UUID(str(inp.get("change_set_id") or "").strip()))
+        except (ValueError, AttributeError):
+            return fail("invalid_request")
+        decision = inp.get("decision")
+        reason = inp.get("reason", "")
+        if decision not in ("approve", "reject") or not isinstance(reason, str):
+            return fail("invalid_request")
+        if decision == "reject" and not reason.strip():
+            return fail("reason_required")
+        sid = self._work_item_bound_session()
+        if not sid:
+            return fail("execute_session_required")
+        try:
+            async with get_pool().acquire() as conn, conn.transaction():
+                session = await conn.fetchrow(
+                    "SELECT tenant_id::text AS tenant_id, user_id FROM chat_sessions WHERE id = $1::uuid", sid,
+                )
+                if not session or not session["user_id"]:
+                    return fail("execute_session_owner_required")
+                actor = await resolve_actor_scope(
+                    conn, tenant_id=str(session["tenant_id"]), user_id=str(session["user_id"]), actor_session_id=sid,
+                )
+                # AI 도구 경로에는 인증된 사람 로그인이 없다.
+                actor = replace(actor, owner_verified=False)
+                return await decide_change_set(
+                    conn, tenant_id=actor.tenant_id, change_set_id=change_set_id,
+                    actor=actor, approve=decision == "approve", reason=reason,
+                )
+        except HTTPException as exc:
+            detail = exc.detail
+            code = detail.get("code") if isinstance(detail, dict) else detail
+            return fail(str(code or "work_item_decision_failed"))
+        except Exception:
+            logger.exception("work_item_change_set_decide failed change_set=%s", change_set_id)
+            return fail("work_item_decision_failed")
 
     async def _work_item_change_set_create(self, inp: Dict[str, Any]) -> Any:
         """업무 변경안 등록. 검증·해시·멱등·승인 경로 생성은 create_change_set/route_change_set 에 위임한다."""

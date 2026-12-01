@@ -75,6 +75,7 @@ _DEFER_LOADING: Dict[str, bool] = {
     "work_item_bind_job": True,            # 기존 러너 작업을 같은 범위 업무 카드에 연결
     "work_item_review": True,              # 업무 카드 인수/보완요청 — 담당 본인 제외 (2026-11-04)
     "work_item_change_set_execute": True,  # 승인된 변경안 실행 — 현재 턴 lease 로 execute_change_set (2026-11-04)
+    "work_item_change_set_decide": True,  # 변경안 승인 경로 결정 (2026-12-01)
     "work_item_change_set_create": True,   # 업무 변경안 등록 — create_change_set+route_change_set 경유 (2026-11-11)
     "work_item_create": True,              # 목표·마일스톤 아래 epic/story/task 등록 — create_work_item 경유 (2026-11-11)
     "save_note": True,
@@ -625,6 +626,25 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
                 "change_set_id": {"type": "string", "description": "업무 변경안(work_item_change_sets) id (UUID)"},
             },
             "required": ["change_set_id"],
+        },
+    },
+    "work_item_change_set_decide": {
+        "name": "work_item_change_set_decide",
+        "description": (
+            "업무 변경안을 승인하거나 반려합니다. 현재 채팅 세션이 결정자로 기록됩니다. "
+            "자기 변경안은 결정할 수 없습니다(self_approval_denied). "
+            "project_lead·independent_reviewer 경로에 배정된 세션만 결정할 수 있습니다. "
+            "CEO 경로는 대표님 승인 카드로만 결정되며 이 도구로는 결정할 수 없습니다(ceo_owner_verification_required). "
+            "실행(execute)은 하지 않습니다."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "change_set_id": {"type": "string", "description": "변경안 UUID"},
+                "decision": {"type": "string", "enum": ["approve", "reject"]},
+                "reason": {"type": "string", "description": "반려 시 필수, 승인 시 선택"},
+            },
+            "required": ["change_set_id", "decision"],
         },
     },
     "work_item_change_set_create": {
@@ -4120,7 +4140,7 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
 
 _GROUPS: Dict[str, List[str]] = {
     "system": ["health_check", "dashboard_query", "task_history", "server_status"],
-    "action": ["goal_register", "directive_create", "create_design_modification_request", "todo_write", "handover_write", "handover_search", "handover_export", "canonical_document_register", "canonical_document_lookup", "canonical_document_review", "canonical_document_approve", "mockup_review_submit", "skill_find", "skill_load", "skill_execute", "read_github_file", "query_database", "query_project_database", "read_remote_file", "list_remote_dir", "cost_report", "export_data", "schedule_task", "read_uploaded_file", "google_sheets_register", "google_sheets_read", "google_sheets_update", "google_sheets_append", "google_sheets_write_records", "google_sheets_clear", "google_sheets_create", "device_command", "generate_image", "edit_image", "generate_video", "video_status", "video_download", "local_model_queue_status", "local_model_install_test", "generate_music", "generate_three_d_asset", "media_job_status", "work_item_change_set_execute", "work_item_change_set_create", "work_item_create", "work_item_bind_job"],
+    "action": ["goal_register", "directive_create", "create_design_modification_request", "todo_write", "handover_write", "handover_search", "handover_export", "canonical_document_register", "canonical_document_lookup", "canonical_document_review", "canonical_document_approve", "mockup_review_submit", "skill_find", "skill_load", "skill_execute", "read_github_file", "query_database", "query_project_database", "read_remote_file", "list_remote_dir", "cost_report", "export_data", "schedule_task", "read_uploaded_file", "google_sheets_register", "google_sheets_read", "google_sheets_update", "google_sheets_append", "google_sheets_write_records", "google_sheets_clear", "google_sheets_create", "device_command", "generate_image", "edit_image", "generate_video", "video_status", "video_download", "local_model_queue_status", "local_model_install_test", "generate_music", "generate_three_d_asset", "media_job_status", "work_item_change_set_execute", "work_item_change_set_decide", "work_item_change_set_create", "work_item_create", "work_item_bind_job"],
     "search": ["search_crawl_match", "search_searxng", "web_search"],
     "workflow": ["inspect_service", "get_all_service_status", "generate_directive"],
     # AADS-159: 브라우저 도구 그룹 (소스 분석 도구도 함께 제공 — Tier 6 원칙)
