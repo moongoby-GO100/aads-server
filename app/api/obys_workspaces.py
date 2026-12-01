@@ -3227,6 +3227,8 @@ async def apply_attendance_absence(connection, business_id: str, user: dict[str,
     stored_email = str(employee["employee_email"]).strip().lower()
     await connection.execute(ABSENCE_DAY_LOCK_SQL, f"absence|{business_id}|{stored_email}|{day}")
     schedule = await connection.fetchrow(ABSENCE_SCHEDULE_DAY_SQL, business_id, stored_email, day)
+    if schedule is None and last_work_date and day > date.fromisoformat(str(last_work_date)[:10]):
+        raise HTTPException(status_code=400, detail="마지막 근무일 이후에는 처리할 수 없습니다")
     rows = [dict(r) for r in await connection.fetch(ABSENCE_DAY_ROWS_SQL, business_id, stored_email, day)]
     absence_rows = [r for r in rows if attendance_default.is_manual_absence(r)]
     changes: list[dict[str, Any]] = []
@@ -3279,8 +3281,11 @@ async def apply_attendance_absence(connection, business_id: str, user: dict[str,
                     " WHERE id=$1 AND business_id=$2 AND deleted_at IS NULL",
                     row["id"], business_id, prev["status"], prev["memo"])
                 changes.append({"id": str(row["id"]), "kind": kind, "result": "restored", **prev})
-    elif action == "mark-present":
-        if not any(r["status"] != "rejected" for r in rows):  # 이미 정상 기록이 있으면 그대로(멱등)
+    if (action == "mark-present" and not absence_rows) or (
+            schedule is None and action in ("mark-present", "restore-present")):
+        present_rows = [dict(r) for r in await connection.fetch(
+            ABSENCE_DAY_ROWS_SQL, business_id, stored_email, day)]
+        if not any(r["status"] != "rejected" for r in present_rows):  # 이미 정상 기록이 있으면 그대로(멱등)
             start = schedule["start_time"] if schedule is not None else time(9, 0)
             end = schedule["end_time"] if schedule is not None else time(18, 0)
             brk = int(schedule["break_minutes"] or 0) if schedule is not None else 0
