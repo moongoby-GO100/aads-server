@@ -22,6 +22,7 @@ _fake, _run, rbv = _existing._fake, _existing._run, _existing.rbv
 
 def helper(tmp_path, args, wait=1, timeout=4, frontend=True):
     # Fake npm is a Python script, selected through PATH.
+    (tmp_path / "node_modules").mkdir(exist_ok=True)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     npm = bin_dir / "npm"
@@ -138,9 +139,119 @@ def test_nonbuild_expected_exit_preserved(tmp_path, rc):
 
 
 def test_frontend_timeout_forces_fail(tmp_path, monkeypatch):
+    (tmp_path / "node_modules").mkdir()
     monkeypatch.setenv("PIPELINE_BUILD_VERIFY_TIMEOUT_SEC", "1")
     bin_dir = _fake(tmp_path, 0)
     (bin_dir / "npm").write_text("#!/bin/bash\nexec sleep 60\n")
     r = _run(tmp_path, "RUNNER_BUILD_VERIFY: npm run build expect_exit=124", bin_dir)
     assert r.returncode == 1
     assert "rc=124 expect=124 verdict=fail" in r.stdout
+
+
+def shared_modules(tmp_path):
+    source = tmp_path / "shared"
+    (source / ".bin").mkdir(parents=True)
+    (source / ".bin" / "next").write_text("next")
+    (source / "marker").write_text("unchanged")
+    return source
+
+
+def run_direct(tmp_path, monkeypatch, args=None):
+    monkeypatch.setenv("RUNNER_HEAVY_DIR", str(tmp_path / "lane"))
+    return rbv.execute(str(tmp_path), ".", "", args or ["npm", "run", "build"])
+
+
+@pytest.mark.parametrize("source_kind,reason", [("unset", "no_env"), ("missing", "no_dir"), ("empty", "no_next_bin")])
+def test_missing_environment_stops_build(tmp_path, monkeypatch, capsys, source_kind, reason):
+    monkeypatch.delenv("PIPELINE_BUILD_VERIFY_NODE_MODULES_SRC", raising=False)
+    if source_kind != "unset":
+        source = tmp_path / "shared"
+        if source_kind == "empty":
+            source.mkdir()
+        monkeypatch.setenv("PIPELINE_BUILD_VERIFY_NODE_MODULES_SRC", str(source))
+    monkeypatch.setattr(rbv.subprocess, "Popen", lambda *a, **kw: pytest.fail("build ran"))
+    assert run_direct(tmp_path, monkeypatch) == 126
+    assert f"build_verify_env_missing reason={reason}" in capsys.readouterr().out
+
+
+def test_cleanup_exception_removes_link(tmp_path, monkeypatch):
+    source = shared_modules(tmp_path)
+    monkeypatch.setenv("PIPELINE_BUILD_VERIFY_NODE_MODULES_SRC", str(source))
+    fake = _fake(tmp_path, 0)
+    monkeypatch.setenv("PATH", f"{fake}:{os.environ['PATH']}")
+    monkeypatch.setattr(rbv.os, "killpg", lambda *args: (_ for _ in ()).throw(RuntimeError("cleanup")))
+    with pytest.raises(RuntimeError, match="cleanup"):
+        run_direct(tmp_path, monkeypatch, ["npx", "tsc", "--version"])
+    assert not os.path.lexists(tmp_path / "node_modules")
+    assert (source / "marker").read_text() == "unchanged"
+
+
+def test_broken_link_without_source(tmp_path, monkeypatch, capsys):
+    (tmp_path / "node_modules").symlink_to(tmp_path / "missing")
+    monkeypatch.delenv("PIPELINE_BUILD_VERIFY_NODE_MODULES_SRC", raising=False)
+    monkeypatch.setattr(rbv.subprocess, "Popen", lambda *a, **kw: pytest.fail("build ran"))
+    assert run_direct(tmp_path, monkeypatch) == 126
+    assert "build_verify_env_missing reason=no_env" in capsys.readouterr().out
+    assert not os.path.lexists(tmp_path / "node_modules")
+
+
+def test_stale_shared_link_replaced_and_removed(tmp_path, monkeypatch):
+    source = shared_modules(tmp_path)
+    (tmp_path / "node_modules").symlink_to(source)
+    monkeypatch.setenv("PIPELINE_BUILD_VERIFY_NODE_MODULES_SRC", str(source))
+    fake = _fake(tmp_path, 0)
+    monkeypatch.setenv("PATH", f"{fake}:{os.environ['PATH']}")
+    assert run_direct(tmp_path, monkeypatch) == 0
+    assert not os.path.lexists(tmp_path / "node_modules")
+    assert (source / "marker").read_text() == "unchanged"
+
+
+def test_other_live_link_preserved(tmp_path, monkeypatch):
+    other = tmp_path / "other"
+    other.mkdir()
+    link = tmp_path / "node_modules"
+    link.symlink_to(other)
+    monkeypatch.delenv("PIPELINE_BUILD_VERIFY_NODE_MODULES_SRC", raising=False)
+    fake = _fake(tmp_path, 0)
+    monkeypatch.setenv("PATH", f"{fake}:{os.environ['PATH']}")
+    assert run_direct(tmp_path, monkeypatch) == 0
+    assert link.is_symlink() and link.resolve() == other
+
+
+def test_env_missing_fails_review(tmp_path, monkeypatch):
+    monkeypatch.delenv("PIPELINE_BUILD_VERIFY_NODE_MODULES_SRC", raising=False)
+    result = _run(tmp_path, "RUNNER_BUILD_VERIFY: npm run build expect_exit=126", _fake(tmp_path, 0))
+    assert result.returncode == 1
+    assert "EVENT:build_verify_env_missing" in result.stderr
+    assert "코드 결함 아님: 러너 빌드 환경 누락" in result.stdout
+    assert "verdict=fail" in result.stdout
+
+
+def test_npx_tsc_offline_and_allowed(tmp_path, monkeypatch):
+    (tmp_path / "node_modules").mkdir()
+    fake = _fake(tmp_path, 0)
+    (fake / "npx").write_text('#!/bin/bash\nprintf "%s %s\\n" "$npm_config_offline" "$npm_config_yes"\n')
+    monkeypatch.setenv("PATH", f"{fake}:{os.environ['PATH']}")
+    assert rbv.parse("RUNNER_BUILD_VERIFY: npx tsc --noEmit")[0][0] == "command"
+    assert rbv.is_frontend_build(["npx", "tsc"])
+    # Assert the subprocess receives the offline settings without using network tools.
+    original = rbv.subprocess.Popen
+    def checked(*args, **kwargs):
+        assert kwargs["env"]["npm_config_offline"] == "true"
+        assert kwargs["env"]["npm_config_yes"] == "false"
+        return original(*args, **kwargs)
+    monkeypatch.setattr(rbv.subprocess, "Popen", checked)
+    assert run_direct(tmp_path, monkeypatch, ["npx", "tsc", "--noEmit"]) == 0
+
+
+def test_signal_during_link_creation_removes_link(tmp_path, monkeypatch):
+    source = shared_modules(tmp_path)
+    monkeypatch.setenv("PIPELINE_BUILD_VERIFY_NODE_MODULES_SRC", str(source))
+    original = rbv.os.symlink
+    def interrupted_link(target, link):
+        original(target, link)
+        raise rbv.BuildSignal(signal.SIGTERM)
+    monkeypatch.setattr(rbv.os, "symlink", interrupted_link)
+    assert run_direct(tmp_path, monkeypatch) == 128 + signal.SIGTERM
+    assert not os.path.lexists(tmp_path / "node_modules")
+    assert (source / "marker").read_text() == "unchanged"

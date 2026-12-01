@@ -28,6 +28,7 @@ ALLOWED_PREFIXES = (
     ("npm", "run", "check:bundle"),
     ("npm", "run", "check:bundle:report"),
     ("npx", "next", "build"),
+    ("npx", "tsc"),
     ("npm", "run", "lint"),
 )
 _UNSAFE = set(";&|><$`\\")
@@ -111,7 +112,8 @@ def classify(rc, expect=0):
 
 
 def is_frontend_build(args):
-    return tuple(args[:3]) in (("npm", "run", "build"), ("npx", "next", "build"))
+    return (tuple(args[:3]) in (("npm", "run", "build"), ("npx", "next", "build"))
+            or tuple(args[:2]) == ("npx", "tsc"))
 
 
 class BuildSignal(Exception):
@@ -129,6 +131,8 @@ def execute(worktree, rel, envs, args, timeout_sec=2400, lock_wait=180):
     locks = []
     handlers = {}
     newline = True
+    linked = None
+    source = None
 
     def stage(name, **fields):
         nonlocal newline
@@ -189,7 +193,26 @@ def execute(worktree, rel, envs, args, timeout_sec=2400, lock_wait=180):
                     time.sleep(min(0.05, max(0, deadline - time.monotonic())))
         build_started = time.monotonic()
         stage("build_verify_lock_acquired", wait_sec=f"{build_started - started:.3f}")
+        if frontend:
+            modules = os.path.join(cwd, "node_modules")
+            raw_source = os.environ.get("PIPELINE_BUILD_VERIFY_NODE_MODULES_SRC", "")
+            source = os.path.abspath(raw_source) if raw_source else None
+            if os.path.islink(modules) and (not os.path.exists(modules) or
+                    (source and os.path.abspath(os.path.join(cwd, os.readlink(modules))) == source)):
+                os.unlink(modules)
+            if not os.path.lexists(modules):
+                reason = ("no_env" if not source else
+                          "no_dir" if not os.path.isdir(source) else
+                          "no_next_bin" if not os.path.isfile(os.path.join(source, ".bin", "next")) else None)
+                if reason:
+                    print(f"build_verify_env_missing reason={reason}", flush=True)
+                    rc = 126
+                    return rc
+                linked = modules
+                os.symlink(source, modules)
         env = dict(os.environ, AADS_HEAVY_HELD="slot-0")
+        if args[0] == "npx":
+            env.update(npm_config_offline="true", npm_config_yes="false")
         if envs:
             key, value = envs.split("=", 1)
             env[key] = value
@@ -230,7 +253,11 @@ def execute(worktree, rel, envs, args, timeout_sec=2400, lock_wait=180):
         for sig in handlers:
             signal.signal(sig, signal.SIG_IGN)
         try:
-            cleanup()
+            try:
+                cleanup()
+            finally:
+                if linked and os.path.islink(linked) and os.readlink(linked) == source:
+                    os.unlink(linked)
             if proc is not None and proc.stdout is not None:
                 proc.stdout.close()
             stage("build_verify_end", rc=rc,

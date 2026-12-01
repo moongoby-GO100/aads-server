@@ -6015,7 +6015,13 @@ pre_review_build_verify() {
             rm -f "$out"
             continue
         fi
-        verdict=$(python3 "$helper" classify "$rc" "$expect")
+        if grep -q '^build_verify_env_missing reason=' "$out"; then
+            record_runner_event "$jid" "build_verify_env_missing" || true
+            verdict=fail
+            cmd+=" — 코드 결함 아님: 러너 빌드 환경 누락"
+        else
+            verdict=$(python3 "$helper" classify "$rc" "$expect")
+        fi
         if [[ "$frontend" == true && ( "$rc" == 125 || "$rc" == 124 ) ]]; then verdict=fail; fi
         line="[Runner build-verify] $cmd rc=$rc expect=$expect verdict=$verdict"
         feedback="$line"$'\n'"$(tail -n 80 "$out")"

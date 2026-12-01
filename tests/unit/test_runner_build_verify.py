@@ -107,6 +107,7 @@ def test_fail_fails_job(tmp_path):
 
 
 def test_unavailable_does_not_fail(tmp_path):
+    (tmp_path / "node_modules").mkdir()
     r = _run(tmp_path, "RUNNER_BUILD_VERIFY: npm run build\n", _fake(tmp_path, 127))
     assert r.returncode == 0 and "rc=127 expect=0 verdict=unavailable" in r.stdout
     assert "EVENT:build_verify_unavailable" in r.stderr
