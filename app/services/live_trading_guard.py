@@ -35,6 +35,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 from typing import Any, Dict, Optional, Tuple
 
 import structlog
@@ -337,6 +338,110 @@ def _has_write_redirect(cmd: str) -> bool:
     return False
 
 
+# 승인 게이트 경로를 읽기만 하는 명령의 오탐을 줄인다.
+# /tmp 리다이렉트 허용의 심볼릭 링크 한계는 기존 판정과 같다.
+_AWK_CMDS = frozenset({"awk", "gawk", "mawk"})
+_AWK_UNSAFE = re.compile(r"[|@]|\bsystem\b|\bgetline\b|\bprintf?\b[^;}]*>")
+_AWK_REGEX_PREV = frozenset("(,~!{};&|=")
+
+
+def _awk_strip_literals(prog: str) -> Optional[str]:
+    """awk 프로그램의 문자열과 정규식 리터럴을 비운다. 닫히지 않으면 None."""
+    out = []
+    prev = ""
+    i, n = 0, len(prog)
+    while i < n:
+        c = prog[i]
+        if c == '"' or (c == "/" and (prev == "" or prev in _AWK_REGEX_PREV)):
+            j = i + 1
+            while j < n and prog[j] != c:
+                if c == "/" and prog[j] == "\n":
+                    return None
+                j += 2 if prog[j] == "\\" else 1
+            if j >= n:
+                return None
+            out.append(c + c)
+            prev = c
+            i = j + 1
+            continue
+        out.append(c)
+        if not c.isspace():
+            prev = c
+        i += 1
+    return "".join(out)
+
+
+def _awk_program_is_safe(prog: str) -> bool:
+    stripped = _awk_strip_literals(prog)
+    return stripped is not None and not _AWK_UNSAFE.search(stripped)
+
+
+def _is_scratch_path(token: str) -> bool:
+    return (token != "/dev/null" and _is_safe_redirect_target(token)
+            and not is_approval_protected_path(token))
+
+
+def _awk_segment_is_readonly(words: list) -> bool:
+    rest = words[1:]
+    while rest and rest[0].startswith("-"):
+        opt = rest.pop(0)
+        if opt in ("-F", "-v"):
+            if not rest:
+                return False
+            rest.pop(0)
+        elif not (opt.startswith("-F") and len(opt) > 2):
+            return False
+    return bool(rest) and _awk_program_is_safe(rest[0])
+
+
+def _approval_path_read_only(cmd: str) -> bool:
+    masked = _mask_quoted(cmd)
+    if masked is None or any(t in masked for t in ("<<", "$(", "`", "(", ")")):
+        return False
+    text = masked.replace(">&", "> ").replace("&>", " >").replace(">|", "> ")
+    for pipe in re.finditer(r"[^;&\n]+", text):
+        emits = file_redirect = False
+        for seg in re.finditer(r"[^|]+", pipe.group(0)):
+            start, end = pipe.start() + seg.start(), pipe.start() + seg.end()
+            try:
+                words = shlex.split(cmd[start:end])
+            except ValueError:
+                return False
+            while words and _ENV_ASSIGN.match(words[0]):
+                if not _SAFE_ENV_ASSIGN.match(words.pop(0)):
+                    return False
+            if not words:
+                continue
+            head = words[0]
+            if head == "rm":
+                targets = [w for w in words[1:] if not w.startswith("-")]
+                if not targets or not all(_is_scratch_path(t) for t in targets):
+                    return False
+            elif head == "git":
+                if not _git_segment_is_readonly(words):
+                    return False
+            elif head in _AWK_CMDS:
+                if not _awk_segment_is_readonly(words):
+                    return False
+            elif head not in _READONLY_CMDS:
+                return False
+            emits = emits or head in _EMITTER_CMDS or head in _AWK_CMDS or words[1:2] == ["rev-parse"]
+            file_redirect = file_redirect or _has_file_redirect(masked[start:end])
+        if emits and file_redirect:
+            return False
+    for m in _REDIRECT_OP.finditer(masked):
+        start = m.end()
+        while start < len(masked) and masked[start] in " \t":
+            start += 1
+        end_m = _REDIRECT_TOKEN_END.search(masked, start)
+        token = masked[start:end_m.start() if end_m else len(masked)]
+        if m.group(0).endswith("&") and re.fullmatch(r"\d+-?|-", token):
+            continue
+        if token != "/dev/null" and not _is_scratch_path(token):
+            return False
+    return True
+
+
 # 문서·보고서·시험은 실매매를 바꾸지 않는다.
 #
 # 경로 정규식에 `risk`·`scalping` 이 들어 있어 `docs/risk_report.md` 와
@@ -510,6 +615,8 @@ def classify_tier(tool_name: str, tool_input: Dict[str, Any]) -> Tuple[str, str,
 
     if tool_name in _COMMAND_TOOLS:
         cmd = str(tool_input.get("command") or "")
+        if on_approval_path and not is_critical and not on_guarded_path and _approval_path_read_only(cmd):
+            return TIER_PASS, "", ""
         if not (_MUTATING_CMD.search(cmd) or _has_write_redirect(cmd)):
             # 조회 명령(cat, grep, ls, tail, psql SELECT…)은 통과.
             return TIER_PASS, "", ""
