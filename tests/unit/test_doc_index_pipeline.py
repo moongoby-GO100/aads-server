@@ -443,7 +443,11 @@ def test_dispatch_does_not_give_up_silently():
     src = inspect.getsource(goal_dispatch.dispatch_pending_milestones)
 
     # 진행중·중단 표시를 답으로 세면 안 된다 — 그게 바로 끊긴 경우다.
-    assert "⏳" in src and "응답 생성이" in src
+    # 판정 SQL 은 모듈 상수(_ANSWER_AFTER_SQL)로 옮겨졌다 — 함수가 그것을 쓰는지와
+    # 상수가 두 표시를 거르는지를 함께 본다.
+    assert "_ANSWER_AFTER_SQL" in src
+    assert "NOT LIKE '⏳%'" in goal_dispatch._ANSWER_AFTER_SQL
+    assert "응답 생성이" in goal_dispatch._ANSWER_AFTER_SQL
     # 재시도 한도와 간격이 있어야 한다.
     assert "_MAX_DISPATCH" in src and "_RETRY_AFTER_MIN" in inspect.getsource(goal_dispatch)
     # 발송 실패도 횟수를 올려야 매 사이클 재시도 폭주를 막는다.
@@ -507,7 +511,8 @@ def test_milestone_completion_has_a_judge():
     ask = inspect.getsource(milestone_review.ask_pending_reviews)
     # 주도가 확인을 안 하면 또 멈춘다 — 재알림과 승격이 있어야 한다.
     assert "review_ask_count" in ask
-    assert "_telegram" in ask
+    # 상신 경로: 대표 알림은 runner-a736284c 이후 ohvis_alert.notify 로 나간다.
+    assert "notify" in ask and "to_ceo" in ask
 
 
 def test_ab_variants_open_together():
