@@ -24,8 +24,6 @@ from app.services.aag_brief_v2 import (
     snapshot_limitations,
 )
 from app.services.aag_governance import (
-    AAGAuthorizationError,
-    AAGWorkflowError,
     approve_override,
     authenticate_scanner,
     create_exception,
@@ -35,15 +33,18 @@ from app.services.aag_governance import (
     request_override,
     require_project_role,
 )
-from app.services.aag_ingest_v2 import IngestConflictError, ingest_graph
+from app.services import aag_governance as _gov_mod
+from app.services import aag_ingest_v2 as _ingest_mod
+from app.services import aag_operations as _ops_mod
+from app.services import aag_query_v2 as _query_mod
+from app.services.aag_ingest_v2 import ingest_graph
 from app.services.aag_mermaid import (
     DEFAULT_MAX_NAMESPACES,
     MAX_NAMESPACES_LIMIT,
     render_snapshot_mermaid,
 )
-from app.services.aag_operations import AAGOperationsError, load_operations_view
+from app.services.aag_operations import load_operations_view
 from app.services.aag_query_v2 import (
-    AAGQueryError,
     consumer_telemetry,
     load_authoritative_snapshot,
     query_findings_page,
@@ -173,8 +174,10 @@ def _actor(user: dict[str, Any]) -> str:
     return str(user.get("user_id") or "")
 
 
+# NOTE: 예외 클래스는 모듈 속성으로 예외 발생 시점에 조회한다. hot-reload 가 app.services.*
+# 만 재로드하면 import 시점에 바인딩한 클래스는 옛 객체가 되어 except 가 빗나가 500 이 된다.
 def _governance_error(exc: Exception) -> HTTPException:
-    if isinstance(exc, AAGAuthorizationError):
+    if isinstance(exc, _gov_mod.AAGAuthorizationError):
         return HTTPException(status_code=403, detail=str(exc))
     return HTTPException(status_code=409, detail=str(exc))
 
@@ -258,9 +261,9 @@ async def store_snapshot_v2(
                 "unresolved": body.unresolved,
             },
         )
-    except AAGAuthorizationError as exc:
+    except _gov_mod.AAGAuthorizationError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
-    except IngestConflictError as exc:
+    except _ingest_mod.IngestConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("AAG v2 snapshot ingest failed")
@@ -292,7 +295,7 @@ async def get_latest_snapshot_v2(
     project = normalize_project(project)
     try:
         await require_project_role(_actor(user), project, {"viewer", "proposer", "approver", "admin"})
-    except AAGAuthorizationError as exc:
+    except _gov_mod.AAGAuthorizationError as exc:
         raise _governance_error(exc) from exc
     async with get_pool().acquire() as conn:
         row = await conn.fetchrow(
@@ -387,7 +390,7 @@ async def get_mermaid_v2(
     project = normalize_project(project)
     try:
         await require_project_role(_actor(user), project, {"viewer", "proposer", "approver", "admin"})
-    except AAGAuthorizationError as exc:
+    except _gov_mod.AAGAuthorizationError as exc:
         raise _governance_error(exc) from exc
     async with get_pool().acquire() as conn:
         row = await conn.fetchrow(
@@ -489,7 +492,7 @@ async def get_operations_v2(
         await require_project_role(
             _actor(user), normalized, {"viewer", "proposer", "approver", "admin"},
         )
-    except AAGAuthorizationError as exc:
+    except _gov_mod.AAGAuthorizationError as exc:
         raise HTTPException(
             status_code=403,
             detail={"code": "insufficient_permission", "message": str(exc)},
@@ -499,7 +502,7 @@ async def get_operations_v2(
             project=normalized, repository_id=repository_id, target_ref=target_ref,
             governance_scope=governance_scope,
         )
-    except AAGOperationsError as exc:
+    except _ops_mod.AAGOperationsError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail()) from exc
 
 
@@ -519,7 +522,7 @@ async def get_runner_brief_v2(
     started = perf_counter()
     try:
         principal = await authenticate_scanner(x_aag_scanner_token or "", normalized)
-    except AAGAuthorizationError as exc:
+    except _gov_mod.AAGAuthorizationError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     snapshot = await load_authoritative_snapshot(
@@ -591,7 +594,7 @@ async def get_findings_v2(
         await require_project_role(
             _actor(user), normalized, {"viewer", "proposer", "approver", "admin"},
         )
-    except AAGAuthorizationError as exc:
+    except _gov_mod.AAGAuthorizationError as exc:
         raise _governance_error(exc) from exc
     started = perf_counter()
     try:
@@ -610,7 +613,7 @@ async def get_findings_v2(
             status=status,
             owner=owner,
         )
-    except AAGQueryError as exc:
+    except _query_mod.AAGQueryError as exc:
         await record_consumer_event(
             consumer=x_aag_consumer or "http-unknown", api_version="v2",
             endpoint="/aag/v2/findings", project=normalized, outcome="query_error",
@@ -639,7 +642,7 @@ async def get_consumer_telemetry(
     normalized = normalize_project(project)
     try:
         await require_project_role(_actor(user), normalized, {"admin"})
-    except AAGAuthorizationError as exc:
+    except _gov_mod.AAGAuthorizationError as exc:
         raise _governance_error(exc) from exc
     rows = await consumer_telemetry(normalized, hours)
     return {
@@ -665,7 +668,7 @@ async def request_exception(
                                      stable_finding_key=body.stable_finding_key,
                                      proposer_id=actor, reason=body.reason,
                                      expires_at=body.expires_at)
-    except (AAGAuthorizationError, AAGWorkflowError) as exc:
+    except (_gov_mod.AAGAuthorizationError, _gov_mod.AAGWorkflowError) as exc:
         raise _governance_error(exc) from exc
     return dict(row)
 
@@ -687,7 +690,7 @@ async def exception_decision(
         await require_project_role(actor, project, {"approver", "admin"})
         return await decide_exception(exception_id=exception_id, approver_id=actor,
                                       approve=body.approve, reason=body.reason)
-    except (AAGAuthorizationError, AAGWorkflowError) as exc:
+    except (_gov_mod.AAGAuthorizationError, _gov_mod.AAGWorkflowError) as exc:
         raise _governance_error(exc) from exc
 
 
@@ -704,7 +707,7 @@ async def override_verification(
             verified_commit_sha=body.verified_commit_sha, passed=body.passed,
             evidence=body.evidence, reason=body.reason,
         )
-    except (AAGAuthorizationError, AAGWorkflowError) as exc:
+    except (_gov_mod.AAGAuthorizationError, _gov_mod.AAGWorkflowError) as exc:
         raise _governance_error(exc) from exc
 
 
@@ -719,7 +722,7 @@ async def override_approval(
         await require_project_role(actor, body.project, {"approver", "admin"})
         return await approve_override(override_id=override_id, project=body.project,
                                       approver_id=actor, reason=body.reason)
-    except (AAGAuthorizationError, AAGWorkflowError) as exc:
+    except (_gov_mod.AAGAuthorizationError, _gov_mod.AAGWorkflowError) as exc:
         raise _governance_error(exc) from exc
 
 
@@ -740,7 +743,7 @@ async def create_override_request(
             fallback_snapshot_id=body.fallback_snapshot_id,
             rollback_plan=body.rollback_plan, replay_nonce=body.replay_nonce,
         )
-    except (AAGAuthorizationError, AAGWorkflowError) as exc:
+    except (_gov_mod.AAGAuthorizationError, _gov_mod.AAGWorkflowError) as exc:
         raise _governance_error(exc) from exc
 
 
