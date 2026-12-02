@@ -176,3 +176,21 @@ def test_triage_guard_error_returned_after_rollback():
     assert caught.value.status == 409
     assert 'goal_id=test activity=mockup_review_revisions' in caught.value.extra['message']
     assert exits[0] is GuardError
+
+
+def test_verify_sql_markers_match_migration():
+    verify = (ROOT / f'migrations/{NAME}.verify.sql').read_text()
+    assert 'RAISE EXCEPTION' in verify
+    # 검증 표지는 마이그레이션 본문에 실제로 있어야 한다(항상 실패하는 검증 방지).
+    for marker in ('unattributed app=', 'aads.allow_active_goal_archive',
+                   "NULLIF(a.note,", "NULLIF(NEW.note,"):
+        assert marker in verify and marker in SQL, marker
+    merge_body = SQL.split('goal_status_audit_merge()', 1)[1].split('$$;', 1)[0]
+    assert "NULLIF(a.note," in merge_body and "NULLIF(NEW.note," in merge_body
+    for name in ('goal_status_audit_capture()', 'goal_status_audit_merge()',
+                 'goal_active_archive_guard()', 'trg_goal_active_archive_guard'):
+        assert name in verify
+    assert 'CREATE OR REPLACE TRIGGER trg_goal_active_archive_guard' in SQL
+    assert "BEFORE UPDATE OF status ON goals" in SQL
+    assert 'NOT tgisinternal' in verify and "to_regclass('goals')" in verify
+    assert not any(w in verify.upper() for w in ('INSERT ', 'UPDATE ', 'DELETE ', 'CREATE ', 'DROP ', 'ALTER '))
