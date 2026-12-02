@@ -61,6 +61,7 @@ def fn_file(tmp_path_factory):
         "db_exec() { echo f; }\n"
         'record_runner_event() { echo "EVENT $*" >> "${EVENT_LOG:-/dev/null}"; }\n'
         + _extract_function(script, "classify_push_state")
+        + _extract_function(script, "auto_rebase_append_only_defaults")
         + _extract_function(script, "attempt_stale_base_rebase")
         + _extract_function(script, "commit_patch_id"),
         encoding="utf-8",
@@ -114,7 +115,7 @@ def make_case(tmp_path):
 
     yield _make
     for clone, worktree in made:
-        shutil.rmtree(worktree, ignore_errors=True)
+        subprocess.run(["git", "-C", str(clone), "worktree", "remove", "--force", str(worktree)], capture_output=True)
         subprocess.run(["git", "-C", str(clone), "worktree", "prune"], capture_output=True)
 
 
@@ -213,6 +214,34 @@ def test_handover_text_conflict_aborts_and_restores_sha(fn_file, make_case, tmp_
     assert _git(worktree, "rev-parse", "HEAD") == job_sha
     assert _git(worktree, "status", "--porcelain") == ""
     assert not (tmp_path / "events.log").exists()
+
+
+def test_gitignore_append_only_overlap_is_rebased(fn_file, make_case, tmp_path):
+    job_id, _clone, worktree, job_sha = make_case(
+        {".gitattributes": ".gitignore merge=union\n", ".gitignore": "*.pyc\n"},
+        {".gitignore": "*.pyc\njob-cache/\n"},
+        {".gitignore": "*.pyc\nincoming-cache/\n"},
+    )
+    proc = _run(fn_file, worktree, job_sha, job_id, tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    assert "append_only_overlap=.gitignore" in proc.stderr
+    assert "AUTO_REBASE_SKIP" not in proc.stderr
+    lines = set((worktree / ".gitignore").read_text(encoding="utf-8").splitlines())
+    assert lines == {"*.pyc", "job-cache/", "incoming-cache/"}
+
+
+def test_gitignore_append_without_union_conflict_aborts(fn_file, make_case, tmp_path):
+    job_id, _clone, worktree, job_sha = make_case(
+        {".gitignore": "*.pyc\n"},
+        {".gitignore": "*.pyc\njob-cache/\n"},
+        {".gitignore": "*.pyc\nincoming-cache/\n"},
+    )
+    proc = _run(fn_file, worktree, job_sha, job_id, tmp_path)
+    assert proc.returncode == 1
+    assert "AUTO_REBASE_APPEND_ONLY" in proc.stderr
+    assert "AUTO_REBASE_FAIL" in proc.stderr
+    assert _git(worktree, "rev-parse", "HEAD") == job_sha
+    assert _git(worktree, "status", "--porcelain") == ""
 
 
 # (e) AUTO_REBASE_STALE_BASE=0 → 비활성

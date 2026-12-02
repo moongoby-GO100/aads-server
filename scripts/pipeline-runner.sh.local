@@ -3005,6 +3005,10 @@ classify_push_state() {
 # 성공하면 새 SHA 를 stdout 으로 돌려주고 0, 그 외에는 1 을 돌려준다.
 # 내부 로그는 전부 stderr 로 보낸다 — stdout 은 SHA 전용이다.
 # 실패해도 워크트리는 원래 SHA 로 되돌린다.
+auto_rebase_append_only_defaults() {
+    printf '%s' 'HANDOVER.md .gitignore'
+}
+
 attempt_stale_base_rebase() {
     local repo="$1" sha="$2" job_id="$3" remote_branch="${4:-main}"
     local remote_sha="" base="" job_files="" inc_files="" overlap="" new_sha="" n_commits="" attested=""
@@ -3038,7 +3042,7 @@ attempt_stale_base_rebase() {
     if [[ -n "$overlap" ]]; then
         # 추가 전용 허용 목록 — 형식이 이상한 항목은 버린다(경로 지정자·JSON 에 들어간다).
         read -r -a append_extra <<< "${AUTO_REBASE_APPEND_ONLY_FILES:-}" || true
-        for append_f in HANDOVER.md ${append_extra[@]+"${append_extra[@]}"}; do
+        for append_f in $(auto_rebase_append_only_defaults) ${append_extra[@]+"${append_extra[@]}"}; do
             [[ "$append_f" =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]*$ && "$append_f" != *..* ]] || continue
             append_list+="${append_f}"$'\n'
         done
@@ -3132,7 +3136,7 @@ commit_patch_id() {
     parents=$(git -C "$repo" rev-list --parents -n 1 "$sha" 2>/dev/null | awk '{print NF-1}') || parents=""
     [[ "$parents" == "1" ]] || return 0
     read -r -a extra <<< "${AUTO_REBASE_APPEND_ONLY_FILES:-}" || true
-    for w in HANDOVER.md ${extra[@]+"${extra[@]}"}; do
+    for w in $(auto_rebase_append_only_defaults) ${extra[@]+"${extra[@]}"}; do
         [[ "$w" =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]*$ && "$w" != *..* ]] || continue
         excl+=(":(exclude,literal)${w}")
         incl+=(":(literal)${w}")
