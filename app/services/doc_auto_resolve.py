@@ -835,6 +835,12 @@ async def register_revision_from_job(pool: Any, job_id: str) -> None:
                 'AND project_key=$2 AND document_key=$3 FOR UPDATE', tenant, project, key)
             if not head:
                 raise ValueError('document_head_missing')
+            # 기준 판본이 그 사이 낡았으면(승인본 등 새 판본 생김) 되돌림 사고 → 등록 거부. 주 문서 head 만 검사.
+            if str(head['latest_revision_id']) != str(markers[0]['revision_id']):
+                _log('doc_register_stale_base', head, job_id=job_id,
+                     base_rev=str(markers[0]['revision_id'])[:8],
+                     latest_rev=str(head['latest_revision_id'])[:8])
+                raise ValueError('stale_base')
             base = await conn.fetchrow(
                 'SELECT * FROM project_document_revisions WHERE head_id=$1 AND id::text=$2',
                 head['id'], markers[0]['revision_id'])

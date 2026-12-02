@@ -32,7 +32,7 @@ class Conn:
         if 'pipeline_jobs' in sql:
             return self.job
         if 'project_document_heads' in sql:
-            return dict(id=1, kind='prd', generation=2)
+            return dict(id=1, kind='prd', generation=2, latest_revision_id='base')
         return dict(title='한글 문서', version='1.0.0')
 
     async def fetchval(self, sql, *args):

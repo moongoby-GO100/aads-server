@@ -41,7 +41,9 @@ def test_split_forces_path_only_on_original_key_file():
     text = BUILDERS["split"](rev())
     assert "원 document_key 판본 파일은 정확히 다음 경로다" in text
     assert "새 문서(미해결 절) 파일은 아래 기존 규칙을 따른다" in text
-    assert "RESULT의 DOC_REVISION_FILE 대상은 정확히" not in text
+    # 대상 한정 없는 강제(줄 맨 앞)만 금지. 원 document_key 파일로 한정한 문구는 의도된 것이다(03ca6d989).
+    assert not any(l.startswith("RESULT의 DOC_REVISION_FILE 대상은 정확히") for l in text.splitlines())
+    assert "첫 번째 파일(원 document_key)의 RESULT의 DOC_REVISION_FILE 대상은 정확히" in text
     assert f"doc-a{res.OPEN_ITEMS_SUFFIX}" in text
 
 
