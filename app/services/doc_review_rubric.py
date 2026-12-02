@@ -22,6 +22,7 @@ LEGACY_KEYS = frozenset({"verdict", "reason"})
 MAX_ISSUES = 30
 _FIELD_LIMITS = {"summary": 600, "ceo_brief": 800, "criterion": 100, "problem": 600, "fix": 600, "needed": 600}
 _LOCATION_LIMIT = 40
+_LOCATION_ACCEPT_LIMIT = 120
 MAX_MISSING_PATHS = 20
 
 KIND_CRITERIA = {
@@ -438,6 +439,7 @@ def _text(value, name, limit):
 
 def validate_structured(obj):
     """(ok, error). 하나라도 어긋나면 실패 — 값을 바꾸거나 버려서 살리지 않는다. error 에는 값을 넣지 않는다."""
+    # location 은 판정 내용이 아니라 위치 표시라서 받아들임 상한(120)과 저장 상한(40)을 분리했고, 단축은 finalize_review 의 저장 정규화에서 한다.
     if not isinstance(obj, dict):
         return False, "응답이 객체가 아님"
     missing = [k for k in STRUCTURED_KEYS if k not in obj]
@@ -477,7 +479,7 @@ def validate_structured(obj):
             error = _text(issue[name], f"{label}.{name}", _FIELD_LIMITS[name])
             if error:
                 return False, error
-        error = _text(issue["location"], f"{label}.location", _LOCATION_LIMIT)
+        error = _text(issue["location"], f"{label}.location", _LOCATION_ACCEPT_LIMIT)
         if error:
             return False, error
     unverified = obj.get("unverified", [])
@@ -488,7 +490,7 @@ def validate_structured(obj):
             return False, "unverified 키 오류"
         for name in ("criterion", "location", "problem", "needed"):
             error = _text(item[name], f"unverified[{index}].{name}",
-                          _LOCATION_LIMIT if name == "location" else _FIELD_LIMITS[name])
+                          _LOCATION_ACCEPT_LIMIT if name == "location" else _FIELD_LIMITS[name])
             if error:
                 return False, error
     return True, ""
@@ -623,7 +625,9 @@ def finalize_review(result, checks):
     ok, error = validate_structured(result)
     if not ok:
         raise ValueError("invalid review response: " + error)
-    data = dict(result, issues=[dict(i) for i in result["issues"] if isinstance(i, dict)])
+    data = dict(result, issues=[dict(i, location=_shorten(i["location"], _LOCATION_LIMIT)) for i in result["issues"] if isinstance(i, dict)])
+    if result.get("unverified"):
+        data["unverified"] = [dict(item, location=_shorten(item["location"], _LOCATION_LIMIT)) for item in result["unverified"]]
     verdict = data["verdict"]
     if verdict == "pass" and any(i["severity"] == "blocker" for i in data["issues"]):
         verdict = "reject"

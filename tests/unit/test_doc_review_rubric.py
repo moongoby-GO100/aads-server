@@ -111,7 +111,7 @@ def finalize(obj):
     {'verdict': 'pass', 'summary': '통과', 'ceo_brief': '쉬운 설명', 'issues': []},
     good(issues=[issue(severity='critical')]),
     good(issues=['문제가 있습니다']),
-    good(issues=[issue(location='가' * 41)]),
+    good(issues=[issue(location='가' * 121)]),
     good(issues=[{k: v for k, v in issue().items() if k != 'fix'}]),
     good(score=1.5),
     good(score=True),
@@ -193,6 +193,84 @@ def test_secrets_never_reach_stored_reason():
     for leaked in (secret, 'hunter2hunter2', 'abcdefghijklmnop', 'zzzzzzzz123'):
         assert leaked not in reason
     assert '[REDACTED]' in reason and rubric.parse_review_reason(reason)[1] is not None
+
+
+# ── location 길이 상한 정합 (T1~T7) ──
+
+_UNV = {'criterion': 'c', 'problem': 'p', 'needed': 'n'}
+
+
+def _t4_obj():
+    return good(issues=[issue('minor', location='위' * 41), issue('minor', location='가' * 120)],
+                unverified=[dict(_UNV, location='나' * 120)])
+
+
+@pytest.mark.parametrize('n', [41, 120])
+def test_T1_location_within_accept_limit_validates(n):
+    assert rubric.validate_structured(good(issues=[issue(location='위' * n)])) == (True, '')
+    assert rubric.validate_structured(good(unverified=[dict(_UNV, location='위' * n)])) == (True, '')
+
+
+@pytest.mark.parametrize('val', ['위' * 121, '', '   ', 123])
+def test_T2_invalid_location_rejected(val):
+    ok, error = rubric.validate_structured(good(issues=[issue(location=val)]))
+    assert ok is False
+    assert 'location' in error
+    ok, error = rubric.validate_structured(good(unverified=[dict(_UNV, location=val)]))
+    assert ok is False
+    assert 'location' in error
+
+
+@pytest.mark.parametrize('n, verdict_in, severity', [
+    (41, 'pass', 'minor'),
+    (41, 'reject', 'major'),
+    (120, 'pass', 'minor'),
+    (120, 'reject', 'major'),
+])
+def test_T3_finalize_keeps_verdict_for_long_location(n, verdict_in, severity):
+    obj = good(verdict=verdict_in, issues=[issue(severity, location='위' * n)])
+    verdict, _ = rubric.finalize_review(obj, [])
+    assert verdict == verdict_in
+
+
+def test_T4_stored_location_shortened_to_40():
+    _, reason = rubric.finalize_review(_t4_obj(), [])
+    assert len(reason) <= rubric.REASON_LIMIT
+    _, data = rubric.parse_review_reason(reason)
+    assert data is not None
+    assert len(data['issues']) == 2
+    assert len(data['unverified']) == 1
+    assert data['issues'][0]['location'] == '위' * 39 + '…'
+    assert data['issues'][1]['location'] == '가' * 39 + '…'
+    assert data['unverified'][0]['location'] == '나' * 39 + '…'
+    assert [len(i['location']) for i in data['issues'] + data['unverified']] == [40, 40, 40]
+
+
+def test_T5_deploy_6300_long_location_finalizes():
+    loc = '마이그레이션 파일 12~18행 ALTER TABLE 구문의 NOT NULL 기본값 처리 위치'
+    assert len(loc) > rubric._LOCATION_LIMIT
+    obj = good(issues=[issue('minor', location=loc), issue('minor', location='짧은 위치 1'),
+                       issue('minor', location='짧은 위치 2')])
+    verdict, reason = rubric.finalize_review(obj, [])
+    assert verdict == 'pass'
+    _, data = rubric.parse_review_reason(reason)
+    assert data is not None
+    assert len(data['issues']) == 3
+    assert all(len(i['location']) <= rubric._LOCATION_LIMIT for i in data['issues'])
+
+
+@pytest.mark.parametrize('field, value', [('criterion', 'c' * 101), ('problem', 'p' * 601), ('fix', 'f' * 601)])
+def test_T6_other_field_limits_unchanged(field, value):
+    ok, error = rubric.validate_structured(good(issues=[issue(**{field: value})]))
+    assert ok is False
+    assert field in error
+
+
+def test_T7_finalize_does_not_mutate_input():
+    obj = _t4_obj()
+    rubric.finalize_review(obj, [])
+    assert obj['issues'][1]['location'] == '가' * 120
+    assert obj['unverified'][0]['location'] == '나' * 120
 
 
 # ── execute_review 통합 ──
