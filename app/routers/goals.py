@@ -188,7 +188,14 @@ async def create_goal(
             "owner_role_key": req.owner_role_key,
         },
         "milestones": [
-            {**ms.model_dump(exclude={"idempotency_key"}), "sequence_order": ms.sequence}
+            {
+                **{
+                    k: v for k, v in ms.model_dump(exclude={"idempotency_key"}).items()
+                    # None 담당 키는 넘기지 않는다: validation_errors 는 키 존재 시 UUID 를 요구한다.
+                    if not (k in ("owner_session_id", "owner_role_key") and v is None)
+                },
+                "sequence_order": ms.sequence,
+            }
             for ms in req.milestones or []
         ],
     }

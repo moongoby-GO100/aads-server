@@ -184,3 +184,50 @@ def test_rest_owned_session_keeps_authenticated_creator(api):
     assert len(work_calls) == 9
     # REST has no execution session: the requested owner is not the creator.
     assert all(call.args[13] is None for call in work_calls)
+
+
+def test_rest_activate_without_owner_is_rejected_with_zero_inserts(api):
+    client, conn = api
+    body = rest_payload_without_owner()
+    body["activate"] = True
+    response = client.post("/api/v1/goals", json=body)
+    assert response.status_code == 422
+    assert response.json()["detail"]["error"] == "owner_required"
+    assert not conn.goals and not conn.milestones and not conn.items and not conn.links
+    conn.execute.assert_not_awaited()
+
+
+def test_rest_milestone_none_owner_keys_are_not_forwarded(api):
+    client, conn = api
+    body = rest_payload()
+    for ms in body["milestones"]:
+        ms["owner_session_id"] = None
+        ms["owner_role_key"] = None
+    assert client.post("/api/v1/goals", json=body).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_tool_register_goal_without_owner_is_rejected_with_zero_inserts():
+    from app.services.goal_registration import register_goal
+    from app.services.goal_work_hierarchy import ActorScope
+
+    conn = MemoryConnection()
+    actor = ActorScope(
+        tenant_id=TENANT, session_id=None, role_key="", project=payload()["goal"]["project"],
+        workspace_kind="project", user_id="user", internal_admin=False,
+    )
+    result = await register_goal(conn, payload(), tenant_id=TENANT, actor=actor)
+    assert result["error"] == "owner_required"
+    assert not conn.goals and not conn.milestones and not conn.items and not conn.links
+
+
+def test_goals_rows_are_inserted_only_by_goal_registration():
+    import re
+    from pathlib import Path
+
+    pat = re.compile(r'INSERT\s+(?:/\*.*?\*/\s*)?INTO\s+(?:"?public"?\.)?"?goals"?\s*[\s(]', re.I | re.S)
+    hits = sorted(
+        str(p) for p in Path("app").rglob("*.py")
+        if pat.search(p.read_text(encoding="utf-8", errors="ignore"))
+    )
+    assert hits == ["app/services/goal_registration.py"]
