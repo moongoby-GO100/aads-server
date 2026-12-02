@@ -55,6 +55,11 @@ _ALLOWED_GOAL_STATUS = frozenset({"draft", "active", "blocked", "completed", "ca
 _reject_col_warned = False
 
 
+def is_verify_only_passed(status: Optional[str], phase: Optional[str]) -> bool:
+    """러너가 VERIFY_ONLY 검증을 통과시켜 종결한 job(done/verify_only_passed)인지."""
+    return (status or "").strip().lower() == "done" and (phase or "").strip().lower() == "verify_only_passed"
+
+
 def _warn_reject_col_missing() -> None:
     global _reject_col_warned
     if not _reject_col_warned:
@@ -644,7 +649,7 @@ class GoalStateMachine:
             if "updated_at" in columns:
                 status_sets.append("updated_at = NOW()")
             preserve_certified = ""
-            if release_gate_withheld(status, phase, resolved_project):
+            if not is_verify_only_passed(status, phase) and release_gate_withheld(status, phase, resolved_project):
                 if "release_deploy_run_id" in columns:
                     preserve_certified = " AND release_deploy_run_id IS NULL"
                 else:
@@ -1733,6 +1738,10 @@ class GoalStateMachine:
         정규화 규칙은 goal_binding.normalize_job_state 하나만 쓴다. phase 를 함께
         받아 terminated/review_failed/blocked_dependency 같은 별칭도 failed 로 접는다.
         """
+        # 읽기 전용 검증 작업(VERIFY_ONLY)은 diff 가 없어 릴리스 인증 phase 에 이르지 않는다.
+        # 러너가 검증 명령 rc=0 을 확인하고 done/verify_only_passed 로 종결한 것만 성공으로 본다.
+        if is_verify_only_passed(status, phase):
+            return "completed"
         return normalize_job_state_for_project(status, phase, project)
 
     async def _mark_superseded_failures(self, conn, milestone_id: str) -> int:
