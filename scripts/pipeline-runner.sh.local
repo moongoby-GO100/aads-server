@@ -2688,6 +2688,123 @@ is_deploy_only_instruction() {
     printf '%s' "$instruction" | head -20 | grep -qE '^[[:space:]]*DEPLOY_ONLY[[:space:]]*:[[:space:]]*true([^[:alnum:]_]|$)'
 }
 
+# VERIFY_ONLY:true — 읽기 전용 검증 작업. 헤더만 인정한다: 지시서 맨 앞부터 첫 빈 줄 또는
+# 첫 `## ` 줄 직전까지. 대소문자 무시, 앞뒤 공백 허용. 본문 산문·코드블록·빈 줄 뒤의 독립 줄은 불인정.
+is_verify_only_instruction() {
+    local instruction="${1:-}"
+    printf '%s\n' "$instruction" | awk '
+        /^[[:space:]]*$/ { exit }
+        /^##[[:space:]]/ { exit }
+        /^[[:space:]]*(```|~~~)/ { fence = !fence; next }
+        fence { next }
+        tolower($0) ~ /^[[:space:]]*verify_only[[:space:]]*:[[:space:]]*true[[:space:]]*$/ { found = 1 }
+        END { exit(found ? 0 : 1) }'
+}
+
+# '## 검증 명령'/'## 검증' 절(또는 '검증 명령:' 목록)의 명령 항목 수를 센다 — 출력: "N disallowed duplicate".
+# N 은 비어 있지 않은 항목 전부다(R3-1): 중복을 합치지 않고, 명령어 허용 목록으로 거르지 않는다.
+# 한 줄에 백틱 명령이 여러 개면 각각 1건, 백틱이 없으면 목록 기호를 뗀 줄 전체가 1건이다.
+# disallowed = self_verify_extract 가 실행하지 않을 항목 수(허용 접두어 밖·메타문자·파싱 불가),
+# duplicate = N 에서 서로 다른 항목 수를 뺀 값(self_verify_extract 는 같은 항목을 한 번만 실행한다).
+verify_only_count_detail() {
+    python3 -c '
+import re, shlex, sys
+lines = sys.stdin.read().splitlines()
+header = re.compile(r"^#{2,3}[ \t]*검증(?:[ \t]*명령)?(?:[ \t]*\(.*\))?[ \t]*$")
+plain = re.compile(r"^검증[ \t]*명령(?:[ \t]*\([^\n]*\))?[ \t]*:?[ \t]*$")
+item = re.compile(r"^\s*(?:[-*+]|\d+[.)])[ \t]+")
+skip = re.compile(r"^\s*(?:REWORK_OF:|RESUBMIT_OF:|AUTO_REWORK_OF:|RETRY_OF_LINK:|배경)")
+prefix = re.compile(r"^(?:bash scripts/run_unit_tests\.sh|scripts/run_unit_tests\.sh|pytest|python(?:3)? -m pytest|npx vitest run|npm test|npm run test|(?:npx )?tsc|ruff check)(?:\s|$)")
+fence = re.compile(r"^\s*(?:```|~~~)")
+active = list_only = infence = False
+cmds = []
+for line in lines:
+    if fence.match(line):
+        # R4-1: 코드펜스 구분자 줄은 세지 않는다. 안쪽 줄은 목록 기호 없이도 1건씩 센다.
+        infence = not infence
+        continue
+    if infence and active and line.lstrip().startswith("#"): continue  # 펜스 안 # 줄 = 셸 주석
+    if infence and not active: continue
+    if not infence and header.match(line): active, list_only = True, False; continue
+    if not infence and plain.fullmatch(line): active, list_only = True, True; continue
+    if not infence and line.startswith("#"): active = False; continue
+    if not active or not line.strip(): continue
+    if list_only and not infence and not item.match(line): active = False; continue
+    if not infence and skip.match(line): continue  # R5-1: 메타 줄 제외는 펜스 밖에서만
+    chunks = re.findall(r"`([^`\n]+)`", line)
+    backticked = bool(chunks)
+    if not chunks:
+        chunks = [re.sub(r"^(?:[-*+]|\d+[.)])[ \t]+", "", line.strip())]
+    for c in chunks:
+        c = c.strip()
+        if not backticked and item.match(line):
+            c = re.sub(r"[ \t]+\([^()\n]*\)[ \t]*$", "", c).rstrip()
+        if c:
+            cmds.append(c)
+def allowed(c):
+    if any(ch in c for ch in ";&|><$`\\"): return False
+    try:
+        if not shlex.split(c): return False
+    except ValueError:
+        return False
+    return bool(prefix.match(c))
+n = len(cmds)
+print(n, sum(1 for c in cmds if not allowed(c)), n - len(set(cmds)))
+'
+}
+
+# R4-2: NO_CHANGES 분기 error_detail 조립. 인자: detail reason. reason 이 있으면 "<detail> (<reason>)", 500자 절단.
+verify_only_error_detail() {
+    local detail="${1:-no_changes: verify_only_unverified}" reason="${2:-}" out
+    if [[ -n "$reason" ]]; then out="${detail} (${reason})"; else out="$detail"; fi
+    printf '%s' "${out:0:500}"
+}
+
+# 호환용: 항목 수 N 만 출력한다.
+verify_only_count_commands() {
+    local n _rest
+    read -r n _rest < <(verify_only_count_detail) || true
+    printf '%s\n' "${n:-0}"
+}
+
+# NO_CHANGES 분기 분류(순수 판정). 인자: verify_only(0|1) self_verify_rc ran bad n_cmds unsafe [disallowed duplicate]
+# 출력: "status|phase|error_detail|reason" (error_detail 비면 NULL). VERIFY_ONLY 아니면 빈 출력 = 기존 동작.
+# done 조건: N>=1, 상한(3) 이내, 실행·pass 수 == N, bad 0, skipped_unsafe 0, 허용목록 밖 0. 어긋나면 fail-closed.
+verify_only_no_changes_outcome() {
+    local vo="${1:-0}" svrc="${2:-1}" ran="${3:-0}" bad="${4:-0}" n="${5:-0}" unsafe="${6:-0}" dis="${7:-0}" dup="${8:-0}" reason=""
+    [[ "$vo" == 1 ]] || return 0
+    [[ "$n" =~ ^[0-9]+$ ]] || n=0
+    [[ "$ran" =~ ^[0-9]+$ ]] || ran=0
+    [[ "$unsafe" =~ ^[0-9]+$ ]] || unsafe=0
+    [[ "$dis" =~ ^[0-9]+$ ]] || dis=0
+    [[ "$dup" =~ ^[0-9]+$ ]] || dup=0
+    if [[ "$svrc" == 0 && "$n" -ge 1 && "$n" -le 3 && "$ran" == "$n" && "$bad" == 0 && "$unsafe" == 0 && "$dis" == 0 && "$dup" == 0 ]]; then
+        printf 'done|verify_only_passed||'
+        return 0
+    fi
+    (( n == 0 )) && reason+="no_commands,"
+    [[ "$svrc" != 0 ]] && reason+="self_verify_rc=${svrc},"
+    (( unsafe > 0 )) && reason+="skipped_unsafe=${unsafe},"
+    (( n > 3 )) && reason+="cap_exceeded(n=${n}>3),"
+    (( n > 0 && ran < n )) && reason+="executed_pass=${ran}/${n},not_executed=$((n - ran)),"
+    (( dis > 0 )) && reason+="disallowed=${dis},"
+    (( dup > 0 )) && reason+="duplicate=${dup},"
+    [[ "$bad" != 0 ]] && reason+="bad=${bad},"
+    printf 'cancelled|no_changes|no_changes: verify_only_unverified|%s' "${reason%,}"
+}
+
+# NO_CHANGES 의 VERIFY_ONLY 판정 전체(R3-3). 인자: instruction worktree [job_id] [session_id]
+# 실제로 pre_review_self_verify 를 실행하고 verify_only_count_detail 로 N 을 산정해 outcome 을 낸다.
+# 출력: "status|phase|error_detail|reason|n|ran". VERIFY_ONLY 가 아니면 빈 출력(rc 0).
+verify_only_decide_no_changes() {
+    local inst="${1:-}" dir="${2:-}" jid="${3:-verify-only}" sid="${4:-}" svrc=1 n=0 dis=0 dup=0 outcome
+    is_verify_only_instruction "$inst" || return 0
+    SELF_VERIFY_NO_FAIL_JOB=1 pre_review_self_verify "$jid" "$sid" "$dir" "$inst" && svrc=0 || svrc=$?
+    read -r n dis dup < <(printf '%s\n' "$inst" | verify_only_count_detail) || true
+    outcome=$(verify_only_no_changes_outcome 1 "$svrc" "${SELF_VERIFY_RAN:-0}" "${SELF_VERIFY_BAD:-1}" "${n:-0}" "${SELF_VERIFY_UNSAFE:-0}" "${dis:-0}" "${dup:-0}")
+    printf '%s|%s|%s' "$outcome" "${n:-0}" "${SELF_VERIFY_RAN:-0}"
+}
+
 # is_deploy_only_instruction(셸)과 같은 규칙의 SQL 표현(별칭 p 고정). 앞 20줄 안에서
 # 줄 시작이 `DEPLOY_ONLY: true` 인 잡만 릴리스잡이다. 본문 산문의 언급은 릴리스잡이 아니다.
 # 경고: 두 판정은 반드시 같이 고쳐라. 한쪽만 고치면 러너는 릴리스잡으로 보는데 가드는 취소하는 괴리가 생긴다.
@@ -5826,8 +5943,12 @@ pre_review_self_verify() {
     local jid="$1" sid="$2" dir="$3" inst="$4"
     local kind cmd rc verdict count=0 summary="" out feedback secs lock_wait unsafe_count=0 unsafe_examples="" metadata glob_meta glob_summary line
     SELF_VERIFY_PREFIX=""
-    case "${PIPELINE_SELF_VERIFY:-1}" in 0|[Ff][Aa][Ll][Ss][Ee]|[Oo][Ff][Ff]|[Nn][Oo]) return 0 ;; esac
-    if printf '%s\n' "$inst" | grep -Eq '^[[:space:]]*NO_SELF_VERIFY[[:space:]]*$'; then return 0; fi
+    # VERIFY_ONLY 종결 판정용: 실제 실행해 pass 한 명령 수 / pass 가 아닌(skipped·unavailable·lock 등) 건수
+    SELF_VERIFY_RAN=0
+    SELF_VERIFY_BAD=0
+    SELF_VERIFY_UNSAFE=0
+    case "${PIPELINE_SELF_VERIFY:-1}" in 0|[Ff][Aa][Ll][Ss][Ee]|[Oo][Ff][Ff]|[Nn][Oo]) SELF_VERIFY_BAD=1; return 0 ;; esac
+    if printf '%s\n' "$inst" | grep -Eq '^[[:space:]]*NO_SELF_VERIFY[[:space:]]*$'; then SELF_VERIFY_BAD=1; return 0; fi
     secs="${PIPELINE_SELF_VERIFY_TIMEOUT_SEC:-900}"
     [[ "$secs" =~ ^[1-9][0-9]{0,5}$ ]] || secs=900
     lock_wait="${PIPELINE_SELF_VERIFY_LOCK_WAIT_SEC:-180}"
@@ -5839,17 +5960,21 @@ pre_review_self_verify() {
         [[ -n "$kind" ]] || continue
         if [[ "$kind" == no_section ]]; then
             record_runner_event "$jid" "self_verify_skipped_no_section" || true
+            SELF_VERIFY_BAD=1
             summary+="[Runner self-verify] skipped: 지시서에 '## 검증 명령' 또는 '## 검증' 절 없음 — AI 검수 진행"$'\n'
             SELF_VERIFY_PREFIX="$summary"
             return 0
         fi
         if [[ "$kind" == skipped_missing_path || "$kind" == skipped_no_target ]]; then
             record_runner_event "$jid" "self_verify_${kind}" || true
+            SELF_VERIFY_BAD=1
             summary+="[Runner self-verify] $kind: $cmd; AI 검수 진행"$'\n'
             continue
         fi
         if [[ "$kind" != command ]]; then
             unsafe_count=$((unsafe_count + 1))
+            SELF_VERIFY_UNSAFE=$unsafe_count
+            SELF_VERIFY_BAD=1
             if (( unsafe_count <= 3 )); then unsafe_examples+="$cmd"$'\n'; fi
             continue
         fi
@@ -5970,6 +6095,7 @@ for path in paths:
         lock_waited=$(( SECONDS - lock_start ))
         if [[ ! -f "$dir_ready" ]]; then
             record_runner_event "$jid" "self_verify_skipped_bad_dir" || true
+            SELF_VERIFY_BAD=1
             summary+="[Runner self-verify] skipped: bad directory; AI 검수 진행"$'\n'
             rm -f "$out" "$acquired"
             break
@@ -5978,6 +6104,7 @@ for path in paths:
         if [[ ! -f "$acquired" ]]; then
             metadata=$(python3 -c 'import json,sys; print(json.dumps({"waited_s":int(sys.argv[1]), "attempts":int(sys.argv[2])}))' "$lock_waited" "$lock_attempts")
             record_runner_event "$jid" "self_verify_lock_unavailable" "" "" "" "" "" "" "$metadata" || true
+            SELF_VERIFY_BAD=1
             summary+="[Runner self-verify] NOT RUN: lock unavailable after ${lock_waited}s (러너 인프라 사유 — 작업자 결함 아님); AI 검수 진행"$'\n'
             rm -f "$out"
             break
@@ -5995,11 +6122,15 @@ for path in paths:
             feedback+=$'\n''수정 재호출 생략: 워커 실행은 run_job 내부의 모델/토큰/재시도 장부에 결합되어 독립 재호출 함수가 없음.'
             summary+="[Runner self-verify] 수정 재호출 생략: 워커 실행은 run_job 내부의 모델/토큰/재시도 장부에 결합되어 독립 재호출 함수가 없음."$'\n'
             SELF_VERIFY_PREFIX="$summary"
+            SELF_VERIFY_BAD=1
+            # VERIFY_ONLY no_changes 분기는 실패를 error 가 아니라 cancelled/no_changes(unverified)로 종결한다.
+            if [[ "${SELF_VERIFY_NO_FAIL_JOB:-0}" == 1 ]]; then return 1; fi
             db_update "UPDATE pipeline_jobs SET review_feedback=COALESCE(review_feedback,'') || E'\n' || $(sql_escape "$feedback"), updated_at=NOW() WHERE job_id=$(sql_escape "$jid");"
             _fail_job "$jid" "$sid" "self_verify_failed" "$cmd rc=$rc — $(printf '%s\n' "$feedback" | tail -n 20)"
             return 1
         fi
         record_runner_event "$jid" "self_verify_${verdict}" || true
+        if [[ "$verdict" == pass ]]; then SELF_VERIFY_RAN=$((SELF_VERIFY_RAN + 1)); else SELF_VERIFY_BAD=1; fi
         if [[ "$verdict" == unavailable ]]; then
             db_update "UPDATE pipeline_jobs SET review_feedback=COALESCE(review_feedback,'') || E'\n' || $(sql_escape "$feedback"), updated_at=NOW() WHERE job_id=$(sql_escape "$jid");"
         fi
@@ -6009,7 +6140,7 @@ for path in paths:
         metadata=$(python3 -c 'import json,sys; print(json.dumps({"count":int(sys.argv[1]), "examples":sys.argv[2].splitlines()[:3]}))' "$unsafe_count" "$unsafe_examples")
         record_runner_event "$jid" "skipped_unsafe" "" "" "" "" "" "" "$metadata" || true
     fi
-    if [[ "$count" == 0 ]]; then record_runner_event "$jid" "self_verify_skipped_no_cmd" || true; fi
+    if [[ "$count" == 0 ]]; then record_runner_event "$jid" "self_verify_skipped_no_cmd" || true; SELF_VERIFY_BAD=1; fi
     SELF_VERIFY_PREFIX="$summary"
     return 0
 }
@@ -8483,7 +8614,8 @@ ${_untracked_files}"
     if [[ ! "$git_diff" =~ [^[:space:]] ]]; then
         local _recheck_elapsed=$(( $(date +%s) - _recheck_start_ts ))
         log "  NO_CHANGES_RECHECK_EXHAUSTED job=$job_id attempts=${_recheck_attempt} elapsed=${_recheck_elapsed}s"
-        if is_read_only_instruction "$instruction" && [[ -n "${output//[[:space:]]/}" ]]; then
+        # VERIFY_ONLY 는 read-only 조기 done 보다 먼저 판정한다 — MODE: READ_ONLY 와 함께여도 fail-closed 가 우선.
+        if ! is_verify_only_instruction "$instruction" && is_read_only_instruction "$instruction" && [[ -n "${output//[[:space:]]/}" ]]; then
             log "  NO_CHANGES_READ_ONLY job=$job_id target=$target_repo — done 처리"
             db_update "UPDATE pipeline_jobs SET status='done', phase='done',
                        error_detail=NULL,
@@ -8548,6 +8680,43 @@ $(printf '%s\n' "$_dirty_status" | head -20)
                 rm -f /tmp/.pipeline_current_job
                 return 1
             fi
+            # VERIFY_ONLY: 검증 명령(self-verify)이 실제로 모두 rc=0 이면 변경 없음이 정상 결과다.
+            # self-verify 는 이 분기 뒤(AI 검수 단계)에서 돌기 때문에 여기서 먼저 실행한다.
+            local _vo=0 _vo_outcome="" _vo_status="" _vo_phase="" _vo_detail="" _vo_reason="" _vo_n=0 _vo_ran=0
+            if is_verify_only_instruction "$instruction"; then
+                _vo=1
+                _vo_outcome=$(verify_only_decide_no_changes "$instruction" "$worktree_dir" "$job_id" "$session_id")
+                IFS='|' read -r _vo_status _vo_phase _vo_detail _vo_reason _vo_n _vo_ran <<<"$_vo_outcome"
+                if [[ "$_vo_status" != done ]]; then
+                    record_runner_event "$job_id" "verify_only_unverified" "running" "no_changes" "$job_model" "" "$job_size" "" "$(python3 -c 'import json,sys; print(json.dumps({"reason":sys.argv[1],"n_cmds":int(sys.argv[2])}))' "$_vo_reason" "${_vo_n:-0}")" || true
+                fi
+                log "  VERIFY_ONLY_NO_CHANGES job=$job_id outcome=${_vo_status}/${_vo_phase} ran=${_vo_ran} n=${_vo_n} reason=${_vo_reason}"
+            fi
+            if [[ "$_vo_status" == done ]]; then
+                db_update "UPDATE pipeline_jobs SET status='done', phase='verify_only_passed',
+                           error_detail=NULL,
+                           result_output=$(sql_escape "$output"),
+                           review_feedback=COALESCE(review_feedback,'') || E'\n[Runner Guard] VERIFY_ONLY — 검증 명령 rc=0, 변경 없음으로 정상 종결',
+                           completed_at=NOW(), updated_at=NOW() WHERE job_id='${job_id}';"
+                record_runner_event "$job_id" "job_terminal" "done" "verify_only_passed" "$job_model" "" "$job_size" "" "{\"reason\":\"verify_only_passed\",\"changed_files\":0}"
+                runner_handover_record "$job_id" "done"
+                post_to_chat "$session_id" "✅ 읽기 전용 검증 통과: $job_id — 검증 명령이 모두 rc=0 이고 변경사항은 없습니다."
+                _release_work_lock "$project" "$job_id" "$parallel_group"
+                _cleanup_artifacts "$job_id"
+                _reap_job_temp_pg "$job_id" || true
+                _reap_job_test_containers "$job_id" || true
+                if [[ -d "$worktree_dir" ]]; then
+                    cd "${main_workdir:-/tmp}"
+                    git worktree remove "$worktree_dir" --force 2>/dev/null || rm -rf "$worktree_dir" 2>/dev/null || true
+                    log "  WORKTREE_CLEANUP: $worktree_dir"
+                fi
+                _notify_ai "$job_id"
+                promote_next_queued "$project"
+                _current_job_id=""
+                _current_session_id=""
+                rm -f /tmp/.pipeline_current_job
+                return 0
+            fi
             log "  NO_CHANGES job=$job_id target=$target_repo — awaiting_approval 차단, cancelled 처리"
             local no_change_reason="no_changes"
             if [[ -f "$output_file" ]]; then
@@ -8557,6 +8726,7 @@ $(printf '%s\n' "$_dirty_status" | head -20)
                     no_change_reason="no_changes: ${out_first}"
                 fi
             fi
+            if [[ "$_vo" == 1 ]]; then no_change_reason="$(verify_only_error_detail "${_vo_detail:-no_changes: verify_only_unverified}" "$_vo_reason")"; fi
             db_update "UPDATE pipeline_jobs SET status='cancelled', phase='no_changes',
                        error_detail=$(sql_escape "$no_change_reason"),
                        result_output=$(sql_escape "$output"),
