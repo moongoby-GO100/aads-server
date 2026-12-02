@@ -104,6 +104,15 @@ def is_approval_protected_path(blob: str) -> bool:
     return any(path in normalized for path in APPROVAL_PROTECTED_PATHS)
 _COMMAND_TOOLS = {"run_remote_command", "pc_execute", "execute_sandbox", "device_command"}
 
+_LIVE_DEPLOY_CMD = re.compile(
+    r"(?:^|[\s/])deploy-go100\.sh\s+(?:deploy|bluegreen|bootstrap|queue-release|rollback)\b",
+    re.IGNORECASE,
+)
+_LIVE_SYSTEMCTL_CMD = re.compile(
+    r"\bsystemctl\s+(?:restart|stop|start|reload|daemon-reload)\b[^;&|\n]*\b(?:go100|kis)-[\w.*@-]+",
+    re.IGNORECASE,
+)
+
 # 명령 안에서 쓰기로 보는 것. 조회는 통과시킨다.
 _MUTATING_CMD = re.compile(
     r"(^|[;&|]\s*)(rm|mv|cp|tee|sed\s+-i|systemctl\s+(restart|stop|start)|"
@@ -601,6 +610,11 @@ def classify_tier(tool_name: str, tool_input: Dict[str, Any]) -> Tuple[str, str,
     blob = _text_of(tool_input)
     if not blob:
         return TIER_PASS, "", ""
+
+    if tool_name in _COMMAND_TOOLS:
+        cmd = str(tool_input.get("command") or "")
+        if _LIVE_DEPLOY_CMD.search(cmd) or _LIVE_SYSTEMCTL_CMD.search(cmd):
+            return TIER_APPROVE, "critical", "실매매 배포 또는 서비스 변경 명령"
 
     # 문서·보고서·시험은 실매매를 바꾸지 않는다. 경로 판정보다 먼저 뺀다.
     if _NON_CODE_PATH.search(str(tool_input.get("file_path") or tool_input.get("path") or "")):

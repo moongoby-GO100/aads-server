@@ -59,6 +59,12 @@ def pair_tool_calls(tools_called: Optional[list]) -> Optional[list]:
             "called_at": tc.get("at"),
             "_at": tc.get("at"),
         }
+        if row["tool_name"] == "run_remote_command":
+            tool_input = tc.get("tool_input") or tc.get("input") or {}
+            if isinstance(tool_input, dict) and isinstance(tool_input.get("command"), str):
+                from app.core.secret_redact import redact_text
+
+                row["input_summary"] = redact_text(tool_input["command"])[:2000]
         rows.append(row)
         if use_id:
             by_id[use_id] = row
