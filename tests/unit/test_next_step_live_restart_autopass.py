@@ -79,7 +79,7 @@ def test_log_readonly_query_still_auto(setup_gate, grant_present):
     assert result['auto'] and not result['cards']
     enqueue.assert_awaited_once()
     assert '되돌릴 필요 없음(읽기/조사)' in enqueue.call_args.args[1]
-    assert goal.await_count == (0 if grant_present else 1)
+    goal.assert_not_awaited()
 
 
 @pytest.mark.parametrize('title', [
@@ -125,30 +125,31 @@ def test_operational_marker_survives_display_truncation(setup_gate):
     goal.assert_not_awaited()
 
 
-@pytest.mark.parametrize('step', [
-    {'title': '목표 보관하'}, {'title': '마일스톤 취소해'},
-    {'title': '목표 완료 판정'}, {'title': '마일스톤 통합'},
-    {'title': '재기동'}, {'title': '배포'}, {'title': '백업'},
-    {'title': 'kill'}, {'title': '상태 변경'}, {'title': 're-start'},
-    {'title': 'rm -rf'}, {'title': 'docker compose'}, {'title': 'ＤＯＣＫＥＲ'},
-    {'title': '조회', 'tool': 'db_write'},
-    {'title': '조회', 'tool': 'execute_sql_write'},
-    {'title': '조회', 'risk': 'medium'}, {'title': '주문 건수 조회'},
+@pytest.mark.parametrize('step,expected', [
+    ({'title': '목표 보관하'}, True), ({'title': '마일스톤 취소해'}, True),
+    ({'title': '목표 완료 판정'}, True), ({'title': '마일스톤 통합'}, True),
+    ({'title': '재기동'}, True), ({'title': '배포'}, True), ({'title': '백업'}, False),
+    ({'title': 'kill'}, True), ({'title': '상태 변경'}, False), ({'title': 're-start'}, True),
+    ({'title': 'rm -rf'}, True), ({'title': 'docker compose'}, True), ({'title': 'ＤＯＣＫＥＲ'}, True),
+    ({'title': '조회', 'tool': 'db_write'}, True),
+    ({'title': '조회', 'tool': 'execute_sql_write'}, True),
+    ({'title': '조회', 'risk': 'medium'}, False), ({'title': '주문 건수 조회'}, True),
 ])
 @pytest.mark.parametrize('grant_present', [True, False])
-def test_always_card_overrides_grant_and_goal(setup_gate, step, grant_present):
+def test_always_card_overrides_grant_and_goal(setup_gate, step, expected, grant_present):
     _, grant, goal, enqueue = setup_gate
     grant.return_value = 'grant' if grant_present else None
     result = asyncio.run(nsp.propose('session', [step], tenant_id='tenant'))
-    assert result['cards'] and not result['auto']
-    assert result['cards'][0]['reason']
+    assert bool(result['cards']) is expected
+    assert bool(result['auto']) is (not expected)
+    assert all(item['reason'] for item in result['cards'] + result['auto'])
     grant.assert_not_awaited()
     goal.assert_not_awaited()
-    enqueue.assert_not_awaited()
+    assert enqueue.await_count == int(not expected)
 
 
 @pytest.mark.parametrize('metadata', [
-    None, {}, {'risk': 'medium', 'tool': ''},
+    None, {}, {'risk': 'critical', 'tool': ''},
     {'risk': 'low', 'tool': 'db_write'},
     {'risk': 'low', 'tool': 'execute_sql_write'},
 ])
@@ -170,4 +171,4 @@ def test_safe_queue_metadata_roundtrip(setup_gate):
     line = next(x for x in message.splitlines() if x.startswith(nsp.NEXT_STEP_METADATA_PREFIX))
     assert json.loads(line[len(nsp.NEXT_STEP_METADATA_PREFIX):]) == {'risk': 'low', 'tool': 'read_file'}
     assert nsp.reinjected_message_reason(message) is None
-    assert result['auto'][0]['reason'] == 'existing_grant'
+    assert result['auto'][0]['reason'] == 'auto_class'

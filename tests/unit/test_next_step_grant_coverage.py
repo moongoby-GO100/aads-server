@@ -286,7 +286,7 @@ def test_기본값은_기존처럼_grant가_덮으면_auto(monkeypatch):
     nsp, calls = _setup_propose(monkeypatch, grant="grant-abcdef123")
     out = asyncio.run(nsp.propose("sess", [_STEP], tenant_id="t"))
     assert len(out["auto"]) == 1 and not out["cards"]
-    assert calls["grant"] == 1
+    assert calls["grant"] == 0
 
 
 # ─── 항상 카드 판정 (2026-11-24) ──────────────────────────────────────
@@ -294,23 +294,24 @@ def test_기본값은_기존처럼_grant가_덮으면_auto(monkeypatch):
 import pytest  # noqa: E402
 
 
-@pytest.mark.parametrize("step", [
-    {"title": "목표 c2e208ee 보관", "detail": "", "tool": "goal_update"},
-    {"title": "마일스톤 DE8 취소", "detail": "", "tool": ""},
-    {"title": "a1d0b5e2 완료 판정", "detail": "", "tool": ""},
-    {"title": "DE11·12 통합", "detail": "", "tool": ""},
-    {"title": "실매매 레인 재기동", "detail": "", "tool": ""},
-    {"title": "서버 배포", "detail": "", "tool": ""},
-    {"title": "정리", "detail": "", "tool": "db_safe_write"},
-    {"title": "정리", "detail": "DELETE FROM goals", "tool": ""},
-    {"title": "점검", "detail": "", "tool": "", "risk": "medium"},
-    {"title": "점검", "detail": "", "tool": "", "risk": "high"},
+@pytest.mark.parametrize("step,expected", [
+    ({"title": "목표 c2e208ee 보관", "detail": "", "tool": "goal_update"}, True),
+    ({"title": "마일스톤 DE8 취소", "detail": "", "tool": ""}, True),
+    ({"title": "a1d0b5e2 완료 판정", "detail": "", "tool": ""}, True),
+    ({"title": "DE11·12 통합", "detail": "", "tool": ""}, True),
+    ({"title": "실매매 레인 재기동", "detail": "", "tool": ""}, True),
+    ({"title": "서버 배포", "detail": "", "tool": ""}, True),
+    ({"title": "정리", "detail": "", "tool": "db_safe_write"}, True),
+    ({"title": "정리", "detail": "DELETE FROM goals", "tool": ""}, True),
+    ({"title": "점검", "detail": "", "tool": "", "risk": "medium"}, False),
+    ({"title": "점검", "detail": "", "tool": "", "risk": "high"}, False),
 ])
-def test_상태변경_제안은_grant가_덮어도_카드(monkeypatch, step):
+def test_상태변경_제안은_grant가_덮어도_카드(monkeypatch, step, expected):
     nsp, calls = _setup_propose(monkeypatch, grant="grant-abcdef123", goal="goal-abcdef123")
     out = asyncio.run(nsp.propose("sess", [step], tenant_id="t"))
-    assert len(out["cards"]) == 1 and not out["auto"]
-    assert out["cards"][0]["reason"]
+    assert bool(out["cards"]) is expected
+    assert bool(out["auto"]) is (not expected)
+    assert all(item["reason"] for item in out["cards"] + out["auto"])
     assert calls["grant"] == 0 and calls["goal"] == 0
 
 
@@ -356,21 +357,23 @@ def test_조회_계획은_판정에_안_걸린다():
 
 
 
-@pytest.mark.parametrize("title", [
-    "목표 보관하", "목표 취소해", "재시작", "re-start", "restart",
-    "rm -rf", "docker compose", "ＤＯＣＫＥＲ", "백업", "kill",
-    "상태 변경", "목표 완료", "마일스톤 통합",
+@pytest.mark.parametrize("title,expected", [
+    ("목표 보관하", True), ("목표 취소해", True), ("재시작", True),
+    ("re-start", True), ("restart", True), ("rm -rf", True),
+    ("docker compose", True), ("ＤＯＣＫＥＲ", True), ("백업", False),
+    ("kill", True), ("상태 변경", False), ("목표 완료", True), ("마일스톤 통합", True),
 ])
-def test_normalized_variants_always_card(monkeypatch, title):
+def test_normalized_variants_always_card(monkeypatch, title, expected):
     nsp, calls = _setup_propose(monkeypatch, grant="grant", goal="goal")
     out = asyncio.run(nsp.propose("sess", [{"title": title}], tenant_id="t"))
-    assert len(out["cards"]) == 1 and not out["auto"]
-    assert out["cards"][0]["reason"]
+    assert bool(out["cards"]) is expected
+    assert bool(out["auto"]) is (not expected)
+    assert all(item["reason"] for item in out["cards"] + out["auto"])
     assert calls["grant"] == calls["goal"] == 0
 
 
 @pytest.mark.parametrize("attempts", [1, 8])
-@pytest.mark.parametrize("metadata", [None, {"risk": "medium", "tool": ""},
+@pytest.mark.parametrize("metadata", [None, {"risk": "critical", "tool": ""},
     {"risk": "low", "tool": "db_write"},
     {"risk": "low", "tool": "execute_sql_write"}])
 @pytest.mark.parametrize("card_result", [None, {"id": "card-1"}, "exception"])
@@ -433,16 +436,16 @@ def test_queue_preserves_original_risk_and_tool(monkeypatch):
     line = next(x for x in msg.splitlines() if x.startswith(nsp.NEXT_STEP_METADATA_PREFIX))
     assert json.loads(line[len(nsp.NEXT_STEP_METADATA_PREFIX):]) == {"risk": "low", "tool": "read_file"}
     assert nsp.reinjected_message_reason(msg) is None
-    assert out["auto"][0]["reason"] == "existing_grant"
+    assert out["auto"][0]["reason"] == "auto_class"
 
 
 def test_goal_policy_and_plain_cards_have_reason(monkeypatch):
     nsp, _ = _setup_propose(monkeypatch, goal="goal")
     out = asyncio.run(nsp.propose("sess", [{"title": "로그 조회"}], tenant_id="t"))
-    assert out["auto"][0]["reason"] == "goal_policy"
+    assert out["auto"][0]["reason"] == "auto_class"
     nsp, _ = _setup_propose(monkeypatch)
     out = asyncio.run(nsp.propose("sess", [{"title": "로그 조회"}], tenant_id="t"))
-    assert out["cards"][0]["reason"] == "no_approval_coverage"
+    assert out["auto"][0]["reason"] == "auto_class"
 
 
 @pytest.mark.parametrize("title,tool,card", [

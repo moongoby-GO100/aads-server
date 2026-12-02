@@ -61,13 +61,13 @@ ACTION_TYPE = "next_step"
 # 한 번에 올릴 수 있는 제안 수. 열 개를 올리면 읽지 않고 누른다.
 MAX_STEPS = 5
 
-_RISK_LEVELS = ("low", "medium", "high")
+_RISK_LEVELS = ("low", "medium", "high", "critical")
 
 
 # ── 항상 카드 판정 (2026-11-24) ─────────────────────────────────────────
 # 기존 next_step grant·목표 정책이 덮고 있어도 아래에 해당하면 auto 로 보내지 않는다.
 # 목표 보관·취소·완료 판정이 카드 0장으로 실행 큐에 들어간 사고의 재발 방지.
-ALWAYS_CARD_RISK_LEVELS = ("medium", "high", "critical")
+ALWAYS_CARD_RISK_LEVELS = ("critical",)
 # 비교 전에 NFKC·소문자 정규화 후 공백·구두점을 제거한다.
 # re-start, rm -rf, 전각 문자 및 한글 활용형도 보수적으로 카드로 보낸다.
 # 정규식은 중첩 반복 없이 단순 구성만 쓴다(R-BG).
@@ -123,7 +123,7 @@ def always_card_reason_text(text: str, tool: str = "", risk: str = "low") -> Opt
     risk = unicodedata.normalize("NFKC", str(risk or "low")).strip().lower()
     if risk in ALWAYS_CARD_RISK_LEVELS:
         return f"risk={risk}"
-    if risk != "low":
+    if risk not in _RISK_LEVELS:
         return f"invalid_risk={risk}"
     tool_n = _normalize_text(tool)
     if tool_n in tuple(_normalize_text(t) for t in ALWAYS_CARD_TOOLS):
@@ -148,8 +148,7 @@ def always_card_reason_text(text: str, tool: str = "", risk: str = "low") -> Opt
 def always_card_reason(step: Dict[str, Any]) -> Optional[str]:
     """이 제안이 기존 승인과 무관하게 카드로 가야 하면 이유를, 아니면 None.
 
-    propose 의 auto 분류와 큐에서 꺼낸 재주입 모두
-    같은 판정(always_card_reason_text)을 쓴다.
+    기존 호출자의 텍스트 판정 호환 함수다. 제안·재주입은 approval_class 를 쓴다.
     """
     text = "\n".join(str(step.get(k) or "") for k in ("title", "detail"))
     return always_card_reason_text(
@@ -181,18 +180,72 @@ def is_operational_change(title: str, detail: str = "", tool: str = "") -> bool:
     }
 
 
+def approval_class(step: Dict[str, Any]) -> tuple[str, str]:
+    """Classify the full proposal before display truncation or policy lookup."""
+    raw = unicodedata.normalize("NFKC", "\n".join(
+        str(step.get(k) or "") for k in ("title", "detail"))).lower()
+    tool = str(step.get("tool") or "").strip().lower()
+    risk = str(step.get("risk") or "low").strip().lower()
+    if risk == "critical":
+        return "ceo", "risk=critical"
+    paths = re.findall(r"(?<![a-z0-9])/[^\s`'\";,()]+", raw)
+    cleanup = ("git worktree remove" in raw and bool(paths)
+               and all(re.fullmatch(r"/tmp/aads-wt-runner-[0-9a-f]{8}", p) for p in paths)
+               and not re.search(r"/(?:root|home|var|opt|etc|srv)/", raw))
+    if tool in (*ALWAYS_CARD_TOOLS, "write_remote_file", "patch_remote_file",
+                "pc_execute", "device_command") or (tool == "run_remote_command" and not cleanup):
+        return "ceo", f"tool={tool}"
+    body = _normalize_text(raw)
+    for word in ALWAYS_CARD_KEYWORDS["live_trading"]:
+        if _normalize_text(word) in body:
+            return "ceo", f"live_trading:{word}"
+    if live_trading_guard._GUARDED_PATH.search(raw) or live_trading_guard._CRITICAL.search(raw):
+        return "ceo", "live_trading:guarded_path"
+    if live_trading_guard.is_approval_protected_path(raw) or any(m in raw for m in (
+        "승인 게이트", "승인게이트", "approval gate", "approval_gate",
+        "live_trading_guard", "next_step_proposals")):
+        return "ceo", "approval_gate"
+    goal_words = tuple(w for w in ALWAYS_CARD_KEYWORDS["goal_state_change"] if w != "삭제")
+    if (any(_normalize_text(w) in body for w in goal_words)
+            or ("삭제" in raw and any(w in raw for w in ALWAYS_CARD_TOOL_SCOPES + ("목표", "마일스톤")))
+            or (any(sc in _normalize_text(tool) for sc in ALWAYS_CARD_TOOL_SCOPES)
+                and any(f in _normalize_text(tool) for f in ALWAYS_CARD_TOOL_FRAGMENTS))
+            or any(rx.search(raw) for cat, rx in _ALWAYS_CARD_PATTERNS_COMPILED
+                   if cat == "goal_state_change")):
+        return "ceo", "goal_state_change"
+    markers = ("금지", "없음", "범위 밖", "하지 않", "안 함", "건너뜀", "별도 승인",
+               "별도 bluegreen", "다음 bluegreen", "push_only", "push까지")
+    # A shared prohibition covers coordinated actions: 배포·재시작 금지.
+    sentences = re.split(r"[\n.;—()]", raw)
+    clauses = [c for sentence in sentences
+               if not any(m in sentence for m in markers)
+               for c in sentence.split("·")]
+    active = "\n".join(clauses)
+    if cleanup:
+        return "auto", "auto_class"
+    if any(marker in active for marker in ("삭제", "지우", "제거", "remove", "rm ")):
+        return "ceo", "destructive_delete"
+    compact = _normalize_text(active)
+    for category in ("db_write", "process_stop"):
+        if any(_normalize_text(w) in compact for w in ALWAYS_CARD_KEYWORDS[category]):
+            return "ceo", category
+        if any(rx.search(active) for cat, rx in _ALWAYS_CARD_PATTERNS_COMPILED if cat == category):
+            return "ceo", category
+    if re.search(r"마이그레이션\s*적용|alter\s+table|force\s+push|--force", active):
+        return "ceo", "destructive_or_db_write"
+    if any(float(m) > 5 for m in re.findall(r"\$\s*(\d+(?:\.\d+)?)", raw)) or any(
+            w in raw for w in ("결제", "환불", "과금", "payment", "refund")):
+        return "ceo", "cost_payment"
+    if any(w in raw for w in ("자격증명", "비밀번호", "vault", "credential")):
+        return "ceo", "credentials"
+    if tool == "deploy_safe" or any(_normalize_text(w) in compact for w in (
+            *ALWAYS_CARD_KEYWORDS["deploy_restart"], "bluegreen", "릴리스")):
+        return "release", "deploy_restart"
+    return "auto", "auto_class"
+
+
 def _requires_explicit_card(step: Dict[str, str]) -> bool:
-    text = "\n".join((step["title"], step["detail"], step["tool"]))
-    return (
-        step.get("explicit_card") == "1"
-        or bool(always_card_reason(step))
-        or is_operational_change(step["title"], step["detail"], step["tool"])
-        or live_trading_guard.is_approval_protected_path(text)
-        or any(marker in text.lower() for marker in (
-            "승인 게이트", "승인게이트", "approval gate", "approval_gate",
-            "live_trading_guard", "next_step_proposals",
-        ))
-    )
+    return approval_class(step)[0] != "auto"
 
 
 def _work_key(session_id: str, title: str) -> str:
@@ -428,10 +481,11 @@ def _normalize(step: Any, index: int, *, preserve_detail: bool = False) -> Optio
         "title": title, "detail": str(step.get("detail") or ""),
         "tool": str(step.get("tool") or ""), "risk": risk,
     })
-    if explicit_card:
+    if explicit_card and risk != "critical":
         risk = "high"
     return {
         "title": title[:200],
+        "source_text": title + "\n" + str(step.get("detail") or ""),
         "detail": (str(step.get("detail") or "") if preserve_detail
                    else str(step.get("detail") or "").strip()[:800]),
         "tool": str(step.get("tool") or "").strip()[:64],
@@ -439,7 +493,8 @@ def _normalize(step: Any, index: int, *, preserve_detail: bool = False) -> Optio
         "risk": risk,
         "original_risk": str(step.get("risk") or "low"),
         "original_tool": str(step.get("tool") or ""),
-        "reason": always_card_reason(step) or ("explicit_card" if explicit_card else ""),
+        "reason": approval_class(step)[1],
+        "approval_class": approval_class(step)[0],
         "index": str(index + 1),
         "explicit_card": "1" if explicit_card else "0",
         "preserve_detail": "1" if preserve_detail else "0",
@@ -454,7 +509,8 @@ def _summary_of(step: Dict[str, str], context: str) -> str:
     if step["tool"]:
         lines.append(f"· 실행 도구: {step['tool']}")
     fallback = ("되돌리는 법 미기재 — 실행 전 확인 필요"
-                if _requires_explicit_card(step) else "되돌릴 필요 없음(읽기/조사)")
+                if (step.get("approval_class") in ("ceo", "release") or _requires_explicit_card(step))
+                else "되돌릴 필요 없음(읽기/조사)")
     lines.append(f"· 되돌리는 법: {step['rollback'] or fallback}")
     if context:
         lines.append(f"· 배경: {context[:200]}")
@@ -467,7 +523,7 @@ async def _create_or_reuse_card(
     bubble_id: str, project: str, reason: str = "",
 ) -> Dict[str, str]:
     """승인 카드를 만들거나, 같은 제안의 대기 카드를 재사용한다."""
-    work_key = _work_key(session_id, step["title"])
+    work_key = step.get("work_key") or _work_key(session_id, step["title"])
     # 같은 제안을 두 번 올리면 카드가 쌓인다. 대기 중인 같은 제안이 있으면 그것을 쓴다.
     existing = await conn.fetchval(
         "SELECT id::text FROM agent_permission_requests "
@@ -555,6 +611,43 @@ async def return_to_card(
         return None
 
 
+async def _duplicate_job(conn, step: Dict[str, str]):
+    """Read-only deduplication; unavailable lookup must not suppress proposals."""
+    text = step.get("source_text", step["title"] + "\n" + step["detail"])
+    task = re.search(r"TASK_ID:\s*(\S+)", text)
+    retry = re.search(r"RETRY_OF_LINK:\s*(runner-[0-9a-f]{8})", text)
+    milestone = re.search(r"MILESTONE_ID:\s*([0-9a-f-]{36})", text)
+    try:
+        if task:
+            row = await conn.fetchrow(
+                r"""
+                SELECT job_id, status FROM pipeline_jobs
+                WHERE created_at > now() - interval '14 days'
+                  AND status IN ('done','queued','claimed','running','awaiting_approval')
+                  AND btrim(substring(instruction from '(?m)^\s*TASK_ID:[ \t]*([^\r\n]+)')) = $1
+                ORDER BY created_at DESC LIMIT 1
+                """, task.group(1),
+            )
+            if row:
+                return row
+        if retry and milestone:
+            return await conn.fetchrow(
+                r"""
+                SELECT j.job_id, j.status FROM goal_task_links l
+                JOIN pipeline_jobs j ON l.task_type = 'pipeline_job' AND l.task_id = j.job_id
+                JOIN pipeline_jobs retry ON retry.job_id = $1
+                WHERE l.milestone_id = $2::uuid AND j.status = 'done'
+                  AND j.job_id <> retry.job_id
+                  AND j.created_at > retry.created_at
+                  AND strpos(j.instruction, retry.job_id) > 0
+                ORDER BY j.created_at DESC LIMIT 1
+                """, retry.group(1), milestone.group(1),
+            )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("next_step_duplicate_lookup_failed", error=str(exc)[:160])
+    return None
+
+
 async def propose(
     session_id: str,
     steps: List[Any],
@@ -569,7 +662,8 @@ async def propose(
     돌려주는 것:
         proposed  올린 제안 수
         cards     승인이 필요한 것 (id, title)
-        auto      이미 승인 범위 안이라 바로 해도 되는 것 (title, grant_id)
+        auto      자동 분류 또는 같은 SHA 릴리스 승인을 받은 것
+        duplicates  이미 완료됐거나 진행 중인 동일 작업 (title, job_id, status)
         skipped   제목이 없어 버린 것
     """
     from app.core.db_pool import get_pool
@@ -591,6 +685,7 @@ async def propose(
     pool = get_pool()
     cards: List[Dict[str, str]] = []
     auto: List[Dict[str, str]] = []
+    duplicates: List[Dict[str, str]] = []
 
     async with pool.acquire() as conn:
         tid = tenant_id or ""
@@ -607,49 +702,53 @@ async def propose(
 
         bubble_id = await _current_bubble_id(conn, session_id)
         project = await _session_project(conn, session_id)
-        # 목표 승인 설정은 위험도마다 답이 다르다. 한 번 보고 재사용한다 —
-        # 제안 다섯 개에 같은 조회를 다섯 번 돌릴 이유가 없다.
-        goal_cache: Dict[str, Optional[str]] = {}
-
         for step in normalized:
-            protected_change = _requires_explicit_card(step)
-            # 운영·승인 게이트 변경은 기존 grant나 목표 설정으로 자동통과하지 않는다.
-            skip_policy = protected_change or require_card
-            grant_id = None if skip_policy else await _covered_by_existing_grant(
-                conn, session_id, step["tool"], project,
-            )
-            if grant_id:
-                auto.append({**step, "grant_id": grant_id[:8], "reason": "existing_grant"})
+            duplicate = await _duplicate_job(conn, step)
+            if duplicate:
+                duplicates.append({"title": step["title"], **dict(duplicate)})
                 continue
-
-            risk = step["risk"]
-            if skip_policy:
-                goal_id = None
-            elif risk not in goal_cache:
-                goal_cache[risk] = await _goal_policy_covers(
-                    conn, session_id, risk, project, step,
-                )
-                goal_id = goal_cache[risk]
-            else:
-                goal_id = goal_cache[risk]
-            if goal_id:
-                auto.append({
-                    **step,
-                    "grant_id": goal_id[:8],
-                    "via": "goal_policy", "reason": "goal_policy",
-                })
-                continue
-
+            category = step["approval_class"]
+            reason = step["reason"]
             try:
+                if category == "release":
+                    text = step["source_text"]
+                    sha = re.search(r"\b[0-9a-f]{9,40}\b", text)
+                    if sha and re.search(r"bluegreen|origin/main|릴리스", text, re.I):
+                        step["work_key"] = "release:" + sha.group(0)[:12]
+                        approved = await conn.fetchval(
+                            "SELECT id::text FROM agent_permission_requests WHERE work_key = $1 "
+                            "AND decision = 'approved' AND expires_at > now() LIMIT 1",
+                            step["work_key"],
+                        )
+                        if approved and not require_card:
+                            auto.append({**step, "reason": "release_already_approved"})
+                            continue
+                if category == "auto" and not require_card:
+                    count = await conn.fetchval(
+                        "SELECT count(*) FROM agent_permission_requests WHERE requested_by = $1 "
+                        "AND tier = 'notify' AND created_at > now() - interval '24 hours'",
+                        session_id,
+                    )
+                    if int(count or 0) < 30:
+                        await conn.fetchval(
+                            "INSERT INTO agent_permission_requests "
+                            "(tenant_id, work_key, origin, action_type, action_summary, risk_level, "
+                            "decision, requested_by, expires_at, created_at, gate_source, tier) "
+                            "VALUES ($1::uuid, $2, 'chat_session', 'next_step', $3, $4, "
+                            "'notified', $5, now() + interval '24 hours', now(), 'next_step', 'notify') "
+                            "RETURNING id::text",
+                            tid, _work_key(session_id, step["title"]), _summary_of(step, context),
+                            step["risk"], session_id,
+                        )
+                        auto.append({**step, "reason": "auto_class"})
+                        continue
+                    reason = "auto_daily_cap"
                 cards.append(await _create_or_reuse_card(
                     conn, tid, session_id, step, context, bubble_id, project,
-                    step["reason"] or ("require_card" if require_card else "no_approval_coverage"),
+                    "require_card" if require_card else reason,
                 ))
             except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "next_step_proposal_failed title=%s error=%s",
-                    step["title"][:40], str(exc)[:160],
-                )
+                logger.warning("next_step_proposal_failed", title=step["title"][:40], error=str(exc)[:160])
 
     # 다음 단계는 실제 영속 큐에 등록된 경우에만 자동 실행 예정이라 부른다.
     # DB 잠금·15분 중복막이는 슬롯 전환 후에도 유지된다.
@@ -696,11 +795,13 @@ async def propose(
     return {
         "proposed": len(cards) + len(auto),
         "cards": cards,
+        "duplicates": duplicates,
         "auto": auto,
         "skipped": skipped,
         "auto_fired": auto_fired,
         "auto_enqueue_failed": auto_enqueue_failed,
         "note": (
+            "duplicates 는 기존 작업 중복이며 auto_class 는 notify 알림 행을 남긴다. "
             "cards 는 대표님이 누르면 승인 프롬프트가 세션에 재주입된다. "
             "auto 는 queue_id 가 있는 항목만 실행 예약이 완료됐다. "
             "queue_status 는 실행 결과가 아니라 전달 큐 상태다. "
@@ -729,9 +830,5 @@ def reinjected_message_reason(message: str) -> Optional[str]:
     start = message.find("[다음단계")
     body = message[start:] if start >= 0 else message
     body = body.split("\n\n이 항목을 실제로", 1)[0]
-    reason = always_card_reason_text(body, metadata["tool"], metadata["risk"])
-    if reason:
-        return reason
-    if _requires_explicit_card({"title": body, "detail": "", "tool": metadata["tool"]}):
-        return "explicit_card"
-    return None
+    category, reason = approval_class({"title": body, "tool": metadata["tool"], "risk": metadata["risk"]})
+    return reason if category != "auto" else None

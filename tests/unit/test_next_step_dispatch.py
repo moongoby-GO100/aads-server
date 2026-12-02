@@ -160,7 +160,9 @@ def test_auto_is_reported_queued_only_after_durable_insert(monkeypatch):
     from app.core import db_pool
 
     class AutoConn:
-        async def fetchval(self, *_):
+        async def fetchval(self, sql, *_):
+            if "count(*)" in sql:
+                return 0
             return "11111111-1111-4111-8111-111111111111"
 
     monkeypatch.setattr(db_pool, "get_pool", lambda: _Pool(AutoConn()))
