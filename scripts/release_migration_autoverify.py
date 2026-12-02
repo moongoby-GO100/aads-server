@@ -9,7 +9,7 @@
   2. trial     운영 DB 에서 BEGIN … ROLLBACK 으로 실제 실행해 오류·잠금을 확인 (적용하지 않음)
   3. review    다른 회사 AI 교차 검토 — 정본 문서 체계의 검토 결과가 모두 pass 이고 타사 pass 1건 이상
   4. backup    적용 직전 DB 스키마 전체 백업(pg_dump --schema-only)
-  5. postcheck 적용 후 SQL 이 만든다고 한 표·열·함수·색인이 실제로 있는지 확인
+  5. postcheck 적용 후 SQL 이 만든다고 한 표·열·함수·색인·트리거가 실제로 있는지 확인
 
 데이터를 지우거나 바꾸는 문장(DROP·DELETE·UPDATE·TRUNCATE·기본값 외 ALTER COLUMN·RENAME 등)이 하나라도 있으면
 자동 적용하지 않고 사람 승인을 요구한다. 판정 불가·검토 미응답은 모두 차단(fail-closed)이다.
@@ -429,6 +429,8 @@ def _format_expected_objects(objs: list[tuple[str, str, str, str]]) -> list[str]
             lines.append(f"    - 열(column): `{sch}.{name}.{col}`")
         elif kind == "function":
             lines.append(f"    - 함수(function): `{sch}.{name}()`")
+        elif kind == "trigger":
+            lines.append(f"    - 트리거(trigger): `{sch}.{name}.{col}`")
         elif kind == "index":
             lines.append(f"    - 색인(index): `{name}`")
         else:
@@ -531,11 +533,12 @@ def review_content(paths: list[Path] | Path | str, items: list[dict] | None = No
         "- backup ok: 적용 직전 DB 스키마 전체 백업(pg_dump --schema-only)",
         "",
         "### 2. 적용 후 검증 기준 (postcheck)",
-        "적용 후 SQL 이 만든다고 한 표·열·함수·색인이 실제로 DB 카탈로그에 존재하는지 재확인:",
+        "적용 후 SQL 이 만든다고 한 표·열·함수·색인·트리거가 실제로 DB 카탈로그에 존재하는지 재확인:",
         "- 표(table): `SELECT count(*) FROM information_schema.tables WHERE table_schema='{sch}' AND table_name='{name}'` > 0",
         "- 열(column): `SELECT count(*) FROM information_schema.columns WHERE table_schema='{sch}' AND table_name='{name}' AND column_name='{col}'` > 0",
         "- 함수(function): `SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='{sch}' AND p.proname='{name}'` > 0",
         "- 색인(index): `SELECT count(*) FROM pg_indexes WHERE indexname='{name}'` > 0",
+        "- 트리거(trigger): pg_trigger·pg_class·pg_namespace에서 스키마·표·트리거 이름과 비내부 객체 여부 확인",
         "누락된 객체가 하나라도 있으면 적용 실패로 판정하고 배포를 중단한다.",
         "",
         "## 롤백",
@@ -818,6 +821,9 @@ def expected_objects(paths: list[Path]) -> list[tuple[str, str, str, str]]:
             m = re.match(r"^CREATE (UNIQUE )?INDEX IF NOT EXISTS (\S+) ", s)
             if m:
                 objs.append(("index", "public", m.group(2).strip('"').lower(), ""))
+            m = re.match(r'^CREATE (?:OR REPLACE )?(?:CONSTRAINT )?TRIGGER (\S+) .*? ON (\S+) ', s)
+            if m:
+                objs.append(("trigger", *_ident(m.group(2)), m.group(1).strip('"').lower()))
     return objs
 
 
@@ -830,6 +836,11 @@ def postcheck(paths: list[Path]) -> str | None:
             q = f"SELECT count(*) FROM information_schema.columns WHERE table_schema='{sch}' AND table_name='{name}' AND column_name='{col}'"
         elif kind == "function":
             q = f"SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='{sch}' AND p.proname='{name}'"
+        elif kind == "trigger":
+            q = ("SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid "
+                 "JOIN pg_namespace n ON n.oid=c.relnamespace "
+                 f"WHERE n.nspname='{sch}' AND c.relname='{name}' AND t.tgname='{col}' "
+                 "AND NOT t.tgisinternal")
         else:
             q = f"SELECT count(*) FROM pg_indexes WHERE indexname='{name}'"
         r = _psql(q + ";", read_only=True, timeout=60)

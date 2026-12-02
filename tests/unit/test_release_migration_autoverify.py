@@ -349,3 +349,35 @@ def test_quoted_identifier_grant_remains_false_positive_blocked(tmp_path):
     # 알려진 잔존 오탐: 따옴표 식별자 GRANT 는 이번 범위에서 계속 차단한다.
     sql = _do('BEGIN GRANT SELECT, UPDATE ON "t" TO r; END')
     assert "DO 블록 안" in _classify(tmp_path, sql)[0]
+
+
+@pytest.mark.parametrize('prefix', ['CREATE', 'CREATE OR REPLACE', 'CREATE CONSTRAINT'])
+@pytest.mark.parametrize('result,missing', [('1', False), ('0', True), ('', True)])
+def test_trigger_postcheck_scoped_to_relation(tmp_path, monkeypatch, prefix, result, missing):
+    from types import SimpleNamespace
+    p = tmp_path / 'trigger.sql'
+    p.write_text(f'{prefix} TRIGGER guard BEFORE UPDATE OF status ON tenant.goals '
+                 'FOR EACH ROW EXECUTE FUNCTION guard_fn();')
+    objects = av.expected_objects([p])
+    assert objects == [('trigger', 'tenant', 'goals', 'guard')]
+    assert 'tenant.goals.guard' in '\n'.join(av._format_expected_objects(objects))
+    queries = []
+
+    def query(sql, **kwargs):
+        queries.append(sql)
+        assert kwargs['read_only'] is True
+        return SimpleNamespace(returncode=0, stdout=result)
+
+    monkeypatch.setattr(av, '_psql', query)
+    error = av.postcheck([p])
+    assert bool(error) is missing
+    assert "n.nspname='tenant'" in queries[0]
+    assert "c.relname='goals'" in queries[0]
+    assert "t.tgname='guard'" in queries[0]
+    assert 'NOT t.tgisinternal' in queries[0]
+
+
+def test_archive_guard_objects_include_trigger():
+    objects = av.expected_objects([ROOT / 'migrations/20261202_goal_archive_actor_guard.sql'])
+    assert [o[0] for o in objects] == ['function', 'function', 'function', 'trigger']
+    assert objects[-1] == ('trigger', 'public', 'goals', 'trg_goal_active_archive_guard')

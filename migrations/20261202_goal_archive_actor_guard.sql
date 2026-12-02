@@ -1,4 +1,3 @@
-BEGIN;
 CREATE OR REPLACE FUNCTION goal_status_audit_capture() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -112,4 +111,3 @@ $$;
 CREATE OR REPLACE TRIGGER trg_goal_active_archive_guard
     BEFORE UPDATE OF status ON goals
     FOR EACH ROW EXECUTE FUNCTION goal_active_archive_guard();
-COMMIT;
