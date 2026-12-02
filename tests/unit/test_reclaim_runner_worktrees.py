@@ -88,7 +88,7 @@ def _age(path: Path, hours: int = 25) -> None:
     os.utime(path, (old, old))
 
 
-def _run(worktrees, *, dry_run=False, db_ok=True, statuses=None, extra_env=None, probe_mode="lsof", completed_age=None):
+def _run(worktrees, *, dry_run=False, db_ok=True, statuses=None, extra_env=None, probe_mode="lsof", completed_age=None, phase="done", detail=""):
     repo, paths, ids, tmp_path = worktrees
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
@@ -105,7 +105,7 @@ def _run(worktrees, *, dry_run=False, db_ok=True, statuses=None, extra_env=None,
     def _age_of(status):
         return completed_age if completed_age is not None else (7200 if status == "done" else 90000)
 
-    rows = "\n".join(f"{ids[name]}|{status}|done|{int(time.time()) - _age_of(status)}|" for name, status in (statuses or {}).items())
+    rows = "\n".join(f"{ids[name]}|{status}|{phase}|{int(time.time()) - _age_of(status)}|{detail}" for name, status in (statuses or {}).items())
     psql = bin_dir / "psql"
     body = "exit 1" if not db_ok else "cat <<'ROWS'\n" + rows + "\nROWS"
     psql.write_text("#!/bin/sh\n" + body + "\n")
@@ -343,3 +343,14 @@ def test_missing_process_tools_preserve_candidate(worktrees):
     result = _run(worktrees, statuses={"old": "done"}, probe_mode="none")
     assert paths["old"].is_dir()
     assert "process check unavailable" in result.stderr
+
+
+@pytest.mark.parametrize("age,detail,removed", [(7200, "", True), (1800, "", False), (7200, "error", False)])
+def test_periodic_push_only_completion(worktrees, age, detail, removed):
+    path = worktrees[1]["old"]
+    _age(path)
+    result = _run(worktrees, statuses={"old": "done"}, completed_age=age,
+                  phase="push_only_by_directive", detail=detail)
+    assert path.exists() is not removed
+    if age == 1800:
+        assert int(re.search(r"skipped_recent=(\d+)", result.stdout).group(1)) >= 1

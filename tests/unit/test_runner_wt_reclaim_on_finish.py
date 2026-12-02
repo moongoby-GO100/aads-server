@@ -936,3 +936,23 @@ def test_done_is_never_reclaimed_by_immediate_mode(repo, make_wt, tmp_path):
     proc = _immediate(repo, tmp_path, job_id, "done")
     assert path.is_dir()
     assert _result(proc) == "preserved_unverified_done"
+
+
+@pytest.mark.parametrize("phase,rework,allowed", [
+    ("push_only_by_directive", 0, True),
+    ("__unknown__", 0, False),
+    ("deploy_deferred_intraday", 0, False),
+    ("push_only_by_directive", 1, False),
+])
+def test_done_caller_phase_authorization(repo, make_wt, tmp_path, phase, rework, allowed):
+    job_id, path = make_wt()
+    proc = _immediate(repo, tmp_path, job_id, "done", phase=phase,
+                      is_rework=rework, completed_age=0)
+    assert proc.returncode == 0, proc.stderr
+    assert path.exists() is not allowed
+    assert f"phase={phase}" in proc.stdout
+    if allowed:
+        assert "reason=verified_done_caller_phase" in proc.stdout
+        assert "reclaimed=1" in proc.stdout
+    else:
+        assert _result(proc) == "preserved_unverified_done"

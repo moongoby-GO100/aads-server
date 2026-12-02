@@ -259,7 +259,7 @@ def test_file_source_done_unchanged_by_epoch(sandbox, rows):
     assert 'status_source=file' in result.stdout
 
 
-def _immediate_file(sandbox, rows, *, stale=False, dirty=False):
+def _immediate_file(sandbox, rows, *, stale=False, dirty=False, updates=None):
     """Exercise the actual script; redirect its sole immediate path into the fixture."""
     paths, status, env, bin_dir = sandbox
     status.write_text(rows)
@@ -275,11 +275,12 @@ def _immediate_file(sandbox, rows, *, stale=False, dirty=False):
                                     'path="' + str(paths[0]) + '"'))
     result = subprocess.run(['/bin/bash', str(script)],
                             env=env | {'RUNNER_WT_ONLY_JOB': 'runner-done',
-                                       'RUNNER_WT_ONLY_STATUS': 'done'},
+                                       'RUNNER_WT_ONLY_STATUS': 'done'} | (updates or {}),
                             capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stderr
     assert 'immediate job=runner-done' in result.stdout
-    assert paths[0].is_dir()  # DRY_RUN
+    if (updates or {}).get('DRY_RUN', env['DRY_RUN']) == '1':
+        assert paths[0].is_dir()  # DRY_RUN
     return result
 
 
@@ -343,3 +344,61 @@ def test_immediate_done_file_preserves_clean_unmerged_commit(sandbox):
     assert f'preserved (not clean) path={path} dirty=0 unmerged=1' in result.stdout
     assert 'immediate job=runner-done status=done result=preserved reason=verified_done_file' in result.stdout
     assert 'reclaimed=0' in result.stdout
+
+
+@pytest.mark.parametrize('phase,rework,reason', [
+    ('push_only_by_directive', '0', 'verified_done_caller_phase'),
+    ('__unknown__', '0', 'caller_phase_not_terminal'),
+    ('deploy_deferred_intraday', '0', 'caller_phase_not_terminal'),
+    ('push_only_by_directive', '1', 'caller_is_rework'),
+])
+def test_immediate_caller_without_status_file(sandbox, phase, rework, reason):
+    result = _immediate_file(sandbox, '', updates={
+        'RUNNER_WT_ONLY_PHASE': phase, 'RUNNER_WT_ONLY_IS_REWORK': rework})
+    assert f'reason={reason}' in result.stdout
+    assert f'phase={phase}' in result.stdout
+    expected = 'dry_run_candidate' if reason == 'verified_done_caller_phase' else 'preserved_unverified_done'
+    assert f'result={expected}' in result.stdout
+
+
+def test_immediate_caller_preserves_unmerged_commit(sandbox):
+    path = sandbox[0][0]
+    parent = git(path, 'rev-parse', 'HEAD')
+    tree = git(path, 'rev-parse', 'HEAD^{tree}')
+    sha = git(path, '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+              'commit-tree', tree, '-p', parent, data='unmerged caller fixture\n')
+    git(path, 'update-ref', 'HEAD', sha)
+    result = _immediate_file(sandbox, '', updates={
+        'RUNNER_WT_ONLY_PHASE': 'push_only_by_directive', 'RUNNER_WT_ONLY_IS_REWORK': '0',
+        'DRY_RUN': '0'})
+    assert 'unmerged=1' in result.stdout
+    assert 'reason=verified_done_caller_phase' in result.stdout
+    assert 'result=preserved' in result.stdout
+    assert 'reclaimed=0' in result.stdout
+
+
+@pytest.mark.parametrize('phase', ['done', 'push_only_by_directive', 'deploy_skip_docs_only',
+                                   'deploy_already_present', 'completed', 'no_changes'])
+def test_immediate_terminal_caller_reclaims_registered_worktree(sandbox, phase):
+    result = _immediate_file(sandbox, '', updates={
+        'RUNNER_WT_ONLY_PHASE': phase, 'RUNNER_WT_ONLY_IS_REWORK': '0', 'DRY_RUN': '0'})
+    assert not sandbox[0][0].exists()
+    assert 'result=removed reason=verified_done_caller_phase reclaimed=1' in result.stdout
+
+
+@pytest.mark.parametrize('protection', ['dirty', 'ignored', 'marker', 'busy'])
+def test_immediate_caller_preserves_common_protections(sandbox, protection):
+    path = sandbox[0][0]
+    if protection == 'marker':
+        (path / '.preserve').touch()
+    elif protection == 'busy':
+        (sandbox[3] / 'lsof').write_text('#!/bin/sh\nexit 0\n')
+    elif protection == 'ignored':
+        (path / '.gitignore').write_text('artifact\n')
+        (path / 'artifact').write_text('retain ignored data')
+    result = _immediate_file(sandbox, '', dirty=protection == 'dirty', updates={
+        'RUNNER_WT_ONLY_PHASE': 'push_only_by_directive', 'RUNNER_WT_ONLY_IS_REWORK': '0',
+        'DRY_RUN': '0'})
+    assert path.is_dir()
+    assert 'reclaimed=0' in result.stdout
+    assert 'reason=verified_done_caller_phase' in result.stdout

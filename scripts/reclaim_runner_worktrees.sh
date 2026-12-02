@@ -624,12 +624,21 @@ _validate_runner_worktree() {
     return 0
 }
 
+# Shared allowlist for successful completion; unknown/held phases fail closed.
+_done_phase_terminal() {
+    case "$1" in
+        done|push_only_by_directive|deploy_skip_docs_only|deploy_already_present|completed|no_changes) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 # Only the DB snapshot can authorize the one-hour path. File status and caller
 # status are intentionally insufficient; missing/ambiguous metadata preserves done.
 _clean_done_eligible() {
     local id="$1" stamp="${job_completed[$1]:-}" phase="${job_phase[$1]:-}"
     [[ "$status_source" == db && "${job_status[$id]:-}" == done ]] || return 1
-    [[ "$phase" == done && -z "${job_rework[$id]:-}" ]] || return 1
+    _done_phase_terminal "$phase" || return 1
+    [[ -z "${job_rework[$id]:-}" ]] || return 1
     [[ "$stamp" =~ ^[0-9]{1,11}$ ]] || return 1
     (( stamp > 0 && now - 10#$stamp >= 3600 ))
 }
@@ -680,6 +689,17 @@ if [[ -n "$only_job" ]]; then
                 fi
             fi
         fi
+        # Preserve the status-file authorization path; otherwise use the
+        # caller's terminal metadata, followed by the same Git/process gates.
+        if [[ "$done_reason" != verified_done_file ]]; then
+            if ! _done_phase_terminal "$only_phase"; then
+                done_reason=caller_phase_not_terminal
+            elif [[ "$only_is_rework" != 0 ]]; then
+                done_reason=caller_is_rework
+            else
+                done_reason=verified_done_caller_phase
+            fi
+        fi
     fi
     case "$only_status" in
         done|error|cancelled|rejected_done|failed) ;;
@@ -687,7 +707,7 @@ if [[ -n "$only_job" ]]; then
     esac
     if [[ ! -d "$path" ]]; then
         result=absent
-    elif [[ "$only_status" == done && "$done_reason" != verified_done_file ]]; then
+    elif [[ "$only_status" == done && "$done_reason" != verified_done_file && "$done_reason" != verified_done_caller_phase ]]; then
         result=preserved_unverified_done
     elif [[ "$result" == removed && "$only_status" != done ]] && ! _completed_old_enough "$only_completed"; then
         result=preserved_retention
@@ -705,7 +725,7 @@ if [[ -n "$only_job" ]]; then
     if (( budget_expired )) && [[ "$result" == preserved || "$result" == preserved_unverified ]]; then
         result=preserved_budget
     fi
-    echo "[reclaim-wt] immediate job=${only_job} status=${only_status:-none} result=${result} reason=${done_reason:-caller_status} reclaimed=${reclaimed} freed=${freed}MB preserved_unclean=${preserved_unclean} skipped_active=${skipped_active} skipped_archive_failed=${skipped_archive_failed} archived=${archived}"
+    echo "[reclaim-wt] immediate job=${only_job} status=${only_status:-none} result=${result} reason=${done_reason:-caller_status} reclaimed=${reclaimed} freed=${freed}MB preserved_unclean=${preserved_unclean} skipped_active=${skipped_active} skipped_archive_failed=${skipped_archive_failed} archived=${archived} phase=${only_phase}"
     exit 0
 fi
 
