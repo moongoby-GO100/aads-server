@@ -225,6 +225,16 @@ def stored_role(pick_role, cross_company):
     return 'cross' if cross_company else 'same_company_other_model'
 
 
+FORMAT_RETRY_NOTE = 'format_retry=1'
+_FORMAT_RETRY_PROMPT = "\n\n직전 응답이 형식 검사에서 거부됨: {cause}. 판단은 바꾸지 말고 같은 JSON 형식 규칙을 지켜 다시 내라"
+
+
+def _mark_format_retry(reason):
+    """재요청 표식을 사람이 읽는 요약 끝(구조 JSON marker 앞)에 넣는다. 맨 끝에 붙이면 parse_review_reason 이 JSON 을 읽지 못한다."""
+    head, marker, tail = reason.partition(rubric.REVIEW_MARKER)
+    return f'{head}\n{FORMAT_RETRY_NOTE}{marker}{tail}'
+
+
 async def _record(conn, tenant, project, head, revision, pick, verdict, reason):
     cross_company = (provider_of(pick.model) != provider_of(revision.get('author_model'))
                      and provider_of(pick.model) in ('anthropic', 'openai'))
@@ -350,16 +360,42 @@ async def execute_review(tenant, project, head, revision, *, follow_up=False):
                     owned = await conn.fetchval("UPDATE document_cross_review_leases SET expires_at=now()+interval '5 minutes' WHERE revision_id=$1 AND owner=$2 AND expires_at>now() RETURNING owner", revision['id'], token)
                     if not owned:
                         return await summary(conn, head, revision)
-                try:
-                    response = await asyncio.wait_for(cli._call_review_model(
-                        model=pick.model, prompt=prompt, system=system, max_tokens=4096), timeout=180)
-                    text, _ = cli._extract_review_text(response)
-                    verdict, reason = rubric.finalize_review(cli._parse_review_json(text), checks)
-                    completed.add(pick.model)
-                except Exception as exc:
-                    verdict, reason = 'attempt_failed', cli._sanitize_review_text(str(exc), limit=500)
+                verdict, reason, retried, attempt_prompt = 'attempt_failed', '', False, prompt
+                for attempt in range(2):
+                    try:
+                        response = await asyncio.wait_for(cli._call_review_model(
+                            model=pick.model, prompt=attempt_prompt, system=system, max_tokens=4096), timeout=180)
+                        text, _ = cli._extract_review_text(response)
+                    except Exception as exc:
+                        # 호출·추출 실패(시간 초과·인증·한도 포함)는 다시 요청하지 않는다.
+                        verdict, reason = 'attempt_failed', cli._sanitize_review_text(str(exc), limit=500)
+                        break
+                    try:
+                        verdict, reason = rubric.finalize_review(cli._parse_review_json(text), checks)
+                        break
+                    except ValueError as exc:
+                        # 형식 오류(json.JSONDecodeError 포함)만 같은 모델로 1회 다시 요청한다.
+                        verdict, reason = 'attempt_failed', cli._sanitize_review_text(str(exc), limit=500)
+                        if attempt == 1:
+                            break
+                        cause = cli._sanitize_review_text(str(exc), limit=300)
+                    except Exception as exc:
+                        verdict, reason = 'attempt_failed', cli._sanitize_review_text(str(exc), limit=500)
+                        break
+                    # 호출 2회(최대 360초)가 lease 5분을 넘을 수 있어 재요청 직전에 한 번 더 연장한다.
+                    async with get_pool().acquire() as conn:
+                        owned = await conn.fetchval("UPDATE document_cross_review_leases SET expires_at=now()+interval '5 minutes' WHERE revision_id=$1 AND owner=$2 AND expires_at>now() RETURNING owner", revision['id'], token)
+                        if not owned:
+                            return await summary(conn, head, revision)
+                    retried = True
+                    attempt_prompt = prompt + _FORMAT_RETRY_PROMPT.format(cause=cause)
+                if verdict == 'attempt_failed':
                     excluded.add(pick.model)
                     failed = True
+                else:
+                    completed.add(pick.model)
+                if retried:
+                    reason = _mark_format_retry(reason)
                 async with get_pool().acquire() as conn, conn.transaction():
                     owned = await conn.fetchval('SELECT owner FROM document_cross_review_leases WHERE revision_id=$1 AND owner=$2 AND expires_at>now() FOR UPDATE', revision['id'], token)
                     if not owned:
