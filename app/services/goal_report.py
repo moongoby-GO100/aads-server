@@ -525,9 +525,12 @@ SELECT g.id::text AS goal_id, m.id::text AS milestone_id, m.title,
        (SELECT count(*) FROM goal_task_links l
         WHERE l.goal_id=g.id AND l.milestone_id=m.id AND l.tenant_id=g.tenant_id
           AND l.superseded_by IS NULL
-          AND lower(trim(l.status)) = ANY($1::text[])) AS failed_links
+          AND lower(trim(l.status)) = ANY($1::text[])) AS failed_links,
+       (SELECT max(q2.created_at) FROM chat_deferred_reactions q2
+        WHERE q2.session_id=s.id
+          AND q2.dedupe_key LIKE 'goal_blocked_triage:%') AS last_triage_at
 FROM goals g JOIN milestones m ON m.goal_id=g.id AND m.tenant_id=g.tenant_id
-JOIN chat_sessions s ON s.id=COALESCE(g.owner_session_id, m.owner_session_id)
+JOIN chat_sessions s ON s.id=COALESCE(m.owner_session_id, g.owner_session_id)
                     AND s.tenant_id=g.tenant_id
 WHERE g.status IN ('active', 'blocked') AND m.status='blocked'
   AND g.paused_at IS NULL
@@ -539,7 +542,7 @@ WHERE g.status IN ('active', 'blocked') AND m.status='blocked'
                   WHERE q.session_id=s.id AND q.dedupe_key LIKE 'goal_blocked_triage:%'
                     AND (q.created_at > NOW() - INTERVAL '24 hours'
                          OR q.dedupe_key = 'goal_blocked_triage:' || s.id::text || ':' || $2))
-ORDER BY priority_rank, m.updated_at, m.id
+ORDER BY last_triage_at ASC NULLS FIRST, priority_rank, m.updated_at, m.id
 """
 
 
@@ -593,6 +596,8 @@ async def triage_blocked_milestones() -> dict[str, int]:
                     '\n마일스톤마다 ① 승인 범위 안 재제출 ② 범위 축소 재설계 '
                     '③ 실패 링크 정리(superseded_by 지정/분리) ④ 취소 의견 '
                     '⑤ 대표님 상신 중 하나를 골라 실행하고 결과를 한 줄로 남겨라.'
+                    '\n답에는 마일스톤마다 "id=<앞 8자> 선택=<①~⑤> 결과=<한 줄>" '
+                    '형식의 줄을 남겨라.'
                 )
                 # The same safe-reaction tool guard as retry_exhaust is applied here.
                 result = await enqueue_next_step_reaction(
