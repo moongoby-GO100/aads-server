@@ -4745,6 +4745,8 @@ class ToolExecutor:
                 if dry_run:
                     return _tag({"dry_run": True, "sql": sql[:500], "table": table_name, "pre_count": pre_count, "message": "dry_run — 실행하지 않음"})
                 async with conn.transaction():
+                    from app.services.goal_status_provenance import set_goal_status_provenance
+                    await set_goal_status_provenance(conn, "db_safe_write")
                     result = await _execute_single_statement(conn, sql, params_raw)
                 post_count = None
                 if table_name:
@@ -4777,6 +4779,8 @@ class ToolExecutor:
         try:
             async with conn.transaction():
                 await conn.execute("SET LOCAL lock_timeout = '5s'")
+                from app.services.goal_status_provenance import set_goal_status_provenance
+                await set_goal_status_provenance(conn, "db_safe_write")
                 before = await protected_login_snapshot(conn)
                 result = await _execute_single_statement(conn, sql, params)
                 after = await reload_snapshot(conn, before)

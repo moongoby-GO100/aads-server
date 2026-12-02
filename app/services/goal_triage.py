@@ -15,6 +15,7 @@ from typing import Any, Optional, Sequence
 
 from fastapi import HTTPException
 
+from app.services.goal_status_provenance import set_goal_status_provenance
 from app.services import goal_signals
 from app.services.goal_grant_suspension import sync_goal_grants
 
@@ -165,6 +166,7 @@ async def apply_triage(
         raise _http(422, "keep_p0_not_active_p0", goal_ids=bad_keep)
     _plan_actions(acts, by_id, set(by_id))
 
+    await set_goal_status_provenance(conn, AUDIT_SOURCE, actor)
     run_id = str(uuid.uuid4())
     before = {g: {"status": r["status"], "priority": r["priority"], "paused": r["paused_at"] is not None}
               for g, r in by_id.items()}
@@ -287,8 +289,13 @@ async def triage_apply(
         raise _http(400, "idempotency_key_required",
                     message="Idempotency-Key 헤더(1~200자)가 필요합니다.")
     async with pool.acquire() as conn:
-        async with conn.transaction():
-            return await apply_triage(
-                conn, tenant_id=tenant_id, actor=actor, keep_p0=keep_p0, actions=actions,
-                client_version=client_version, idempotency_key=key,
-            )
+        try:
+            async with conn.transaction():
+                return await apply_triage(
+                    conn, tenant_id=tenant_id, actor=actor, keep_p0=keep_p0, actions=actions,
+                    client_version=client_version, idempotency_key=key,
+                )
+        except Exception as exc:
+            if getattr(exc, "sqlstate", None) == "GA001":
+                raise _http(409, "active_goal_archive_refused", message=str(exc)) from exc
+            raise

@@ -5,6 +5,8 @@ goals/milestones/goal_task_links 테이블을 조작하여
 """
 from __future__ import annotations
 
+from app.services.goal_status_provenance import set_goal_status_provenance
+
 import json
 import logging
 import time
@@ -226,6 +228,7 @@ async def _audited_goal_status_update(
     """
     goal_id = str(goal_id)
     async with conn.transaction():
+        await set_goal_status_provenance(conn, source, _audit_actor(actor))
         old = await conn.fetchrow(
             "SELECT status, tenant_id::text AS tenant_id FROM goals WHERE id = $1::uuid FOR UPDATE",
             goal_id,
@@ -1482,6 +1485,7 @@ class GoalStateMachine:
                 )
                 # 목표 UPDATE 와 grant 정합은 한 트랜잭션이다. 정합이 실패하면 progress/status 도 되돌아간다.
                 async with conn.transaction():
+                    await set_goal_status_provenance(conn, "goal_progress_reopen")
                     await conn.execute(
                         """UPDATE goals
                               SET progress = $2,
@@ -1689,6 +1693,7 @@ class GoalStateMachine:
         )
         async with pool.acquire() as conn:
             async with conn.transaction():
+                await set_goal_status_provenance(conn, "update_goal", _audit_actor(actor))
                 old_status = None
                 if new_status is not None:
                     # 같은 트랜잭션에서 행을 잠그고 읽어야 감사기록의 old_status 가 실제 직전 값이 된다.
