@@ -5477,7 +5477,11 @@ class ToolExecutor:
                   OR g.owner_session_id = $1::uuid
                   OR (coalesce(g.owner_role_key,'') <> '' AND g.owner_role_key = $2)
                    )
-               AND ($3::boolean OR m.status NOT IN ('done', 'confirmed', 'cancelled'))
+               AND ($3::boolean OR (
+                     g.status NOT IN ('archived', 'cancelled', 'completed')
+                     AND m.status NOT IN ('completed', 'archived', 'superseded',
+                                          'cancelled', 'done', 'confirmed')
+                   ))
              ORDER BY g.title, m.sequence_order NULLS LAST, m.created_at
              LIMIT 200
             """,

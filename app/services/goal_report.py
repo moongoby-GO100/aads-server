@@ -166,6 +166,7 @@ async def report_goal_events(project: str | None = None) -> dict[str, int]:
             FROM milestones m
             JOIN goals g ON g.id = m.goal_id
             WHERE ($1::text IS NULL OR g.project = $1)
+              AND g.status NOT IN ('archived', 'cancelled')
               AND (m.status = 'completed'
                    OR (m.status = 'in_progress' AND m.dispatch_blocked_at IS NOT NULL))
               AND NOT EXISTS (
