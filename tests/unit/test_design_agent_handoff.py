@@ -30,6 +30,12 @@ class FakeConn:
         return None
 
     async def fetchval(self, sql, *args):
+        if 'information_schema.columns' in sql:
+            assert "table_schema = 'public'" in sql
+            assert "table_name = 'pipeline_jobs'" in sql
+            assert 'column_name = $1' in sql
+            # The retry path's queried optional columns exist in the test schema.
+            return True
         assert 'chat_sessions' in sql
         return TENANT
 
