@@ -742,7 +742,8 @@ def test_completed_memory_stream_without_done_event_does_not_emit_completion_sig
         chat_service._active_bg_tasks.pop(session_id, None)
 
 
-def test_begin_streaming_turn_state_clears_previous_completion_in_place():
+@pytest.mark.asyncio
+async def test_begin_streaming_turn_state_clears_previous_completion_in_place():
     session_id = str(uuid.uuid4())
     previous_execution_id = str(uuid.uuid4())
     stale_state = {
