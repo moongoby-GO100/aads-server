@@ -508,7 +508,9 @@ async def _build_auto_rag_layer_bounded(
     **조용히 빼지 않는다.** 근거 없이 답한 것을 대표님이 모르시면 안 된다 —
     2026-09-14 하루 종일 고친 것이 전부 그런 종류였다.
     """
+    from app.core.memory_recall import record_fact_recall
     carried = _take_late_rag(session_id)
+    record_fact_recall(getattr(carried, "fact_ids", ()), "semantic_search")
     _rag_t0 = time.perf_counter()
 
     def _record_rag_ms() -> None:
@@ -529,6 +531,7 @@ async def _build_auto_rag_layer_bounded(
             logger.debug("auto_rag_failed: %s", str(exc)[:160])
             block = ""
         _record_rag_ms()
+        record_fact_recall(getattr(block, "fact_ids", ()), "semantic_search")
         return (carried + block) if carried else block
 
     # 늦은 것은 백그라운드에서 끝내 다음 턴에 쓰도록 담아 둔다.
@@ -572,7 +575,8 @@ async def _build_auto_rag_layer(
             project=project,
             current_message_ids=current_message_ids,
         )
-        return f"\n{block}" if block else ""
+        from app.core.memory_recall import FactContext
+        return FactContext(f"\n{block}", getattr(block, "fact_ids", ())) if block else ""
     except Exception as e:
         logger.debug(f"[AutoRAG] context_builder Auto-RAG 주입 실패: {e}")
         return ""

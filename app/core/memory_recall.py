@@ -25,6 +25,77 @@ from typing import Any, List, Optional
 
 logger = structlog.get_logger(__name__)
 
+# Mutable request state is inherited by gather/create_task children, never global by session.
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+
+
+@dataclass
+class FactRecallTurn:
+    seen: set = field(default_factory=set)
+    paths: dict = field(default_factory=dict)
+
+
+_fact_recall_turn: ContextVar = ContextVar("fact_recall_turn", default=None)
+_fact_write_tasks: set = set()
+
+
+def begin_fact_recall_turn():
+    _fact_recall_turn.set(FactRecallTurn())
+
+
+class FactContext(str):
+    """Text plus IDs that survived retrieval and output budgets."""
+    def __new__(cls, text, fact_ids=()):
+        value = super().__new__(cls, text)
+        value.fact_ids = set(fact_ids)
+        return value
+
+
+def record_fact_recall(fact_ids, path, count: bool = True):
+    """Schedule one batched fail-open write; count a fact once across this turn.
+
+    count=False(prompt_inject)는 히트 로그만 남긴다. 관련성과 무관하게 매 턴
+    주입되는 사실이 referenced_count 를 올리면 순위·GC 자기강화 고리가 생긴다.
+    로그 전용 경로는 state.seen 을 채우지 않아 같은 턴 실제 회수의 카운트를 막지 않는다.
+    """
+    try:
+        ids = {uuid.UUID(str(fid)) for fid in fact_ids}
+        state = _fact_recall_turn.get()
+        if state is None:
+            state = FactRecallTurn()
+            _fact_recall_turn.set(state)
+        path_seen = state.paths.setdefault(path, set())
+        hits = ids - path_seen
+        fresh = (ids - state.seen) if count else set()
+        path_seen.update(ids)
+        if count:
+            state.seen.update(ids)
+        if not hits:
+            return
+        logger.info("memory_fact_recall_hit", path=path, hits=len(hits),
+                    unique_hits=len(fresh), counted=count)
+        if fresh:
+            task = asyncio.create_task(_write_fact_references(fresh))
+            _fact_write_tasks.add(task)
+            task.add_done_callback(_fact_write_tasks.discard)
+    except Exception as exc:
+        logger.warning("memory_fact_recall_failed", error=str(exc))
+
+
+async def _write_fact_references(ids):
+    try:
+        async with asyncio.timeout(2):
+            async with _get_pool().acquire() as conn:
+                await conn.execute(
+                    """UPDATE memory_facts
+                       SET referenced_count = COALESCE(referenced_count, 0) + 1,
+                           last_referenced_at = NOW()
+                       WHERE id = ANY($1::uuid[])""", list(ids))
+    except Exception as exc:
+        logger.warning("memory_fact_reference_write_failed", error=str(exc), hits=len(ids))
+
+
 # 토큰 예산 (한국어 1토큰 ≈ 1.5자 → 자수 상한)
 _BUDGET = {
     "session_notes": 750,           # ~500 토큰

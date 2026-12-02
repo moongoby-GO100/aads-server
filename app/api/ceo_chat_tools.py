@@ -5897,7 +5897,7 @@ async def tool_query_timeline(
                 params_list.append(limit)
                 limit_param = f"${param_idx}"
                 sql = f"""
-                    SELECT category, subject, detail, created_at, confidence
+                    SELECT id, category, subject, detail, created_at, confidence
                     FROM memory_facts
                     WHERE project = $1
                       AND superseded_by IS NULL
@@ -5911,7 +5911,7 @@ async def tool_query_timeline(
                 if category:
                     rows = await conn.fetch(
                         """
-                        SELECT category, subject, detail, created_at, confidence
+                        SELECT id, category, subject, detail, created_at, confidence
                         FROM memory_facts
                         WHERE project = $1
                           AND superseded_by IS NULL
@@ -5925,7 +5925,7 @@ async def tool_query_timeline(
                 else:
                     rows = await conn.fetch(
                         """
-                        SELECT category, subject, detail, created_at, confidence
+                        SELECT id, category, subject, detail, created_at, confidence
                         FROM memory_facts
                         WHERE project = $1
                           AND superseded_by IS NULL
@@ -5947,6 +5947,8 @@ async def tool_query_timeline(
                 if r["detail"]:
                     lines.append(f"         {r['detail'][:150]}")
 
+            from app.core.memory_recall import record_fact_recall
+            record_fact_recall([r["id"] for r in rows], "tool_recall")
             return "\n".join(lines)
 
     except Exception as e:
@@ -6041,6 +6043,7 @@ async def tool_query_decision_graph(
             # BFS로 의존관계 트리 구성
             lines = ["의존관계 그래프:"]
             visited = set()
+            returned_ids = set()
 
             async def _traverse(fact_ids: list, depth: int, prefix: str):
                 if depth > max_depth:
@@ -6062,6 +6065,7 @@ async def tool_query_decision_graph(
                     if not row:
                         continue
 
+                    returned_ids.add(row["id"])
                     ts = row["created_at"].strftime("%m/%d") if row["created_at"] else ""
                     proj = row["project"] or ""
                     indent = "  " * depth
@@ -6081,6 +6085,7 @@ async def tool_query_decision_graph(
             # 루트 사실들에서 시작
             for root in root_facts:
                 visited.add(root["id"])
+                returned_ids.add(root["id"])
                 ts = root["created_at"].strftime("%m/%d") if root["created_at"] else ""
                 proj = root["project"] or ""
                 lines.append(
@@ -6113,6 +6118,8 @@ async def tool_query_decision_graph(
                 return f"의존관계 없음: {subject or fact_id}"
 
             lines.append(f"\n탐색 노드: {len(visited)}개, 최대 깊이: {max_depth}")
+            from app.core.memory_recall import record_fact_recall
+            record_fact_recall(returned_ids, "tool_recall")
             return "\n".join(lines)
 
     except Exception as e:

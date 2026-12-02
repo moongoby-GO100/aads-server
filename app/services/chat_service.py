@@ -9125,6 +9125,8 @@ async def _resume_single_stream(
             current_chat_session_id as _resume_bound_session,
         )
 
+        from app.core.memory_recall import begin_fact_recall_turn
+        begin_fact_recall_turn()
         _resume_bound_session.set(session_id)
         # 계획만 모드 턴은 재개되어도 계획만 모드다. 저장값이 plan 일 때만 되살린다
         # (fast/quality 재개의 기존 동작은 바꾸지 않는다).
@@ -13530,6 +13532,8 @@ async def _consume_next_reaction(sid: str, msg: str) -> None:
         _ai_reaction_active.pop(sid, None)
         return
     from app.services.tool_executor import current_chat_session_id
+    from app.core.memory_recall import begin_fact_recall_turn
+    begin_fact_recall_turn()
     current_chat_session_id.set(sid)
     try:
         await _consume_internal_reaction_stream(sid, msg)
@@ -13722,6 +13726,8 @@ async def trigger_ai_reaction(
 
     # ContextVar 설정 (백그라운드 task에서도 session_id 사용 가능하도록)
     from app.services.tool_executor import current_chat_session_id
+    from app.core.memory_recall import begin_fact_recall_turn
+    begin_fact_recall_turn()
     current_chat_session_id.set(session_id)
 
     async def _consume_stream() -> Optional[str]:
@@ -14147,6 +14153,8 @@ async def send_message_stream(
 
     try:
         from app.services.tool_executor import current_chat_session_id, current_tenant_id, resolve_bound_tenant_id
+        from app.core.memory_recall import begin_fact_recall_turn
+        begin_fact_recall_turn()
         current_chat_session_id.set(session_id)
         resolved_tenant_id = tenant_id or await resolve_bound_tenant_id(explicit_session_id=session_id)
         tenant_scope: Optional[Dict[str, Any]] = None

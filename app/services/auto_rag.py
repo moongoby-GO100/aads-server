@@ -165,22 +165,6 @@ async def build_auto_rag_context(
         if not lines:
             return ""
 
-        # HIGH-5: 최종 출력에 포함된 fact만 referenced_count 증가
-        if used_fact_ids:
-            try:
-                from app.core.db_pool import get_pool
-                pool = get_pool()
-                async with pool.acquire() as conn:
-                    await conn.execute(
-                        """UPDATE memory_facts
-                           SET referenced_count = referenced_count + 1,
-                               last_referenced_at = NOW()
-                           WHERE id = ANY($1::uuid[])""",
-                        used_fact_ids,
-                    )
-            except Exception as e_ref:
-                logger.debug("auto_rag_ref_update_error", error=str(e_ref))
-
         context = "\n".join(lines)
 
         block = (
@@ -193,7 +177,8 @@ async def build_auto_rag_context(
         )
 
         logger.info("auto_rag_injected", results=len(lines), tokens=total_tokens, session=session_id[:8])
-        return block
+        from app.core.memory_recall import FactContext
+        return FactContext(block, used_fact_ids)
 
     except Exception as e:
         logger.debug("auto_rag_build_error", error=str(e))
@@ -555,7 +540,7 @@ async def _search_memory_facts(query_emb: list, project: Optional[str]) -> List[
                 final_score = sim * recency_weight * importance_weight
 
                 # HIGH-5: referenced_count는 여기서 증가하지 않음
-                # → build_auto_rag_context에서 최종 출력 fact만 batch update
+                # → context_builder가 실제 주입 시점에 최종 fact ID만 비동기 기록
 
                 results.append({
                     "source": f"[{proj}] {r['category']}",

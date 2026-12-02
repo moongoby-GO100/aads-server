@@ -14,6 +14,8 @@ from typing import Optional
 
 import structlog
 
+from app.core.memory_recall import FactContext, record_fact_recall
+
 logger = structlog.get_logger(__name__)
 
 _PRELOAD_ENABLED = os.getenv("WORKSPACE_PRELOAD_ENABLED", "true").lower() == "true"
@@ -175,6 +177,11 @@ async def build_workspace_preload(
             "workspace_preload_injected",
             project=project, tokens=total, orchestrator=orchestrator, scope=scope,
         )
+        record_fact_recall(
+            [fid for part in parts for fid in getattr(part, "fact_ids", ())],
+            "prompt_inject",
+            count=False,
+        )
         return block
 
     except Exception as e:
@@ -201,9 +208,9 @@ async def _get_strategic_project_changes(scope: list[str], orchestrator: bool) -
             if orchestrator:
                 rows = await conn.fetch(
                     """
-                    SELECT project, category, subject, detail, created_at, referenced_count, confidence
+                    SELECT id, project, category, subject, detail, created_at, referenced_count, confidence
                     FROM (
-                        SELECT project, category, subject, detail, created_at, referenced_count, confidence,
+                        SELECT id, project, category, subject, detail, created_at, referenced_count, confidence,
                                ROW_NUMBER() OVER (
                                    PARTITION BY project
                                    ORDER BY updated_at DESC, created_at DESC, confidence DESC
@@ -223,7 +230,7 @@ async def _get_strategic_project_changes(scope: list[str], orchestrator: bool) -
             else:
                 rows = await conn.fetch(
                     """
-                    SELECT project, category, subject, detail, created_at, referenced_count, confidence
+                    SELECT id, project, category, subject, detail, created_at, referenced_count, confidence
                     FROM memory_facts
                     WHERE project = ANY($1::text[])
                       AND category = ANY($2::text[])
@@ -245,7 +252,7 @@ async def _get_strategic_project_changes(scope: list[str], orchestrator: bool) -
             }
             lines = [_fmt_line(r, orchestrator, labels.get(r["category"], r["category"])) for r in rows]
             title = "## 최근 중요 변경 자동 인지 (전 프로젝트):" if orchestrator else "## 최근 중요 변경 자동 인지:"
-            return title + "\n" + "\n".join(lines)
+            return FactContext(title + "\n" + "\n".join(lines), [r["id"] for r in rows])
     except Exception as e:
         logger.debug("workspace_preload_strategic_changes_error", error=str(e))
         return ""
@@ -269,9 +276,9 @@ async def _get_project_change_digest() -> str:
         async with pool.acquire() as conn:
             rows = await conn.fetch(
                 f"""
-                SELECT project, category, subject, created_at
+                SELECT id, project, category, subject, created_at
                 FROM (
-                    SELECT project, category, subject, created_at,
+                    SELECT id, project, category, subject, created_at,
                            ROW_NUMBER() OVER (
                                PARTITION BY project
                                ORDER BY created_at DESC
@@ -302,6 +309,7 @@ async def _get_project_change_digest() -> str:
                 by_project.setdefault(r["project"], []).append(r)
 
             project_blocks = []
+            fact_lines = []
             for proj in _CORE_PROJECTS:
                 proj_rows = by_project.get(proj)
                 if not proj_rows:
@@ -310,7 +318,9 @@ async def _get_project_change_digest() -> str:
                 for r in proj_rows:
                     ts = r["created_at"].strftime("%m/%d") if r["created_at"] else ""
                     label = labels.get(r["category"], r["category"])
-                    lines.append(f"  - [{ts}][{label}] {r['subject']}")
+                    line = f"  - [{ts}][{label}] {r['subject']}"
+                    lines.append(line)
+                    fact_lines.append((r["id"], line))
                 block = f"[{proj}]\n" + "\n".join(lines)
                 if len(block) > _DIGEST_CHAR_BUDGET_PER_PROJECT:
                     block = block[:_DIGEST_CHAR_BUDGET_PER_PROJECT - 1] + "…"
@@ -323,7 +333,9 @@ async def _get_project_change_digest() -> str:
             if len(content) > _DIGEST_CHAR_BUDGET_TOTAL:
                 content = content[:_DIGEST_CHAR_BUDGET_TOTAL - 1] + "…"
 
-            return "## 최근 7일 프로젝트별 핵심 변경 요약:\n" + content
+            surviving = set(content.splitlines())
+            return FactContext("## 최근 7일 프로젝트별 핵심 변경 요약:\n" + content,
+                               [fid for fid, line in fact_lines if line in surviving])
     except Exception as e:
         logger.debug("workspace_preload_project_digest_error", error=str(e))
         return ""
@@ -339,9 +351,9 @@ async def _get_error_pattern_warnings(scope: list[str], orchestrator: bool) -> s
             if orchestrator:
                 rows = await conn.fetch(
                     """
-                    SELECT project, subject, detail, referenced_count, confidence
+                    SELECT id, project, subject, detail, referenced_count, confidence
                     FROM (
-                        SELECT project, subject, detail, referenced_count, confidence,
+                        SELECT id, project, subject, detail, referenced_count, confidence,
                                ROW_NUMBER() OVER (
                                    PARTITION BY project
                                    ORDER BY referenced_count DESC, updated_at DESC
@@ -361,7 +373,7 @@ async def _get_error_pattern_warnings(scope: list[str], orchestrator: bool) -> s
             else:
                 rows = await conn.fetch(
                     """
-                    SELECT project, subject, detail, referenced_count, confidence
+                    SELECT id, project, subject, detail, referenced_count, confidence
                     FROM memory_facts
                     WHERE project = ANY($1::text[])
                       AND category = 'error_pattern'
@@ -380,7 +392,7 @@ async def _get_error_pattern_warnings(scope: list[str], orchestrator: bool) -> s
                 ref = r["referenced_count"] or 0
                 proj = f"[{r['project']}] " if orchestrator and r["project"] else ""
                 lines.append(f"  ⚠️ {proj}[{ref}회 발생] {r['subject']}")
-            return "## 반복 에러 패턴 경고 (유사 작업 시 주의):\n" + "\n".join(lines)
+            return FactContext("## 반복 에러 패턴 경고 (유사 작업 시 주의):\n" + "\n".join(lines), [r["id"] for r in rows])
     except Exception as e:
         logger.debug("workspace_preload_error_pattern_error", error=str(e))
         return ""
@@ -404,9 +416,9 @@ async def _get_recent_facts(scope: list[str], orchestrator: bool) -> str:
             if orchestrator:
                 rows = await conn.fetch(
                     f"""
-                    SELECT project, category, subject, detail, created_at, referenced_count, confidence
+                    SELECT id, project, category, subject, detail, created_at, referenced_count, confidence
                     FROM (
-                        SELECT project, category, subject, detail, created_at, referenced_count, confidence,
+                        SELECT id, project, category, subject, detail, created_at, referenced_count, confidence,
                                ROW_NUMBER() OVER (PARTITION BY project ORDER BY {score_sql} DESC) AS rn
                         FROM memory_facts
                         WHERE project = ANY($1::text[])
@@ -423,7 +435,7 @@ async def _get_recent_facts(scope: list[str], orchestrator: bool) -> str:
             else:
                 rows = await conn.fetch(
                     f"""
-                    SELECT project, category, subject, detail, created_at, referenced_count, confidence
+                    SELECT id, project, category, subject, detail, created_at, referenced_count, confidence
                     FROM memory_facts
                     WHERE project = ANY($1::text[])
                       AND superseded_by IS NULL
@@ -445,7 +457,7 @@ async def _get_recent_facts(scope: list[str], orchestrator: bool) -> str:
                     line += f" (참조:{ref}회)"
                 lines.append(line)
             title = "최근 사실 (전 프로젝트):" if orchestrator else "최근 사실:"
-            return title + "\n" + "\n".join(lines)
+            return FactContext(title + "\n" + "\n".join(lines), [r["id"] for r in rows])
     except Exception as e:
         logger.debug("workspace_preload_facts_error", error=str(e))
         return ""
