@@ -3434,6 +3434,7 @@ async def tool_git_remote_commit(project: str, message: str) -> str:
             verdict = await review_code_diff(
                 project=project,
                 job_id="chat-direct",
+                result_output=None,  # Direct chat has no associated pipeline job.
                 diff=staged_diff,
                 instruction=f"채팅 AI 직접 수정: {message[:200]}",
             )

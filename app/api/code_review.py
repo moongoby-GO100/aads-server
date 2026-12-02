@@ -28,7 +28,7 @@ class CodeReviewRequest(BaseModel):
     diff: str = Field(..., description="git diff 내용")
     instruction: str = Field("", description="원본 작업 지시")
     files_changed: list[str] = Field(default_factory=list, description="변경된 파일 목록")
-    result_output: str | None = Field(None, exclude=True, repr=False)
+    result_output: str | None = Field("", exclude=True, repr=False)
     result_output_original_chars: int | None = Field(None, ge=0, le=10**18, exclude=True, repr=False)
     result_output_redacted_chars: int | None = Field(None, ge=0, le=10**18, exclude=True, repr=False)
     result_output_truncated: bool = Field(False, exclude=True, repr=False)
@@ -37,7 +37,11 @@ class CodeReviewRequest(BaseModel):
     def model_post_init(self, __context):
         from app.services.code_reviewer import prepare_result_evidence
 
-        self._result_evidence = prepare_result_evidence(self.result_output)
+        try:
+            self._result_evidence = prepare_result_evidence(self.result_output)
+        except ValueError as exc:
+            # Reject oversized mandatory evidence without echoing raw RESULT/secrets.
+            raise HTTPException(status_code=422, detail="RESULT verification evidence exceeds prompt budget") from exc
         if self._result_evidence is not None and self.result_output_original_chars is not None:
             # Runner already redacted in transit. This count remains self-report,
             # not an attestation; ingress length is independently observable.
@@ -104,6 +108,8 @@ def _payload_sha256(req: CodeReviewRequest) -> str:
     }
     if req.revert_of_verified:  # 없으면 종전 해시와 같다(재시도 멱등성 유지)
         payload["revert_of_verified"] = req.revert_of_verified
+    # result_output is derived from this evidence body; hash the canonical evidence
+    # once, preserving legacy hashes when RESULT is absent.
     if req._result_evidence is not None:
         payload["result_evidence"] = req._result_evidence
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -135,6 +141,7 @@ async def _execute_review_request(request_id: UUID) -> None:
                 RETURNING job_id, project, diff, instruction, files_changed,
                           created_at, started_at, attempts,
                           to_jsonb(code_review_requests)->'result_evidence' AS result_evidence,
+                          to_jsonb(code_review_requests)->>'result_output' AS result_output,
                           to_jsonb(code_review_requests)->'revert_of_verified' AS revert_of_verified
                 """,
                 request_id,
@@ -181,7 +188,8 @@ async def _execute_review_request(request_id: UUID) -> None:
                     instruction=row["instruction"] or "",
                     files_changed=list(files_changed or []),
                     deadline_sec=_REVIEW_ASYNC_DEADLINE_SEC,
-                    result_evidence=evidence,
+                    **({"result_evidence": evidence} if evidence is not None else
+                       {"result_output": row.get("result_output")}),
                     revert_of_verified=await _attest_revert_of_verified(
                         row["job_id"],
                         revert_of_verified,
@@ -386,14 +394,15 @@ async def create_code_review_request(req: AsyncCodeReviewRequest):
                 """
                 INSERT INTO code_review_requests
                     (request_id, job_id, project, diff, instruction, files_changed,
-                     payload_sha256, revert_of_verified, result_evidence)
-                VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8::jsonb,$9::jsonb)
+                     payload_sha256, revert_of_verified, result_evidence, result_output)
+                VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8::jsonb,$9::jsonb,$10)
                 ON CONFLICT (request_id) DO NOTHING RETURNING request_id
                 """,
                 request_id, req.job_id, req.project, req.diff, req.instruction,
                 json.dumps(req.files_changed, ensure_ascii=False), payload_hash,
                 json.dumps(req.revert_of_verified, ensure_ascii=False),
                 json.dumps(req._result_evidence, ensure_ascii=False),
+                (req._result_evidence or {}).get("body"),
             )
         elif req.revert_of_verified:
             inserted = await conn.fetchval(
