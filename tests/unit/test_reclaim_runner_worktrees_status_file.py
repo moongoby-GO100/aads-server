@@ -60,6 +60,7 @@ def sandbox(tmp_path):
         'RUNNER_WT_STATUS_FILE': str(status), 'RUNNER_WT_MAX_KEEP': '0',
         'RUNNER_WT_ENV_FILE': str(tmp_path / 'absent'),
         'RUNNER_TEMP_PG_REAP': '0', 'DRY_RUN': '1',
+        'RUNNER_WT_RETRY_DIR': str(tmp_path / 'retry'),
     }
     return paths, status, env, bin_dir
 

@@ -33,28 +33,33 @@ only_detail="${RUNNER_WT_ONLY_ERROR_DETAIL:-}"
 only_is_rework="${RUNNER_WT_ONLY_IS_REWORK:-0}"
 only_completed="${RUNNER_WT_ONLY_COMPLETED_AT:-}"
 allow_dirty_archive=0
-if [[ "${RUNNER_WT_IMMEDIATE_ARCHIVE_DIRTY:-1}" == 1 ]]; then
-    case "$only_status" in error|cancelled|failed) allow_dirty_archive=1 ;; esac
-fi
-# 산출물 재사용이 예정된 phase 는 즉시 아카이브·삭제하지 않는다(종전: 깨끗하면 삭제, 아니면 24h 시간 기준까지 보존).
-#  - review_failed: 러너가 "ARTIFACT_MAX_AGE_HOURS 시간 보존 후 자동 회수" 라고 안내한다(오판 가능성).
-#  - push_stale_base / deploy_isolated_*: pipeline_auto_rework.AUTO_REWORK_FAILURE_PHASES — 자동 재작업이 부모 산출물을 쓴다.
-#  - review_hold*: 검수 판정·재검수 대기(review-hold-sweeper). 상태는 review_hold 라 이미 비종료지만 error 로 끝난 변종도 포함.
-#  - is_rework_candidate: pipeline_auto_rework.is_request_changes_failure 와 동치인 SQL 판정 결과(stale_base 등 포함)가 1이면 재작업 대상.
-#  - fail-closed: phase 를 알 수 없으면(미전달 __unset__, 조회 실패 __unknown__) 삭제를 허용하지 않는다.
-case "$only_phase" in
-    __unset__|__unknown__|review_failed|review_hold|review_hold_*|push_stale_base|deploy_isolated_push_state|deploy_isolated_stale_approval|ai_review)
-        allow_dirty_archive=0 ;;
-    error)
-        case "$only_detail" in
-            deploy_isolated_stale_approval*) allow_dirty_archive=0 ;;
-            deploy_isolated_push_state*)
-                if [[ "$only_detail" == *stale_base* && "$only_detail" != *fetch_fail* ]]; then allow_dirty_archive=0; fi ;;
-        esac ;;
-esac
-if [[ "$only_is_rework" == "1" || "$only_is_rework" == "t" || "$only_is_rework" == "true" ]]; then
+# 호출자가 넘긴(또는 표식에서 읽은) only_status/only_phase/only_detail/only_is_rework 로 즉시 아카이브 허용 여부를 정한다.
+_compute_allow_dirty() {
     allow_dirty_archive=0
-fi
+    if [[ "${RUNNER_WT_IMMEDIATE_ARCHIVE_DIRTY:-1}" == 1 ]]; then
+        case "$only_status" in error|cancelled|failed) allow_dirty_archive=1 ;; esac
+    fi
+    # 산출물 재사용이 예정된 phase 는 즉시 아카이브·삭제하지 않는다(종전: 깨끗하면 삭제, 아니면 24h 시간 기준까지 보존).
+    #  - review_failed: 러너가 "ARTIFACT_MAX_AGE_HOURS 시간 보존 후 자동 회수" 라고 안내한다(오판 가능성).
+    #  - push_stale_base / deploy_isolated_*: pipeline_auto_rework.AUTO_REWORK_FAILURE_PHASES — 자동 재작업이 부모 산출물을 쓴다.
+    #  - review_hold*: 검수 판정·재검수 대기(review-hold-sweeper). 상태는 review_hold 라 이미 비종료지만 error 로 끝난 변종도 포함.
+    #  - is_rework_candidate: pipeline_auto_rework.is_request_changes_failure 와 동치인 SQL 판정 결과(stale_base 등 포함)가 1이면 재작업 대상.
+    #  - fail-closed: phase 를 알 수 없으면(미전달 __unset__, 조회 실패 __unknown__) 삭제를 허용하지 않는다.
+    case "$only_phase" in
+        __unset__|__unknown__|review_failed|review_hold|review_hold_*|push_stale_base|deploy_isolated_push_state|deploy_isolated_stale_approval|ai_review)
+            allow_dirty_archive=0 ;;
+        error)
+            case "$only_detail" in
+                deploy_isolated_stale_approval*) allow_dirty_archive=0 ;;
+                deploy_isolated_push_state*)
+                    if [[ "$only_detail" == *stale_base* && "$only_detail" != *fetch_fail* ]]; then allow_dirty_archive=0; fi ;;
+            esac ;;
+    esac
+    if [[ "$only_is_rework" == "1" || "$only_is_rework" == "t" || "$only_is_rework" == "true" ]]; then
+        allow_dirty_archive=0
+    fi
+}
+_compute_allow_dirty
 archive_max_mb="${RUNNER_WT_ARCHIVE_MAX_PATCH_MB:-50}"
 if [[ ! "$archive_max_mb" =~ ^[0-9]+$ ]]; then
     echo "[reclaim-wt] invalid RUNNER_WT_ARCHIVE_MAX_PATCH_MB: $archive_max_mb" >&2
@@ -154,7 +159,7 @@ _budget_exhausted() {
 }
 
 # Query once for the whole run. Unknown job status is preserved by default.
-declare -A job_status=() job_phase=() job_completed=() job_rework=()
+declare -A job_status=() job_phase=() job_completed=() job_rework=() job_ambiguous=()
 db_rows=""
 db_ready=0
 status_source=none
@@ -204,6 +209,7 @@ elif [[ -n "${RUNNER_WT_STATUS_FILE:-}" ]]; then
                 # 2열과 4열(job_id|status|phase|completed_epoch)을 모두 받는다.
                 if [[ "$row" =~ ^(runner-[0-9a-zA-Z_-]+)\|([a-z][a-z0-9_]*)(\|([a-z0-9_]*)\|([0-9]{0,11}))?$ ]]; then
                     [[ -z "$only_job" || "${BASH_REMATCH[1]}" == "$only_job" ]] || continue
+                    [[ -z "${job_status[${BASH_REMATCH[1]}]:-}" ]] || job_ambiguous["${BASH_REMATCH[1]}"]=1
                     job_status["${BASH_REMATCH[1]}"]="${BASH_REMATCH[2]}"
                     # 같은 id 가 다시 나오면 이전 완료 시각을 남기지 않는다.
                     job_phase["${BASH_REMATCH[1]}"]="${BASH_REMATCH[4]:-}"
@@ -229,45 +235,82 @@ elif (( ! db_ready )) && [[ -z "$only_job" ]]; then
     echo "[reclaim-wt] DB unavailable; preserving unknown jobs by default (tried: docker=${pg_container:-none}, psql=${PGHOST:-local-socket}${PGPORT:+:$PGPORT})" >&2
 fi
 
+# 가장 최근 _path_busy 가 busy 로 판정한 근거(즉시 회수 로그·표식용). 형식: "pid/comm/필드[,pid/comm/필드…]" 최대 5개.
+#   필드: environ|cmdline|cwd|fd|probe_timeout|probe_unavailable. busy 가 아니면 빈 값. 판정 기준은 근거 기록 도입 전과 같다.
+_busy_info=""
 _path_busy() {
     # Byte-safe /proc scan: any incomplete inspection preserves the candidate.
-    _budget_cap 15 || return 0
-    timeout -k "$_kill_grace" "$_cap_secs" python3 - 3<<< "$1" <<'PROC' || return 0
+    _busy_info=""
+    local py_out="" py_rc=0
+    _budget_cap 15 || { _busy_info="-/-/probe_timeout"; return 0; }
+    py_out="$(timeout -k "$_kill_grace" "$_cap_secs" python3 -c "$_busy_py" 3<<< "$1")" || py_rc=$?
+    _path_busy_rest "$1" "$py_rc" "$py_out"
+}
+_busy_py=""
+read -r -d '' _busy_py <<'PROC' || true
 import os
 from pathlib import Path
+import re
 import sys
 needle = os.read(3, 65536).rstrip(b'\n')
+found = []
+def report(pid, comm, field):
+    comm = re.sub(r'[^A-Za-z0-9_.:+-]', '_', comm)[:32] or '-'
+    found.append(f'{pid}/{comm}/{field}')
 try:
     for proc in Path('/proc').iterdir():
         if not proc.name.isdigit() or int(proc.name) == os.getpid():
             continue
         try:
+            hit = None
             for field in ('cmdline', 'environ'):
                 if needle in (proc / field).read_bytes():
-                    sys.exit(1)
-            for link in [proc / 'cwd', *list((proc / 'fd').iterdir())]:
+                    hit = field
+                    break
+            if hit is None:
+                for kind, link in [('cwd', proc / 'cwd'), *(('fd', f) for f in (proc / 'fd').iterdir())]:
+                    try:
+                        value = os.fsencode(os.readlink(link))
+                    except FileNotFoundError:
+                        continue
+                    if value == needle or value.startswith(needle + b'/') or value == needle + b' (deleted)':
+                        hit = kind
+                        break
+            if hit is not None:
                 try:
-                    value = os.fsencode(os.readlink(link))
-                except FileNotFoundError:
-                    continue
-                if value == needle or value.startswith(needle + b'/') or value == needle + b' (deleted)':
-                    sys.exit(1)
+                    comm = (proc / 'comm').read_text().strip()
+                except OSError:
+                    comm = '-'
+                report(proc.name, comm, hit)
+                if len(found) >= 5:
+                    break
         except (FileNotFoundError, ProcessLookupError):
             continue
 except OSError:
+    found = (found + ['-/-/probe_unavailable'])[:5]
+if found:
+    print(','.join(found))
     sys.exit(1)
 PROC
+_path_busy_rest() {
+    local py_rc="$2" py_out="$3"
+    if (( py_rc == 1 )) && [[ -n "$py_out" ]]; then
+        _busy_info="$py_out"; return 0
+    elif (( py_rc != 0 )); then
+        case "$py_rc" in 1) _busy_info="-/-/probe_unavailable" ;; *) _busy_info="-/-/probe_timeout" ;; esac
+        return 0
+    fi
     # Returns 0 (busy) unless the probe positively reports no open files.
     local path="$1" probe_rc=0 probe_list entry rc
-    [[ "$process_probe" != none ]] || return 0
+    if [[ "$process_probe" == none ]]; then _busy_info="-/-/probe_unavailable"; return 0; fi
     if [[ "$process_probe" == lsof ]]; then
-        _budget_cap 5 || return 0
+        _budget_cap 5 || { _busy_info="-/-/probe_timeout"; return 0; }
         timeout -k "$_kill_grace" "$_cap_secs" lsof +D "$path" >/dev/null 2>&1 || probe_rc=$?
     else
         # fuser on the directory alone misses open files below it.
         # Check every path and treat an incomplete traversal as busy.
-        _budget_cap 15 || return 0
-        probe_list="$(mktemp)" || return 0
+        _budget_cap 15 || { _busy_info="-/-/probe_timeout"; return 0; }
+        probe_list="$(mktemp)" || { _busy_info="-/-/probe_unavailable"; return 0; }
         if ! timeout -k "$_kill_grace" "$_cap_secs" find "$path" -xdev -print0 > "$probe_list" 2>/dev/null; then
             probe_rc=124
         else
@@ -286,7 +329,9 @@ PROC
         fi
         rm -f -- "$probe_list"
     fi
-    [[ "$probe_rc" != 1 ]]
+    if [[ "$probe_rc" == 1 ]]; then return 1; fi
+    case "$probe_rc" in 0) _busy_info="-/${process_probe}/fd" ;; 124|137|143) _busy_info="-/${process_probe}/probe_timeout" ;; *) _busy_info="-/${process_probe}/probe_unavailable" ;; esac
+    return 0
 }
 
 # git 호출 공통 래퍼(조회·아카이브·worktree remove 전부). 사용: _wt_git <대상> <git 인자...>
@@ -585,11 +630,19 @@ _reclaim_path() {
         fi
         archived=$((archived + 1))
     fi
+    # Retry metadata can change while Git/process/size probes run. Fence the
+    # destructive operation with a second fresh lookup; never reuse startup rows.
+    if [[ "${retry_running:-0}" == 1 ]] && ! _retry_state_matches; then
+        return 1
+    fi
     # A locked or otherwise protected worktree must remain protected if Git
     # refuses removal; a filesystem fallback would bypass Git's decision.
     if _wt_git - --git-dir="$common_real" worktree remove --force "$path"; then
         reclaimed=$((reclaimed + 1))
         freed=$((freed + size))
+        if [[ -e "$retry_dir/$job_id" ]]; then
+            _marker_op remove "$job_id" >/dev/null 2>&1 || true
+        fi
         echo "[reclaim-wt] removed=$path size=${size}MB"
         return 0
     fi
@@ -661,10 +714,157 @@ _failed_retention_ok() {
     _completed_old_enough "${job_completed[$1]:-}" "$now"
 }
 
-if [[ -n "$only_job" ]]; then
-    path="/tmp/aads-wt-${only_job}"
+# ── 표식 파일 기반 재시도 (AADS-RUNNER-WT-RECLAIM-PATHBUSY-RETRY-20261202) ──────────────────────
+# done 즉시 회수가 _path_busy 때문에 보존하면 ${retry_dir}/<job_id> 에 표식을 남기고, 주기 회수(인자 없는 cron)가
+# 시작할 때 표식마다 즉시 회수와 같은 판정을 전부 다시 적용한다. 러너 안의 `sleep … &` 재시도는 쓰지 않는다(R-BG).
+# 표식 형식(key=value 7줄, 이 순서·이 키만 허용 — 하나라도 어긋나면 깨진 표식으로 보고 보존한다):
+#   job_id= status= phase= is_rework= first_epoch= attempts= state=(pending|exhausted|state_changed|lookup_failed)
+# attempts 는 즉시 회수 1회를 포함한 총 시도 횟수다. attempts >= RUNNER_WT_RETRY_MAX 이면 더 시도하지 않는다.
+retry_dir="${RUNNER_WT_RETRY_DIR:-/var/lib/aads-runner/reclaim_retry}"
+retry_max="${RUNNER_WT_RETRY_MAX:-3}"
+if [[ ! "$retry_max" =~ ^[0-9]{1,4}$ ]]; then
+    echo "[reclaim-wt] invalid RUNNER_WT_RETRY_MAX: $retry_max" >&2
+    exit 2
+fi
+retry_max=$((10#$retry_max))
+_marker_py=""
+read -r -d '' _marker_py <<'PYMARK' || true
+import os, re, sys
+KEYS = ('job_id', 'status', 'phase', 'is_rework', 'first_epoch', 'attempts', 'state')
+PAT = {
+    'job_id': r'runner-[0-9a-zA-Z_-]+', 'status': r'[a-z][a-z0-9_]*', 'phase': r'[A-Za-z0-9_]+',
+    'is_rework': r'0|1|t|true', 'first_epoch': r'[0-9]{1,11}', 'attempts': r'[0-9]{1,6}',
+    'state': r'pending|exhausted|state_changed|lookup_failed',
+}
+def valid(rec):
+    return all(re.fullmatch(PAT[k], rec.get(k, '\0')) for k in KEYS)
+op, d = sys.argv[1], sys.argv[2]
+if op == 'read':
+    job = sys.argv[3]
+    path = os.path.join(d, job)
+    try:
+        with open(path, encoding='utf-8') as f:
+            text = f.read()
+    except FileNotFoundError:
+        print('NONE'); sys.exit(0)
+    except (OSError, UnicodeDecodeError):
+        print('CORRUPT|unreadable'); sys.exit(0)
+    lines = text.split('\n')
+    if lines and lines[-1] == '':
+        lines.pop()
+    rec = {}
+    for line in lines:
+        k, sep, v = line.partition('=')
+        if not sep or k in rec or k not in KEYS:
+            print('CORRUPT|bad_line'); sys.exit(0)
+        rec[k] = v
+    if tuple(rec) != KEYS or not valid(rec):
+        print('CORRUPT|missing_or_invalid_field'); sys.exit(0)
+    if rec['job_id'] != job:
+        print('CORRUPT|job_id_mismatch'); sys.exit(0)
+    print('OK|' + '|'.join(rec[k] for k in KEYS[1:]))
+elif op == 'write':
+    rec = dict(zip(KEYS, sys.argv[3:10]))
+    if len(sys.argv) != 10 or not valid(rec):
+        sys.exit(2)
+    os.makedirs(d, mode=0o755, exist_ok=True)
+    tmp = os.path.join(d, '.%s.tmp.%d' % (rec['job_id'], os.getpid()))
+    try:
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write(''.join('%s=%s\n' % (k, rec[k]) for k in KEYS))
+            f.flush(); os.fsync(f.fileno())
+        os.replace(tmp, os.path.join(d, rec['job_id']))
+    except OSError:
+        try: os.unlink(tmp)
+        except OSError: pass
+        sys.exit(1)
+elif op == 'remove':
+    try:
+        os.unlink(os.path.join(d, sys.argv[3]))
+    except FileNotFoundError:
+        pass
+    except OSError:
+        sys.exit(1)
+else:
+    sys.exit(2)
+PYMARK
+# 사용: _marker_op read|write|remove <인자…> — 표식 디렉터리는 retry_dir. 실패는 호출자가 보존 쪽으로 처리한다.
+_marker_op() {
+    local op="$1"; shift
+    _budget_cap 5 || return 1
+    timeout -k "$_kill_grace" "$_cap_secs" python3 -c "$_marker_py" "$op" "$retry_dir" "$@"
+}
+
+# 단일 job 행 조회(즉시 회수 모드는 평소 DB 를 보지 않는다 — phase 미전달일 때만 쓴다). 실패는 1.
+_db_query_rows() {
+    local q="$1" out
+    if [[ -n "$pg_container" ]] && command -v docker >/dev/null 2>&1 && _budget_cap 10 && out="$(timeout -k "$_kill_grace" "$_cap_secs" docker exec "$pg_container" psql -U "${PGUSER:-aads}" -d "${PGDATABASE:-aads}" -X -qAtc "$q" 2>/dev/null)"; then
+        printf '%s\n' "$out"; return 0
+    elif command -v psql >/dev/null 2>&1 && _budget_cap 10 && out="$(timeout -k "$_kill_grace" "$_cap_secs" psql ${psql_args[@]+"${psql_args[@]}"} -X -qAtc "$q" 2>/dev/null)"; then
+        printf '%s\n' "$out"; return 0
+    fi
+    return 1
+}
+
+# RUNNER_WT_ONLY_STATUS 는 있는데 RUNNER_WT_ONLY_PHASE 가 없는(__unset__) 경로 — phase·status 를 고정값으로 채우지 않는다.
+#   순서: ① 표식 파일의 status·phase ② 상태 파일(RUNNER_WT_STATUS_FILE) 또는 DB 의 작업별 실조회.
+#   조회 실패·모호(빈 phase, 표식과 호출자 status 불일치, 깨진 표식)면 phase=__unknown__ (보존).
+#   lookup_status: 상태 파일/DB 가 알려준 status. done 이 아니면 호출자의 only_status=done 을 믿지 않는다(아래 호출부).
+#   file 에서 얻은 phase 는 표시용이다 — 상태 파일 출처의 승인은 종전대로 파일 자신의 완료 시각 판정(verified_done_file)만 한다.
+#   DB 에서 얻은 phase 는 완료 시각이 RUNNER_WT_DONE_MIN_AGE_MIN(기본 60분) 이상 지난 경우에만 호출자 경로로 승인한다.
+lookup_status="" phase_source=caller lookup_block=""
+_resolve_unset_phase() {
+    local mrow row m_status m_phase m_rework _x1 _x2 _x3 id l_status l_phase l_completed l_detail
+    lookup_status="" phase_source=none lookup_block=""
+    only_phase="__unknown__"
+    if mrow="$(_marker_op read "$only_job" 2>/dev/null)"; then
+        case "$mrow" in
+            OK\|*)
+                IFS='|' read -r _x1 m_status m_phase m_rework _x2 _x3 <<< "$mrow"
+                if [[ "$m_status" == "$only_status" && -n "$m_phase" ]]; then
+                    only_phase="$m_phase"; phase_source=marker
+                    [[ -n "${RUNNER_WT_ONLY_IS_REWORK+x}" ]] || only_is_rework="${m_rework:-0}"
+                else
+                    phase_source=marker_ambiguous
+                    return 0
+                fi ;;
+            CORRUPT\|*) phase_source=marker_corrupt; return 0 ;;
+        esac
+    fi
+    if [[ "$status_source" == file && -n "${job_status[$only_job]:-}" ]]; then
+        [[ -z "${job_ambiguous[$only_job]:-}" ]] || { only_phase=__unknown__; phase_source=file_ambiguous; return 0; }
+        lookup_status="${job_status[$only_job]}"
+        if [[ "$phase_source" != marker ]]; then
+            l_phase="${job_phase[$only_job]:-}"
+            if [[ -n "$l_phase" ]]; then only_phase="$l_phase"; phase_source=file; else phase_source=file_phase_empty; fi
+        fi
+    elif row="$(_db_query_rows "SELECT r FROM ( $sql ) AS t(r) WHERE split_part(r, '|', 1) = '${only_job}'")" && [[ -n "$row" ]]; then
+        IFS='|' read -r id l_status l_phase l_completed l_detail <<< "$row"
+        if [[ "$row" != *$'\n'* && "$id" == "$only_job" && "$l_status" =~ ^[a-z][a-z0-9_]*$ ]]; then
+            lookup_status="$l_status"
+            if [[ "$phase_source" != marker ]]; then
+                if [[ -n "$l_phase" ]]; then only_phase="$l_phase"; phase_source=db; else phase_source=db_phase_empty; fi
+            fi
+            [[ -z "$l_detail" ]] || only_is_rework=1
+            if [[ "$phase_source" == db ]] && { [[ ! "$l_completed" =~ ^[0-9]{1,11}$ ]] || (( 10#$l_completed == 0 || $(date +%s) - 10#$l_completed < 10#${RUNNER_WT_DONE_MIN_AGE_MIN:-60} * 60 )); }; then
+                lookup_block=db_completion_unknown_or_recent
+            fi
+        fi
+    fi
+}
+
+# 즉시 회수 한 건의 판정·실행. 입력: only_job/only_status/only_phase/only_is_rework/only_completed.
+# 출력(전역): result, done_reason. 주기 모드의 표식 재시도도 이 함수를 그대로 부른다 — 판정이 한 벌이다.
+result="" done_reason=""
+_immediate_reclaim() {
+    local path="/tmp/aads-wt-${only_job}" done_min_age stamp done_age
     result=removed
     done_reason=""
+    _busy_info=""
+    lookup_status="" phase_source=caller lookup_block=""
+    if [[ "$only_status" == done && "$only_phase" == __unset__ ]]; then
+        _resolve_unset_phase
+    fi
     if [[ "$only_status" == done ]]; then
         done_reason=file_unavailable_stale_or_missing_row
         done_min_age="${RUNNER_WT_DONE_MIN_AGE_MIN:-60}"
@@ -692,13 +892,27 @@ if [[ -n "$only_job" ]]; then
         # Preserve the status-file authorization path; otherwise use the
         # caller's terminal metadata, followed by the same Git/process gates.
         if [[ "$done_reason" != verified_done_file ]]; then
-            if ! _done_phase_terminal "$only_phase"; then
+            if [[ -n "$lookup_status" && "$lookup_status" != done ]]; then
+                # 상태 파일·DB 가 done 이 아니라고 하면 호출자가 준 done 을 믿지 않는다.
+                [[ "$done_reason" == file_status_not_done ]] || done_reason=lookup_status_not_done
+            elif [[ "$phase_source" == file ]]; then
+                :   # 파일 출처는 파일 자신의 판정(file_completion_* 등)을 그대로 따른다.
+            elif [[ -n "$lookup_block" ]]; then
+                done_reason="$lookup_block"
+            elif ! _done_phase_terminal "$only_phase"; then
                 done_reason=caller_phase_not_terminal
             elif [[ "$only_is_rework" != 0 ]]; then
                 done_reason=caller_is_rework
             else
                 done_reason=verified_done_caller_phase
             fi
+        fi
+    fi
+    if [[ "$only_status" == done ]]; then
+        if [[ "$only_is_rework" != 0 ]]; then
+            done_reason=caller_is_rework
+        elif ! _done_phase_terminal "$only_phase"; then
+            done_reason=caller_phase_not_terminal
         fi
     fi
     case "$only_status" in
@@ -725,7 +939,157 @@ if [[ -n "$only_job" ]]; then
     if (( budget_expired )) && [[ "$result" == preserved || "$result" == preserved_unverified ]]; then
         result=preserved_budget
     fi
-    echo "[reclaim-wt] immediate job=${only_job} status=${only_status:-none} result=${result} reason=${done_reason:-caller_status} reclaimed=${reclaimed} freed=${freed}MB preserved_unclean=${preserved_unclean} skipped_active=${skipped_active} skipped_archive_failed=${skipped_archive_failed} archived=${archived} phase=${only_phase}"
+}
+
+# 표식 한 건을 쓴다. 인자: <job> <status> <phase> <is_rework> <first_epoch> <attempts> <state>. 실패는 로그만 남긴다(회수 자체는 막지 않는다).
+_marker_write() {
+    _marker_op write "$@" >/dev/null 2>&1 || echo "[reclaim-wt] retry marker write failed: job=$1 dir=$retry_dir" >&2
+}
+
+# 주기 모드 시작 시 표식을 읽어 재시도한다. 판정은 즉시 회수와 같다(_immediate_reclaim).
+declare -A retry_excluded=()
+# Fresh per-job lookup immediately before running the shared deletion gates.
+_current_retry_state() {
+    local row id status phase completed detail extra
+    # Same SQL rework predicate as pipeline-runner.sh:_reclaim_finished_worktree.
+    local current_sql="WITH records AS (
+        SELECT row_to_json(p)::jsonb AS data FROM pipeline_jobs p WHERE job_id='$mjob'
+        UNION ALL SELECT row_data FROM pipeline_jobs_archive a WHERE job_id='$mjob'
+        AND NOT EXISTS (SELECT 1 FROM pipeline_jobs p WHERE p.job_id=a.job_id)
+    ), fields AS (SELECT data->>'job_id' AS job_id, data->>'status' AS status,
+        COALESCE(data->>'phase','') AS phase, COALESCE(data->>'error_detail','') AS error_detail,
+        COALESCE(EXTRACT(EPOCH FROM (data->>'completed_at')::timestamptz)::bigint::text,'') AS completed FROM records)
+    SELECT job_id || '|' || status || '|' || phase || '|' || completed || '|' ||
+        CASE WHEN status != 'error' THEN '0'
+        WHEN phase='review_failed' THEN CASE WHEN error_detail LIKE 'review_failed: verdict=REQUEST_CHANGES%' THEN '1' ELSE '0' END
+        WHEN phase IN ('push_stale_base','deploy_isolated_stale_approval') THEN '1'
+        WHEN phase='error' AND error_detail='deploy_isolated_stale_approval' THEN '1'
+        WHEN phase='deploy_isolated_push_state' OR (phase='error' AND error_detail LIKE 'deploy_isolated_push_state%')
+        THEN CASE WHEN error_detail LIKE '%stale_base%' AND error_detail NOT LIKE '%fetch_fail%' THEN '1' ELSE '0' END
+        ELSE '0' END FROM fields"
+    row="$(_db_query_rows "$current_sql")" || row=""
+    if [[ -n "$row" ]]; then
+        [[ "$row" != *$'\n'* ]] || return 1
+        IFS='|' read -r id status phase completed detail extra <<< "$row"
+        [[ "$id" == "$mjob" && "$status" =~ ^[a-z][a-z0-9_]*$ && -n "$phase" && -z "$extra" ]] || return 1
+        only_status="$status" only_phase="$phase" only_completed="$completed" only_is_rework=0 only_detail=""
+        [[ -z "$detail" || "$detail" == 0 ]] || only_is_rework=1
+        return 0
+    fi
+    # Read a fresh inode, not the startup snapshot. Four columns carry no rework
+    # detail; known protected phases still veto via the terminal-phase gate.
+    local file="${RUNNER_WT_STATUS_FILE:-}" lines mtime fresh_pid="$BASHPID"
+    [[ -n "$file" && -f "$file" ]] || return 1
+    exec {fresh_fd}< "$file" || return 1
+    mtime="$(stat -Lc %Y "/proc/$fresh_pid/fd/$fresh_fd")" || mtime=0
+    lines="$(cat <&$fresh_fd)"; exec {fresh_fd}<&-
+    [[ "$mtime" =~ ^[0-9]+$ ]] && (( mtime > 0 && $(date +%s) - mtime <= ${RUNNER_WT_STATUS_MAX_AGE_MIN:-120} * 60 )) || return 1
+    local matches=0
+    while IFS= read -r row; do
+        [[ "$row" == "$mjob|"* ]] || continue
+        [[ "$row" =~ ^(runner-[0-9a-zA-Z_-]+)\|([a-z][a-z0-9_]*)\|([a-z0-9_]+)\|([0-9]{1,11})$ ]] || return 1
+        only_status="${BASH_REMATCH[2]}" only_phase="${BASH_REMATCH[3]}" only_completed="${BASH_REMATCH[4]}" only_is_rework=0 only_detail=""
+        matches=$((matches + 1))
+    done <<< "$lines"
+    (( matches == 1 ))
+}
+_retry_state_matches() {
+    local state=""
+    if ! _current_retry_state; then
+        state=lookup_failed
+    elif [[ "$only_status" != done || "$only_status" != "$m_status" || "$only_phase" != "$m_phase" || "$only_is_rework" != "$m_rework" || "$only_is_rework" != 0 ]] || ! _done_phase_terminal "$only_phase"; then
+        state=state_changed
+    fi
+    if [[ -n "$state" ]]; then
+        retry_stopped="$state"
+        _marker_write "$mjob" "$m_status" "$m_phase" "$m_rework" "$m_first" "$m_att" "$state"
+        echo "[reclaim-wt] retry job=$mjob result=$state"
+        return 1
+    fi
+}
+_process_retry_markers() {
+    [[ -d "$retry_dir" ]] || return 0
+    local mf mjob row m_status m_phase m_rework m_first m_att m_state _ok folder_stamp folder_age_hours
+    for mf in "$retry_dir"/runner-*; do
+        [[ -e "$mf" ]] || continue
+        if _budget_exhausted; then break; fi
+        mjob="${mf##*/}"
+        [[ "$mjob" =~ ^runner-[0-9a-zA-Z_-]+$ ]] || continue
+        retry_excluded["$mjob"]=1
+        row="$(_marker_op read "$mjob" 2>/dev/null)" || row="CORRUPT|op_failed"
+        case "$row" in
+            OK\|*) ;;
+            NONE) continue ;;
+            *) folder_age_hours=unknown
+               folder_stamp=""
+               if _budget_cap 5; then
+                   folder_stamp="$(timeout -k "$_kill_grace" "$_cap_secs" stat -c %Y -- "/tmp/aads-wt-${mjob}" 2>/dev/null)" || folder_stamp=""
+               fi
+               if [[ "$folder_stamp" =~ ^[0-9]{1,11}$ ]]; then
+                   folder_age_hours=$(( (now - 10#$folder_stamp) / 3600 ))
+               fi
+               echo "[reclaim-wt] retry job=${mjob} result=preserved_corrupt_marker folder_age_hours=${folder_age_hours} detail=${row#CORRUPT|}"; continue ;;
+        esac
+        IFS='|' read -r _ok m_status m_phase m_rework m_first m_att m_state <<< "$row"
+        if [[ ! -d "/tmp/aads-wt-${mjob}" ]]; then
+            [[ "${DRY_RUN:-0}" == 1 ]] || _marker_op remove "$mjob" >/dev/null 2>&1 || true
+            echo "[reclaim-wt] retry job=$mjob result=absent"
+            continue
+        fi
+        # Only pending markers handled in this invocation fence the startup
+        # snapshot. Stops from a previous invocation return to normal retention
+        # and count-cap policy, just like exhausted markers.
+        case "$m_state" in
+            exhausted|state_changed|lookup_failed) unset 'retry_excluded[$mjob]'; continue ;;
+        esac
+        [[ "$m_state" == pending ]] || continue
+        m_att=$((10#$m_att))
+        if (( m_att >= retry_max )); then
+            _marker_write "$mjob" "$m_status" "$m_phase" "$m_rework" "$m_first" "$m_att" exhausted
+            echo "[reclaim-wt] retry job=${mjob} result=exhausted attempts=${m_att} max=${retry_max} (folder preserved; retention policy applies)"
+            continue
+        fi
+        (
+        only_job="$mjob" retry_running=1 retry_stopped=""
+        if [[ ! -d "/tmp/aads-wt-${only_job}" ]]; then
+            result=absent; done_reason=""; _busy_info=""
+        elif ! _retry_state_matches; then
+            exit 0
+        else
+            _compute_allow_dirty
+            _immediate_reclaim
+        fi
+        [[ -z "$retry_stopped" ]] || exit 0
+        case "$result" in
+            removed|absent) _marker_op remove "$mjob" >/dev/null 2>&1 || true ;;
+            dry_run_candidate) ;;
+            *) next_state=pending
+               (( m_att + 1 < retry_max )) || next_state=exhausted
+               _marker_write "$mjob" "$m_status" "$m_phase" "$m_rework" "$m_first" "$((m_att + 1))" "$next_state" ;;
+        esac
+        echo "[reclaim-wt] retry job=${mjob} status=${m_status} result=${result} reason=${done_reason:-caller_status} attempts=$((m_att + 1)) busy_by=${_busy_info:--} phase=${only_phase}"
+        )
+    done
+}
+
+if [[ -n "$only_job" ]]; then
+    marker_note=""
+    _immediate_reclaim
+    if [[ "$result" == absent || "$result" == removed ]]; then
+        [[ "${DRY_RUN:-0}" == 1 ]] || _marker_op remove "$only_job" >/dev/null 2>&1 || true
+    elif [[ "$only_status" == done && "$result" == preserved && -n "$_busy_info" && "${DRY_RUN:-0}" != 1 ]]; then
+        # 경로 점유(_path_busy)로 보존됐다 — 주기 회수가 다시 판정하도록 표식을 남긴다. 이미 있으면 첫 시각을 유지하고 횟수를 올린다.
+        m_first="$(date +%s)" m_att=1
+        if mrow="$(_marker_op read "$only_job" 2>/dev/null)" && [[ "$mrow" == OK\|* ]]; then
+            IFS='|' read -r _ _ _ _ m_first m_att _ <<< "$mrow"
+            m_att=$((10#$m_att + 1))
+        fi
+        next_state=pending
+        (( m_att < retry_max )) || next_state=exhausted
+        _marker_write "$only_job" "$only_status" "$only_phase" "$only_is_rework" "$m_first" "$m_att" "$next_state"
+        marker_note="retry_marker=written attempts=${m_att}"
+    fi
+    echo "[reclaim-wt] immediate job=${only_job} status=${only_status:-none} result=${result} reason=${done_reason:-caller_status} reclaimed=${reclaimed} freed=${freed}MB preserved_unclean=${preserved_unclean} skipped_active=${skipped_active} skipped_archive_failed=${skipped_archive_failed} archived=${archived} phase=${only_phase} busy_by=${_busy_info:--} phase_source=${phase_source}${marker_note:+ $marker_note}"
     exit 0
 fi
 
@@ -750,6 +1114,7 @@ declare -a cap_paths=()
 declare -A cap_common=() cap_mtime=()
 
 now="$(date +%s)"
+_process_retry_markers
 wt_glob="${RUNNER_WT_GLOB:-/tmp/aads-wt-runner-*}"
 # Expand only the supplied glob, without shell word splitting.
 mapfile -t wt_paths < <(compgen -G "$wt_glob" || true)
@@ -761,6 +1126,7 @@ for path in "${wt_paths[@]}"; do
     if (( budget_expired )); then break; fi
 
     job_id="${path##*/aads-wt-}"
+    [[ -z "${retry_excluded[$job_id]:-}" ]] || continue
     if [[ "${job_status[$job_id]:-}" == done ]]; then
         if _clean_done_eligible "$job_id"; then
             _reclaim_path "$path" "$job_id" "$common_real" 0 1 || true

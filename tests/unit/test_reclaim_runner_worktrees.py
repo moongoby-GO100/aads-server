@@ -354,3 +354,9 @@ def test_periodic_push_only_completion(worktrees, age, detail, removed):
     assert path.exists() is not removed
     if age == 1800:
         assert int(re.search(r"skipped_recent=(\d+)", result.stdout).group(1)) >= 1
+
+
+@pytest.fixture(autouse=True)
+def isolate_reclaim_retry_markers(tmp_path, monkeypatch):
+    """Busy regressions must never publish retry markers in the host directory."""
+    monkeypatch.setenv("RUNNER_WT_RETRY_DIR", str(tmp_path / "retry"))
