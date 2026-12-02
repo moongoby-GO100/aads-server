@@ -7,6 +7,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PG_CONTAINER="${PG_CONTAINER:-aads-postgres}"
 PGUSER="${PGUSER:-aads}"
 PGDATABASE="${PGDATABASE:-aads}"
+AADS_MIGRATION_LOCK_TIMEOUT="${AADS_MIGRATION_LOCK_TIMEOUT-5s}"
 force=false
 dry_run=false
 files=()
@@ -45,6 +46,15 @@ if ((${#files[@]} == 0)); then
     usage
     exit 2
 fi
+
+validate_lock_timeout() {
+    if [[ ! "$1" =~ ^[1-9][0-9]*(ms|s|min)$ ]]; then
+        echo "AADS_MIGRATION_LOCK_TIMEOUT 형식 오류: 1 이상 정수 + ms|s|min (예: 5s, 250ms, 1min)" >&2
+        return 1
+    fi
+}
+
+validate_lock_timeout "$AADS_MIGRATION_LOCK_TIMEOUT" || exit 2
 
 # Validate the entire invocation before the first DB call (also with --force).
 # Ordered absolute filename:content-sha256 lines bind the marker to these files.
@@ -134,8 +144,11 @@ for input_file in "${files[@]}"; do
         echo "WARN $filename: ${verify_file##*/} 없음 — COMMIT 전 정의 검증 없이 적용" >&2
     fi
     echo "APPLY $filename"
+    echo "LOCK_TIMEOUT $AADS_MIGRATION_LOCK_TIMEOUT"
     {
         printf '%s\n' 'BEGIN;'
+        # 파일 안의 SET LOCAL lock_timeout 이 뒤에 실행되므로 그 값이 우선한다.
+        printf "%s\n" "SET LOCAL lock_timeout = '$AADS_MIGRATION_LOCK_TIMEOUT';"
         # Some legacy migrations contain their own COMMIT. Keep the timer at
         # session scope so the checksum ledger can still be written afterward.
         printf "%s\n" "SELECT set_config('aads.migration_started_at', clock_timestamp()::text, false);"
