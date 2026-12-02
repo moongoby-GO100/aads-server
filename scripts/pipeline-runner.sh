@@ -11681,7 +11681,7 @@ _cleanup_old_artifacts() {
         local _sweep_ctr="" _sweep_out _sweep_line _sweep_db_down=0
         if [[ "$DB_MODE" == "docker" ]]; then _sweep_ctr="$PG_CONTAINER"; fi
         _sweep_out=$(PGHOST="$PGHOST" PGPORT="$PGPORT" PGUSER="$PGUSER" PGDATABASE="$PGDATABASE" \
-            PGPASSWORD="$PGPASSWORD" PG_CONTAINER="$_sweep_ctr" \
+            PGPASSWORD="$PGPASSWORD" PG_CONTAINER="$_sweep_ctr" RUNNER_WT_TOTAL_BUDGET=80 \
             timeout 90 bash "$_reclaim_script" 2>&1) || true
         while IFS= read -r _sweep_line; do
             [[ -n "$_sweep_line" ]] || continue
