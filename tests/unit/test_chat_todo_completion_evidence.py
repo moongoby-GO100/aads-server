@@ -1,0 +1,117 @@
+"""Response completion evidence and runner ownership regressions."""
+import uuid
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app.services import chat_service
+from app.services import chat_todo_service as svc
+
+
+def evaluate(title="기능 구현", metadata=None, response="성공했습니다", source="user_turn", tools=None):
+    item = {"id": "todo-1", "title": title, "metadata": metadata, "source": source}
+    return svc.evaluate_todo_completion([item], response_text=response, tools_called=tools)
+
+
+@pytest.mark.parametrize("metadata,response,tools", [
+    ({}, "기능 구현 완료", []),  # T1
+    ({"is_generic": True}, "성공했습니다", []),  # T2
+    ({"requires_tool": True}, "성공했습니다", [{"type": "tool_use", "tool_name": "read"}]),  # T3
+])
+def test_implementation_requires_evidence(metadata, response, tools):
+    result = evaluate(metadata=metadata, response=response, tools=tools)
+    assert result["completed_ids"] == []
+    assert result["missing_titles"] == ["기능 구현"]
+
+
+@pytest.mark.parametrize("evidence,completed", [
+    ("커밋 abc1234", True),  # T4
+    ("runner-12345678 done", True),  # T5
+    ("runner-12345678 error", False),
+])
+def test_implementation_with_evidence(evidence, completed):
+    result = evaluate(response=f"기능 구현: {evidence}")
+    assert result["completed_ids"] == (["todo-1"] if completed else [])
+    assert bool(result["missing_items"]) is not completed
+
+
+@pytest.mark.parametrize("title", ["현황 조사", "상태 확인"])
+@pytest.mark.parametrize("metadata,response,tools", [
+    ({}, "현황 조사 및 상태 확인 완료", []),
+    ({"is_generic": True}, "처리했습니다", []),
+    ({"requires_tool": True}, "처리했습니다", [{"type": "tool_use", "tool_name": "read"}]),
+])
+def test_ordinary_three_paths(title, metadata, response, tools):  # T6
+    assert evaluate(title, metadata, response, tools=tools)["completed_ids"] == ["todo-1"]
+
+
+@pytest.mark.parametrize("source", ["runner_job", "approved_card"])
+def test_runner_owned_excluded(source):  # T7, T8
+    result = evaluate(response="기능 구현 완료 커밋 abc1234", source=source)
+    assert result["completed_ids"] == []
+    assert result["missing_items"] == []
+    assert result["missing_titles"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["runner_job", "approved_card"])
+async def test_failure_gate_preserves_runner_ownership(monkeypatch, source):  # T9
+    session_id = uuid.uuid4()
+    item = {"id": str(uuid.uuid4()), "title": "기능 구현", "source": source, "metadata": {}}
+    monkeypatch.setattr(svc, "list_todo_items", AsyncMock(return_value=[item]))
+    failed = AsyncMock()
+    complete = AsyncMock()
+    update = AsyncMock()
+    monkeypatch.setattr(svc, "mark_failed", failed)
+    monkeypatch.setattr(svc, "mark_complete", complete)
+    monkeypatch.setattr(svc, "update_todo_item", update)
+    token = chat_service._current_todo_context.set({"session_id": str(session_id), "execution_id": str(uuid.uuid4())})
+    try:
+        _, result = await chat_service._apply_todo_completion_gate(session_id=session_id, content="오류로 실패했습니다")
+        assert result["has_failure_signal"] is True
+        assert failed.call_count == 0
+        assert complete.call_count == 0
+        assert update.call_count == 0
+        # Exercise the gate's own filter independently of evaluator exclusion.
+        monkeypatch.setattr(svc, "evaluate_todo_completion", lambda *a, **kw: {
+            "completed_ids": [], "missing_items": [item], "missing_titles": [],
+            "has_failure_signal": True, "all_completed": False,
+        })
+        await chat_service._apply_todo_completion_gate(session_id=session_id, content="실패")
+        assert failed.call_count == 0
+    finally:
+        chat_service._current_todo_context.reset(token)
+
+
+@pytest.mark.parametrize("metadata", [None, "x", '{"broken":', '[]'])
+def test_malformed_metadata(metadata):  # T10
+    assert svc.is_evidence_required_todo({"title": "기능 구현", "metadata": metadata}) == "evidence_required"
+    assert evaluate(metadata=metadata, response="기능 구현")["completed_ids"] == []
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("commit abc1234", True), ("sha " + "a" * 40, True),
+    ("abc1234 커밋", True), ("커밋 abc123", False),
+    ("커밋 " + "a" * 41, False), ("커밋 ABC1234", False),
+    ("커밋\nabc1234", False), ("runner-12345678\ndone", False),
+    ("runner-123456789 done", False), ("runner-12345678 undone", False),
+    ("runner-12345678 통과", True), ("배포 #42 성공", True),
+    ("deploy run=42 completed", True), ("deploy #42 success", True),
+    ("deploy success", False), ("배포 #42\n성공", False),
+    ("완료", False), ("push", False), ("", False),
+])
+def test_evidence_format(text, expected):
+    assert svc.response_has_completion_evidence(text) is expected
+
+
+@pytest.mark.parametrize("keyword", ["구현", "배포", "반영", "릴리스", "push", "푸시", "커밋", "적용", "제출", "수정", "재시작", "runner-12345678"])
+def test_required_title_classification(keyword):
+    assert svc.is_evidence_required_todo({"title": f"작업 {keyword}"}) == "evidence_required"
+
+
+def test_ordinary_failure_behavior_unchanged():
+    assert evaluate("현황 조사", {}, "현황 조사 실패")["completed_ids"] == ["todo-1"]
+    for metadata in ({"is_generic": True}, {"requires_tool": True}):
+        result = evaluate("현황 조사", metadata, "실패했습니다", tools=[{"type": "tool_use", "tool_name": "read"}])
+        assert result["completed_ids"] == []
+        assert result["has_failure_signal"] is True

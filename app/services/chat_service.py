@@ -2311,6 +2311,7 @@ async def _apply_todo_completion_gate(
         TODO_STATUS_PENDING,
         build_missing_todo_note,
         evaluate_todo_completion,
+        is_evidence_required_todo,
         list_todo_items,
         mark_complete,
         mark_failed,
@@ -2346,6 +2347,8 @@ async def _apply_todo_completion_gate(
 
     missing_order = 0
     for item in todo_items:
+        if is_evidence_required_todo(item) == "response_excluded":
+            continue
         todo_id = str(item.get("id"))
         if todo_id in completed_ids:
             await mark_complete(

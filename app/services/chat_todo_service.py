@@ -390,6 +390,31 @@ def response_indicates_failure(response_text: str) -> bool:
     return bool(normalized) and any(marker in normalized for marker in _FAILURE_MARKERS)
 
 
+def is_evidence_required_todo(item: dict[str, Any]) -> str:
+    """Classify response ownership separately from evidence requirements."""
+    if item.get("source") in ("runner_job", "approved_card"):
+        return "response_excluded"
+    title = str(item.get("title") or "")
+    if re.search(r"구현|배포|반영|릴리스|push|푸시|커밋|적용|제출|수정|재시작|runner-[0-9a-f]{8}", title):
+        return "evidence_required"
+    return "ordinary"
+
+
+def response_has_completion_evidence(response_text: str) -> bool:
+    """Require an identifier and its completion marker on the same line."""
+    for line in (response_text or "").splitlines():
+        if (re.search(r"커밋|\b(?:commit|sha)\b", line)
+                and re.search(r"(?<![0-9A-Za-z])[0-9a-f]{7,40}(?![0-9A-Za-z])", line)):
+            return True
+        if (re.search(r"\brunner-[0-9a-f]{8}\b", line)
+                and re.search(r"\b(?:done|push)\b|완료|통과", line)):
+            return True
+        if (re.search(r"(?:배포|\bdeploy\b)\s*(?:#[0-9]+|run=[0-9]+)\b", line)
+                and re.search(r"\b(?:success|completed)\b|성공", line)):
+            return True
+    return False
+
+
 def evaluate_todo_completion(
     todo_items: Iterable[dict[str, Any]],
     *,
@@ -408,14 +433,19 @@ def evaluate_todo_completion(
     missing_items: list[dict[str, Any]] = []
 
     for item in items:
+        evidence_policy = is_evidence_required_todo(item)
+        if evidence_policy == "response_excluded":
+            continue
         metadata = _normalize_metadata(item.get("metadata"))
         match_terms = metadata.get("match_terms")
         if not isinstance(match_terms, list):
             match_terms = _derive_match_terms(str(item.get("title") or ""))
         matched = _response_matches_terms(normalized_response, str(item.get("title") or ""), match_terms)
-        if not matched and metadata.get("is_generic") and generic_success:
+        if evidence_policy == "evidence_required":
+            matched = matched and response_has_completion_evidence(response_text)
+        if evidence_policy == "ordinary" and not matched and metadata.get("is_generic") and generic_success:
             matched = True
-        if not matched and metadata.get("requires_tool") and tool_names and generic_success:
+        if evidence_policy == "ordinary" and not matched and metadata.get("requires_tool") and tool_names and generic_success:
             matched = True
         if matched:
             completed_ids.append(str(item.get("id")))
