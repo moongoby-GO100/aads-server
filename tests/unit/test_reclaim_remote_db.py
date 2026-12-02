@@ -67,14 +67,17 @@ def _stubs(tmp_path: Path, *, docker_ok: bool, psql_ok: bool, job_id: str, statu
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     for name in ("git", "sed", "tail", "date", "find", "timeout", "du", "awk", "mktemp", "rm", "cat",
-                 "grep", "mv", "rmdir", "mkdir", "env", "bash", "dirname", "printf", "tr", "hostname"):
+                 "grep", "mv", "rmdir", "mkdir", "env", "bash", "dirname", "printf", "tr", "hostname", "python3"):
         target = bin_dir / name
         if not target.exists() and shutil.which(name):
             target.symlink_to(shutil.which(name))
     (bin_dir / "lsof").write_text("#!/bin/sh\nexit 1\n")
     (bin_dir / "lsof").chmod(0o755)
-    rows = f"{job_id}|{status}"
-    docker_rows = f"{job_id}|{docker_status or status}"
+    now = int(time.time())
+    completed = now - 7200 if status == "done" else ""
+    docker_completed = now - 7200 if (docker_status or status) == "done" else ""
+    rows = f"{job_id}|{status}|done|{completed}|"
+    docker_rows = f"{job_id}|{docker_status or status}|done|{docker_completed}|"
     docker = bin_dir / "docker"
     docker.write_text(
         "#!/bin/sh\n"
