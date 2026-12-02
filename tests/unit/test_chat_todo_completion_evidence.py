@@ -99,9 +99,27 @@ def test_malformed_metadata(metadata):  # T10
     ("deploy run=42 completed", True), ("deploy #42 success", True),
     ("deploy success", False), ("배포 #42\n성공", False),
     ("완료", False), ("push", False), ("", False),
+    ("runner-12345678 미완료", False),
+    ("runner-12345678 통과하지 못했습니다", False),
+    ("runner-12345678 push 실패", False),
+    ("커밋 abc1234 예정", False),
+    ("커밋 20261203", False),
+    ("commit abc1234 반려", False),
+    ("배포 #42 성공 대기", False),
+    ("runner-12345678 done pending", False),
+    ("커밋 1234567", True),
+    ("커밋 abc1234 push 완료", True),
+    ("runner-12345678 done", True),
+    ("배포 #42 성공", True),
 ])
 def test_evidence_format(text, expected):
     assert svc.response_has_completion_evidence(text) is expected
+
+
+def test_negated_evidence_keeps_implementation_todo_open():
+    result = evaluate(title="기능 구현", response="기능 구현: runner-12345678 미완료")
+    assert result["completed_ids"] == []
+    assert result["missing_titles"] == ["기능 구현"]
 
 
 @pytest.mark.parametrize("keyword", ["구현", "배포", "반영", "릴리스", "push", "푸시", "커밋", "적용", "제출", "수정", "재시작", "runner-12345678"])

@@ -400,12 +400,24 @@ def is_evidence_required_todo(item: dict[str, Any]) -> str:
     return "ordinary"
 
 
+_EVIDENCE_NEGATION_MARKERS = (
+    "미완료", "완료되지", "완료하지", "완료 안", "미통과", "통과하지", "통과 못",
+    "통과되지", "실패", "오류", "에러", "반려", "보류", "대기", "예정",
+    "진행 중", "진행중", "취소", "error", "fail", "not done", "undone", "pending",
+)
+
+
 def response_has_completion_evidence(response_text: str) -> bool:
-    """Require an identifier and its completion marker on the same line."""
+    """Require same-line completion evidence; false negatives safely leave TODOs open."""
     for line in (response_text or "").splitlines():
+        normalized_line = line.lower()
+        if any(marker in normalized_line for marker in _EVIDENCE_NEGATION_MARKERS):
+            continue
         if (re.search(r"커밋|\b(?:commit|sha)\b", line)
                 and re.search(r"(?<![0-9A-Za-z])[0-9a-f]{7,40}(?![0-9A-Za-z])", line)):
-            return True
+            token = re.search(r"(?<![0-9A-Za-z])[0-9a-f]{7,40}(?![0-9A-Za-z])", line).group(0)
+            if not re.fullmatch(r"20\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])", token):
+                return True
         if (re.search(r"\brunner-[0-9a-f]{8}\b", line)
                 and re.search(r"\b(?:done|push)\b|완료|통과", line)):
             return True
