@@ -15,7 +15,10 @@
     bar.className=panel.className='section';panel.style.overflowWrap='anywhere';
     const calendar=host.querySelector('.calendar-grid'); if(!calendar)return;
     calendar.parentNode.insertBefore(bar,calendar);calendar.parentNode.append(panel);
-    let status=null, items=[], busy=false;
+    let status=null, items=[], anomalies=[], anomalyFailed=false, busy=false;
+    const names={order_reversed:'순서역전',overlong:'비정상 장시간',duplicate:'중복 기록'};
+    const dayAnomalies=day=>anomalies.filter(r=>String(r.work_date).slice(0,10)===day&&(!email||r.employee_email.toLowerCase()===email.toLowerCase()));
+    const warnings=rows=>rows.map(r=>`<p>${esc(names[r.kind]||r.kind)} · ${esc(r.detail)}</p>`).join('');
     const oldActions=[...host.querySelectorAll('[data-absence-action],#attendanceManual button')];
     const lock=v=>oldActions.forEach(b=>{b.hidden=v;b.disabled=v;});lock(true);
     const message=document.createElement('p');message.setAttribute('role','status');bar.append(message);
@@ -29,13 +32,14 @@
       if(!active()||!status)return;
       const closed=status.status==='confirmed', pending=items.filter(r=>dates(r).includes(day)&&(!email||r.employee_email===email)), rows=records.filter(r=>String(r.work_date).slice(0,10)===day);
       panel.innerHTML=`<h3>${esc(day)} · 기록·근무표·신청</h3>${closed?'<p>확정됨 · 수정하려면 관리자에게 확정 해제를 요청하세요.</p>':''}`+schedules.filter(s=>String(s.work_date).slice(0,10)===day).map(s=>`<p>근무표 ${esc(s.start_time)}–${esc(s.end_time)} · ${esc(s.judgment?.status)}</p>`).join('')+rows.map(r=>`<p>기록 ${esc(r.start_at||r.check_in_at)} → ${esc(r.end_at||r.check_out_at||'퇴근 누락')} · ${esc(r.status)}</p>`).join('');
+      panel.innerHTML+=warnings(dayAnomalies(day));
       if(admin&&!closed&&day<=today){
         const existing=oldActions.find(b=>b.dataset.absenceDay===day);if(existing){const b=existing.cloneNode(true);b.hidden=false;b.disabled=false;b.onclick=()=>existing.click();panel.append(b);}
       }
       if(admin&&!closed&&day<=today)for(const r of rows){
         if(!r.id||r.legacy_source)continue;
         const form=document.createElement('form');
-        form.innerHTML='<h4>기록 수정</h4>'+['start_at','end_at','break_minutes'].map(k=>`<label>${{start_at:'출근',end_at:'퇴근',break_minutes:'휴게(분)'}[k]}<input name="${k}" type="${k==='break_minutes'?'number':'time'}" value="${esc(k==='break_minutes'?r[k]:String(r[k]||'').slice(0,5))}" required ${k==='break_minutes'?'min="0" max="1439"':''}></label>`).join('')+'<label>수정 사유<input name="memo" required minlength="2"></label><button class="btn" type="submit">기록 수정</button>';
+        form.innerHTML=warnings(dayAnomalies(day).filter(a=>String(a.record_id)===String(r.id)))+'<h4>기록 수정</h4>'+['start_at','end_at','break_minutes'].map(k=>`<label>${{start_at:'출근',end_at:'퇴근',break_minutes:'휴게(분)'}[k]}<input name="${k}" type="${k==='break_minutes'?'number':'time'}" value="${esc(k==='break_minutes'?r[k]:String(r[k]||'').slice(0,5))}" required ${k==='break_minutes'?'min="0" max="1439"':''}></label>`).join('')+'<label>수정 사유<input name="memo" required minlength="2"></label><button class="btn" type="submit">기록 수정</button>';
         form.onsubmit=e=>{e.preventDefault();if(!form.reportValidity())return;const values=Object.fromEntries(new FormData(form));write('/records/'+encodeURIComponent(r.id),{...r,...values,break_minutes:Number(values.break_minutes)},'PUT');};panel.append(form);
       }
       for(const r of pending){const req=decode(r.requested), article=document.createElement('article');
@@ -47,15 +51,16 @@
       }fit();
     }
     async function refresh(){
-      lock(true);status=null;bar.querySelectorAll('button').forEach(b=>b.disabled=true);try{const [s,res]=await Promise.all([api(base+'/month-close?month='+encodeURIComponent(month)),api(base+'/corrections')]);if(!active())return;
+      lock(true);status=null;bar.querySelectorAll('button').forEach(b=>b.disabled=true);try{const [s,res,anomalyResult]=await Promise.all([api(base+'/month-close?month='+encodeURIComponent(month)),api(base+'/corrections'),api(base+'/anomalies?month='+encodeURIComponent(month)).then(data=>({data}),()=>({failed:true}))]);if(!active())return;
+        anomalies=anomalyResult.data?.items||[];anomalyFailed=!!anomalyResult.failed;
         status=s;items=res.items.filter(r=>r.status==='pending');
-        bar.innerHTML=`<h3>월 확정 · ${esc(month)}</h3><p>${s.status==='confirmed'?`확정됨 · ${esc(s.confirmed_by)} · ${esc(s.confirmed_at)}`:'확정 전'}</p><p>${esc(s.reason)}</p><p>확정하면 승인 대기 기록 ${s.blockers.unapproved_records}건도 함께 승인됩니다.</p>`;bar.append(message);
+        bar.innerHTML=`<h3>월 확정 · ${esc(month)}</h3><p>${s.status==='confirmed'?`확정됨 · ${esc(s.confirmed_by)} · ${esc(s.confirmed_at)}`:'확정 전'}</p><p>${esc(s.reason)}</p><p>확정하면 승인 대기 기록 ${s.blockers.unapproved_records}건도 함께 승인됩니다.</p>`;bar.innerHTML+=anomalyFailed?'<p>이상항목을 불러오지 못했습니다</p>':`<p>이상항목 ${anomalies.length}건(확인 권장)</p>`;bar.append(message);
         const jump=(label,n,day,employeeEmail)=>{const b=document.createElement('button');b.textContent=`${label} ${n}건`;b.onclick=()=>{if(day){if(onNavigate&&employeeEmail&&employeeEmail!==email)onNavigate(String(day).slice(0,10),employeeEmail);else open(String(day).slice(0,10));}else message.textContent='해당 직원·날짜를 선택해 확인한 후 새로 고침하세요.';};bar.append(b);};
         const pending=items.find(r=>dates(r).some(d=>d.startsWith(month))),missing=allRecords.find(r=>String(r.work_date).startsWith(month)&&r.check_in_at&&!r.check_out_at&&r.status!=='rejected');
         jump('대기 신청',s.blockers.pending_requests,pending&&dates(pending).find(d=>d.startsWith(month)),pending?.employee_email);jump('퇴근 누락',s.blockers.open_records,missing?.work_date,missing?.employee_email);
         if(admin){const b=document.createElement('button');b.textContent=s.status==='confirmed'?'확정 해제':'이 달 확정';b.disabled=s.status!=='confirmed'&&!allowed(s,month,today);b.onclick=()=>{if(s.status==='confirmed'){const reason=prompt('확정 해제 사유 (2자 이상)');if(reason?.trim().length>=2)write(`/month-close/${month}/reopen`,{reason:reason.trim()});}else if(confirm(`승인 대기 기록 ${s.blockers.unapproved_records}건을 포함해 ${month}을 확정할까요?`))write(`/month-close/${month}/confirm`,{expected_unapproved:s.blockers.unapproved_records});};bar.append(b);}
         lock(!admin||s.status==='confirmed');
-        host.querySelectorAll('[data-day]').forEach(b=>{const pending=items.filter(r=>dates(r).includes(b.dataset.day)&&(!email||r.employee_email===email));const text=badge(pending);if(b.obysRequestBadge)b.obysRequestBadge.remove();if(text){const span=document.createElement('span');span.textContent=text;b.append(span);b.obysRequestBadge=span;}b.onclick=()=>open(b.dataset.day);});bar.append(retry);retry.disabled=false;if(selectedDay?.startsWith(month))open(selectedDay);fit();
+        host.querySelectorAll('[data-day]').forEach(b=>{const pending=items.filter(r=>dates(r).includes(b.dataset.day)&&(!email||r.employee_email===email));const text=badge(pending);if(b.obysRequestBadge)b.obysRequestBadge.remove();if(text){const span=document.createElement('span');span.textContent=text;b.append(span);b.obysRequestBadge=span;}if(b.obysAnomalyBadge)b.obysAnomalyBadge.remove();const n=dayAnomalies(b.dataset.day).length;if(n){const span=document.createElement('span');span.textContent=`이상 ${n}`;b.append(span);b.obysAnomalyBadge=span;}b.onclick=()=>open(b.dataset.day);});bar.append(retry);retry.disabled=false;if(selectedDay?.startsWith(month))open(selectedDay);fit();
       }catch(e){if(active()){message.textContent=failure(e);retry.disabled=false;}}
     }
     const retry=document.createElement('button');retry.textContent='새로 고침';retry.onclick=refresh;message.after(retry);

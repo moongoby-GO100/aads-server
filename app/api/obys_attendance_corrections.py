@@ -82,3 +82,18 @@ async def confirm_month(business_id: str, month: str, payload: MonthConfirmIn, u
 @router.post('/month-close/{month}/reopen')
 async def reopen_month(business_id: str, month: str, payload: MonthReopenIn, user=Depends(get_current_user)):
     return await _month_operation(user, business_id, month, 'reopen', payload)
+
+
+@router.get('/anomalies')
+async def get_anomalies(business_id: str, month: str, user=Depends(get_current_user)):
+    from app.services.obys_attendance_anomalies import detect
+    scope = ws._require_route_read(user, 'attendance')
+    await ws._clock_business(user, business_id)
+    tenant = ws.upload_svc._tenant(user)
+    conn = await ws.upload_svc._connect()
+    try:
+        async with conn.transaction():
+            await ws.upload_svc._require_business(conn, tenant, business_id)
+            return await detect(conn, business_id, month, employee_email=scope)
+    finally:
+        await conn.close()
