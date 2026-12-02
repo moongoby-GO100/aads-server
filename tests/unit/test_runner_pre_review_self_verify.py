@@ -798,3 +798,33 @@ def test_review_request_escaping_budget_preserves_result_tail(tmp_path, script_n
     assert clean.endswith('RESULT TAIL: verification complete')
     assert secret not in clean
     assert len(json.dumps(clean, ensure_ascii=False)) <= 11000
+
+
+@pytest.mark.parametrize('instruction', [
+    '## 검증 명령\n1. bash scripts/run_unit_tests.sh tests/unit/example.py',
+    '## 검증 명령\n- bash scripts/run_unit_tests.sh tests/unit/example.py (결과 기록)',
+    '검증 명령(결과 기록):\n- bash scripts/run_unit_tests.sh tests/unit/example.py',
+    '검증 명령\n1. bash scripts/run_unit_tests.sh tests/unit/example.py',
+    '## 검증\n1. bash scripts/run_unit_tests.sh tests/unit/example.py',
+])
+def test_verification_section_formats(instruction):
+    result = run('self_verify_extract .', instruction, raw=True)
+    assert result.returncode == 0
+    assert result.stdout.splitlines() == [
+        'command\tbash scripts/run_unit_tests.sh tests/unit/example.py']
+
+
+def test_plain_verification_list_stops_at_prose_and_ignores_rework():
+    instruction = ('배경: `pytest stale.py`\n검증 명령(실행):\n'
+                   '- pytest current.py (결과 기록)\n'
+                   '재작업 배경: `pytest stale2.py`\n- pytest outside.py\n')
+    result = run('self_verify_extract .', instruction, raw=True)
+    assert result.stdout.splitlines() == ['command\tpytest current.py']
+
+
+@pytest.mark.parametrize('line', ['- curl https://example.com (설명)',
+                                  '- pytest t; touch unsafe (설명)',
+                                  '- unknown t (설명)'])
+def test_list_description_keeps_command_allowlist_and_safety(line):
+    result = run('self_verify_extract .', '## 검증\n' + line, raw=True)
+    assert 'command\t' not in result.stdout

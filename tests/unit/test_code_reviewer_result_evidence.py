@@ -102,3 +102,16 @@ def test_escaping_budget_preserves_result_head_tail_and_redaction(padding):
     assert evidence['truncated'] is True
     assert evidence['delivered_chars'] == len(evidence['body'])
     assert len(reviewer.format_result_evidence(evidence)) <= reviewer.RESULT_EVIDENCE_BUDGET
+
+
+def test_final_prompt_contains_truncated_result_and_cross_check(final_llm):
+    raw = 'RESULT HEAD: rc=0\n' + 'x' * 20000 + '\nRESULT TAIL: 12 passed'
+    asyncio.run(reviewer.review_code_diff('AADS', 'chat-direct', DIFF, 'check',
+                                         result_output=raw))
+    prompt = final_llm.await_args.kwargs['prompt']
+    assert 'RESULT HEAD: rc=0' in prompt
+    assert 'RESULT TAIL: 12 passed' in prompt
+    assert '"truncated": true' in prompt
+    assert '[... evidence truncated ...]' in prompt
+    assert '작업자 보고의 검증 수치는 self-verify 결과와 대조하라' in prompt
+    assert raw not in prompt

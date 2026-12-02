@@ -5582,17 +5582,27 @@ import glob, os, re, shlex, sys
 workdir = sys.argv[1]
 lines = sys.stdin.readlines()
 header = re.compile(r"^#{2,3}[ \t]*검증(?:[ \t]*명령)?(?:[ \t]*\(.*\))?[ \t]*$")
+plain_header = re.compile(r"^검증[ \t]*명령(?:[ \t]*\([^\n]*\))?[ \t]*:?[ \t]*$")
+list_item = re.compile(r"^\s*(?:[-*+]|\d+[.)])[ \t]+")
 heading = re.compile(r"^#")
 skip_line = re.compile(r"^\s*(?:REWORK_OF:|RESUBMIT_OF:|AUTO_REWORK_OF:|RETRY_OF_LINK:|배경)")
 selected = []
 has_section = False
 active = False
+list_only = False
 for line in lines:
     stripped = line.rstrip("\r\n")
     if header.match(stripped):
         has_section = True
         active = True
+        list_only = False
+    elif plain_header.fullmatch(stripped):
+        has_section = True
+        active = True
+        list_only = True
     elif heading.match(stripped):
+        active = False
+    elif active and list_only and stripped.strip() and not list_item.match(stripped):
         active = False
     elif active and not skip_line.match(stripped):
         selected.append(line)
@@ -5612,6 +5622,9 @@ for line in lines:
         chunks = [re.sub(r"^(?:[-*+]|\d+[.)])[ \t]+", "", line.strip())]
     for candidate in chunks:
         candidate = candidate.strip()
+        if not backticked and list_item.match(line):
+            # Only a trailing, whitespace-separated parenthetical is prose.
+            candidate = re.sub(r"[ \t]+\([^()\n]*\)[ \t]*$", "", candidate).rstrip()
         if not candidate or candidate in seen:
             continue
         seen.add(candidate)
