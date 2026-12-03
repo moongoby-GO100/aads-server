@@ -131,8 +131,14 @@ class DB:
             return rows
         if 'ilc:snapshot' in sql:
             rows = [row for row in self.instructions.values() if row['session_id'] == args[0]]
-            if "<> 'FAILED'" in sql:
+            if re.search(r"AND COALESCE\([^\n]*<> 'FAILED'\s*\n", sql):
+                # 구 SQL: FAILED 를 무조건 제외한다.
                 rows = [row for row in rows if row['followup_status'] != 'FAILED']
+            # 24시간 보존 창: 종결(DONE/CANCELLED/EXPIRED 또는 FAILED) 행은 창 안에서만 보인다.
+            window = self.now - timedelta(hours=24)
+            rows = [row for row in rows
+                    if (row['state'] not in ('DONE', 'CANCELLED', 'EXPIRED') and row['followup_status'] != 'FAILED')
+                    or row['received_at'] > window]
             return sorted(rows, key=lambda row: row['received_at'], reverse=True)[:args[1]]
         if 'ilc:legacy' in sql:
             return []
@@ -217,7 +223,7 @@ def harness():
               _build_interruption_diagnostics=lambda **kw: {}, _diag_tool_count_merge_sql=lambda _: '')
     load(ns, '_followup_candidate_in_window', '_fail_instruction_followups', '_process_instruction_followups_once',
          '_bind_instruction_followup', '_create_instruction_followup_execution', 'normalize_tool_events',
-         '_turn_continuation_payload', '_store_turn_continuation', '_load_turn_continuation',
+         '_canonical_document_result_metadata', '_turn_continuation_payload', '_store_turn_continuation', '_load_turn_continuation',
          'cleanup_stale_streaming_placeholders', '_get_or_create_turn_execution')
     return db, SimpleNamespace(**ns), ns
 
@@ -340,6 +346,27 @@ async def test_f5_failed_is_terminal_and_does_not_consume_snapshot_limit(harness
     assert [row['id'] for row in snapshot] == [str(live)]
     await ilc.mark_done(db, SID, str(db.instructions[failed[0]]['applied_execution_id']))
     assert (await ilc.get_item(db, failed[0]))['state'] == 'FAILED'
+
+
+@pytest.mark.asyncio
+async def test_f7_recent_failed_instruction_is_visible_in_snapshot(harness):
+    db, svc, _ = harness
+    failed = db.add()
+    await svc._fail_instruction_followups(db, [failed])
+    snapshot = await ilc.fetch_snapshot(db, SID)
+    assert [(row['id'], row['state']) for row in snapshot] == [(str(failed), 'FAILED')]
+
+
+@pytest.mark.asyncio
+async def test_f7_failed_instruction_older_than_24h_leaves_snapshot(harness):
+    db, svc, _ = harness
+    failed = db.add()
+    live = db.add()
+    await svc._fail_instruction_followups(db, [failed])
+    db.instructions[failed]['received_at'] = db.now - timedelta(hours=25)
+    snapshot = await ilc.fetch_snapshot(db, SID)
+    assert [row['id'] for row in snapshot] == [str(live)]
+    assert (await ilc.get_item(db, failed))['state'] == 'FAILED'
 
 
 @pytest.mark.asyncio

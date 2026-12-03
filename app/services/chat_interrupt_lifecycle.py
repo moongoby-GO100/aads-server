@@ -527,8 +527,8 @@ async def fetch_snapshot(
             SELECT * FROM (
                 SELECT * FROM chat_interrupt_states
                  WHERE session_id = $1
-                   AND COALESCE(to_jsonb(chat_interrupt_states)->>'followup_status', '') <> 'FAILED'
-                   AND (state NOT IN ('DONE', 'CANCELLED', 'EXPIRED')
+                   AND ((state NOT IN ('DONE', 'CANCELLED', 'EXPIRED')
+                         AND COALESCE(to_jsonb(chat_interrupt_states)->>'followup_status', '') <> 'FAILED')
                         OR received_at > NOW() - INTERVAL '24 hours')
                  ORDER BY received_at DESC
                  LIMIT $2
