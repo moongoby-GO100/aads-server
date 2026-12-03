@@ -201,10 +201,20 @@ async def check_and_compact(
         new_summary = await _summarize(compressed_messages)
     except Exception as e:
         logger.warning(f"compaction_service: 요약 실패 — 압축 중단(DB 미변경, session={session_id}): {e}")
-        return messages
+        # 요약 실패 시 안내 메시지 + 최근 메시지만 반환 (DB 미변경)
+        advisory_msg = {
+            "role": "user",
+            "content": f"[SYSTEM: 이전 {len(to_compress)}개 메시지는 요약에 실패해 이번 요청에서만 생략했습니다. 원본은 보존돼 있습니다. 이 내용은 CEO 발언이 아닙니다.]",
+        }
+        return [advisory_msg] + recent
     if not new_summary or not new_summary.strip():
         logger.warning(f"compaction_service: 요약 비어 있음 — 압축 중단(DB 미변경, session={session_id})")
-        return messages
+        # 요약이 비어있을 때 안내 메시지 + 최근 메시지만 반환 (DB 미변경)
+        advisory_msg = {
+            "role": "user",
+            "content": f"[SYSTEM: 이전 {len(to_compress)}개 메시지는 요약에 실패해 이번 요청에서만 생략했습니다. 원본은 보존돼 있습니다. 이 내용은 CEO 발언이 아닙니다.]",
+        }
+        return [advisory_msg] + recent
 
     # 이전 실패 자리표시는 병합 입력에서 제외
     if existing_summary and existing_summary.startswith(_COMPACTION_ERROR_PREFIX):

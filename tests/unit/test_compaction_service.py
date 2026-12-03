@@ -79,7 +79,14 @@ def test_summary_failure_aborts(monkeypatch):
     conn = _conn()
     msgs = _msgs()
     out = asyncio.run(cs.check_and_compact(SID, msgs, conn))
-    assert out is msgs or out == msgs
+    # 요약 실패 시: [안내 메시지] + recent를 반환 (DB 미변경)
+    assert len(out) == cs.COMPACTION_KEEP_RECENT + 1
+    assert out[0]["role"] == "user"
+    assert out[0]["content"].startswith("[SYSTEM: 이전")
+    assert "요약에 실패해" in out[0]["content"]
+    # 최근 메시지들이 뒤따름
+    expected_recent = msgs[-cs.COMPACTION_KEEP_RECENT:]
+    assert out[1:] == expected_recent
     conn.execute.assert_not_called()
     getter.assert_not_called()
 
@@ -89,7 +96,15 @@ def test_empty_summary_aborts(monkeypatch):
     getter, _ = _fake_pool(monkeypatch)
     conn = _conn()
     msgs = _msgs()
-    assert asyncio.run(cs.check_and_compact(SID, msgs, conn)) == msgs
+    out = asyncio.run(cs.check_and_compact(SID, msgs, conn))
+    # 빈 요약 시: [안내 메시지] + recent를 반환 (DB 미변경)
+    assert len(out) == cs.COMPACTION_KEEP_RECENT + 1
+    assert out[0]["role"] == "user"
+    assert out[0]["content"].startswith("[SYSTEM: 이전")
+    assert "요약에 실패해" in out[0]["content"]
+    # 최근 메시지들이 뒤따름
+    expected_recent = msgs[-cs.COMPACTION_KEEP_RECENT:]
+    assert out[1:] == expected_recent
     conn.execute.assert_not_called()
     getter.assert_not_called()
 
@@ -129,3 +144,16 @@ def test_no_update_when_few_messages(monkeypatch):
     conn = _conn(cutoff=None)
     asyncio.run(cs.check_and_compact(SID, _msgs(), conn))
     assert not any("UPDATE chat_messages" in c.args[0] for c in conn.execute.call_args_list)
+
+
+def test_no_compression_when_no_to_compress(monkeypatch):
+    """to_compress가 비어있으면 원본 메시지 반환 (압축 대상이 없음)."""
+    getter, _ = _fake_pool(monkeypatch)
+    conn = _conn()
+    # COMPACTION_KEEP_RECENT 이하의 메시지만 전달
+    few_msgs = _msgs(cs.COMPACTION_KEEP_RECENT - 1)
+    out = asyncio.run(cs.check_and_compact(SID, few_msgs, conn))
+    # 압축할 메시지가 없으므로 원본 반환
+    assert out == few_msgs
+    conn.execute.assert_not_called()
+    getter.assert_not_called()
