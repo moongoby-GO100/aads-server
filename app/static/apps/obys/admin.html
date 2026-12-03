@@ -374,6 +374,30 @@
       }
       const hero=page.querySelector(".hero");if(hero)hero.after(section);else page.append(section);
     }
+    async function documentRemindersV41(){
+      if(state.route!=="employees"||state.liveLoading||state.liveError||!["owner","admin"].includes(state.readRole))return;
+      const business=state.businessId,section=document.createElement("section"),heading=document.createElement("h3"),notice=document.createElement("p");
+      section.setAttribute("aria-label","서류 미등록 직원");heading.textContent="서류 미등록";notice.textContent="불러오는 중";notice.setAttribute("role","status");section.append(heading,notice);
+      const hero=page.querySelector(".hero");if(hero)hero.after(section);else page.append(section);
+      const current=()=>section.isConnected&&state.businessId===business&&state.route==="employees";
+      const base=`/api/v1/obys/${encodeURIComponent(business)}/app-install/documents`,ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),5000);
+      try{
+        const response=await fetch(`${base}/missing`,{credentials:"same-origin",headers:authHeaders(),signal:ctrl.signal});
+        if(!response.ok)throw new Error("documents");const body=await response.json();if(!current())return;
+        notice.textContent=body.items.length?`${body.items.length}명 · 이메일 안내`:"미등록 직원이 없습니다";
+        for(const item of body.items){
+          const row=document.createElement("div"),name=document.createElement("span"),button=document.createElement("button"),result=document.createElement("span");
+          name.textContent=`${item.employee_name} · ${item.branch||"지점 미지정"} · ${item.missing_documents.join(", ")||"등록 서류 없음"} · ${item.email_masked||"이메일 없음"} `;
+          button.type="button";button.textContent="서류 등록 안내 보내기";button.style.minHeight="44px";result.setAttribute("role","status");
+          button.onclick=async()=>{if(!current())return;button.disabled=true;result.textContent=" 보내는 중";try{
+            const sent=await fetch(`${base}/remind`,{method:"POST",credentials:"same-origin",headers:{...authHeaders(),"Content-Type":"application/json"},body:JSON.stringify({employee_id:String(item.employee_id)})});
+            if(!sent.ok)throw new Error("remind");const outcome=await sent.json();if(!current())return;
+            result.textContent=outcome.results.map(r=>r.status==="sent"?"보냄":r.status==="failed"?"실패":r.reason==="config_missing"?"건너뜀 · 설정 없음":r.reason==="cooldown"?`건너뜀 · 대기 시간 ${Math.ceil(r.retry_after_seconds/60)}분`:"건너뜀 · 이메일 없음").join(" · ");
+          }catch(_error){if(current())result.textContent="발송 결과 확인 실패"}finally{button.disabled=false}};
+          row.append(name,button,result);section.append(row);
+        }
+      }catch(_error){if(current())notice.textContent="서류 미등록 목록 확인 실패 · 새로고침해 주세요"}finally{clearTimeout(timer)}
+    }
     async function appInstallLoadV41(rows,business){try{const ctrl=new AbortController(),t=setTimeout(()=>ctrl.abort(),5000);const r=await fetch(`/api/v1/obys/${encodeURIComponent(business)}/app-install/status`,{credentials:"same-origin",headers:authHeaders(),signal:ctrl.signal});clearTimeout(t);if(!r.ok)throw new Error("status "+r.status);const body=await r.json(),byId=new Map((body.items||[]).map(i=>[String(i.employee_id),i]));rows.forEach(row=>{row["앱 설치"]=appInstallLabelV41(byId.get(String(row.__live?.id)))});return{used:body.app_used||0,total:body.total||0,items:body.items||[]}}catch(_error){rows.forEach(row=>{row["앱 설치"]="확인 불가"});return null}}
     function liveRow(record,c){const display=c===configs.payroll?{...record.display,...payrollDisplayV41(record)}:c===configs.attendance?{...record.display,...attendanceDisplayV41(record)}:record.display;const row=Object.fromEntries(c.columns.map((column,index)=>[column,display?.[column]??(index===0?record.id:index===c.columns.length-1?record.status:"")]));Object.defineProperty(row,"__live",{value:record,enumerable:false});return row}
 
@@ -615,7 +639,7 @@
       document.getElementById("prevRecords")?.addEventListener("click",()=>{state.recordOffset=Math.max(0,(state.recordOffset||0)-500);loadLiveRoute()});
       document.getElementById("nextRecords")?.addEventListener("click",()=>{state.recordOffset=state.liveNextOffset||((state.recordOffset||0)+500);loadLiveRoute()});
       page.querySelectorAll("[data-level]").forEach(b=>b.onclick=()=>{const i=+b.dataset.level;if(state.selected[i]){Object.keys(state.selected).filter(k=>+k>=i).forEach(k=>delete state.selected[k])}else{state.selected[i]=levelChoice(c.hierarchy[i]);Object.keys(state.selected).filter(k=>+k>i).forEach(k=>delete state.selected[k])}renderPageV41()});
-      page.querySelectorAll("[data-tab]").forEach(b=>b.onclick=()=>{state.tab=b.dataset.tab;renderPageV41()});page.querySelectorAll("[data-row]").forEach((tr,i)=>{tr.onclick=()=>openDetailV41(data[i],c);tr.onkeydown=e=>{if(e.key==="Enter")openDetailV41(data[i],c)}});if(state.route==="employees"){renderEmployeeOnboardingV41();renderEmployeeSeparationV41();appInstallInvitesV41()}window.obysContractV41?.mount(state.route,page,{api:financeApiV41,toast:showToast,headers:authHeaders,route:()=>state.route});
+      page.querySelectorAll("[data-tab]").forEach(b=>b.onclick=()=>{state.tab=b.dataset.tab;renderPageV41()});page.querySelectorAll("[data-row]").forEach((tr,i)=>{tr.onclick=()=>openDetailV41(data[i],c);tr.onkeydown=e=>{if(e.key==="Enter")openDetailV41(data[i],c)}});if(state.route==="employees"){renderEmployeeOnboardingV41();renderEmployeeSeparationV41();appInstallInvitesV41();documentRemindersV41()}window.obysContractV41?.mount(state.route,page,{api:financeApiV41,toast:showToast,headers:authHeaders,route:()=>state.route});
       document.getElementById("statusFilter").onchange=e=>{state.recordOffset=0;state.status=e.target.value;loadLiveRoute()};document.getElementById("searchBtn").onclick=()=>{state.recordOffset=0;state.search=document.getElementById("searchInput").value;state.dateFrom=document.getElementById("dateFrom").value;state.dateTo=document.getElementById("dateTo").value;loadLiveRoute()};document.getElementById("searchInput").onkeydown=e=>{if(e.key==="Enter")document.getElementById("searchBtn").click()};document.getElementById("resetBtn").onclick=()=>{state.recordOffset=0;state.dateFrom="";state.dateTo="";state.search="";state.status="전체 상태";state.selected={};state.peopleEmployee="";state.peopleEmployeeEmail="";state.peopleBranch="";state.peopleMonth="";state.payrollMonth="";state.payrollMonthSelected=false;state.tab="records";loadLiveRoute()};document.getElementById("emptyReset")?.addEventListener("click",()=>{state.recordOffset=0;state.dateFrom="";state.dateTo="";state.search="";state.status="전체 상태";state.peopleEmployee="";state.peopleEmployeeEmail="";state.peopleBranch="";state.peopleMonth="";state.selected={};state.tab="records";loadLiveRoute()});document.getElementById("emptyRegister")?.addEventListener("click",openRegisterV41);
       document.getElementById("exportBtn").onclick=()=>downloadCsv(data,c.columns,`${state.route}-${state.dateTo}.csv`);document.getElementById("registerBtn")?.addEventListener("click",openRegisterV41);document.getElementById("retrySource")?.addEventListener("click",loadLiveRoute);document.getElementById("fallbackRegister")?.addEventListener("click",openRegisterV41)
     }

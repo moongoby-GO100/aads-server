@@ -3,6 +3,8 @@ import os
 import smtplib
 import ssl
 from email.message import EmailMessage
+from email.utils import format_datetime, formataddr, make_msgid, parseaddr
+from datetime import datetime, timezone
 
 
 def is_available() -> bool:
@@ -11,7 +13,11 @@ def is_available() -> bool:
 
 def send_mail(recipient: str, subject: str, body: str) -> None:
     message = EmailMessage()
-    message["From"] = os.environ["OBYS_SMTP_FROM"]
+    sender = parseaddr(os.environ["OBYS_SMTP_FROM"])[1]
+    name = os.getenv("OBYS_SMTP_FROM_NAME", "").strip()
+    message["From"] = formataddr((name, sender)) if name else os.environ["OBYS_SMTP_FROM"]
+    message["Date"] = format_datetime(datetime.now(timezone.utc))
+    message["Message-ID"] = make_msgid(domain=sender.rsplit("@", 1)[-1])
     message["To"] = recipient
     message["Subject"] = subject
     message.set_content(body)
