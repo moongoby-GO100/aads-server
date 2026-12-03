@@ -42,7 +42,7 @@ def sandbox(tmp_path):
         paths.append(path)
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir()
-    for name in ('python3', 'mktemp', 'rm', 'sed', 'tail', 'date', 'find', 'timeout', 'du', 'awk', 'stat', 'grep'):
+    for name in ('python3', 'mktemp', 'rm', 'sed', 'tail', 'date', 'find', 'timeout', 'du', 'awk', 'stat', 'grep', 'flock'):
         (bin_dir / name).symlink_to(shutil.which(name))
     # Forward to real Git, including the registration listing.
     (bin_dir / 'git').write_text('#!/bin/sh\nexec ' + shutil.which('git') + ' "$@"\n')
@@ -61,6 +61,7 @@ def sandbox(tmp_path):
         'RUNNER_WT_ENV_FILE': str(tmp_path / 'absent'),
         'RUNNER_TEMP_PG_REAP': '0', 'DRY_RUN': '1',
         'RUNNER_WT_RETRY_DIR': str(tmp_path / 'retry'),
+        'RUNNER_WT_LOCK_FILE': str(tmp_path / 'reclaim.lock'),
     }
     return paths, status, env, bin_dir
 

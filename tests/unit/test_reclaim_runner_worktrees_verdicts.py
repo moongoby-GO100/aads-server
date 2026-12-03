@@ -6,7 +6,12 @@ import time
 
 import pytest
 
-from tests.unit.test_reclaim_runner_worktrees_status_file import sandbox, SCRIPT
+from tests.unit.test_reclaim_runner_worktrees_status_file import sandbox as _sandbox, SCRIPT
+
+
+@pytest.fixture
+def sandbox(tmp_path):
+    return _sandbox.__wrapped__(tmp_path)
 
 
 def prepare(sandbox, status='done', orphan=False, old=True):
@@ -15,6 +20,7 @@ def prepare(sandbox, status='done', orphan=False, old=True):
     env.update(PATH=str(bin_dir) + ':' + os.environ['PATH'], DRY_RUN='0',
                RECLAIM_STATE_DIR=str(paths[0].parent / 'state'),
                RUNNER_WT_ARCHIVE_DIR=str(paths[0].parent / 'archive'),
+               RUNNER_WT_LOCK_FILE=str(paths[0].parent / 'reclaim.lock'),
                RUNNER_WT_GLOB=str(paths[0].parent / "aads-wt-runner-*"))
     (bin_dir / 'psql').write_text(
         f"#!/bin/sh\necho 'runner-done|{status}|done|{int(time.time()) - 200*3600}|'\n")

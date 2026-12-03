@@ -67,7 +67,7 @@ def _stubs(tmp_path: Path, *, docker_ok: bool, psql_ok: bool, job_id: str, statu
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     for name in ("git", "sed", "tail", "date", "find", "timeout", "du", "awk", "mktemp", "rm", "cat",
-                 "grep", "mv", "rmdir", "mkdir", "env", "bash", "dirname", "printf", "tr", "hostname", "python3"):
+                 "grep", "mv", "rmdir", "mkdir", "env", "bash", "dirname", "printf", "tr", "hostname", "python3", "flock"):
         target = bin_dir / name
         if not target.exists() and shutil.which(name):
             target.symlink_to(shutil.which(name))
@@ -104,10 +104,13 @@ def _run_reclaim(old_wt, *, docker_ok=False, psql_ok=True, env=None, status="don
     run_env = base | {
         "PATH": str(bin_dir),
         "RUNNER_WT_REPO": str(repo),
+        "RUNNER_WT_GLOB": str(path)[:-1] + "?",
+        "RUNNER_TEMP_PG_REAP": "0",
         "RUNNER_WT_RETENTION_HOURS": "24",
         "RUNNER_WT_MAX_KEEP": "0",
         "RUNNER_WT_ENV_FILE": str(tmp_path / "runner.env"),
         "RUNNER_WT_ARCHIVE_DIR": str(tmp_path / "archive"),
+        "RUNNER_WT_LOCK_FILE": str(tmp_path / "reclaim.lock"),
     } | (env or {})
     return subprocess.run(["/bin/bash", str(RECLAIM)], env=run_env, text=True, capture_output=True,
                           timeout=30, check=False)

@@ -123,6 +123,56 @@ if [[ ! "$unknown_retention" =~ ^[0-9]+$ ]]; then
     exit 2
 fi
 
+# 단일 실행 잠금 (AADS-RECLAIM-SINGLE-INSTANCE-LOCK-R4). 주기 회수·즉시 회수·재시도 표식이 같은 폴더를 동시에 지우지 못하게 한다.
+#   주기 모드: flock -n — 이미 잡혀 있으면 skipped_locked 로 아무것도 지우지 않고 rc=0.
+#   즉시 모드: flock -w RUNNER_WT_LOCK_WAIT_SEC(기본 5) — 못 잡으면 폴더를 보존하고 result=preserved reason=locked.
+#   fail-closed: flock 명령 부재(reason=lock_unavailable)·잠금 디렉터리 없음·파일 생성/획득 실패(reason=lock_failed)는 아무것도 지우지 않는다.
+#   잠금 디렉터리가 없어도 /tmp 로 대체하지 않는다(/tmp 는 다른 사용자가 같은 이름을 선점할 수 있다).
+#   fd 는 이 프로세스가 끝나면(timeout 으로 죽는 경우 포함) 커널이 닫아 잠금이 풀린다. 백그라운드 자식은 두지 않는다(R-BG).
+#   bash 의 {fd} 는 exec 시 자식에게 상속된다 — 아래 timeout 래퍼가 잠금 fd 를 닫고 실행해, 데몬화하는 자식(git gc --auto 등)이 잠금을 쥐고 남지 못하게 한다.
+#   시간 예산(SECONDS)은 잠금 획득 후부터 센다.
+lock_file="${RUNNER_WT_LOCK_FILE:-/run/lock/aads-reclaim-runner-worktrees.lock}"
+lock_wait="${RUNNER_WT_LOCK_WAIT_SEC:-5}"
+if [[ ! "$lock_wait" =~ ^[0-9]{1,4}$ ]]; then
+    echo "[reclaim-wt] invalid RUNNER_WT_LOCK_WAIT_SEC: $lock_wait" >&2
+    exit 2
+fi
+lock_state=ok lock_fd="" lock_dir="."
+[[ "$lock_file" != */* ]] || lock_dir="${lock_file%/*}"
+[[ -n "$lock_dir" ]] || lock_dir=/
+if ! command -v flock >/dev/null 2>&1; then
+    lock_state=lock_unavailable
+elif [[ ! -d "$lock_dir" ]] || ! { exec {lock_fd}>>"$lock_file"; } 2>/dev/null; then
+    lock_state=lock_failed
+else
+    lock_rc=0
+    if [[ -n "$only_job" ]]; then
+        flock -E 200 -w "$lock_wait" "$lock_fd" || lock_rc=$?
+    else
+        flock -E 200 -n "$lock_fd" || lock_rc=$?
+    fi
+    case "$lock_rc" in
+        0) ;;
+        200) lock_state=locked ;;
+        *) lock_state=lock_failed ;;
+    esac
+    if [[ "$lock_state" == ok ]]; then
+        timeout() { command timeout "$@" {lock_fd}>&-; }
+        SECONDS=0
+    else
+        exec {lock_fd}>&-
+        lock_fd=""
+    fi
+fi
+if [[ -z "$only_job" && "$lock_state" != ok ]]; then
+    if [[ "$lock_state" == locked ]]; then
+        echo "[reclaim-wt] skipped_locked lock=$lock_file"
+        exit 0
+    fi
+    echo "[reclaim-wt] preserved_all reason=$lock_state lock=$lock_file (nothing removed)" >&2
+    exit 1
+fi
+
 # The hourly cron does not inherit the runner service's EnvironmentFile.
 # Read only this numeric setting, without sourcing credentials or shell code.
 runner_env="${RUNNER_WT_ENV_FILE:-/root/.config/aads-runner.env}"
@@ -1271,8 +1321,27 @@ _process_retry_markers() {
 
 if [[ -n "$only_job" ]]; then
     marker_note=""
-    _immediate_reclaim
-    if [[ "$result" == absent || "$result" == removed ]]; then
+    if [[ "$lock_state" != ok ]]; then
+        # 잠금을 못 잡으면 판정도 삭제도 하지 않는다(fail-closed). 폴더가 있으면 보존으로 보고한다.
+        result=preserved done_reason="$lock_state" _busy_info="" phase_source=caller
+        [[ -d "/tmp/aads-wt-${only_job}" ]] || result=absent
+    else
+        _immediate_reclaim
+    fi
+    if [[ "$lock_state" != ok ]]; then
+        # 주기 회수가 다시 판정하도록 표식을 남긴다(표식 쓰기는 삭제가 아니다). 단계가 확정된 done 만 — 형식에 맞지 않으면 쓰지 않는다.
+        if [[ "$lock_state" == locked && "$result" == preserved && "$only_status" == done && "$only_phase" != __unset__ && "${DRY_RUN:-0}" != 1 ]]; then
+            m_first="$(date +%s)" m_att=1
+            if mrow="$(_marker_op read "$only_job" 2>/dev/null)" && [[ "$mrow" == OK\|* ]]; then
+                IFS='|' read -r _ _ _ _ m_first m_att _ <<< "$mrow"
+                m_att=$((10#$m_att + 1))
+            fi
+            next_state=pending
+            (( m_att < retry_max )) || next_state=exhausted
+            _marker_write "$only_job" "$only_status" "$only_phase" "$only_is_rework" "$m_first" "$m_att" "$next_state"
+            marker_note="retry_marker=written attempts=${m_att}"
+        fi
+    elif [[ "$result" == absent || "$result" == removed ]]; then
         [[ "${DRY_RUN:-0}" == 1 ]] || _marker_op remove "$only_job" >/dev/null 2>&1 || true
     elif [[ "$only_status" == done && "$result" == preserved && -n "$_busy_info" && "${DRY_RUN:-0}" != 1 ]]; then
         # 경로 점유(_path_busy)로 보존됐다 — 주기 회수가 다시 판정하도록 표식을 남긴다. 이미 있으면 첫 시각을 유지하고 횟수를 올린다.

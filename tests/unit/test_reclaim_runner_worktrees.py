@@ -92,7 +92,7 @@ def _run(worktrees, *, dry_run=False, db_ok=True, statuses=None, extra_env=None,
     repo, paths, ids, tmp_path = worktrees
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
-    for name in ("python3", "git", "sed", "tail", "date", "find", "timeout", "du", "awk", "mktemp", "rm", "cat", "grep", "mv", "rmdir", "mkdir"):
+    for name in ("python3", "git", "sed", "tail", "date", "find", "timeout", "du", "awk", "mktemp", "rm", "cat", "grep", "mv", "rmdir", "mkdir", "flock"):
         if not (bin_dir / name).exists():
             (bin_dir / name).symlink_to(shutil.which(name))
     for name in (("lsof",) if probe_mode == "lsof" else ("fuser",) if probe_mode == "fuser" else ()) + ("docker",):
@@ -120,6 +120,7 @@ def _run(worktrees, *, dry_run=False, db_ok=True, statuses=None, extra_env=None,
         "COMPOSE_DIR": str(paths["deploy"]),
         "RUNNER_WT_ENV_FILE": str(tmp_path / "runner.env"),
         "RUNNER_WT_ARCHIVE_DIR": str(tmp_path / "archive"),
+        "RUNNER_WT_LOCK_FILE": str(tmp_path / "reclaim.lock"),
     }
     env.update(extra_env or {})
     result = subprocess.run(["/bin/bash", str(SCRIPT)], env=env, text=True, capture_output=True, timeout=30, check=False)
