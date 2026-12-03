@@ -606,7 +606,8 @@ async def test_discovery_observes_failures_without_changing_provider_set(monkeyp
     rows, runs = await model_registry.discover_provider_model_rows([], enabled=True)
     assert rows == []
     assert [run["provider"] for run in runs] == list(model_registry._DISCOVERY_PROVIDERS)
-    assert all(run["status"] == "failed" and run["observed_at"] for run in runs)
+    assert all(run["status"] == ("skipped" if run["provider"] in model_registry.DEFAULT_HIDDEN_PROVIDERS else "failed")
+               and run["observed_at"] for run in runs)
 
 
 class _SyncTx:

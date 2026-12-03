@@ -33,6 +33,9 @@ _DISCOVERY_STALE_AFTER_SECONDS = max(
     3600.0, float(os.getenv("LLM_MODEL_DISCOVERY_STALE_HOURS", "72")) * 3600.0
 )
 
+DEFAULT_HIDDEN_PROVIDERS = ("openrouter",)
+_DISABLED_DISCOVERY_PROVIDERS = frozenset(DEFAULT_HIDDEN_PROVIDERS)
+
 _GLOBAL_DISCOVERY_PROVIDER = "all"
 _DISCOVERY_PROVIDERS = (
     "openai", "anthropic", "gemini", "litellm", "kimi", "deepseek", "codex", "antigravity",
@@ -2041,6 +2044,12 @@ async def discover_provider_model_rows(
     all_rows: list[dict[str, Any]] = []
     run_results: list[dict[str, Any]] = []
     for provider, fetcher in fetchers.items():
+        if provider in _DISABLED_DISCOVERY_PROVIDERS:
+            run = {"provider": provider, "status": "skipped", "error": "disabled", "count": 0,
+                   "observed_at": datetime.now(timezone.utc).isoformat()}
+            run.update(classify_discovery_run(run))
+            run_results.append(run)
+            continue
         try:
             raw_rows, result = await fetcher()
             provider_state = key_state.get(provider, {})
@@ -3672,10 +3681,6 @@ def _would_zero_anthropic_executable(current: Sequence[Mapping[str, Any]], model
     )
 
 
-
-DEFAULT_HIDDEN_PROVIDERS = ('openrouter',)
-
-
 def build_chat_preference_key(model_id: str, provider: str | None = None, preference_key: str | None = None) -> tuple[str, str, str]:
     normalized_model = model_id.strip()
     normalized_provider = (provider or "").strip().lower()
@@ -3761,7 +3766,10 @@ async def _sync_model_registry_locked(*, triggered_by: str = "system", reason: s
         }
         for run in discovery_runs
     ]
-    model_rows = _merge_model_rows(template_rows, discovered_rows)
+    # Preserve disabled-provider history verbatim; neither templates nor discovery
+    # may insert or overwrite those rows (including manual_disabled metadata).
+    model_rows = [row for row in _merge_model_rows(template_rows, discovered_rows)
+                  if row["provider"] not in _DISABLED_DISCOVERY_PROVIDERS]
     apply_db_attribute_priority(model_rows, db_attribute_rows)
     activation: dict[str, Any] = {}
     # 플래그는 새 활성화·probe 호출만 끈다. 발견 행은 항상 이 단계를 거쳐야 기존 활성 상태·probe 이력이 UPSERT 에서 보존된다.

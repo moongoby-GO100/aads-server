@@ -1,22 +1,18 @@
-"""Browser-readable LLM market report backed by the OpenRouter catalog.
-
-The admin report uses public catalog data at request time so it does not drift
-when model providers add or retire models between releases.
-"""
+"""Browser-readable LLM report backed by the AADS model registry."""
 from __future__ import annotations
 
-import asyncio
 import html
-import json
 import logging
 import time
-import urllib.request
 from collections import Counter, defaultdict
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
+
+from app.core.db_pool import get_pool
+from app.services.model_registry import DEFAULT_HIDDEN_PROVIDERS, _coerce_json_object
 
 from fastapi import APIRouter, Query
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -26,8 +22,6 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/llm-models", tags=["llm-models"])
 
 KST = ZoneInfo("Asia/Seoul")
-OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
-OPENROUTER_RANKINGS_URL = "https://openrouter.ai/rankings"
 CACHE_TTL_SECONDS = 60 * 60 * 12
 STATIC_REPORT_PATH = Path(__file__).resolve().parents[1] / "static" / "reports" / "llm-models-current.html"
 
@@ -41,8 +35,6 @@ PINNED_SOURCES = [
     ("xAI Grok Models", "2026-09-02", "https://docs.x.ai/developers/models", "Grok 4.6 family, context windows, text/image/video capability notes."),
     ("Mistral Models", "2026-09-02", "https://docs.mistral.ai/models", "Mistral model lineup and capability selection guide."),
     ("DeepSeek Pricing", "2026-09-02", "https://api-docs.deepseek.com/quick_start/pricing/", "DeepSeek V4 peak/off-peak pricing and tool/JSON support."),
-    ("OpenRouter Models API", "live", OPENROUTER_MODELS_URL, "Public catalog used for provider/model list, pricing, context and capability fields."),
-    ("OpenRouter Rankings", "2026-09-01 usage bucket", OPENROUTER_RANKINGS_URL, "Real-world token-volume leaderboard; adoption signal, not quality score."),
 ]
 
 OPENAI_OFFICIAL = [
@@ -70,18 +62,6 @@ OTHER_OFFICIAL = [
     ("Mistral", "Mistral Large / Devstral", "EU 규정·코딩·에이전트", "128K+", "모델별 상이", "모델별 상이", "EU 데이터/엔터프라이즈 요건, 코딩 세션/에이전트", "Mistral Docs, 2026-09-02"),
 ]
 
-RANKING_ROWS = [
-    ("1", "DeepSeek V4 Flash 0731", "DeepSeek", "12.1T", "+4%"),
-    ("2", "GLM 5.3 Flash", "Z.ai", "10T", "new"),
-    ("3", "GPT-5.6 Luna", "OpenAI", "9.52T", "+129%"),
-    ("4", "MiMo-V2.5", "Xiaomi", "7.2T", "+27%"),
-    ("5", "Hy3", "Tencent", "5.89T", "+18%"),
-    ("6", "Hy4 preview", "Tencent", "5.72T", "new"),
-    ("7", "DeepSeek V4 Flash 0423", "DeepSeek", "5.16T", "+7%"),
-    ("8", "Nemotron 3 Ultra (free)", "NVIDIA", "4.63T", "+14%"),
-    ("9", "Ox Alpha", "Stealth", "4T", "+83%"),
-    ("10", "MiniMax M3 (free)", "MiniMax", "3.77T", ">999%"),
-]
 
 TASK_GUIDE_ROWS = [
     ("최고난도 추론/전략", "GPT-5.6 Sol, Claude Opus 5, Claude Fable 5.1", "정확도·계획 품질 우선. 비용보다 실패 비용이 큰 작업에 사용.", "장문 컨텍스트, tool use, reasoning, 높은 출력 안정성"),
@@ -145,16 +125,7 @@ TOP_PICKS = [
         "highlight": "Sol의 90% 성능 · $2/1M · 웹/파일 서치 포함",
         "new": False,
     },
-    {
-        "name": "GPT-5.6 Luna", "company": "OpenAI", "tier": "고속 저가",
-        "tagline": "Terra 1/10 비용, 실사용 TOP3",
-        "description": "OpenRouter 실사용량 3위. 빠른 응답이 필요한 고빈도 작업에 최적. 비용 대비 효율 최강.",
-        "use_cases": ["고빈도 API", "챗봇", "분류·추출"],
-        "ctx": "1.05M", "price_in": "$0.20", "price_out": "$1.20",
-        "bench": {"intelligence": 79, "coding": 80, "agentic": 75},
-        "highlight": "OpenRouter 사용량 3위 · $0.20/1M · 고빈도 최적",
-        "new": False,
-    },
+
     {
         "name": "Gemini 3.1 Pro Preview", "company": "Google", "tier": "균형",
         "tagline": "멀티모달·장문·Google 생태계",
@@ -175,16 +146,7 @@ TOP_PICKS = [
         "highlight": "OpenAI SDK 호환 · long-running agent · xAI 최신 계열",
         "new": True,
     },
-    {
-        "name": "DeepSeek V4 Flash", "company": "DeepSeek", "tier": "코딩 특화",
-        "tagline": "코딩·수학 최강 초저가, 사용량 1위",
-        "description": "OpenRouter 실사용량 1위 (12.1T 토큰). 코딩·수학 벤치마크 최상위권을 초저가로 제공.",
-        "use_cases": ["코드 생성", "디버깅", "수학 추론"],
-        "ctx": "128K", "price_in": "극저가", "price_out": "극저가",
-        "bench": {"intelligence": 86, "coding": 93, "agentic": 80},
-        "highlight": "OpenRouter 사용량 1위 · 코딩 벤치 최상위 · 초저가",
-        "new": True,
-    },
+
     {
         "name": "Llama 4 Maverick (free)", "company": "Meta", "tier": "무료 최강",
         "tagline": "무료 최고 성능, 상업 사용 가능",
@@ -693,13 +655,31 @@ def _safe_text(value: Any) -> str:
     return html.escape(str(value if value is not None else ""))
 
 
-def _fetch_openrouter_models_sync() -> list[dict[str, Any]]:
-    req = urllib.request.Request(OPENROUTER_MODELS_URL, headers={"User-Agent": "AADS-LLM-Report/2026.09"})
-    with urllib.request.urlopen(req, timeout=20) as response:
-        payload = json.loads(response.read().decode("utf-8"))
-    models = payload.get("data") or []
-    if not isinstance(models, list):
-        raise TypeError("OpenRouter response data is not a list")
+async def _fetch_registry_models() -> list[dict[str, Any]]:
+    async with get_pool().acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT * FROM llm_models WHERE NOT (provider = ANY($1::text[]))",
+            list(DEFAULT_HIDDEN_PROVIDERS),
+        )
+    models = []
+    for row in rows:
+        if row["provider"] in DEFAULT_HIDDEN_PROVIDERS:
+            continue
+        metadata = _coerce_json_object(row.get("metadata"))
+        capabilities = _coerce_json_object(row.get("capabilities"))
+        params = [name for name, flag in (("tools", "supports_tools"), ("reasoning", "supports_thinking")) if row.get(flag)]
+        created = row.get("created_at")
+        models.append({
+            "id": f"{row['provider']}/{row['model_id']}",
+            "name": row.get("display_name") or row["model_id"],
+            "created": int(created.timestamp()) if created else 0,
+            "context_length": capabilities.get("context_window") or metadata.get("context_length") or 0,
+            "supported_parameters": params,
+            "architecture": {"input_modalities": ["text", "image"] if row.get("supports_vision") else ["text"],
+                             "output_modalities": ["text"]},
+            "pricing": {key: str(Decimal(str(row[field])) / Decimal(1000000)) if row.get(field) is not None else None
+                        for key, field in (("prompt", "input_cost"), ("completion", "output_cost"))},
+        })
     return models
 
 
@@ -708,11 +688,11 @@ async def _load_models(*, refresh: bool = False) -> tuple[list[dict[str, Any]], 
     if not refresh and _CACHE["models"] and now - float(_CACHE["loaded_at"] or 0) < CACHE_TTL_SECONDS:
         return list(_CACHE["models"]), _CACHE.get("error"), float(_CACHE["loaded_at"] or 0)
     try:
-        models = await asyncio.to_thread(_fetch_openrouter_models_sync)
+        models = await _fetch_registry_models()
         _CACHE.update({"models": models, "loaded_at": now, "error": None})
         return models, None, now
     except Exception as exc:
-        logger.warning("llm_report_openrouter_fetch_failed", exc_info=exc)
+        logger.warning("llm_report_registry_fetch_failed", exc_info=exc)
         _CACHE["error"] = str(exc)
         return list(_CACHE["models"]), str(exc), float(_CACHE["loaded_at"] or 0)
 
@@ -854,7 +834,7 @@ def _model_row(model: dict[str, Any], rank: int | None = None, show_rank: bool =
     rank_cell = (f"<td>{rank}</td>" if rank is not None else "<td>-</td>") if show_rank else ""
     model_id = str(model.get("id") or "")
     model_label = str(model.get("name") or model_id)
-    detail_href = f"https://openrouter.ai/{model_id}" if "/" in model_id else ""
+    detail_href = ""
     model_link = (
         f'<a href="{_safe_text(detail_href)}" target="_blank" rel="noopener noreferrer"><b>{_safe_text(model_label)}</b></a>'
         if detail_href else f"<b>{_safe_text(model_label)}</b>"
@@ -1036,7 +1016,7 @@ def _render_report(models: list[dict[str, Any]], *, error: str | None, loaded_at
 
     source_rows = _tuple_rows(PINNED_SOURCES)
     error_banner = (
-        f'<div class="warn">OpenRouter API 오류: {_safe_text(error)} · 캐시 데이터로 표시 중입니다.</div>'
+        f'<div class="warn">AADS DB 조회 오류: {_safe_text(error)} · 캐시 데이터로 표시 중입니다.</div>'
         if error else ""
     )
 
@@ -1062,7 +1042,7 @@ def _render_report(models: list[dict[str, Any]], *, error: str | None, loaded_at
 
     # ---- Panel: summary ----
     stat_cards = "".join([
-        f'<div class="card"><div class="num">{summary["total"]:,}</div><div class="label">OpenRouter catalog 모델</div></div>',
+        f'<div class="card"><div class="num">{summary["total"]:,}</div><div class="label">AADS DB 모델</div></div>',
         f'<div class="card"><div class="num">{summary["providers"]:,}</div><div class="label">제공사/조직 수</div></div>',
         f'<div class="card"><div class="num">{summary["free_count"]:,}</div><div class="label">무료 API 모델</div></div>',
         f'<div class="card"><div class="num">{summary["paid_count"]:,}</div><div class="label">유료 API 모델</div></div>',
@@ -1073,7 +1053,7 @@ def _render_report(models: list[dict[str, Any]], *, error: str | None, loaded_at
     panel_summary = "".join([
         '<section id="panel-summary" class="tab-panel">',
         f'<div class="cards">{stat_cards}</div>',
-        '<div class="warn">판정: 본 보고서는 OpenRouter 공개 catalog와 OpenAI/Anthropic 공식 문서 확인 모델을 기준으로 전수 정렬합니다.</div>',
+        '<div class="warn">판정: 본 보고서는 AADS DB 등록 모델을 기준으로 전수 정렬합니다.</div>',
         error_banner,
         "<h2>기능별 빠른 선택</h2>",
         '<div class="table-wrap"><table id="tbl-task-guide">',
@@ -1082,12 +1062,6 @@ def _render_report(models: list[dict[str, Any]], *, error: str | None, loaded_at
         "</table></div>",
         "<h2>추천픽 — 용도별 대표 모델</h2>",
         _pick_cards_html(),
-        "<h2>OpenRouter 실사용 TOP 10</h2>",
-        '<div class="warn">2026-09-01 사용 버킷 기준 토큰 처리량. 품질이 아닌 채택량 지표입니다.</div>',
-        '<div class="table-wrap"><table id="tbl-ranking">',
-        "<thead><tr><th>순위</th><th>모델</th><th>회사</th><th>처리 토큰</th><th>증감</th></tr></thead>",
-        f"<tbody>{_tuple_rows(RANKING_ROWS)}</tbody>",
-        "</table></div>",
         "</section>",
     ])
 
@@ -1129,7 +1103,7 @@ def _render_report(models: list[dict[str, Any]], *, error: str | None, loaded_at
         "<h2>코딩/개발 특화 TOP 40</h2>",
         (
             '<div class="section-guide">코딩·개발 특화 상위 40개 모델입니다. 코딩 벤치마크(HumanEval, SWE-bench 등) 기준 정렬. '
-            '<b>모델명 클릭 → OpenRouter</b> 상세 확인 가능.</div>'
+            '등록된 기능과 단가를 확인하세요.</div>'
         ),
         _model_table(summary["coding"], "tbl-coding"),
         "</section>",
@@ -1187,7 +1161,7 @@ def _render_report(models: list[dict[str, Any]], *, error: str | None, loaded_at
     panel_all = "".join([
         '<section id="panel-all" class="tab-panel">',
         f'<h2>전체 모델 목록 ({summary["total"]:,}개)</h2>',
-        '<div class="section-guide">OpenRouter catalog 전체 모델 목록입니다. 검색·정렬로 원하는 모델을 찾아보세요.</div>',
+        '<div class="section-guide">AADS DB 전체 모델 목록입니다. 검색·정렬로 원하는 모델을 찾아보세요.</div>',
         _model_table(summary["all_models"], "tbl-all", paginate=True, page_size=50),
         "</section>",
     ])
@@ -1243,7 +1217,7 @@ def _render_report(models: list[dict[str, Any]], *, error: str | None, loaded_at
         "</head><body>",
         "<header>",
         "<h1>AADS 최신 LLM 회사·모델 전수 분석 보고서</h1>",
-        f'<div class="meta">보고 기준: 2026-09-02 KST &nbsp;·&nbsp; 생성: {now_kst} &nbsp;·&nbsp; OpenRouter loaded: {loaded_label}</div>',
+        f'<div class="meta">보고 기준: 2026-09-02 KST &nbsp;·&nbsp; 생성: {now_kst} &nbsp;·&nbsp; AADS DB loaded: {loaded_label}</div>',
         f'<nav class="tab-nav">{tab_nav}</nav>',
         "</header>",
         "<main>",
@@ -1284,7 +1258,7 @@ async def refresh_static_report(*, refresh: bool = True) -> dict[str, Any]:
 
 
 @router.get("/report", response_class=HTMLResponse, include_in_schema=False)
-async def get_llm_models_report(refresh: bool = Query(False, description="Force OpenRouter catalog refresh")):
+async def get_llm_models_report(refresh: bool = Query(False, description="Force AADS DB refresh")):
     """Return the browser-readable LLM market report."""
     models, error, loaded_at = await _load_models(refresh=refresh)
     return HTMLResponse(content=_render_report(models, error=error, loaded_at=loaded_at))

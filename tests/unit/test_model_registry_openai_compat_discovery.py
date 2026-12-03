@@ -178,10 +178,12 @@ async def test_one_provider_failure_does_not_stop_others(monkeypatch):
     by_provider = {run["provider"]: run for run in runs}
     assert by_provider["groq"]["status"] == "failed"
     assert by_provider["mistral"]["status"] == "failed" and by_provider["mistral"]["error"] == "http_401"
-    for provider in set(PROVIDERS) - {"groq", "mistral"}:
+    for provider in set(PROVIDERS) - {"groq", "mistral", "openrouter"}:
         assert by_provider[provider]["status"] == "ok" and by_provider[provider]["count"] == 2
         assert by_provider[provider]["latest_confirmed"] is True
-    assert {row["provider"] for row in rows} == set(PROVIDERS) - {"groq", "mistral"}
+    assert {row["provider"] for row in rows} == set(PROVIDERS) - {"groq", "mistral", "openrouter"}
+    assert by_provider["openrouter"]["status"] == "skipped"
+    assert by_provider["openrouter"]["error"] == "disabled"
     assert SECRET not in json.dumps(runs, default=str)
 
 

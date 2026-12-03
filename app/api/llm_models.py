@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from app.core.db_pool import get_pool
 from app.services import cli_model_autoreg
 from app.services.model_registry import (
+    DEFAULT_HIDDEN_PROVIDERS,
     build_chat_preference_key,
     classify_stored_discovery_run,
     get_model_freshness_report,
@@ -458,6 +459,7 @@ async def list_llm_models(
     view: str = Query("full", description="full | selector — selector 는 모델 선택기용 축약"),
 ) -> dict[str, Any]:
     models = await list_registered_models(provider=provider, active_only=active_only)
+    models = [row for row in models if row["provider"] not in DEFAULT_HIDDEN_PROVIDERS]
     # 기본값은 full 이다. 관리 화면 등 기존 호출부의 응답을 바꾸지 않는다.
     if str(view or "").strip().lower() == "selector":
         models = _slim_for_selector(models)
@@ -466,7 +468,8 @@ async def list_llm_models(
 
 @router.get("/providers/summary")
 async def get_provider_summary() -> dict[str, Any]:
-    summaries = await list_provider_summaries()
+    summaries = [row for row in await list_provider_summaries()
+                 if row["provider"] not in DEFAULT_HIDDEN_PROVIDERS]
     last_sync = await _fetch_last_registry_sync()
     try:
         freshness = await list_provider_discovery_freshness()
@@ -613,7 +616,7 @@ async def get_chat_model_preferences() -> dict[str, Any]:
             "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
             "updated_by": row["updated_by"],
         }
-        for row in rows
+        for row in rows if row["provider"] not in DEFAULT_HIDDEN_PROVIDERS
     ]
     return {"preferences": preferences, "total": len(preferences)}
 
@@ -674,7 +677,7 @@ async def update_chat_model_preferences(items: list[ChatModelPreferenceInput]) -
             "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
             "updated_by": row["updated_by"],
         }
-        for row in rows
+        for row in rows if row["provider"] not in DEFAULT_HIDDEN_PROVIDERS
     ]
     return {"ok": True, "preferences": preferences, "total": len(preferences)}
 
@@ -761,7 +764,9 @@ async def get_model_routing_preferences() -> dict[str, Any]:
             LIMIT 200
             """
         )
-        preferences = [_routing_preference_payload(row) for row in rows]
+        preferences = [_routing_preference_payload(row) for row in rows
+                       if row["provider"] not in DEFAULT_HIDDEN_PROVIDERS
+                       and not str(row["route_key"]).startswith("llm_fallback:openrouter/")]
     route_counts: dict[str, int] = {}
     default_models: dict[str, str] = {}
     blocked_counts: dict[str, int] = {}
@@ -802,7 +807,8 @@ async def get_model_routing_preferences() -> dict[str, Any]:
         "blocked_counts": blocked_counts,
         "fallback_chain": fallback_chain,
         "runner_fallback_chain": runner_fallback_chain,
-        "error_models": [_routing_error_model_payload(row) for row in error_rows],
+        "error_models": [_routing_error_model_payload(row) for row in error_rows
+                         if row["provider"] not in DEFAULT_HIDDEN_PROVIDERS],
     }
 
 
