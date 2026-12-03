@@ -1,0 +1,366 @@
+"""예약 원격 명령의 등록 승인·실행 재판정 및 읽기 전용 감사 회귀 검사."""
+import asyncio
+import hashlib
+import json
+import logging
+import pickle
+import sys
+import types
+import uuid
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app.api import ceo_chat_tools_scheduler as scheduler
+from app.services import live_trading_guard as guard
+from scripts import audit_scheduled_guard as audit
+
+COMMAND = "systemctl restart go100-kiwoom-scalping.service"
+READ_COMMAND = "systemctl list-units go100-kiwoom-scalping*"
+APPROVAL_ID = "d68ab558-3338-42f5-ae54-989fcd88619f"
+SESSION_ID = "b0d3f969-4744-4822-abfc-a401fc181610"
+
+
+class FakeScheduler:
+    def __init__(self):
+        self.calls = []
+
+    def get_job(self, job_id):
+        return None
+
+    def add_job(self, *args, **kwargs):
+        self.calls.append(kwargs)
+
+
+class ApprovalPool:
+    def __init__(self):
+        self.record = None
+        self.queries = []
+
+    async def fetchval(self, sql, *args):
+        self.queries.append((sql, args))
+        record = self.record
+        if not record:
+            return False
+        # 서버 DB에서만 온 승인 행과 현재 입력의 바인딩 비교.
+        return (str(args[0]) == record["id"] and record["decision"] == "approved"
+                and record["expires_at"] > datetime.now(timezone.utc)
+                and record["gate_source"] == "scheduled_job"
+                and args[1] == "run_remote_command"
+                and args[2] == record["session_id"]
+                and json.loads(args[3]) == record["binding"])
+
+
+@pytest.fixture
+def env(monkeypatch):
+    from app.core import db_pool
+
+    pool = ApprovalPool()
+    request = AsyncMock(return_value=APPROVAL_ID)
+    monkeypatch.setattr(db_pool, "get_pool", lambda: pool)
+    monkeypatch.setattr(guard, "request_approval", request)
+    monkeypatch.setattr(guard, "_ENABLED", True)
+    monkeypatch.delenv("SCHEDULE_GUARD_ENFORCE", raising=False)
+    sched = FakeScheduler()
+    return sched, pool, request
+
+
+def register(env, command=COMMAND, **changes):
+    sched, _, _ = env
+    kwargs = dict(scheduler=sched, name="guard", schedule_type="interval",
+                  schedule_config={"minutes": 5}, action_type="remote_command",
+                  action_config={"project": "GO100", "command": command},
+                  report_session_id=SESSION_ID)
+    kwargs.update(changes)
+    return asyncio.run(scheduler.schedule_task_on(**kwargs))
+
+
+def approve(env, command=COMMAND):
+    cfg = {"project": "GO100", "command": command, "guard_approval_id": APPROVAL_ID,
+           "guard_schedule": {"type": "interval", "config": {"minutes": 5}}}
+    env[1].record = {"id": APPROVAL_ID, "decision": "approved", "session_id": SESSION_ID,
+                      "gate_source": "scheduled_job",
+                      "expires_at": datetime.max.replace(tzinfo=timezone.utc),
+                      "binding": scheduler._schedule_guard_scope("user_guard", cfg)}
+    return cfg
+
+
+def test_registration_rejects_and_creates_card(env):
+    result = register(env)
+    assert result["error"] == "live_trading_approval_required"
+    assert result["approval_request_id"] == APPROVAL_ID
+    assert not env[0].calls
+    request = env[2]
+    request.assert_awaited_once()
+    assert request.call_args.args[:2] == ("run_remote_command", {"project": "GO100", "command": COMMAND})
+    assert "예약 작업 전체 기간" in request.call_args.args[2]
+    assert "5" in request.call_args.args[2]
+    assert "종료 조건=작업 삭제 또는 승인 철회까지" in request.call_args.args[2]
+    assert request.call_args.kwargs["scheduled_scope"]["command_sha256"] == hashlib.sha256(COMMAND.encode()).hexdigest()
+
+
+def test_matching_approval_registers_without_consuming_count(env):
+    cfg = approve(env)
+    result = register(env, action_config=cfg)
+    assert result["status"] == "registered"
+    assert result["persisted"]
+    assert env[0].calls[0]["args"][2]["guard_approval_id"] == APPROVAL_ID
+    env[2].assert_not_awaited()
+    sql, args = env[1].queries[0]
+    assert "id = $1::uuid" in sql and "expires_at > now()" in sql
+    assert "approval_scope->'schedule_guard' = $4::jsonb" in sql
+    assert "requested_by = $3" in sql and "decision = 'approved'" in sql
+    assert "gate_source = 'scheduled_job'" in sql
+    assert args[0] == uuid.UUID(APPROVAL_ID)
+    assert not any("UPDATE" in query for query, _ in env[1].queries)
+
+
+@pytest.mark.parametrize("change", ["command", "project", "id", "schedule", "session", "pending", "expired", "ordinary"])
+def test_approval_cannot_be_reused_for_different_request(env, change):
+    cfg = approve(env)
+    options = {}
+    if change == "command":
+        cfg["command"] += " --no-block"
+    elif change == "project":
+        cfg["project"] = "KIS"
+    elif change == "id":
+        cfg["guard_approval_id"] = str(uuid.uuid4())
+    elif change == "schedule":
+        options["schedule_config"] = {"minutes": 1}
+    elif change == "session":
+        options["report_session_id"] = "other-session"
+    elif change == "pending":
+        env[1].record["decision"] = "pending"
+    elif change == "expired":
+        env[1].record["expires_at"] = datetime.now(timezone.utc) - timedelta(seconds=1)
+    elif change == "ordinary":
+        env[1].record["gate_source"] = "live_trading"
+    result = register(env, action_config=cfg, **options)
+    assert result["error"] == "live_trading_approval_required"
+    assert not env[0].calls
+
+
+def test_full_command_hash_includes_suffix_beyond_summary(env):
+    command = COMMAND + " # " + "x" * 500
+    cfg = approve(env, command)
+    assert register(env, command, action_config=cfg)["status"] == "registered"
+    cfg["command"] += "y"
+    assert register(env, action_config=cfg)["error"] == "live_trading_approval_required"
+
+
+def test_once_card_explains_end(env):
+    register(env, schedule_type="once", schedule_config={"delay_minutes": 10})
+    summary = env[2].call_args.args[2]
+    assert "1회 실행 후 종료" in summary and "10" in summary
+
+
+def test_read_only_command_passes(env):
+    assert guard.classify_tier("run_remote_command", {"project": "GO100", "command": READ_COMMAND})[0] == guard.TIER_PASS
+    assert register(env, READ_COMMAND)["status"] == "registered"
+    env[2].assert_not_awaited()
+
+
+@pytest.fixture
+def execution(monkeypatch):
+    run = AsyncMock(return_value="ok")
+    structured = AsyncMock(return_value={"text": "ok", "stdout": "ok", "exit_code": 0})
+    post = AsyncMock()
+    # 원격 명령, 세션 보고, Telegram은 모두 격리한다.
+    monkeypatch.setitem(sys.modules, "app.api.ceo_chat_tools", types.SimpleNamespace(
+        tool_run_remote_command=run, run_remote_command_structured=structured))
+    monkeypatch.setitem(sys.modules, "app.services.session_reporter", types.SimpleNamespace(post_session_report=post))
+    monkeypatch.setitem(sys.modules, "app.services.telegram_bot", types.SimpleNamespace(get_telegram_bot=lambda: None))
+    return run, structured, post
+
+
+@pytest.mark.parametrize("enforce", [False, True])
+@pytest.mark.parametrize("structured", [False, True])
+def test_execution_rechecks_audit_and_enforce(env, execution, monkeypatch, caplog, enforce, structured):
+    monkeypatch.setenv("SCHEDULE_GUARD_ENFORCE", "1" if enforce else "0")
+    cfg = {"project": "GO100", "command": COMMAND, "report_session_id": SESSION_ID,
+           "report_to_session": False}
+    if structured:
+        cfg["report_when"] = "never_matches"
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(scheduler._execute_scheduled_job("user_legacy", "remote_command", cfg))
+    assert execution[0].await_count == int(not enforce and not structured)
+    assert execution[1].await_count == int(not enforce and structured)
+    assert "[게이트 미통과 예약작업]" in caplog.text
+    execution[2].assert_awaited_once()
+    report = execution[2].call_args.kwargs
+    assert "[게이트 미통과 예약작업]" in report["body"]
+    assert report["status"] == ("error" if enforce else "done")
+
+
+def test_unset_enforce_defaults_to_audit(env, execution, caplog):
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(scheduler._execute_scheduled_job("user_old", "remote_command", {
+            "command": COMMAND, "report_session_id": SESSION_ID}))
+    execution[0].assert_awaited_once()
+    assert "감사 모드: 실행 계속" in caplog.text
+
+
+def test_approved_job_executes_repeatedly_in_enforce(env, execution, monkeypatch):
+    cfg = approve(env)
+    cfg["report_session_id"] = SESSION_ID
+    monkeypatch.setenv("SCHEDULE_GUARD_ENFORCE", "1")
+    for _ in range(2):
+        asyncio.run(scheduler._execute_scheduled_job("user_guard", "remote_command", cfg))
+    assert execution[0].await_count == 2
+    assert all("게이트 미통과" not in call.kwargs["body"] for call in execution[2].call_args_list)
+
+
+def test_changed_rules_are_rechecked(env, execution, monkeypatch):
+    cfg = {"command": READ_COMMAND, "report_session_id": SESSION_ID}
+    monkeypatch.setenv("SCHEDULE_GUARD_ENFORCE", "1")
+    monkeypatch.setattr(guard, "classify_tier", lambda *a: (guard.TIER_APPROVE, "high", "새 규칙"))
+    asyncio.run(scheduler._execute_scheduled_job("user_old", "remote_command", cfg))
+    execution[0].assert_not_awaited()
+    assert "새 규칙" in execution[2].call_args.kwargs["body"]
+
+
+def test_execution_rejects_changed_command_with_existing_approval(env, execution, monkeypatch):
+    cfg = approve(env)
+    cfg.update(command=COMMAND + " --no-block", report_session_id=SESSION_ID)
+    monkeypatch.setenv("SCHEDULE_GUARD_ENFORCE", "1")
+    asyncio.run(scheduler._execute_scheduled_job("user_guard", "remote_command", cfg))
+    execution[0].assert_not_awaited()
+
+
+def test_audit_warning_survives_remote_execution_failure(env, execution):
+    execution[0].side_effect = RuntimeError("remote failed")
+    asyncio.run(scheduler._execute_scheduled_job("user_old", "remote_command", {
+        "command": COMMAND, "report_session_id": SESSION_ID, "report_to_session": False}))
+    report = execution[2].call_args.kwargs
+    assert report["status"] == "error"
+    assert "[게이트 미통과 예약작업]" in report["body"] and "remote failed" in report["body"]
+
+
+def test_real_request_persists_binding_and_full_hash_dedup(monkeypatch):
+    from app.core import db_pool
+
+    pool = types.SimpleNamespace(fetchval=AsyncMock(side_effect=[None, APPROVAL_ID, None, APPROVAL_ID]))
+    monkeypatch.setattr(db_pool, "get_pool", lambda: pool)
+
+    async def request(command):
+        cfg = {"command": command, "project": "GO100", "guard_schedule": {"type": "once", "config": {"delay_minutes": 1}}}
+        return await guard.request_approval(
+            "run_remote_command", {"command": command, "project": "GO100"},
+            "예약 작업 전체 기간 · 1회 실행 후 종료", tenant_id=SESSION_ID,
+            gate_source="scheduled_job", scheduled_scope=scheduler._schedule_guard_scope("user_x", cfg))
+
+    command = COMMAND + " # " + "x" * 500
+    assert asyncio.run(request(command)) == APPROVAL_ID
+    assert asyncio.run(request(command + "y")) == APPROVAL_ID
+    calls = pool.fetchval.call_args_list
+    assert calls[0].args[1] != calls[2].args[1]
+    scope = json.loads(calls[1].args[6])
+    assert scope["schedule_guard"]["command_sha256"] == hashlib.sha256(command.encode()).hexdigest()
+    assert "예약 작업 전체 기간" in calls[1].args[4]
+
+
+def test_internal_api_registration_uses_same_guard(env, monkeypatch):
+    monkeypatch.setenv("JWT_SECRET_KEY", "unit-test-secret-not-for-production")
+    from app.api import internal_scheduler
+
+    req = internal_scheduler.ScheduleRequest(
+        name="guard", schedule_type="interval", schedule_config={"minutes": 5},
+        action_type="remote_command", action_config={"command": COMMAND, "project": "GO100"},
+        report_session_id=SESSION_ID)
+    http_request = types.SimpleNamespace(app=types.SimpleNamespace(state=types.SimpleNamespace(scheduler=env[0])))
+    result = asyncio.run(internal_scheduler.schedule(req, http_request))
+    assert result["approval_request_id"] == APPROVAL_ID
+    assert not env[0].calls
+
+
+def test_human_approval_preserves_schedule_and_reports_lifetime(monkeypatch):
+    from contextlib import asynccontextmanager
+    from app.core import db_pool
+
+    monkeypatch.setenv("JWT_SECRET_KEY", "unit-test-secret-not-for-production")
+    from app.api import project_docs
+    from app.services import approval_card_withdraw
+
+    row = {"id": APPROVAL_ID, "action_type": "run_remote_command", "decision": "approved",
+           "max_executions": 1, "scope": "scheduled_job", "requested_by": SESSION_ID,
+           "action_summary": "예약 작업 전체 기간", "gate_source": "scheduled_job",
+           "tenant_id": SESSION_ID, "scope_json": "{}"}
+    pool = types.SimpleNamespace(fetchrow=AsyncMock(side_effect=[{"id": APPROVAL_ID}, None, row]))
+
+    @asynccontextmanager
+    async def acquire():
+        yield pool
+
+    pool.acquire = acquire
+    monkeypatch.setattr(db_pool, "get_pool", lambda: pool)
+    monkeypatch.setattr(approval_card_withdraw, "check_before_approval", AsyncMock(return_value=None))
+    monkeypatch.setattr(project_docs, "_sync_changeset_card", AsyncMock(return_value=None))
+    notify = AsyncMock(return_value=None)
+    monkeypatch.setattr(project_docs, "_notify_chat_of_approval_decision", notify)
+    result = asyncio.run(project_docs.approvals_decide(
+        APPROVAL_ID, decision="approved", reason="", scope="single", hours=2,
+        max_executions=1, confirm_high_risk=False, context={"tenant": {"id": SESSION_ID}},
+        chat_session_id=None))
+    assert result["scope"] == "scheduled_job"
+    assert result["valid_hours"] is None and result["max_executions"] is None
+    assert notify.call_args.kwargs["scope"] == "scheduled_job"
+    query = pool.fetchrow.call_args_list[-1].args[0]
+    assert "'schedule_guard', a.approval_scope->'schedule_guard'" in query
+    assert "THEN 'infinity'::timestamptz" in query
+
+
+def test_audit_reads_only_user_remote_commands_without_restoring_jobs():
+    def row(job_id, action, command):
+        return {"id": job_id, "job_state": pickle.dumps({
+            "args": (job_id, action, {"project": "GO100", "command": command}),
+            "next_run_time": datetime.now(timezone.utc)})}
+    result = audit.classify_rows([
+        row("user_change", "remote_command", COMMAND),
+        row("user_read", "remote_command", READ_COMMAND),
+        row("system_job", "remote_command", COMMAND),
+        row("user_url", "url_check", ""),
+    ])
+    assert [r[0] for r in result] == ["user_change", "user_read"]
+    assert [r[2] for r in result] == [guard.TIER_APPROVE, "PASS"]
+
+
+def test_audit_does_not_execute_pickle_globals():
+    class Unsafe:
+        def __reduce__(self):
+            return (eval, ("1 / 0",))
+    data = pickle.dumps({"args": ("user_x", "remote_command", {"command": READ_COMMAND}), "trigger": Unsafe()})
+    assert audit.classify_rows([{"id": "user_x", "job_state": data}])[0][2] == "PASS"
+
+
+def test_audit_reports_unreadable_rows():
+    assert audit.classify_rows([{"id": "user_bad", "job_state": b"bad pickle"}])[0][2] == "ERROR"
+
+
+def test_audit_can_read_real_persisted_trigger():
+    from apscheduler.triggers.cron import CronTrigger
+
+    state = {"trigger": CronTrigger(hour=9, timezone="Asia/Seoul"),
+             "args": ("user_real", "remote_command", {"project": "GO100", "command": READ_COMMAND})}
+    rows = audit.classify_rows([{"id": "user_real", "job_state": pickle.dumps(state)}])
+    assert rows[0][2] == "PASS"
+
+
+def test_audit_db_access_is_readonly(monkeypatch):
+    from contextlib import asynccontextmanager
+    import asyncpg
+
+    transactions = []
+
+    @asynccontextmanager
+    async def transaction(**options):
+        transactions.append(options)
+        yield
+
+    connection = types.SimpleNamespace(transaction=transaction, fetch=AsyncMock(return_value=[]), close=AsyncMock())
+    monkeypatch.setenv("DATABASE_URL", "postgresql://unit-only.invalid/aads")
+    monkeypatch.setattr(asyncpg, "connect", AsyncMock(return_value=connection))
+    assert asyncio.run(audit.read_persisted_jobs()) == []
+    assert transactions == [{"isolation": "repeatable_read", "readonly": True}]
+    assert connection.fetch.call_args.args[0].startswith("SELECT id, job_state FROM apscheduler_jobs")
+    connection.close.assert_awaited_once()

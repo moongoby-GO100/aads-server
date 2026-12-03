@@ -1025,6 +1025,12 @@ async def approvals_pending(
              ),
              "choices": (
                  [
+                     {"key": "single", "label": "예약 작업 전체 기간 승인",
+                      "params": {"decision": "approved", "scope": "single", "hours": 2}},
+                     {"key": "reject", "label": "거절",
+                      "params": {"decision": "rejected"}},
+                 ] if r["gate_source"] == "scheduled_job" else
+                 [
                      {"key": "reject", "label": "입력 취소",
                       "params": {"decision": "rejected"}},
                  ] if r["gate_source"] == "vault_credential_input" else (
@@ -1475,10 +1481,12 @@ async def _notify_chat_of_approval_decision(
             "mission": f"같은 대상 작업 (최대 {grant_executions}회)",
             "session": f"이 대화 동안 (최대 {grant_executions}회)",
             "project": f"이 프로젝트 전체 (최대 {grant_executions}회)",
+            "scheduled_job": "예약 작업 전체 기간 (카드에 명시된 주기·종료 조건)",
         }.get(scope, f"같은 대상 작업 (최대 {grant_executions}회)")
+        validity = "" if scope == "scheduled_job" else f" · 유효 {hours}시간"
         note = (
             f"**{head}** — {label}\n\n"
-            f"- 범위: {scope_label} · 유효 {hours}시간\n"
+            f"- 범위: {scope_label}{validity}\n"
             f"- 요청: {(summary or '')[:300]}\n\n" +
             ("같은 응답의 승인 결정을 모아 실행 큐에 등록합니다."
              if tool == "next_step" else "이어서 진행합니다.")
@@ -1879,7 +1887,7 @@ async def approvals_decide(
         row = await get_pool().fetchrow(
             """
             WITH cur AS (
-                SELECT id, risk_level
+                SELECT id, risk_level, gate_source
                   FROM agent_permission_requests
                  WHERE id = $1::uuid AND tenant_id = $8::uuid AND decision = 'pending' AND expires_at > now()
                    -- 보안 입력 카드는 계정이 제출돼야 닫힌다. 승인 버튼으로는
@@ -1895,7 +1903,8 @@ async def approvals_decide(
             -- 것과 같다. 낮춘 사실은 대화 기록에 그대로 나간다.
             eff AS (
                 SELECT id,
-                       CASE WHEN $5 IN ('session', 'project')
+                       CASE WHEN gate_source = 'scheduled_job' THEN 'scheduled_job'
+                            WHEN $5 IN ('session', 'project')
                                  AND risk_level = 'critical'
                             THEN 'mission' ELSE $5 END AS scope
                   FROM cur
@@ -1930,6 +1939,9 @@ async def approvals_decide(
                                      THEN split_part(a.work_key, ':', 1) || ':'
                                           || split_part(a.work_key, ':', 2)
                                      ELSE '' END)
+                             || CASE WHEN a.gate_source = 'scheduled_job'
+                                     THEN jsonb_build_object('schedule_guard', a.approval_scope->'schedule_guard')
+                                     ELSE '{}'::jsonb END
                              -- 담당 세션 생성 카드는 승인된 뒤에 **서버가
                              -- 직접 실행**한다. 어느 목표의 어느 역할인지가
                              -- 여기서 지워지면 승인 즉시 되살릴 방법이 없다
@@ -1967,7 +1979,9 @@ async def approvals_decide(
                                      ELSE '{}'::jsonb END
                         ELSE a.approval_scope END,
                    expires_at = CASE WHEN $2 = 'approved'
-                                     THEN now() + make_interval(hours => $7)
+                                     THEN CASE WHEN a.gate_source = 'scheduled_job'
+                                               THEN 'infinity'::timestamptz
+                                               ELSE now() + make_interval(hours => $7) END
                                      ELSE now() END
               FROM eff
              WHERE a.id = eff.id AND a.tenant_id = $8::uuid
@@ -2108,14 +2122,15 @@ async def approvals_decide(
         owner_result=owner_result,
         vault_result=vault_result,
     )
-    # 승인에는 반드시 시간 상한이 붙는다. 승인해 둔 것이 며칠 뒤 다른
-    # 맥락에서 쓰이면 CEO 가 승인한 그 변경이 아니다.
+    # 예약 승인은 명령·주기에 묶인 전체 기간 범위다. 일반 호출의 시간/횟수
+    # 상한을 예약 승인 응답에 표시하지 않는다.
+    scheduled_lifetime = effective_scope == "scheduled_job" and decision == "approved"
     resp = {
         "id": row["id"],
         "decision": row["decision"],
         "scope": row["scope"] or ("single" if decision == "approved" else ""),
-        "valid_hours": hours if decision == "approved" else 0,
-        "max_executions": row["max_executions"] if decision == "approved" else 0,
+        "valid_hours": None if scheduled_lifetime else hours if decision == "approved" else 0,
+        "max_executions": None if scheduled_lifetime else row["max_executions"] if decision == "approved" else 0,
         "reaction_dispatch": reaction_dispatch,
     }
     if changeset_result is not None:

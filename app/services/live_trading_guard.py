@@ -704,6 +704,7 @@ async def request_approval(
     tier: str = TIER_APPROVE,
     risk_level: str = "high",
     label: str = "실매매",
+    scheduled_scope: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
     """승인 요청을 남긴다. 요청 id 를 돌려준다.
 
@@ -714,6 +715,12 @@ async def request_approval(
 
     summary = (_text_of(tool_input) or "")[:400]
     work_key = _work_key(session_id, tool_name, summary)
+    if scheduled_scope is not None:
+        # 요약 400자 절단과 무관하게 명령 전문·프로젝트·예약 조건을 묶는다.
+        binding = json.dumps(scheduled_scope, sort_keys=True, ensure_ascii=False)
+        work_key = "schedule:" + hashlib.sha256(
+            f"{session_id}:{tool_name}:{binding}".encode("utf-8")
+        ).hexdigest()
     try:
         pool = get_pool()
         # `decision` 은 NOT NULL 이고 기본값이 'pending' 이다. NULL 로 찾으면
@@ -785,6 +792,7 @@ async def request_approval(
                 # 소비 시점에 이 값과 비교해, 그 사이 파일이 바뀌면 재승인을
                 # 요구한다 (_file_fingerprint 참고).
                 "file_fp": _file_fingerprint(tool_input),
+                **({"schedule_guard": scheduled_scope} if scheduled_scope is not None else {}),
             }),
             risk_level,
             # 알림 등급은 승인 개념이 없다. 대기 목록에 섞이면 진짜 승인
@@ -1003,7 +1011,8 @@ async def goal_policy_allows(
 
 
 async def is_approved(tool_name: str, tool_input: Dict[str, Any], session_id: str = "",
-                      risk_level: str = "") -> bool:
+                      risk_level: str = "", *, approval_request_id: str = "",
+                      scheduled_scope: Optional[Dict[str, Any]] = None) -> bool:
     """이미 승인된 **범위** 안인지.
 
     예전에는 `work_key` 하나로만 찾았다. 그 키에 명령 본문 해시가 들어 있어
@@ -1039,6 +1048,32 @@ async def is_approved(tool_name: str, tool_input: Dict[str, Any], session_id: st
     """
     from app.core.db_pool import get_pool
 
+    if scheduled_scope is not None:
+        # 예약 전체 기간 승인은 일반 호출/넓은 범위 승인과 섞거나 횟수를 소비하지 않는다.
+        # 클라이언트가 보낸 해시를 믿지 않고 현재 명령 전문에서 다시 계산한다.
+        import uuid
+
+        try:
+            request_id = uuid.UUID(approval_request_id)
+            command_hash = hashlib.sha256(str(tool_input.get("command") or "").encode("utf-8")).hexdigest()
+            if (scheduled_scope.get("command_sha256") != command_hash
+                    or scheduled_scope.get("project") != tool_input.get("project")):
+                return False
+            return bool(await get_pool().fetchval(
+                """SELECT EXISTS (
+                    SELECT 1 FROM agent_permission_requests
+                    WHERE id = $1::uuid AND decision = 'approved' AND expires_at > now()
+                      AND gate_source = 'scheduled_job' AND action_type = $2
+                      AND requested_by = $3
+                      AND approval_scope->'schedule_guard' = $4::jsonb
+                )""",
+                request_id, tool_name, session_id or "unknown",
+                json.dumps(scheduled_scope, sort_keys=True, ensure_ascii=False),
+            ))
+        except Exception as exc:
+            logger.warning("scheduled_approval_lookup_failed", error=type(exc).__name__)
+            return False
+
     summary = (_text_of(tool_input) or "")[:400]
     work_key = _work_key(session_id, tool_name, summary)
     target_key = _target_key(tool_input)
@@ -1067,6 +1102,7 @@ async def is_approved(tool_name: str, tool_input: Dict[str, Any], session_id: st
                    COALESCE(approval_scope->>'scope', 'single') AS scope
             FROM agent_permission_requests
             WHERE decision = 'approved' AND expires_at > now()
+              AND COALESCE(gate_source, '') <> 'scheduled_job'
               AND (
                     work_key = $1
                  OR (approval_scope->>'scope' = 'mission'

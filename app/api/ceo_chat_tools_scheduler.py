@@ -15,6 +15,7 @@ from __future__ import annotations
 import copy
 import asyncio
 import functools
+import hashlib
 import json
 import logging
 import os
@@ -275,6 +276,36 @@ async def _should_report(job_id: str, report_when: str, result: Any, target: Opt
     return should
 
 
+def _schedule_guard_scope(job_id: str, action_config: Dict[str, Any]) -> Dict[str, Any]:
+    """요청 시점과 실행 시점에 동일하게 계산하는 예약 승인 바인딩."""
+    return {
+        "job_id": job_id,
+        "project": action_config.get("project", "GO100"),
+        "command_sha256": hashlib.sha256(
+            str(action_config.get("command") or "").encode("utf-8")
+        ).hexdigest(),
+        "schedule": action_config.get("guard_schedule"),
+    }
+
+
+async def _scheduled_guard_reason(job_id: str, action_config: Dict[str, Any], session_id: str):
+    from app.services import live_trading_guard as guard
+
+    tool_input = {
+        "project": action_config.get("project", "GO100"),
+        "command": action_config.get("command", ""),
+    }
+    tier, risk, reason = guard.classify_tier("run_remote_command", tool_input)
+    if tier != guard.TIER_APPROVE:
+        return "", risk
+    approved = await guard.is_approved(
+        "run_remote_command", tool_input, session_id, risk,
+        approval_request_id=str(action_config.get("guard_approval_id") or ""),
+        scheduled_scope=_schedule_guard_scope(job_id, action_config),
+    )
+    return ("" if approved else reason or "실매매 승인 필요"), risk
+
+
 async def _execute_scheduled_job(job_id: str, action_type: str, action_config: Dict[str, Any]):
     """예약 작업 실행 핸들러."""
     report_session_id = ""
@@ -282,6 +313,8 @@ async def _execute_scheduled_job(job_id: str, action_type: str, action_config: D
     trigger_session_reaction = False
     report_when = ""
     judge_target: Optional[str] = None  # report_when 판정 대상. None=억제 금지
+    guard_note = ""
+    guard_blocked = False
     action_config = dict(action_config or {})
     callback_meta = {
         "job_id": job_id,
@@ -305,7 +338,17 @@ async def _execute_scheduled_job(job_id: str, action_type: str, action_config: D
         if action_type == "remote_command":
             project = action_config.get("project", "GO100")
             command = action_config.get("command", "")
-            if report_when:
+            guard_reason, _ = await _scheduled_guard_reason(job_id, action_config, report_session_id)
+            if guard_reason:
+                guard_blocked = os.getenv("SCHEDULE_GUARD_ENFORCE", "0") == "1"
+                mode = "강제 모드: 실행하지 않음" if guard_blocked else "감사 모드: 실행 계속"
+                guard_note = f"[게이트 미통과 예약작업] {job_id} {project}: {guard_reason} ({mode})"
+                logger.warning("scheduled_guard_unapproved: %s", guard_note)
+                report_enabled = True
+                callback_meta.update(schedule_guard_passed=False, schedule_guard_enforced=guard_blocked)
+            if guard_blocked:
+                result = guard_note
+            elif report_when:
                 # 구조화 결과의 stdout 에만 판정한다 — 명령 에코는 대상에 없다.
                 from app.api.ceo_chat_tools import run_remote_command_structured
                 rc = await run_remote_command_structured(project, command)
@@ -340,6 +383,11 @@ async def _execute_scheduled_job(job_id: str, action_type: str, action_config: D
 
         if action_type != "remote_command":
             judge_target = str(result if result is not None else "")
+        if guard_note:
+            # 감사 경고는 조건부 보고 필터·보고 끄기로 숨길 수 없다.
+            if not guard_blocked:
+                result = f"{guard_note}\n{result}"
+            report_when = ""
         should_report, report_note = await _should_report_with_note(
             job_id, report_when, result, judge_target
         )
@@ -355,9 +403,9 @@ async def _execute_scheduled_job(job_id: str, action_type: str, action_config: D
 
                 await post_session_report(
                     session_id=report_session_id,
-                    title=f"예약 작업 완료: {job_id}",
+                    title=f"예약 작업 {'차단' if guard_blocked else '완료'}: {job_id}",
                     body=str(result)[:4000],
-                    status="done",
+                    status="error" if guard_blocked else "done",
                     source="schedule_task",
                     project=str(action_config.get("project") or "AADS"),
                     metadata=callback_meta,
@@ -372,7 +420,7 @@ async def _execute_scheduled_job(job_id: str, action_type: str, action_config: D
             from app.services.telegram_bot import get_telegram_bot
             bot = get_telegram_bot()
             if bot and bot.is_ready:
-                msg = f"⏰ *예약 작업 완료*\n\nJob: `{job_id}`\nType: {action_type}\n\n```\n{str(result)[:500]}\n```"
+                msg = f"⏰ *예약 작업 {'차단' if guard_blocked else '완료'}*\n\nJob: `{job_id}`\nType: {action_type}\n\n```\n{str(result)[:500]}\n```"
                 await bot.send_message(msg)
         except Exception as e:
             logger.debug(f"scheduler_telegram_notify_failed: {e}")
@@ -388,7 +436,7 @@ async def _execute_scheduled_job(job_id: str, action_type: str, action_config: D
                 await post_session_report(
                     session_id=report_session_id,
                     title=f"예약 작업 실패: {job_id}",
-                    body=str(e)[:4000],
+                    body=(f"{guard_note}\n{e}" if guard_note else str(e))[:4000],
                     status="error",
                     source="schedule_task",
                     project=str(action_config.get("project") or "AADS"),
@@ -527,6 +575,39 @@ async def schedule_task_on(
         effective_action_config["report_when"] = report_when
     else:
         effective_action_config.pop("report_when", None)
+
+    if action_type == "remote_command":
+        # 외부에서 제출한 guard_schedule 대신 실제 등록 조건으로 덮어쓴다.
+        effective_action_config["guard_schedule"] = _jsonable({
+            "type": schedule_type, "config": schedule_config,
+        })
+        try:
+            reason, risk = await _scheduled_guard_reason(
+                job_id, effective_action_config, effective_report_session_id
+            )
+            if reason:
+                from app.services.live_trading_guard import request_approval
+
+                end = "1회 실행 후 종료" if schedule_type == "once" else "작업 삭제 또는 승인 철회까지 반복 (별도 종료 시각 없음)"
+                summary = (
+                    f"{reason}\n승인 범위: 예약 작업 전체 기간. 작업={job_id}, "
+                    f"주기={schedule_type} {json.dumps(schedule_config, ensure_ascii=False, sort_keys=True)} "
+                    f"(cron은 KST), 종료 조건={end}."
+                )
+                request_id = await request_approval(
+                    "run_remote_command",
+                    {"project": effective_action_config.get("project", "GO100"),
+                     "command": effective_action_config.get("command", "")},
+                    summary, session_id=effective_report_session_id,
+                    tenant_id=str(effective_action_config.get("tenant_id") or ""),
+                    gate_source="scheduled_job", risk_level=risk or "high", label="예약 실매매",
+                    scheduled_scope=_schedule_guard_scope(job_id, effective_action_config),
+                )
+                return {"error": "live_trading_approval_required", "reason": summary,
+                        "approval_request_id": request_id, "persisted": False}
+        except Exception as exc:
+            logger.exception("schedule_guard_registration_failed: job=%s", job_id)
+            return {"error": "schedule_guard_unavailable", "reason": type(exc).__name__, "persisted": False}
 
     # 기존 작업 중복 체크
     existing = scheduler.get_job(job_id)
