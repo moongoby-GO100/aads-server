@@ -479,6 +479,9 @@ def _build_question(origin_title: str, origin_role: str, origin_id: str,
     return "\n".join(body) + _relay_tag(relay_id)
 
 
+_DELIVER_LOCKS: Dict[str, asyncio.Lock] = {}
+
+
 async def _deliver_answer(origin_session_id: str, content: str,
                           goal_id: Optional[str] = None, relay_id: str = "") -> bool:
     """회신을 물어본 세션에 넣고 **다음 행동을 하게 한다.**
@@ -501,40 +504,57 @@ async def _deliver_answer(origin_session_id: str, content: str,
     """
     from app.services import chat_service as cs
 
-    for attempt in range(_DELIVER_WAIT_TRIES):
-        if not await _target_is_busy(origin_session_id):
-            break
-        logger.info(
-            "session_relay_delivery_waiting origin=%s attempt=%d",
-            origin_session_id[:8], attempt + 1,
-        )
-        await asyncio.sleep(_DELIVER_WAIT_SEC)
-    else:
-        # 끝까지 바쁘면 그래도 넣는다. 답을 영영 안 주는 것보다는 낫다 —
-        # 다만 진행 중이던 응답이 대체될 수 있다는 것을 로그로 남긴다.
-        logger.warning(
-            "session_relay_delivered_while_busy origin=%s", origin_session_id[:8]
-        )
+    # 같은 origin 으로 가는 배달은 직렬화한다(다른 origin 은 서로 막지 않는다).
+    lock = _DELIVER_LOCKS.setdefault(origin_session_id, asyncio.Lock())
+    async with lock:
 
-    if await _relay_paused(goal_id, relay_id):
-        return False
+        still_busy = False
+        for attempt in range(_DELIVER_WAIT_TRIES):
+            if not await _target_is_busy(origin_session_id):
+                break
+            logger.info(
+                "session_relay_delivery_waiting origin=%s attempt=%d",
+                origin_session_id[:8], attempt + 1,
+            )
+            await asyncio.sleep(_DELIVER_WAIT_SEC)
+        else:
+            # 끝까지 바쁘면 지금 넣지 않는다 — 진행 중 응답이 대체된다. 아래에서
+            # paused/standby 확인을 지난 뒤 지연 큐에 적재한다.
+            still_busy = True
 
-    # 회신을 기다리는 사이 컷오버가 오면 이 프로세스는 스탠바이다. 여기서 턴을
-    # 열면 다음 릴리스의 drain 을 막는다 — active 슬롯이 세션이 빌 때 배달한다.
-    if await cs.handoff_internal_turn_if_standby(
-        origin_session_id, content, source="session_relay_reply",
-    ):
+        if await _relay_paused(goal_id, relay_id):
+            return False
+
+        # 회신을 기다리는 사이 컷오버가 오면 이 프로세스는 스탠바이다. 여기서 턴을
+        # 열면 다음 릴리스의 drain 을 막는다 — active 슬롯이 세션이 빌 때 배달한다.
+        if await cs.handoff_internal_turn_if_standby(
+            origin_session_id, content, source="session_relay_reply",
+        ):
+            return True
+
+        if still_busy:
+            try:
+                await cs._enqueue_deferred_reaction(origin_session_id, content)
+                logger.info(
+                    "session_relay_reply_deferred",
+                    origin=origin_session_id[:8], relay=(relay_id or "")[:8],
+                )
+                return True
+            except Exception as exc:
+                logger.warning(
+                    "session_relay_defer_failed_fallback",
+                    origin=origin_session_id[:8], relay=(relay_id or "")[:8], error=str(exc),
+                )
+
+        async for chunk in cs.send_message_stream(
+            session_id=origin_session_id,
+            content=content,
+            model_override=await cs._resolve_auto_reaction_model_override(origin_session_id),
+            intent_override="system_trigger",
+            response_mode="quality",
+        ):
+            del chunk
         return True
-
-    async for chunk in cs.send_message_stream(
-        session_id=origin_session_id,
-        content=content,
-        model_override=await cs._resolve_auto_reaction_model_override(origin_session_id),
-        intent_override="system_trigger",
-        response_mode="quality",
-    ):
-        del chunk
-    return True
 
 
 def _format_reply(target_name: str, question: str, answer: str, relay_id: str) -> str:
