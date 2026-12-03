@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/bin/python3 -I -S -B /opt/go100/cpu-observability/current/query.py "$@"

@@ -1,0 +1,5 @@
+85cf638e05573765a4037323978a690be3286bf86ee7ce1bf10887b8932095c1  /usr/local/bin/aads-cpu
+42ba7b471967bc6ca002a83a023ffa94adc24d46dc52ab55ffcbdeda665c6be5  /opt/go100/cpu-observability/releases/20261009-generic-r2/collector.py
+d013bf0eba5156e8d3eabb19d8e404c458dc725235235f4554b3391108be5632  /opt/go100/cpu-observability/releases/20261009-generic-r2/query.py
+273f9998d79f17cd26fd1101be488f78ba2f2c2c1f319aeec48943732bffc425  /opt/go100/cpu-observability/releases/20261009-generic-r2/CPU_INCIDENT_RUNBOOK.txt
+3463db37d1e1c9612c1445e5abe34371b05308c2ced0d2d9d886b084813ec62d  /opt/go100/cpu-observability/releases/20261009-generic-r2/AGENTS_CPU_BLOCK.txt

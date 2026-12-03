@@ -1,0 +1,71 @@
+AADS CPU OBSERVABILITY — 등록 운영 서버 공용 CPU 장애 조회·대응 절차
+각 서버에서 명령을 실행한다. 서버 식별자/배포 목록은 policy.json과 fleet 보고서에서 확인한다.
+모든 시각은 출력의 UTC 기준이며 KST=UTC+9. Contabo14의 접속 경로는 root@5.104.86.14.
+
+1. CPU 문제가 제기되면 기존 승인된 해당 서버 실행 도구/SSH에서 즉시 확인한다.
+   aads-cpu status
+   aads-cpu snapshot
+   aads-cpu history --minutes 30
+   aads-cpu incident --minutes 30 --with-db
+
+2. incident 명령은 최근 CPU 기록, PID+시작시각, service/cgroup,
+   quota/PSI/throttle, 필수 서비스 상태, 오류 이벤트 집계,
+   primary PG 실행/대기/차단 메타데이터를 개인 권한의 JSON 파일로 보존한다.
+   SQL 원문, 환경값, 계좌/키, 프로세스 인자, journal 메시지는 보존하지 않는다.
+   PG 조회는 policy.json에서 로컬 peer 접근을 검증한 primary만 READ ONLY/1.5초 timeout으로 수행한다.
+   미검증 서버는 DB 조회를 보류하며 CPU 기록 자체는 계속 동작한다.
+   127.0.0.1:18434는 archive SSH 터널이므로 local primary로 간주하지 않는다.
+
+3. snapshot status=fresh인지, sample_age_s와 cpu.valid/invalid_reasons를 먼저 본다.
+   stale/unavailable이면 상태가 정상이라고 보고하지 않는다.
+   CPU tick 분모 불일치 시 수치로 목표 달성을 판정하지 않는다.
+   cpu_one_logical_pct는 논리 CPU 하나 기준이며 전체 서버 비율과 다르다.
+   CPU PSI는 실행 대기, cgroup throttle은 할당량 제한 대기다.
+   높은 PSI나 모든 quota period의 throttle을 전체 CPU 100%로 해석하지 않는다.
+   최초 샘플은 기준점 수집이므로 CPU delta가 유효하지 않다.
+   Top20 표본에는 이미 종료된 작업, 샘플 사이의 짧은 작업이 빠질 수 있다.
+
+4. top_processes의 pid/start_ticks/ppid/job_kind/cgroup과 같은 시각의
+   cgroups·PG blocker를 연결해 실제 비용을 귀속한다. PID 재사용과 이미 끝난
+   작업을 다시 종료하지 않는다. 전체 journal/SQL/원본 데이터 반복 스캔은 피한다.
+   데이터 freshness와 업무 backlog는 해당 수집/생성 담당의 공용 상태 자료로
+   함께 확인한다. 이 수집기는 broker·DB 테이블·Redis에 주기적으로 접속하지 않는다.
+
+5. 사용자가 이미 허용한 범위에서 실제 원인이 확인된 비핵심 작업의 중복 실행,
+   polling/접속 빈도, 병렬도·자원 경계를 먼저 수정한다. 작업 담당과 경로·release
+   hash·의존성을 확인하고, 적용 후 같은 조건의 CPU/PSI/수집 지연을 다시 비교한다.
+   수집기 자체는 자동 kill·quota 변경·DB 취소·서비스 재시작을 수행하지 않는다.
+   background는 주문/체결/계좌가 함께 실행되므로 전체 cap/restart를 임의로 적용하지 않는다.
+   연구 quota/guard와 archive 작업은 담당자 소유 설정을 보존한다.
+
+6. 조치 전후 각각 incident를 만들고 조치 증거 해시를 연결한다.
+   aads-cpu record-action --incident-id <incident_id> --category <category> --result <result> --reference-sha <sha256>
+   category: observed, caller_attributed, noncritical_isolated, rate_limited,
+             singleflight_fixed, rolled_back, owner_escalated, verified.
+   result: pending, applied, improved, unchanged, regressed, blocked.
+   go100-cpu는 aads-cpu의 호환 진입점이다. 이 명령은 조치 이력만 기록한다. 조치를 실행하거나 개선을 독립 입증하지 않는다.
+
+저장/보관
+  10초 간격 표본/경보: /var/log/go100/cpu-observability/samples-*.jsonl, events-*.jsonl
+  최신 표본/정책: /var/lib/go100/cpu-observability/latest.json, policy.json
+  장애 자료: /var/lib/go100/cpu-observability/incidents/incident-*.json
+  조치 이력: /var/lib/go100/cpu-observability/actions/action-*.json
+  모든 JSON/JSONL은 0600, 전용 디렉터리는 0700.
+  로그는 최대 7일/총 512MiB. 용량 상한 도달 시 7일 이전에도 가장 오래된
+  전용 로그를 정리한다. 다른 업무 로그·DB·원본 데이터를 삭제하지 않는다.
+  장애 자료는 최대 7일/20개/64MiB, 조치 이력은 최대 7일/256개/4MiB.
+  기존 sysstat 10분 CPU 기록과 journal은 계속 활용한다.
+
+수집기 운영
+  systemctl status go100-cpu-observer.service
+  journalctl -u go100-cpu-observer.service --since '10 min ago' -n 50
+  수집기만 중지: systemctl disable --now go100-cpu-observer.service
+  수집기는 별도 slice, CPUQuota=10%(논리 CPU 한 개의 0.1), 낮은 우선순위,
+  MemoryMax=128MiB로 제한된다. collector의 scan_s/process_time_s에서 자체비용을 본다.
+  재부팅 후 자동 시작은 enabled 상태로 확인한다. 기존 거래 서비스는 재시작하지 않는다.
+
+세션 연결
+  AADS 공용 prompt asset과 root/repository AGENTS 안내가 이 절차를 가리킨다.
+  새 메시지/요청의 prompt compilation부터 적용된다. 진행 중이던 실행은
+  자동으로 프롬프트가 바뀌었다고 가정하지 않고 담당 세션에 이 진입점을 공유한다.
+  도구 접근 권한이 없는 세션은 접근 가능한 운영 담당에게 incident 자료를 요청한다.

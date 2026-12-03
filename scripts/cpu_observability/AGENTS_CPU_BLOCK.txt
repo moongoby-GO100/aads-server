@@ -1,0 +1,7 @@
+<!-- BEGIN GO100 CPU OBSERVABILITY 20261009 -->
+## 등록 운영 서버 CPU 문제 대응
+
+등록 운영 서버의 CPU 과부하·높은 load/PSI·수집 지연을 조사할 때 문제가 발생한 해당 서버에서 기존 승인된 실행 도구로 먼저 `aads-cpu status`와 `aads-cpu incident --minutes 30 --with-db`를 조회한다. 공용 명령은 각 적용 서버의 `/usr/local/bin/aads-cpu` (`go100-cpu` 호환), 절차는 `/opt/go100/CPU_INCIDENT_RUNBOOK.txt`, 최신 기록은 `/var/lib/go100/cpu-observability/latest.json`, 이력은 `/var/log/go100/cpu-observability/`에 있다. 서버 식별과 배포 여부는 policy.json/공용 fleet 보고서로 확인하며, 이 workspace 자체가 문제가 발생한 서버라고 가정하지 않는다.
+
+표본 freshness·CPU validity를 확인하고 PID+시작시각·service/cgroup·검증된 로컬 primary가 있으면 SQL 대기 근거도 연결해 원인을 좁힌다. PSI/할당량 throttle을 전체 CPU 100%와 혼동하지 않는다. 허용된 실제 비핵심 원인만 조치하고 전후 incident 및 `aads-cpu record-action`으로 증거를 남긴다. 주문·체결·계좌가 섞인 서비스 전체 제한/재시작, 오래된 PID 종료, 다른 담당 quota 변경은 조사만으로 승인된 것으로 해석하지 않는다. 수집기는 자동으로 거래 프로세스를 종료하거나 CPU 설정을 바꾸지 않는다. 내부 인자·환경·계좌·SQL 원문은 공유 자료에 포함하지 않는다.
+<!-- END GO100 CPU OBSERVABILITY 20261009 -->
