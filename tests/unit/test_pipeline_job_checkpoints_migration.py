@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-MIGRATION = ROOT / "migrations/deferred/20261104_pipeline_job_checkpoints.sql"
+MIGRATION = ROOT / "migrations/20261104_pipeline_job_checkpoints.sql"
 SQL = MIGRATION.read_text(encoding="utf-8")
 
 spec = importlib.util.spec_from_file_location("autoverify", ROOT / "scripts/release_migration_autoverify.py")
@@ -94,7 +94,9 @@ def test_guard_blocks_precede_their_create_statements():
     "patch 열은 암호문(v1)이다",
     "채팅 SQL 경로는 암호문만 보인다",
     "셸 접근으로 키를 일부러 읽는 것은 막지 않는다(잔여 위험)",
-    "migrations/ 로 옮기는 것은 키 설치 뒤 별도 단계",
+    "2026-12-04 보류를 해제했다",
+    "운영 적용은 schema_migrations 단계에서 승인 후 한다",
+    "키가 없으면 러너는 저장하지 않는다",
     "매시 17분",
     "scripts/prune_pipeline_job_checkpoints.sh",
     "SECURITY DEFINER",

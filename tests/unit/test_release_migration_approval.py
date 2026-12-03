@@ -368,9 +368,9 @@ def test_registration_preserves_current_task(monkeypatch):
 
 def test_draft_body_includes_full_header_and_objects(monkeypatch, capsys):
     root = ROOT
-    # 체크포인트 SQL 은 2026-11-05 교차 검토 반려로 migrations/deferred/ 에 보류 중이다(본문 fixture 로만 쓴다).
+    # 체크포인트 SQL 은 2026-12-04 보류를 해제해 migrations/ 에 있다(운영 적용은 schema_migrations 단계 승인 후).
     names = ['migrations/20261104_milestone_review_rejected_at.sql',
-             'migrations/deferred/20261104_pipeline_job_checkpoints.sql']
+             'migrations/20261104_pipeline_job_checkpoints.sql']
     items = [{'file': n, 'sha256': a.digest((root / n).read_bytes())} for n in names]
     state = dict(tenant_id='tenant', target_db='aads', ledger={}, document=None)
     monkeypatch.setattr(a, 'lookup', lambda sha, root: state)

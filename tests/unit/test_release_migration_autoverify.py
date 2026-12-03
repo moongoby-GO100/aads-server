@@ -76,7 +76,7 @@ def test_expected_objects_for_postcheck(tmp_path):
 
 def test_current_pending_migrations_are_additive():
     files = [ROOT / "migrations/20261104_milestone_review_rejected_at.sql",
-             ROOT / "migrations/deferred/20261104_pipeline_job_checkpoints.sql"]
+             ROOT / "migrations/20261104_pipeline_job_checkpoints.sql"]
     files = [f for f in files if f.exists()]
     assert av.classify_files(files) == []
 
@@ -182,7 +182,7 @@ def test_identifier_suffix_is_not_escape_prefix(identifier):
 def test_pending_migrations_remain_safe_with_escape_string_scanner():
     # 승인된 회귀 대체 기준: 저장소의 대기 마이그레이션과 위 안전/위험 사례.
     files = [ROOT / "migrations/20261104_milestone_review_rejected_at.sql",
-             ROOT / "migrations/deferred/20261104_pipeline_job_checkpoints.sql",
+             ROOT / "migrations/20261104_pipeline_job_checkpoints.sql",
              ROOT / "migrations/20261106_pipeline_jobs_model_default_null.sql"]
     assert all(path.is_file() for path in files)
     assert av.classify_files(files) == []
