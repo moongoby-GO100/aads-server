@@ -3077,7 +3077,7 @@ def detected_unavailable_fields(row: Mapping[str, Any]) -> dict[str, Any]:
             or not (reason.startswith(("http_", "probe_error:"))
                     or reason in {"probe_timeout", "probe_failed"})
             or not _is_text_model_candidate(provider, model_id, meta.get("raw"))
-            or any(token in model_id.lower() for token in ("embedding", "tts", "ocr"))):
+            or any(token in model_id.lower() for token in ("embed", "tts", "ocr"))):
         return {}
     label = {"http_429": "사용 한도 초과(429)", "probe_timeout": "모델 확인 시간 초과"}.get(reason)
     if label is None:

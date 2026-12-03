@@ -26,7 +26,8 @@ async def test_full_selector_and_active_only_show_blocked_without_enabling(monke
     monkeypatch.setattr(llm_models, 'list_registered_models', AsyncMock(return_value=[row, active]))
     for view in ('full', 'selector'):
         for active_only in (True, False):
-            models = (await llm_models.list_llm_models(None, active_only, view))['models']
+            # active_only=True 는 include_unavailable=True 옵트인일 때만 detected_unavailable 을 포함한다.
+            models = (await llm_models.list_llm_models(None, active_only, view, True))['models']
             assert len(models) == 2
             blocked = models[0]
             assert blocked['status'] == 'detected_unavailable'
@@ -37,9 +38,41 @@ async def test_full_selector_and_active_only_show_blocked_without_enabling(monke
     assert row == original
 
 
+@pytest.mark.asyncio
+async def test_active_only_default_has_no_detected_unavailable(monkeypatch):
+    active = dict(provider='mistral', model_id='normal', is_active=True,
+                  is_selectable=True, is_executable=True)
+    monkeypatch.setattr(llm_models, 'list_registered_models',
+                        AsyncMock(return_value=[candidate(), active]))
+    for view in ('full', 'selector'):
+        # (a) 기본(include_unavailable=False): 활성 행만, detected_unavailable 0행
+        models = (await llm_models.list_llm_models(None, True, view, False))['models']
+        assert [m['model_id'] for m in models] == ['normal']
+        assert all(m.get('status') != 'detected_unavailable' for m in models)
+        # (b) 옵트인: 포함
+        models = (await llm_models.list_llm_models(None, True, view, True))['models']
+        assert [m['model_id'] for m in models] == ['claude-fable-5-2', 'normal']
+        assert models[0]['status'] == 'detected_unavailable'
+
+
+@pytest.mark.parametrize('model_id', ['codestral-embed', 'mistral-embed'])
+@pytest.mark.parametrize('active_only,include_unavailable',
+                         [(True, False), (True, True), (False, False), (False, True)])
+@pytest.mark.asyncio
+async def test_embed_models_never_detected_unavailable(monkeypatch, model_id, active_only,
+                                                       include_unavailable):
+    # (c) embed 류는 어느 경우에도 detected_unavailable 표시가 없다.
+    row = {**candidate(), 'provider': 'mistral', 'model_id': model_id}
+    assert not registry.detected_unavailable_fields(row)
+    monkeypatch.setattr(llm_models, 'list_registered_models', AsyncMock(return_value=[row]))
+    models = (await llm_models.list_llm_models(None, active_only, 'full', include_unavailable))['models']
+    assert all(m.get('status') != 'detected_unavailable' for m in models)
+
+
 @pytest.mark.parametrize('change', [
     {'provider': 'openrouter'}, {'retired_at': '2026-12-01'},
-    {'model_id': 'claude-embedding'}, {'model_id': 'claude-tts'}, {'model_id': 'claude-ocr'},
+    {'model_id': 'claude-embedding'}, {'model_id': 'codestral-embed'}, {'model_id': 'mistral-embed'},
+    {'model_id': 'claude-tts'}, {'model_id': 'claude-ocr'},
     {'discovery_source': 'template'},
     {'metadata': {'activation_candidate': True, 'activation_review_reason': 'not_text_model'}},
     {'metadata': {'activation_candidate': True, 'activation_review_reason': 'no_runtime_key'}},
@@ -76,8 +109,8 @@ async def test_non_text_rows_absent_when_active_only_present_when_not(monkeypatc
     monkeypatch.setattr(llm_models, 'list_registered_models',
                         AsyncMock(return_value=[blocked, *non_text]))
 
-    # (a)+(b) active_only=True: non-text review rows are not rows at all; 429 text candidate is.
-    models = (await llm_models.list_llm_models(None, True, view))['models']
+    # (a)+(b) active_only=True+include_unavailable: non-text review rows are not rows at all; 429 text candidate is.
+    models = (await llm_models.list_llm_models(None, True, view, True))['models']
     assert not non_text_ids & {m['model_id'] for m in models}
     assert [m['model_id'] for m in models] == ['claude-fable-5-2']
     assert models[0]['status'] == 'detected_unavailable'

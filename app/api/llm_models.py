@@ -459,13 +459,17 @@ async def list_llm_models(
     provider: str | None = Query(None),
     active_only: bool = Query(False),
     view: str = Query("full", description="full | selector — selector 는 모델 선택기용 축약"),
+    include_unavailable: bool = Query(
+        False, description="active_only=true 에서도 감지됨·사용 불가(detected_unavailable) 행을 포함"),
 ) -> dict[str, Any]:
     # Include blocked discoveries only in this presentation API, never runtime queries.
+    # active_only=True 기본은 활성 행만 — detected_unavailable 은 옵트인(`is True`: 직접 호출 시 Query 객체 방지).
+    with_unavailable = include_unavailable is True
     rows = await list_registered_models(provider=provider, active_only=False)
     models = []
     for row in rows:
         blocked = detected_unavailable_fields(row)
-        if active_only and not row.get("is_active") and not blocked:
+        if active_only and not row.get("is_active") and not (blocked and with_unavailable):
             continue
         models.append({**row, **blocked})
     models = [row for row in models if row["provider"] not in DEFAULT_HIDDEN_PROVIDERS]
