@@ -190,6 +190,85 @@ async def test_failed_after_day(db):
     assert db.todos[0]['status'] == 'failed'
 
 
+@run_async
+async def test_error_preserves_manual_completed_without_status_audit(db):
+    db.jobs[0].update(status='error', phase='error')
+    await sync.sync_runner_todos()
+    todo = db.todos[0]
+    todo['status'] = 'completed'
+    todo['metadata'] = sync._append_audit(
+        {**todo['metadata'], 'updated_from': 'todo_write'},
+        action='status_change', source='todo_write', detail={'from': 'pending', 'to': 'completed'})
+    before = copy.deepcopy(todo)
+    writes = db.writes
+
+    await sync.sync_runner_todos()
+
+    assert todo == before
+    assert db.writes == writes
+    assert not any(a['source'] == 'runner_todo_sync' and a['action'] == 'status_change'
+                   for a in todo['metadata']['audit'])
+
+
+@pytest.mark.parametrize('terminal', ['skipped', 'failed'])
+@run_async
+async def test_error_preserves_manual_skipped_or_failed_without_status_audit(db, terminal):
+    db.jobs[0].update(status='error', phase='error')
+    await sync.sync_runner_todos()
+    todo = db.todos[0]
+    todo['status'] = terminal
+    todo['metadata']['updated_from'] = 'todo_write'
+    before = copy.deepcopy(todo)
+    writes = db.writes
+
+    await sync.sync_runner_todos()
+
+    assert todo == before
+    assert db.writes == writes
+    assert not any(a['source'] == 'runner_todo_sync' and a['action'] == 'status_change'
+                   for a in todo['metadata'].get('audit', []))
+
+
+@pytest.mark.parametrize('terminal', ['completed', 'skipped', 'failed'])
+@run_async
+async def test_system_terminal_still_follows_runner_state(db, terminal):
+    db.jobs[0].update(status='error', phase='error')
+    await sync.sync_runner_todos()
+    todo = db.todos[0]
+    todo['status'] = terminal
+    assert 'updated_from' not in todo['metadata']
+
+    await sync.sync_runner_todos()
+
+    assert todo['status'] == 'pending'
+    audit = todo['metadata']['audit'][-1]
+    assert (audit['action'], audit['source'], audit['from'], audit['to']) == (
+        'status_change', 'runner_todo_sync', terminal, 'pending')
+    db.jobs[0].update(status='done', phase='done')
+    await sync.sync_runner_todos()
+    assert todo['status'] == 'completed'
+
+
+@pytest.mark.parametrize('active', sync.ACTIVE)
+@pytest.mark.parametrize('terminal', ['completed', 'skipped', 'failed'])
+@run_async
+async def test_active_job_resynchronizes_manual_terminal(db, active, terminal):
+    db.jobs[0].update(status='error', phase='error')
+    await sync.sync_runner_todos()
+    todo = db.todos[0]
+    todo['status'] = terminal
+    todo['metadata']['updated_from'] = 'todo_write'
+    db.jobs[0].update(status=active, phase=active)
+
+    await sync.sync_runner_todos()
+
+    expected = 'pending' if active == 'queued' else 'in_progress'
+    assert todo['status'] == expected
+    audit = todo['metadata']['audit'][-1]
+    assert (audit['action'], audit['source'], audit['from'], audit['to']) == (
+        'status_change', 'runner_todo_sync', terminal, expected)
+
+
 def card():
     return dict(id=str(uuid4()), decision='approved', active=True,
                 action_summary='TITLE: 재작업 승인\nrunner-1234abcd', decided_at=NOW)

@@ -68,7 +68,8 @@ async def _lock(conn, *, wait=True):
     await conn.execute("SELECT pg_advisory_xact_lock(hashtext('runner_todo_sync'))")
 
 
-async def _save(conn, *, session_id, key, value, title, status, source, metadata, now, heartbeat=False, preserve_terminal=False):
+async def _save(conn, *, session_id, key, value, title, status, source, metadata, now, heartbeat=False,
+                preserve_terminal=False, preserve_manual_terminal=False):
     row = await conn.fetchrow(
         "SELECT * FROM chat_todo_items WHERE session_id=$1 AND metadata->>$2=$3 ORDER BY created_at LIMIT 1 FOR UPDATE",
         uuid.UUID(str(session_id)), key, value)
@@ -76,6 +77,11 @@ async def _save(conn, *, session_id, key, value, title, status, source, metadata
     if preserve_terminal and old and old['status'] in ('completed', 'skipped', 'failed'):
         return
     merged = _normalize_metadata(old.get('metadata') if old else {})
+    # Runner callers enable this only while the job is inactive; inspect the locked row
+    # before merging runner metadata or appending a status-change audit.
+    if (preserve_manual_terminal and old and old['status'] in ('completed', 'skipped', 'failed')
+            and merged.get('updated_from') == 'todo_write'):
+        return
     merged.update(metadata)
     if old and old['status'] != status:
         merged = _append_audit(merged, action='status_change', source='runner_todo_sync',
@@ -213,7 +219,7 @@ async def sync_runner_todos(*, lookback_hours=48) -> dict:
                 await _save(conn, session_id=job['chat_session_id'], key='runner_job_id', value=job['job_id'],
                             title=f"[{label}] {title_of(job.get('instruction'))} ({job['job_id']})",
                             status=status, source='runner_job', now=now, heartbeat=job['status'] in ACTIVE,
-                            metadata=job_meta)
+                            metadata=job_meta, preserve_manual_terminal=job['status'] not in ACTIVE)
             cards = await conn.fetch("SELECT * FROM chat_todo_items WHERE source='approved_card' AND status IN ('pending','in_progress')")
             for card in cards:
                 meta = _normalize_metadata(card['metadata'])
