@@ -971,7 +971,7 @@ async def is_approved(tool_name: str, tool_input: Dict[str, Any], session_id: st
         single   이 요청 하나 (work_key 정확히 일치)
         mission  같은 세션 + 같은 도구 + **같은 대상**
         session  같은 세션 + 같은 도구 (대상은 묻지 않는다)
-        project  같은 프로젝트 + 같은 도구 (**세션을 넘는다**)
+        project  같은 프로젝트 + 같은 도구 + 같은 대상 (**세션을 넘는다**)
         goal     그 목표가 살아 있는 동안 + 같은 도구
 
     2026-09-15 대표님 지시로 `session`·`project` 가 붙었다. 미션 범위가
@@ -998,7 +998,7 @@ async def is_approved(tool_name: str, tool_input: Dict[str, Any], session_id: st
     work_key = _work_key(session_id, tool_name, summary)
     target_key = _target_key(tool_input)
     goal_ids = await _active_goal_ids(session_id)
-    # 넓은 범위를 쓸 수 있는가. critical 이면 아래 두 절이 통째로 꺼진다.
+    # 넓은 범위를 쓸 수 있는가. critical 이면 goal·session·project가 꺼진다.
     wide_ok = (risk_level or "") != "critical"
     # db_safe_write 가 AADS 밖(GO100/KIS 등) DB 를 향하면 대상을 묻지 않는 넓은 범위
     # (goal·session)로는 통과시키지 않는다. 그 승인들은 project 라우팅이 생기기 전
@@ -1028,7 +1028,7 @@ async def is_approved(tool_name: str, tool_input: Dict[str, Any], session_id: st
                      AND requested_by = $2 AND action_type = $3
                      AND approval_scope->>'target' = $5
                      AND COALESCE(approval_scope->>'file_fp', '') IN ('', $8))
-                 OR (approval_scope->>'scope' = 'goal'
+                 OR ($6 AND approval_scope->>'scope' = 'goal'
                      AND action_type = $3
                      AND approval_scope->>'goal_id' = ANY($4::text[]))
                  -- 이 대화 동안: 같은 세션의 같은 도구면 대상을 묻지 않는다.
@@ -1041,6 +1041,8 @@ async def is_approved(tool_name: str, tool_input: Dict[str, Any], session_id: st
                  OR ($6 AND $7 <> '' AND approval_scope->>'scope' = 'project'
                      AND action_type = $3
                      AND UPPER(COALESCE(approval_scope->>'project', '')) = $7
+                     AND COALESCE(approval_scope->>'target', '') <> ''
+                     AND approval_scope->>'target' = $5
                      AND COALESCE(approval_scope->>'file_fp', '') IN ('', $8))
               )
             -- 넓은 것부터 쓴다. 좁은 승인을 남겨 두어야 그 대상에 다시
@@ -1062,15 +1064,34 @@ async def is_approved(tool_name: str, tool_input: Dict[str, Any], session_id: st
                 row["id"][:8], row["scope"], row["used"], row["max_executions"],
             )
             return False
-        # 쓴 횟수를 센다. 세지 않으면 상한이 장식이 된다.
+        # 횟수와 사용 주체를 한 번의 UPDATE로 함께 기록한다.
         await pool.execute(
-            "UPDATE agent_permission_requests "
-            "   SET approval_scope = jsonb_set(approval_scope, '{used}', "
-            "       to_jsonb(COALESCE((approval_scope->>'used')::int, 0) + 1), true), "
-            "       updated_at = now() "
-            " WHERE id = $1::uuid",
-            row["id"],
+            """
+            UPDATE agent_permission_requests
+               SET approval_scope = approval_scope || jsonb_build_object(
+                   'used', COALESCE((approval_scope->>'used')::int, 0) + 1,
+                   'last_used_by', $2::text, 'last_used_at', now(),
+                   'last_used_target', $3::text, 'last_used_tool', $4::text,
+                   'used_log', (
+                       SELECT COALESCE(jsonb_agg(entry ORDER BY ord), '[]'::jsonb)
+                       FROM (
+                           SELECT entry, ord FROM jsonb_array_elements(
+                               CASE WHEN jsonb_typeof(approval_scope->'used_log') = 'array'
+                                    THEN approval_scope->'used_log' ELSE '[]'::jsonb END
+                               || jsonb_build_array(jsonb_build_object(
+                                   'session', $2::text, 'target', $3::text,
+                                   'tool', $4::text, 'at', now()))
+                           ) WITH ORDINALITY AS history(entry, ord)
+                           ORDER BY ord DESC LIMIT 20
+                       ) recent
+                   )), updated_at = now()
+             WHERE id = $1::uuid
+            """,
+            row["id"], session_id, target_key, tool_name,
         )
+        logger.info("approval_used id=%s scope=%s session=%s tool=%s target=%s used=%s/%s",
+                    row["id"], row["scope"], session_id, tool_name, target_key,
+                    int(row["used"]) + 1, row["max_executions"] or 1)
         return True
     except Exception as exc:
         logger.warning("is_approved_failed error=%s", str(exc)[:160])
