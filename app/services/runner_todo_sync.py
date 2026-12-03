@@ -71,14 +71,14 @@ async def _save(conn, *, session_id, key, value, title, status, source, metadata
     if not old:
         await conn.execute(
             "INSERT INTO chat_todo_items(session_id,title,status,source,metadata,completed_at) VALUES($1,$2,$3,$4,$5::jsonb,"
-            "CASE WHEN $3 IN ('completed','skipped','failed') THEN NOW() ELSE NULL END)",
+            "CASE WHEN $3::varchar IN ('completed','skipped','failed') THEN NOW() ELSE NULL END)",
             uuid.UUID(str(session_id)), title, status, source, json.dumps(merged, ensure_ascii=False))
         return
     if (old['title'] != title or old['status'] != status or merged != _normalize_metadata(old['metadata'])
             or (heartbeat and now - old['updated_at'] >= timedelta(minutes=30))):
         await conn.execute(
             "UPDATE chat_todo_items SET title=$2,status=$3,metadata=$4::jsonb,updated_at=NOW(), "
-            "completed_at=CASE WHEN $3 IN ('completed','skipped','failed') THEN COALESCE(completed_at,NOW()) ELSE NULL END WHERE id=$1",
+            "completed_at=CASE WHEN $3::varchar IN ('completed','skipped','failed') THEN COALESCE(completed_at,NOW()) ELSE NULL END WHERE id=$1",
             old['id'], title, status, json.dumps(merged, ensure_ascii=False))
 
 

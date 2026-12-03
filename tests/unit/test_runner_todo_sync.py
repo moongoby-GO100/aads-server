@@ -29,6 +29,7 @@ class Connection:
         self.todos = []
         self.writes = 0
         self.locked = False
+        self.sqls = []
 
     @asynccontextmanager
     async def transaction(self):
@@ -42,6 +43,7 @@ class Connection:
         if 'pg_advisory_xact_lock' in sql:
             self.locked = True
             return
+        self.sqls.append(sql)
         self.writes += 1
         assert self.locked
         if sql.startswith('INSERT'):
@@ -324,3 +326,26 @@ async def test_card_terminal_change_after_scan_is_preserved(db, monkeypatch, ter
     assert db.todos[0]['status'] == terminal
     assert db.todos[0]['title'] == '사용자 결정'
     assert db.writes == before
+
+
+@run_async
+async def test_insert_sql_has_varchar_cast_for_case_condition(db):
+    await sync.sync_runner_todos()
+    insert_sqls = [sql for sql in db.sqls if sql.startswith('INSERT')]
+    assert len(insert_sqls) > 0
+    for sql in insert_sqls:
+        assert "$3::varchar IN ('completed','skipped','failed')" in sql, \
+            f"INSERT SQL missing $3::varchar cast: {sql}"
+
+
+@run_async
+async def test_update_sql_has_varchar_cast_for_case_condition(db):
+    db.jobs[0].update(status='done', phase='done')
+    await sync.sync_runner_todos()
+    db.jobs[0].update(status='running', phase='running', updated_at=NOW-timedelta(minutes=31))
+    await sync.sync_runner_todos()
+    update_sqls = [sql for sql in db.sqls if sql.startswith('UPDATE')]
+    assert len(update_sqls) > 0
+    for sql in update_sqls:
+        assert "$3::varchar IN ('completed','skipped','failed')" in sql, \
+            f"UPDATE SQL missing $3::varchar cast: {sql}"
