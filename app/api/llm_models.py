@@ -14,6 +14,7 @@ from app.core.db_pool import get_pool
 from app.services import cli_model_autoreg
 from app.services.model_registry import (
     DEFAULT_HIDDEN_PROVIDERS,
+    detected_unavailable_fields,
     build_chat_preference_key,
     classify_stored_discovery_run,
     get_model_freshness_report,
@@ -425,6 +426,7 @@ async def _fetch_last_registry_sync() -> dict[str, Any] | None:
 _SELECTOR_FIELDS = (
     "provider", "model_id", "display_name", "input_cost", "output_cost",
     "is_active", "is_selectable", "is_executable",
+    "status", "unavailable_reason", "next_retry_at",
     "release_date", "release_date_source", "release_date_verified_at",
 )
 # 채팅 페이지가 별칭 모델을 걸러낼 때 읽는 키들. canonical_model 이 빠지면
@@ -458,7 +460,14 @@ async def list_llm_models(
     active_only: bool = Query(False),
     view: str = Query("full", description="full | selector — selector 는 모델 선택기용 축약"),
 ) -> dict[str, Any]:
-    models = await list_registered_models(provider=provider, active_only=active_only)
+    # Include blocked discoveries only in this presentation API, never runtime queries.
+    rows = await list_registered_models(provider=provider, active_only=False)
+    models = []
+    for row in rows:
+        blocked = detected_unavailable_fields(row)
+        if active_only and not row.get("is_active") and not blocked:
+            continue
+        models.append({**row, **blocked})
     models = [row for row in models if row["provider"] not in DEFAULT_HIDDEN_PROVIDERS]
     # 기본값은 full 이다. 관리 화면 등 기존 호출부의 응답을 바꾸지 않는다.
     if str(view or "").strip().lower() == "selector":

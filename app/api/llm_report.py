@@ -12,7 +12,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from app.core.db_pool import get_pool
-from app.services.model_registry import DEFAULT_HIDDEN_PROVIDERS, _coerce_json_object
+from app.services.model_registry import DEFAULT_HIDDEN_PROVIDERS, _coerce_json_object, detected_unavailable_fields
 
 from fastapi import APIRouter, Query
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -641,6 +641,8 @@ def _model_feature_summary(model: dict[str, Any]) -> str:
 
 
 def _availability(model: dict[str, Any]) -> str:
+    if model.get("status") == "detected_unavailable":
+        return f"감지됨·사용 불가: {model.get('unavailable_reason')} / 재시도: {model.get('next_retry_at') or '미정'}"
     pricing = model.get("pricing") or {}
     prompt = _money_per_million(pricing.get("prompt"))
     completion = _money_per_million(pricing.get("completion"))
@@ -658,18 +660,23 @@ def _safe_text(value: Any) -> str:
 async def _fetch_registry_models() -> list[dict[str, Any]]:
     async with get_pool().acquire() as conn:
         rows = await conn.fetch(
-            "SELECT * FROM llm_models WHERE NOT (provider = ANY($1::text[]))",
+            "SELECT * FROM llm_models WHERE retired_at IS NULL AND NOT (provider = ANY($1::text[]))",
             list(DEFAULT_HIDDEN_PROVIDERS),
         )
     models = []
     for row in rows:
         if row["provider"] in DEFAULT_HIDDEN_PROVIDERS:
             continue
+        blocked = detected_unavailable_fields(row)
+        if row.get("retired_at") or (not row.get("is_active", True) and not blocked):
+            continue
         metadata = _coerce_json_object(row.get("metadata"))
         capabilities = _coerce_json_object(row.get("capabilities"))
         params = [name for name, flag in (("tools", "supports_tools"), ("reasoning", "supports_thinking")) if row.get(flag)]
         created = row.get("created_at")
         models.append({
+            **blocked,
+            "status": blocked.get("status", "active"),
             "id": f"{row['provider']}/{row['model_id']}",
             "name": row.get("display_name") or row["model_id"],
             "created": int(created.timestamp()) if created else 0,

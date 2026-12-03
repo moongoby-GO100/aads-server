@@ -3060,6 +3060,34 @@ def release_date_fields(metadata: Any) -> dict[str, Any]:
     return {"release_date": value, "release_date_source": source, "release_date_verified_at": verified}
 
 
+def detected_unavailable_fields(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Presentation only: a failed official text-model probe never grants execution."""
+    meta = _coerce_json_object(row.get("metadata"))
+    probe = _coerce_json_object(meta.get("activation_probe"))
+    source = str(row.get("discovery_source") or "")
+    reason = str(meta.get("activation_review_reason") or "")
+    provider = str(row.get("provider") or "")
+    model_id = str(row.get("model_id") or "")
+    if (provider in DEFAULT_HIDDEN_PROVIDERS or row.get("retired_at")
+            or row.get("verification_status") != "review_required"
+            or meta.get("activation_candidate") is not True
+            or not source.endswith(("_api", "_cli"))
+            or probe.get("status") != "failed"
+            or reason != probe.get("error")
+            or not (reason.startswith(("http_", "probe_error:"))
+                    or reason in {"probe_timeout", "probe_failed"})
+            or not _is_text_model_candidate(provider, model_id, meta.get("raw"))
+            or any(token in model_id.lower() for token in ("embedding", "tts", "ocr"))):
+        return {}
+    label = {"http_429": "사용 한도 초과(429)", "probe_timeout": "모델 확인 시간 초과"}.get(reason)
+    if label is None:
+        label = f"모델 실행 확인 실패({reason})"
+    retry = _probe_retry_due_at(probe)
+    return {"status": "detected_unavailable", "unavailable_reason": label,
+            "next_retry_at": retry.isoformat() if retry else None,
+            "is_active": False, "is_selectable": False, "is_executable": False}
+
+
 async def list_registered_models(*, provider: str | None = None, active_only: bool = False) -> list[dict[str, Any]]:
     cache_key = f"models:{normalize_provider(provider or '')}:{int(active_only)}"
     cached = _cache_get(cache_key)
