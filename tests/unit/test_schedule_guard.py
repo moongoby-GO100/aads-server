@@ -162,7 +162,17 @@ def test_read_only_command_passes(env):
 
 
 @pytest.fixture
-def execution(monkeypatch):
+def audit_storage(monkeypatch):
+    from app.services import redis_stream
+
+    monkeypatch.setattr(scheduler, "_GUARD_AUDIT_SEEN", {})
+    monkeypatch.setattr(scheduler, "_kst_today", lambda: "2026-12-04")
+    monkeypatch.setattr(scheduler, "_kst_hhmm", lambda: "06:17")
+    monkeypatch.setattr(redis_stream, "_get_redis", AsyncMock(side_effect=RuntimeError("Redis unavailable")))
+
+
+@pytest.fixture
+def execution(monkeypatch, audit_storage):
     run = AsyncMock(return_value="ok")
     structured = AsyncMock(return_value={"text": "ok", "stdout": "ok", "exit_code": 0})
     post = AsyncMock()
@@ -190,7 +200,8 @@ def test_execution_rechecks_audit_and_enforce(env, execution, monkeypatch, caplo
     execution[2].assert_awaited_once()
     report = execution[2].call_args.kwargs
     assert "[게이트 미통과 예약작업]" in report["body"]
-    assert report["status"] == ("error" if enforce else "done")
+    assert report["status"] == ("error" if enforce else "warning")
+    assert report["source"] == ("schedule_task" if enforce else "schedule_guard_audit")
 
 
 def test_unset_enforce_defaults_to_audit(env, execution, caplog):
@@ -228,13 +239,200 @@ def test_execution_rejects_changed_command_with_existing_approval(env, execution
     execution[0].assert_not_awaited()
 
 
-def test_audit_warning_survives_remote_execution_failure(env, execution):
+@pytest.mark.parametrize("report_enabled", [False, True])
+def test_audit_warning_survives_remote_execution_failure(env, execution, report_enabled):
     execution[0].side_effect = RuntimeError("remote failed")
     asyncio.run(scheduler._execute_scheduled_job("user_old", "remote_command", {
-        "command": COMMAND, "report_session_id": SESSION_ID, "report_to_session": False}))
-    report = execution[2].call_args.kwargs
-    assert report["status"] == "error"
-    assert "[게이트 미통과 예약작업]" in report["body"] and "remote failed" in report["body"]
+        "command": COMMAND, "report_session_id": SESSION_ID, "report_to_session": report_enabled}))
+    notice, = posted_reports(execution, "schedule_guard_audit")
+    assert notice["status"] == "warning"
+    assert "[게이트 미통과 예약작업]" in notice["body"]
+    results = posted_reports(execution, "schedule_task")
+    assert len(results) == int(report_enabled)
+    if report_enabled:
+        assert results[0]["status"] == "error"
+        assert results[0]["body"] == "remote failed"
+
+
+def execute_legacy(**changes):
+    cfg = {"project": "GO100", "command": COMMAND, "report_session_id": SESSION_ID,
+           "report_to_session": False}
+    cfg.update(changes)
+    asyncio.run(scheduler._execute_scheduled_job("user_legacy", "remote_command", cfg))
+
+
+def posted_reports(execution, source):
+    return [call.kwargs for call in execution[2].call_args_list if call.kwargs["source"] == source]
+
+
+def test_audit_notice_once_per_day(env, execution, caplog):
+    with caplog.at_level(logging.WARNING):
+        for _ in range(2):
+            execute_legacy()
+    notice, = posted_reports(execution, "schedule_guard_audit")
+    assert notice["title"] == "[게이트 미통과 예약작업] user_legacy"
+    assert notice["status"] == "warning"
+    assert notice["session_id"] == SESSION_ID and notice["project"] == "GO100"
+    assert notice["trigger_reaction"] is False
+    assert not posted_reports(execution, "schedule_task")
+    assert execution[0].await_count == 2
+    assert "scheduled_guard_audit_already_sent" in caplog.text
+
+
+@pytest.mark.parametrize("trigger_reaction", [False, True])
+def test_audit_keeps_unconditional_result_reports(env, execution, trigger_reaction):
+    for _ in range(2):
+        execute_legacy(report_to_session=True, trigger_session_reaction=trigger_reaction)
+    notice, = posted_reports(execution, "schedule_guard_audit")
+    results = posted_reports(execution, "schedule_task")
+    assert len(results) == 2
+    for report in results:
+        assert report["body"] == "ok" and notice["body"] not in report["body"]
+        assert report["status"] == "done"
+        assert report["trigger_reaction"] is trigger_reaction
+        assert report["metadata"] == {
+            "job_id": "user_legacy", "action_type": "remote_command", "schedule_callback": True}
+    assert execution[0].await_count == 2
+    execution[1].assert_not_awaited()
+
+
+@pytest.mark.parametrize("matches", [False, True])
+def test_audit_keeps_report_when_filter_and_telegram(env, execution, monkeypatch, matches):
+    bot = types.SimpleNamespace(is_ready=True, send_message=AsyncMock())
+    monkeypatch.setitem(sys.modules, "app.services.telegram_bot", types.SimpleNamespace(get_telegram_bot=lambda: bot))
+    # 결과 text 에는 매치 문자열이 있어도 판정 대상은 원래 stdout 이어야 한다.
+    execution[1].return_value = {"text": "ALERT original result", "stdout": "ALERT" if matches else "ok", "exit_code": 0}
+    for _ in range(2):
+        execute_legacy(report_to_session=True, report_when="ALERT", trigger_session_reaction=True)
+    assert len(posted_reports(execution, "schedule_guard_audit")) == 1
+    results = posted_reports(execution, "schedule_task")
+    assert len(results) == (2 if matches else 0)
+    assert bot.send_message.await_count == (2 if matches else 0)
+    assert execution[1].await_count == 2
+    execution[0].assert_not_awaited()
+    for report in results:
+        assert report["body"] == "ALERT original result" and report["trigger_reaction"] is True
+    for call in bot.send_message.call_args_list:
+        assert "게이트 미통과" not in call.args[0]
+
+
+def test_audit_notice_resumes_next_kst_day(env, execution, monkeypatch):
+    execute_legacy()
+    old_keys = set(scheduler._GUARD_AUDIT_SEEN)
+    assert len(old_keys) == 1
+    monkeypatch.setattr(scheduler, "_kst_today", lambda: "2026-12-05")
+    execute_legacy()
+    execute_legacy()
+    assert len(posted_reports(execution, "schedule_guard_audit")) == 2
+    assert old_keys.isdisjoint(scheduler._GUARD_AUDIT_SEEN)
+    assert all(key.endswith(":2026-12-05") for key in scheduler._GUARD_AUDIT_SEEN)
+
+
+def test_audit_notice_resumes_for_changed_command(env, execution):
+    # 요약 길이를 넘긴 접미사까지 전체 명령 해시에 포함한다.
+    command = COMMAND + " # " + "x" * 500
+    execute_legacy(command=command)
+    execute_legacy(command=command + "y")
+    execute_legacy(command=command)
+    notices = posted_reports(execution, "schedule_guard_audit")
+    assert len(notices) == 2
+    assert {n["metadata"]["command_sha256"] for n in notices} == {
+        hashlib.sha256(c.encode()).hexdigest() for c in (command, command + "y")}
+
+
+def test_audit_notice_redis_set_nx(env, execution, monkeypatch):
+    from app.services import redis_stream
+
+    redis = types.SimpleNamespace(set=AsyncMock(side_effect=[True, None]))
+    monkeypatch.setattr(redis_stream, "_get_redis", AsyncMock(return_value=redis))
+    execute_legacy()
+    execute_legacy()
+    assert len(posted_reports(execution, "schedule_guard_audit")) == 1
+    key = f"sched_guard_audit:user_legacy:{hashlib.sha256(COMMAND.encode()).hexdigest()}:2026-12-04"
+    assert redis.set.await_count == 2
+    for call in redis.set.call_args_list:
+        assert call.args == (key, "1")
+        assert call.kwargs == {"nx": True, "ex": 26 * 60 * 60}
+    assert scheduler._GUARD_AUDIT_SEEN == {}
+
+
+@pytest.mark.parametrize("failure", ["connect", "set"])
+def test_audit_redis_failure_uses_memory(env, execution, monkeypatch, failure):
+    from app.services import redis_stream
+
+    if failure == "set":
+        redis = types.SimpleNamespace(set=AsyncMock(side_effect=RuntimeError("SET failed")))
+        monkeypatch.setattr(redis_stream, "_get_redis", AsyncMock(return_value=redis))
+    execute_legacy()
+    execute_legacy()
+    assert len(posted_reports(execution, "schedule_guard_audit")) == 1
+    assert len(scheduler._GUARD_AUDIT_SEEN) == 1
+    assert execution[0].await_count == 2
+
+
+@pytest.mark.parametrize("failure", ["iterate", "delete", "lookup", "write"])
+def test_audit_memory_failure_still_reports(env, execution, monkeypatch, failure):
+    class BrokenStore(dict):
+        def __iter__(self):
+            if failure == "iterate":
+                raise RuntimeError("iteration failed")
+            return super().__iter__()
+
+        def __delitem__(self, key):
+            if failure == "delete":
+                raise RuntimeError("delete failed")
+            return super().__delitem__(key)
+
+        def __contains__(self, key):
+            if failure == "lookup":
+                raise RuntimeError("lookup failed")
+            return super().__contains__(key)
+
+        def __setitem__(self, key, value):
+            if failure == "write":
+                raise RuntimeError("write failed")
+            return super().__setitem__(key, value)
+
+    monkeypatch.setattr(scheduler, "_GUARD_AUDIT_SEEN", BrokenStore({"old:2026-12-03": True}))
+    execute_legacy()
+    execute_legacy()
+    assert len(posted_reports(execution, "schedule_guard_audit")) == 2
+    assert execution[0].await_count == 2
+
+
+def test_enforce_reports_full_note_then_one_line(env, execution, monkeypatch):
+    monkeypatch.setenv("SCHEDULE_GUARD_ENFORCE", "1")
+    for _ in range(2):
+        execute_legacy(report_when="never_matches")
+    execution[0].assert_not_awaited()
+    execution[1].assert_not_awaited()
+    assert not posted_reports(execution, "schedule_guard_audit")
+    first, repeated = posted_reports(execution, "schedule_task")
+    assert first["body"].startswith("[게이트 미통과 예약작업] user_legacy GO100:")
+    assert "강제 모드: 실행하지 않음" in first["body"]
+    assert first["body"].count("[게이트 미통과 예약작업]") == 1
+    assert repeated["body"] == "[게이트 차단 반복] user_legacy KST 06:17"
+    assert first["body"] not in repeated["body"] and "\n" not in repeated["body"]
+    assert all(r["status"] == "error" for r in (first, repeated))
+
+
+def test_audit_notice_without_session_only_logs(env, execution, caplog):
+    with caplog.at_level(logging.WARNING):
+        execute_legacy(report_session_id="")
+    execution[0].assert_awaited_once()
+    execution[2].assert_not_awaited()
+    assert scheduler._GUARD_AUDIT_SEEN == {}
+    assert "scheduled_guard_audit_no_session" in caplog.text
+
+
+def test_audit_notice_failure_does_not_block_result(env, execution, caplog):
+    execution[2].side_effect = [RuntimeError("notice failed"), None]
+    with caplog.at_level(logging.WARNING):
+        execute_legacy(report_to_session=True)
+    execution[0].assert_awaited_once()
+    result, = posted_reports(execution, "schedule_task")
+    assert result["body"] == "ok" and result["status"] == "done"
+    assert "scheduled_guard_audit_notice_failed" in caplog.text
 
 
 def test_real_request_persists_binding_and_full_hash_dedup(monkeypatch):

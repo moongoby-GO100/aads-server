@@ -306,6 +306,70 @@ async def _scheduled_guard_reason(job_id: str, action_config: Dict[str, Any], se
     return ("" if approved else reason or "실매매 승인 필요"), risk
 
 
+_GUARD_AUDIT_SEEN: Dict[str, bool] = {}
+
+
+def _kst_today() -> str:
+    return datetime.now(ZoneInfo("Asia/Seoul")).date().isoformat()
+
+
+def _kst_hhmm() -> str:
+    return datetime.now(ZoneInfo("Asia/Seoul")).strftime("%H:%M")
+
+
+async def _mark_once(key: str) -> bool:
+    """Redis 우선 일일 중복 방지. 저장소가 모두 실패하면 보고를 허용한다."""
+    try:
+        from app.services.redis_stream import _get_redis
+
+        redis = await _get_redis()
+        return bool(await redis.set(key, "1", nx=True, ex=26 * 60 * 60))
+    except Exception as exc:
+        logger.warning("scheduled_guard_audit_redis_failed: key=%s err=%s", key, exc)
+
+    try:
+        today_suffix = f":{_kst_today()}"
+        for old_key in tuple(_GUARD_AUDIT_SEEN):
+            if not old_key.endswith(today_suffix):
+                del _GUARD_AUDIT_SEEN[old_key]
+        if key in _GUARD_AUDIT_SEEN:
+            return False
+        _GUARD_AUDIT_SEEN[key] = True
+        return True
+    except Exception as exc:
+        logger.warning("scheduled_guard_audit_memory_failed: key=%s err=%s", key, exc)
+        return True
+
+
+async def _post_guard_audit_notice(
+    job_id: str, project: str, guard_note: str, report_session_id: str, command_sha256: str
+):
+    """실행 결과 보고와 독립된 감사 알림. 실패해도 예약 명령은 계속 실행한다."""
+    try:
+        if not report_session_id:
+            logger.warning("scheduled_guard_audit_no_session: %s", guard_note)
+            return
+        key = f"sched_guard_audit:{job_id}:{command_sha256}:{_kst_today()}"
+        if not await _mark_once(key):
+            logger.warning("scheduled_guard_audit_already_sent: %s", guard_note)
+            return
+        from app.services.session_reporter import post_session_report
+
+        await post_session_report(
+            session_id=report_session_id,
+            title=f"[게이트 미통과 예약작업] {job_id}",
+            body=guard_note,
+            status="warning",
+            source="schedule_guard_audit",
+            project=project,
+            metadata={"job_id": job_id, "command_sha256": command_sha256},
+            intent="auto_report",
+            trigger_reaction=False,
+        )
+    except Exception as exc:
+        logger.warning("scheduled_guard_audit_notice_failed: job=%s err=%s", job_id, exc)
+
+
 async def _execute_scheduled_job(job_id: str, action_type: str, action_config: Dict[str, Any]):
     """예약 작업 실행 핸들러."""
     report_session_id = ""
@@ -313,7 +377,6 @@ async def _execute_scheduled_job(job_id: str, action_type: str, action_config: D
     trigger_session_reaction = False
     report_when = ""
     judge_target: Optional[str] = None  # report_when 판정 대상. None=억제 금지
-    guard_note = ""
     guard_blocked = False
     action_config = dict(action_config or {})
     callback_meta = {
@@ -344,10 +407,20 @@ async def _execute_scheduled_job(job_id: str, action_type: str, action_config: D
                 mode = "강제 모드: 실행하지 않음" if guard_blocked else "감사 모드: 실행 계속"
                 guard_note = f"[게이트 미통과 예약작업] {job_id} {project}: {guard_reason} ({mode})"
                 logger.warning("scheduled_guard_unapproved: %s", guard_note)
-                report_enabled = True
-                callback_meta.update(schedule_guard_passed=False, schedule_guard_enforced=guard_blocked)
+                command_sha256 = _schedule_guard_scope(job_id, action_config)["command_sha256"]
+                if not guard_blocked:
+                    await _post_guard_audit_notice(
+                        job_id, project, guard_note, report_session_id, command_sha256
+                    )
             if guard_blocked:
-                result = guard_note
+                key = f"sched_guard_audit:{job_id}:{command_sha256}:{_kst_today()}"
+                result = (
+                    guard_note if await _mark_once(key)
+                    else f"[게이트 차단 반복] {job_id} KST {_kst_hhmm()}"
+                )
+                report_enabled = True
+                report_when = ""
+                callback_meta.update(schedule_guard_passed=False, schedule_guard_enforced=True)
             elif report_when:
                 # 구조화 결과의 stdout 에만 판정한다 — 명령 에코는 대상에 없다.
                 from app.api.ceo_chat_tools import run_remote_command_structured
@@ -383,11 +456,6 @@ async def _execute_scheduled_job(job_id: str, action_type: str, action_config: D
 
         if action_type != "remote_command":
             judge_target = str(result if result is not None else "")
-        if guard_note:
-            # 감사 경고는 조건부 보고 필터·보고 끄기로 숨길 수 없다.
-            if not guard_blocked:
-                result = f"{guard_note}\n{result}"
-            report_when = ""
         should_report, report_note = await _should_report_with_note(
             job_id, report_when, result, judge_target
         )
@@ -436,7 +504,7 @@ async def _execute_scheduled_job(job_id: str, action_type: str, action_config: D
                 await post_session_report(
                     session_id=report_session_id,
                     title=f"예약 작업 실패: {job_id}",
-                    body=(f"{guard_note}\n{e}" if guard_note else str(e))[:4000],
+                    body=str(e)[:4000],
                     status="error",
                     source="schedule_task",
                     project=str(action_config.get("project") or "AADS"),
