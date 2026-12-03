@@ -15,6 +15,7 @@ from app.services import runner_todo_sync as sync
 
 NOW = datetime.now(timezone.utc)
 SID = str(uuid4())
+SID2 = str(uuid4())
 
 
 def job(status='queued', **kwargs):
@@ -32,6 +33,8 @@ class Connection:
         self.sqls = []
         self.goals = {}
         self.goal_queries = 0
+        self.link_queries = 0
+        self.link_args = []
 
     @asynccontextmanager
     async def transaction(self):
@@ -84,7 +87,14 @@ class Connection:
             return [copy.deepcopy(j) for j in self.jobs if j['chat_session_id'] is not None
                     and (j['status'] in statuses or j['updated_at'] >= cutoff)]
         if 'instruction ~' in sql:
-            return [copy.deepcopy(j) for j in self.jobs if str(j['chat_session_id']) == args[0]]
+            # 후속 job 일괄 조회: args[0] = 세션 id 목록. '\s*:' 접두 필터는 흉내 내지 않는다 —
+            # 최종 판정은 LINK(^ 앵커)가 한다. 정렬은 SQL 의 ORDER BY created_at,job_id.
+            self.link_queries += 1
+            self.link_args.append(args[0])
+            assert isinstance(args[0], list) and all(isinstance(s, str) for s in args[0])
+            rows = [j for j in self.jobs if j['chat_session_id'] is not None
+                    and str(j['chat_session_id']) in args[0]]
+            return [copy.deepcopy(j) for j in sorted(rows, key=lambda j: (j['created_at'], j['job_id']))]
         sid, cutoff = args
         return [copy.deepcopy(j) for j in self.jobs if str(j['chat_session_id']) == sid
                 and (j['created_at'] <= cutoff if 'created_at <=' in sql else j['created_at'] > cutoff)]
@@ -437,3 +447,109 @@ async def test_approved_card_gets_priority_from_text(db):
     plain['id'] = str(uuid4())
     await sync.ensure_approved_card_todos(db, SID, [plain])
     assert 'priority' not in db.todos[1]['metadata']
+
+
+# ── 후속 job 조회는 사이클당 최대 1회 (실패 job 수만큼 N+1 조회하던 것을 일괄 조회로) ──
+
+def failed_job(job_id, session=SID, status='review_failed'):
+    item = job(status)
+    item.update(job_id=job_id, chat_session_id=session, instruction=f'TITLE: 실패 {job_id}')
+    return item
+
+
+def successor_job(job_id, parent, session=SID, link='RETRY_OF_LINK', **kwargs):
+    item = job()
+    item.update(job_id=job_id, chat_session_id=session, instruction=f'{link}: {parent}', **kwargs)
+    return item
+
+
+def runner_todos(db):
+    return {t['metadata']['runner_job_id']: t for t in db.todos if t['source'] == 'runner_job'}
+
+
+@run_async
+async def test_no_failed_jobs_means_no_link_query(db):
+    jobs = []
+    for n, status in enumerate(['queued', 'running', 'awaiting_approval', 'done']):
+        item = job(status)
+        # 실패 job 이 아니면 본문에 링크가 있어도 후속 조회 대상이 아니다.
+        item.update(job_id=f'runner-1000000{n}', instruction='TITLE: 업무\nRETRY_OF_LINK: runner-f0000001')
+        jobs.append(item)
+    db.jobs = jobs
+    await sync.sync_runner_todos()
+    assert db.link_queries == 0
+    assert len(db.todos) == 4
+
+
+@run_async
+async def test_many_failed_jobs_across_sessions_use_one_link_query(db):
+    f1, f2, f3 = (failed_job(f'runner-f000000{n}') for n in (1, 2, 3))
+    f4, f5 = (failed_job(f'runner-f000000{n}', SID2, 'error') for n in (4, 5))
+    db.jobs = [
+        f1, f2, f3, f4, f5,
+        successor_job('runner-a0000001', f1['job_id']),
+        successor_job('runner-a0000002', f4['job_id'], SID2, 'REWORK_OF'),
+        # 다른 세션의 같은 링크는 후속으로 인정하지 않는다 (색인 키에 세션이 들어 있다).
+        successor_job('runner-a0000003', f5['job_id'], SID, 'AUTO_REWORK_OF'),
+    ]
+    await sync.sync_runner_todos()
+    assert db.link_queries == 1
+    assert db.link_args == [sorted([SID, SID2])]
+    todos = runner_todos(db)
+    for parent, successor in [(f1, 'runner-a0000001'), (f4, 'runner-a0000002')]:
+        assert todos[parent['job_id']]['status'] == 'skipped'
+        assert todos[parent['job_id']]['metadata']['reason'] == f'재작업 {successor} 로 이어짐'
+    for pending in (f2, f3, f5):
+        assert todos[pending['job_id']]['status'] == 'pending'
+        assert todos[pending['job_id']]['metadata']['reason'] == ''
+    # 사이클마다 정확히 1회 — job 수에 비례하지 않는다.
+    await sync.sync_runner_todos()
+    assert db.link_queries == 2
+
+
+@run_async
+async def test_first_successor_by_created_at_is_used_in_reason(db):
+    parent = failed_job('runner-f0000001')
+    early = successor_job('runner-a0000009', parent['job_id'], created_at=NOW-timedelta(minutes=50))
+    late = successor_job('runner-a0000001', parent['job_id'], link='REWORK_OF', created_at=NOW-timedelta(minutes=30))
+    tied = successor_job('runner-a0000005', parent['job_id'], created_at=NOW-timedelta(minutes=30))
+    db.jobs = [late, tied, parent, early]
+    await sync.sync_runner_todos()
+    # job_id 순서(a…1 < a…9)가 아니라 created_at 순서가 우선한다.
+    assert runner_todos(db)[parent['job_id']]['metadata']['reason'] == '재작업 runner-a0000009 로 이어짐'
+    db.jobs = [late, tied, parent]
+    await sync.sync_runner_todos()
+    # created_at 이 같으면 job_id 순.
+    assert runner_todos(db)[parent['job_id']]['metadata']['reason'] == '재작업 runner-a0000001 로 이어짐'
+    assert db.link_queries == 2
+
+
+@run_async
+async def test_successor_outside_lookback_is_recognized_without_todo(db):
+    parent = failed_job('runner-f0000001')
+    old = successor_job('runner-a0000001', parent['job_id'], status='done', phase='done',
+                        updated_at=NOW-timedelta(hours=72))
+    db.jobs = [parent, old]
+    await sync.sync_runner_todos()
+    assert db.link_queries == 1
+    assert set(runner_todos(db)) == {parent['job_id']}  # 후속 job 의 TODO 는 만들지 않는다
+    todo = runner_todos(db)[parent['job_id']]
+    assert todo['status'] == 'skipped'
+    assert todo['metadata']['reason'] == '재작업 runner-a0000001 로 이어짐'
+
+
+@pytest.mark.parametrize('instruction, expected', [
+    ('RETRY_OF_LINK: runner-f0000001', 'skipped'),
+    ('TITLE: 후속\n  AUTO_REWORK_OF : runner-f0000001\n본문', 'skipped'),
+    ('TITLE: 후속\n참고: RETRY_OF_LINK: runner-f0000001 를 볼 것', 'pending'),
+    ('TITLE: 후속 REWORK_OF: runner-f0000001', 'pending'),
+])
+@run_async
+async def test_link_must_start_a_line(db, instruction, expected):
+    parent = failed_job('runner-f0000001')
+    successor = successor_job('runner-a0000001', parent['job_id'])
+    successor['instruction'] = instruction
+    db.jobs = [parent, successor]
+    await sync.sync_runner_todos()
+    assert db.link_queries == 1
+    assert runner_todos(db)[parent['job_id']]['status'] == expected

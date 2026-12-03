@@ -150,6 +150,36 @@ async def ensure_approved_card_todos(conn, session_id, rows):
                         metadata=card_meta)
 
 
+FAILED = ('error', 'review_failed')
+
+
+def is_failed(job):
+    """state_of 가 후속 job 을 찾는 대상(실패 job)과 같은 판정."""
+    return job['status'] in FAILED or job.get('phase') in FAILED
+
+
+async def _link_index(conn, jobs):
+    """실패 job 의 후속(재작업) job 색인 {(세션 id, 부모 job_id): [후속 행 …]} — 사이클당 최대 1회 조회.
+
+    실패 job 이 없으면 조회하지 않는다. lookback 제한을 두지 않는다: 후속 job 이 lookback 밖이어도
+    찾아야 한다(이 결과로 TODO 를 만들지는 않는다). SQL 의 정규식은 후보를 줄이는 거친 필터일 뿐이고,
+    최종 판정은 state_of 와 같은 LINK(^ 앵커·re.M)가 한다. 행 순서(created_at, job_id)는 유지한다.
+    """
+    sessions = sorted({str(j['chat_session_id']) for j in jobs if is_failed(j)})
+    if not sessions:
+        return {}
+    index = {}
+    for row in await conn.fetch(
+            "SELECT job_id,chat_session_id,instruction FROM pipeline_jobs "
+            "WHERE chat_session_id = ANY($1::text[]) "
+            r"AND instruction ~ '(RETRY_OF_LINK|REWORK_OF|AUTO_REWORK_OF)\s*:' "
+            "ORDER BY created_at,job_id", sessions):
+        row = dict(row)
+        for parent in set(LINK.findall(row.get('instruction') or '')):
+            index.setdefault((str(row['chat_session_id']), parent), []).append(row)
+    return index
+
+
 async def sync_runner_todos(*, lookback_hours=48) -> dict:
     if not enabled():
         return {'enabled': False}
@@ -167,13 +197,12 @@ async def sync_runner_todos(*, lookback_hours=48) -> dict:
             if goal_ids:
                 goal_priority = {r['id']: str(r['priority'] or '').strip().upper() for r in await conn.fetch(
                     "SELECT id::text AS id, priority FROM goals WHERE id = ANY($1::uuid[])", sorted(goal_ids))}
+            # Successors may be outside the lookback; do not create TODOs for them.
+            # job 마다 조회하지 않는다 — 실패 job 의 세션 전체를 사이클당 1회(없으면 0회) 조회해 색인한다.
+            link_index = await _link_index(conn, jobs)
             for job in jobs:
-                # Successors may be outside the lookback; do not create TODOs for them.
-                linked = await conn.fetch(
-                    "SELECT job_id,chat_session_id,instruction FROM pipeline_jobs WHERE chat_session_id=$1 "
-                    "AND instruction ~ $2 ORDER BY created_at,job_id",
-                    str(job['chat_session_id']), r'(RETRY_OF_LINK|REWORK_OF|AUTO_REWORK_OF)\s*:\s*' + job['job_id']) if job['status'] in ('error', 'review_failed') or job.get('phase') in ('error', 'review_failed') else []
-                status, label, reason = state_of(job, [dict(j) for j in linked], now)
+                linked = link_index.get((str(job['chat_session_id']), job['job_id']), []) if is_failed(job) else []
+                status, label, reason = state_of(job, linked, now)
                 job_meta = {'runner_job_id': job['job_id'], 'runner_phase': job.get('phase'),
                             'runner_status': job['status'], 'kind': 'runner_job', 'reason': reason}
                 # 값이 없으면 키를 넣지 않는다 — 기존 행의 metadata 가 바뀌어 매번 UPDATE 되는 것을 막는다.
