@@ -716,19 +716,38 @@ def test_other_insert_errors_are_still_requeued(monkeypatch, fresh_schema_state)
     assert len(tracker._USAGE_LOG_BUFFER) == 1
 
 
-def test_migration_guarantees_cost_usd_nullable_and_passes_destructive_gate():
+def test_migration_guarantees_cost_usd_nullable_and_passes_destructive_gate(tmp_path):
     up = (ROOT / "migrations" / "20260930_oauth_usage_cost_basis.sql").read_text(encoding="utf-8")
     drop_nn = up.index("ALTER COLUMN cost_usd DROP NOT NULL")
     assert drop_nn < up.index("SET cost_usd = NULL")
     gate = (ROOT / "scripts" / "apply_release_migrations.sh").read_text(encoding="utf-8")
-    start = gate.index("destructive_reason() {")
-    fn = gate[start:gate.index("\n}\n", start) + 3]
-    r = subprocess.run(
-        ["bash", "-c", fn + 'destructive_reason "$1"', "_",
-         str(ROOT / "migrations" / "20260930_oauth_usage_cost_basis.sql")],
-        capture_output=True, text=True, timeout=30,
-    )
+
+    # destructive_reason 은 같은 파일의 legacy_destructive_reason 을 부르고, 파이썬 판정기를
+    # dirname "${BASH_SOURCE[0]}" 기준으로 찾는다. 그래서 두 함수를 함께 잘라야 하고(한쪽이라도
+    # 없으면 index 가 ValueError 로 실패), `bash -c` 는 BASH_SOURCE[0] 이 비어 dirname 이 "." 가
+    # 되므로 scripts/ 에서 실행해야 한다. "destructive_reason() {" 는 "legacy_..." 의 부분
+    # 문자열이기도 해서 줄머리("\n")를 붙여 찾는다.
+    def cut(header: str) -> str:
+        start = gate.index(header)
+        return gate[start:gate.index("\n}\n", start) + 3].lstrip("\n")
+
+    fn = cut("legacy_destructive_reason() {") + cut("\ndestructive_reason() {")
+
+    def run_gate(sql: Path) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["bash", "-c", fn + 'destructive_reason "$1"', "_", str(sql)],
+            capture_output=True, text=True, timeout=30, cwd=str(ROOT / "scripts"),
+        )
+
+    r = run_gate(ROOT / "migrations" / "20260930_oauth_usage_cost_basis.sql")
     assert r.returncode == 0 and r.stdout.strip() == "", r.stdout + r.stderr
+
+    # 음성 대조: 함수가 조용히 빈 출력만 내는 고장(파일 못 찾음 등)을 통과로 착각하지 않도록,
+    # 명백히 파괴적인 SQL 은 반드시 무엇인가를 출력해야 한다. (rc 는 보지 않는다 — 출력이 기준.)
+    bad = tmp_path / "destructive.sql"
+    bad.write_text("DROP TABLE oauth_usage_log;\n", encoding="utf-8")
+    neg = run_gate(bad)
+    assert neg.stdout.strip() != "", f"rc={neg.returncode} stderr={neg.stderr}"
 
 
 # ── rework 1: 모델 SDK 경로 비용출처 판정 (리뷰 지적 6) ─────────────────
