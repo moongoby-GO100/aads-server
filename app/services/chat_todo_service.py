@@ -630,7 +630,9 @@ async def create_todo_items(
                     "SELECT * FROM chat_todo_items WHERE session_id=$1 AND status IN ('pending','in_progress') "
                     "AND lower(regexp_replace(btrim(title), '\\s+', ' ', 'g'))=$2 LIMIT 1",
                     sid, _normalize_text(title))
-                if existing:
+                # Policy broadcasts deduplicate by entry_key/revision under a
+                # session lock in handover_store, so equal titles may be new policy.
+                if existing and source != "policy_broadcast":
                     rows.append(_normalize_todo_row(existing))
                     continue
             item_metadata = _normalize_metadata(metadata)

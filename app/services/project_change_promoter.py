@@ -64,6 +64,18 @@ def _trim(text: Any, limit: int) -> str:
     return clean[:limit]
 
 
+def _instruction_title(instruction: str) -> str:
+    """Prefer TITLE; runner control headers are not project change titles."""
+    lines = [line.strip() for line in instruction.splitlines() if line.strip()]
+    for line in lines:
+        if line.startswith("TITLE:") and line[6:].strip():
+            return _trim(line[6:], 180)
+    for line in lines:
+        if not re.match(r"^[A-Z_]+(?:\s*:|$)", line):
+            return _trim(line, 180)
+    return ""
+
+
 def extract_changed_files(git_diff: str) -> list[str]:
     """git diff에서 변경 파일 경로를 안정적으로 추출한다."""
     files: list[str] = []
@@ -129,44 +141,40 @@ def classify_pipeline_job(row: Any) -> list[PromotedChange]:
     if not categories:
         return []
 
-    instruction_preview = _trim(instruction, 180)
+    instruction_preview = _instruction_title(instruction)
     file_preview = files[:8]
     evidence = {
         "source": "pipeline_jobs",
         "job_id": job_id,
         "status": status,
         "instruction": instruction_preview,
+        "categories": categories,
         "files": file_preview,
         "review": _trim(review_feedback, 220),
         "result": _trim(result_output, 220),
     }
     detail = json.dumps(evidence, ensure_ascii=False, sort_keys=True)
 
-    changes: list[PromotedChange] = []
-    for category in categories:
-        if category == "architecture_decision":
-            subject = f"{project} 구조 변경 감지: {instruction_preview or job_id}"
-        elif category == "feature_change":
-            subject = f"{project} 기능 변경 감지: {instruction_preview or job_id}"
-        elif category == "api_contract":
-            subject = f"{project} API 계약 변경 감지: {instruction_preview or job_id}"
-        else:
-            subject = f"{project} 데이터 모델 변경 감지: {instruction_preview or job_id}"
-
-        confidence = 0.9 if files else 0.78
-        changes.append(
-            PromotedChange(
-                project=project,
-                category=category,
-                subject=subject[:300],
-                detail=detail,
-                confidence=confidence,
-                tags=["project_change_promoter", "pipeline_job", job_id, category, project],
-                source_job_id=job_id,
-            )
+    category = next(category for category in (
+        "architecture_decision", "data_model_change", "api_contract", "feature_change",
+    ) if category in categories)
+    label = {
+        "architecture_decision": "구조",
+        "data_model_change": "데이터 모델",
+        "api_contract": "API 계약",
+        "feature_change": "기능",
+    }[category]
+    return [
+        PromotedChange(
+            project=project,
+            category=category,
+            subject=f"{project} {label} 변경 감지: {instruction_preview or job_id}"[:300],
+            detail=detail,
+            confidence=0.9 if files else 0.78,
+            tags=["project_change_promoter", "pipeline_job", job_id, *categories, project],
+            source_job_id=job_id,
         )
-
-    return changes
+    ]
 
 
 def classify_memory_fact(row: Any) -> list[PromotedChange]:

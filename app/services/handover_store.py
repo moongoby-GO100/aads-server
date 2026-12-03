@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 from contextlib import asynccontextmanager
@@ -16,6 +17,8 @@ from typing import Any, AsyncIterator, Iterable
 import asyncpg
 
 from app.core.project_config import normalize_project_label
+
+logger = logging.getLogger(__name__)
 
 ENTRY_TYPES = frozenset({"status", "decision", "task", "risk", "verification", "note"})
 ENTRY_STATUSES = frozenset({"active", "resolved", "superseded", "archived"})
@@ -304,7 +307,90 @@ async def upsert_handover_entry(
                 serialized["revision"], json.dumps(serialized, ensure_ascii=False),
                 change_summary, changed_by,
             )
-            return serialized, True
+    # Optional propagation runs only after the ledger transaction has committed.
+    # An unchanged save returned above and must never broadcast again.
+    policy_broadcast = serialized["metadata"].get("policy_broadcast")
+    if policy_broadcast is True or policy_broadcast == "true":
+        try:
+            await _broadcast_policy_todos(serialized, pool=pool)
+        except Exception:
+            logger.exception("policy_broadcast_failed entry_key=%s", stable_key)
+    return serialized, True
+
+
+async def _broadcast_policy_todos(entry: dict[str, Any], *, pool: Any | None = None) -> None:
+    """Append one impact-check TODO per active peer session and ledger revision."""
+    from app.services.chat_service import _workspace_project_key_from_context
+    from app.services.chat_todo_service import create_todo_items
+
+    tenant_id = entry["tenant_id"]
+    async with _connection(pool) as conn:
+        workspaces = await conn.fetch(
+            "SELECT id, name, settings FROM chat_workspaces WHERE tenant_id = $1::uuid",
+            tenant_id,
+        )
+        workspace_ids = [
+            workspace["id"] for workspace in workspaces
+            if _workspace_project_key_from_context(
+                workspace["name"], _json_object(workspace["settings"]),
+            ) == entry["project_key"]
+        ]
+        if not workspace_ids:
+            return
+        sessions = await conn.fetch(
+            """
+            SELECT id FROM chat_sessions
+            WHERE tenant_id = $1::uuid
+              AND workspace_id = ANY($2::uuid[])
+              AND updated_at >= NOW() - interval '14 days'
+              AND ($3::uuid IS NULL OR id <> $3::uuid)
+            ORDER BY updated_at DESC, id
+            LIMIT 50
+            """,
+            tenant_id, workspace_ids, entry.get("source_session_id"),
+        )
+        for session in sessions[:50]:
+            session_id = str(session["id"])
+            try:
+                async with conn.transaction():
+                    # Serialize check + insert across concurrent broadcasts.
+                    locked = await conn.fetchrow(
+                        "SELECT id FROM chat_sessions WHERE id=$1::uuid "
+                        "AND tenant_id=$2::uuid FOR UPDATE",
+                        session_id, tenant_id,
+                    )
+                    if locked is None:
+                        continue
+                    exists = await conn.fetchval(
+                        """
+                        SELECT EXISTS (
+                            SELECT 1 FROM chat_todo_items
+                            WHERE session_id = $1::uuid
+                              AND metadata->>'source' = 'policy_broadcast'
+                              AND metadata->>'entry_key' = $2
+                              AND metadata->>'revision' = $3
+                        )
+                        """,
+                        session_id, entry["entry_key"], str(entry["revision"]),
+                    )
+                    if not exists:
+                        await create_todo_items(
+                            session_id=session_id,
+                            titles=[f"[P1] 정책 영향 확인: {entry['title']}"],
+                            source="policy_broadcast",
+                            metadata={
+                                "source": "policy_broadcast",
+                                "entry_key": entry["entry_key"],
+                                "revision": entry["revision"],
+                                "priority": "P1",
+                            },
+                            conn=conn,
+                        )
+            except Exception:
+                logger.exception(
+                    "policy_broadcast_session_failed entry_key=%s session_id=%s",
+                    entry["entry_key"], session_id,
+                )
 
 
 async def list_handover_entries(

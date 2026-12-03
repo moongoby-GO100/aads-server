@@ -3704,7 +3704,8 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
         "name": "handover_write",
         "description": (
             "현재 테넌트의 프로젝트 핸드오버 정본을 생성하거나 갱신합니다. "
-            "entry_key를 재사용하면 멱등 갱신되고 모든 리비전은 감사 이벤트로 보존됩니다."
+            "entry_key를 재사용하면 멱등 갱신되고 모든 리비전은 감사 이벤트로 보존됩니다. "
+            "metadata.policy_broadcast=true 면 같은 프로젝트 전 세션에 영향 확인 TODO 생성."
         ),
         "input_schema": {
             "type": "object",

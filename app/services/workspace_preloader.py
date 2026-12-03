@@ -39,6 +39,15 @@ _CORE_PROJECTS = [
 _PER_PROJECT_STRATEGIC = 2
 _PER_PROJECT_FACTS = 2
 
+# Match both raw headers and the flattened headers in legacy promoted subjects.
+_RUNNER_HEADER_SUBJECT_PATTERN = (
+    r"^[[:space:]]*([^:]*변경 (감지|승격):[[:space:]]*)?"
+    r"([A-Z_]+[[:space:]]*:|[A-Z_]+$|"
+    r"(NO_AUTO_REWORK|ALLOW_DUP_JOB|PUSH_ONLY|DEPLOY_POLICY[A-Z_]*|START_BASE|"
+    r"NO_REUSE_[A-Z_]*|TARGET|TASK_ID|GOAL_[A-Z_]*|MILESTONE[A-Z_]*|"
+    r"REWORK_OF|RETRY_OF[A-Z_]*|APPROVAL|PRIORITY|SIZE)([[:space:]:]|$))"
+)
+
 # Phase 1-3: CEO 세션 프로젝트별 최근 7일 핵심 변경 요약 (프로젝트당 500자, 전체 3000자 이내)
 _DIGEST_CATEGORIES = [
     "feature_change",
@@ -99,7 +108,7 @@ async def build_workspace_preload(
         )
         (
             strategic_changes, recent_facts, last_summary, predicted_interests,
-            error_warnings, project_digest,
+            error_warnings, project_digest, project_decisions,
         ) = await asyncio.gather(
             _get_strategic_project_changes(scope, orchestrator),
             _get_recent_facts(scope, orchestrator),
@@ -107,6 +116,7 @@ async def build_workspace_preload(
             get_predicted_interests(),
             _get_error_pattern_warnings(scope, orchestrator),  # P2: 에러 패턴 자동 경고
             digest_coro,  # Phase 1-3: 프로젝트별 최근 7일 핵심 변경 요약 (CEO 전용)
+            _get_project_decisions(scope, session_id),
             return_exceptions=True,
         )
 
@@ -119,6 +129,13 @@ async def build_workspace_preload(
             t = estimate_tokens(error_warnings)
             if total + t <= budget:
                 parts.append(error_warnings)
+                total += t
+
+        # 진행 중인 정책 결정을 일반 변경보다 먼저 배정한다.
+        if isinstance(project_decisions, str) and project_decisions:
+            t = estimate_tokens(project_decisions)
+            if total + t <= budget:
+                parts.append(project_decisions)
                 total += t
 
         # 중요 아키텍처/기능/API/데이터 모델 변경 (세션 자동 인지 핵심)
@@ -204,9 +221,32 @@ async def _get_strategic_project_changes(scope: list[str], orchestrator: bool) -
             "api_contract",
             "data_model_change",
         ]
+        # Deduplicate before project ranking/LIMIT so one job cannot fill the slots.
+        # detail is legacy free text as well as JSON; extracting the job ID avoids
+        # casting malformed historical text to jsonb.
+        eligible_sql = """
+            WITH eligible AS (
+                SELECT id, project, category, subject, detail, created_at,
+                       updated_at, referenced_count, confidence,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY project, COALESCE(
+                               NULLIF(substring(detail::text FROM
+                                   '"job_id"[[:space:]]*:[[:space:]]*"([^"]+)"'), ''),
+                               id::text)
+                           ORDER BY confidence DESC, updated_at DESC, created_at DESC, id
+                       ) AS job_rn
+                FROM memory_facts
+                WHERE project = ANY($1::text[])
+                  AND category = ANY($2::text[])
+                  AND superseded_by IS NULL
+                  AND confidence >= 0.7
+                  AND subject !~ $3
+            )
+        """
         async with pool.acquire() as conn:
             if orchestrator:
                 rows = await conn.fetch(
+                    eligible_sql +
                     """
                     SELECT id, project, category, subject, detail, created_at, referenced_count, confidence
                     FROM (
@@ -215,31 +255,26 @@ async def _get_strategic_project_changes(scope: list[str], orchestrator: bool) -
                                    PARTITION BY project
                                    ORDER BY updated_at DESC, created_at DESC, confidence DESC
                                ) AS rn
-                        FROM memory_facts
-                        WHERE project = ANY($1::text[])
-                          AND category = ANY($2::text[])
-                          AND superseded_by IS NULL
-                          AND confidence >= 0.7
+                        FROM eligible
+                        WHERE job_rn = 1
                     ) ranked
-                    WHERE rn <= $3
+                    WHERE rn <= $4
                     ORDER BY created_at DESC
                     LIMIT 12
                     """,
-                    scope, categories, _PER_PROJECT_STRATEGIC,
+                    scope, categories, _RUNNER_HEADER_SUBJECT_PATTERN, _PER_PROJECT_STRATEGIC,
                 )
             else:
                 rows = await conn.fetch(
+                    eligible_sql +
                     """
                     SELECT id, project, category, subject, detail, created_at, referenced_count, confidence
-                    FROM memory_facts
-                    WHERE project = ANY($1::text[])
-                      AND category = ANY($2::text[])
-                      AND superseded_by IS NULL
-                      AND confidence >= 0.7
+                    FROM eligible
+                    WHERE job_rn = 1
                     ORDER BY confidence DESC, updated_at DESC, created_at DESC
                     LIMIT 6
                     """,
-                    scope, categories,
+                    scope, categories, _RUNNER_HEADER_SUBJECT_PATTERN,
                 )
             if not rows:
                 return ""
@@ -255,6 +290,60 @@ async def _get_strategic_project_changes(scope: list[str], orchestrator: bool) -
             return FactContext(title + "\n" + "\n".join(lines), [r["id"] for r in rows])
     except Exception as e:
         logger.debug("workspace_preload_strategic_changes_error", error=str(e))
+        return ""
+
+
+async def _get_project_decisions(scope: list[str], session_id: Optional[str]) -> str:
+    """Recent active decisions, isolated by the current session's tenant."""
+    try:
+        from app.core.db_pool import get_pool
+
+        # There is no trusted tenant when the preload has no bound session.
+        # Do not fall back to reading every tenant's ledger.
+        if not session_id:
+            return ""
+        session_uuid = uuid.UUID(str(session_id))
+        async with get_pool().acquire() as conn:
+            flag = await conn.fetchrow(
+                "SELECT enabled, scope FROM feature_flags WHERE flag_key='project_decision_inject'"
+            )
+            if flag is not None and not flag["enabled"]:
+                return ""
+            tenant_id = await conn.fetchval(
+                "SELECT tenant_id FROM chat_sessions WHERE id = $1", session_uuid,
+            )
+            if tenant_id is None:
+                return ""
+            rows = await conn.fetch(
+                """
+                SELECT entry_key, title, summary, body, priority, updated_at
+                FROM project_handover_entries
+                WHERE tenant_id = $1::uuid
+                  AND project_key = ANY($2::text[])
+                  AND status = 'active'
+                  AND updated_at >= NOW() - interval '14 days'
+                  AND ((entry_type = 'decision' AND priority IN ('P0', 'P1'))
+                       OR metadata->>'policy_broadcast' = 'true')
+                ORDER BY (COALESCE(metadata->>'policy_broadcast', 'false') = 'true') DESC,
+                         priority, updated_at DESC
+                LIMIT 5
+                """,
+                tenant_id, scope,
+            )
+        if not rows:
+            return ""
+        lines = ["## 진행 중인 프로젝트 결정:"]
+        for row in rows[:5]:
+            date = row["updated_at"].strftime("%m/%d")
+            summary = row["summary"] or (row["body"] or "")[:160]
+            title = " ".join(row["title"].split())
+            summary = " ".join(summary.split())
+            lines.append(
+                f"- [{date}][{row['priority']}] {title} — {summary} ({row['entry_key']})"
+            )
+        return "\n".join(lines)[:1200]
+    except Exception as exc:
+        logger.debug("workspace_preload_decisions_error", error=str(exc))
         return ""
 
 

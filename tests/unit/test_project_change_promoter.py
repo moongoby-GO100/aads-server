@@ -36,7 +36,10 @@ new file mode 100644
 """,
     }
 
-    categories = {change.category for change in classify_pipeline_job(row)}
+    changes = classify_pipeline_job(row)
+    assert len(changes) == 1
+    assert changes[0].category == "architecture_decision"
+    categories = set(changes[0].tags)
 
     assert "architecture_decision" in categories
     assert "feature_change" in categories
@@ -90,7 +93,7 @@ class _FakeConn:
         self.inserted = []
 
     async def fetch(self, *_args):
-        return self.rows
+        return self.rows if "FROM pipeline_jobs j" in _args[0] else []
 
 
 class _FakePool:
@@ -121,5 +124,5 @@ async def test_promote_completed_project_changes_dry_run():
 
     assert result["status"] == "dry_run"
     assert result["jobs_scanned"] == 1
-    assert result["candidate_changes"] >= 2
+    assert result["candidate_changes"] == 1
     assert result["inserted"] == 0
