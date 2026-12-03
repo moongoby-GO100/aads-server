@@ -65,7 +65,7 @@ class DB:
     async def fetch(self, sql, *args):
         if 'chat_interrupt_states' in sql:
             return self.interrupts
-        if 'FROM chat_messages' in sql:
+        if 'FROM chat_messages' in sql or 'continuation:source' in sql:
             return []
         if 'WITH candidates AS' in sql:
             return [dict(id=str(uuid.uuid4()), session_id=str(SID), system_message=msg,
@@ -108,7 +108,7 @@ def harness():
               _diag_tool_count_merge_sql=lambda _: '', _mr=SimpleNamespace(ensure_loaded=AsyncMock()))
     load_functions(ns, '_track_generation_stream', '_looks_like_runner_notification', '_is_automatic_turn_input',
                    '_defer_automatic_input_for_protected_turn', '_enqueue_deferred_reaction',
-                   '_get_or_create_turn_execution', 'send_message_stream', '_consume_internal_reaction_stream',
+                   '_get_or_create_turn_execution', '_store_turn_continuation', 'send_message_stream', '_consume_internal_reaction_stream',
                    '_process_deferred_reactions_once')
     async def admitted():
         await ns['_get_or_create_turn_execution'](db, SID, user_message_id=uuid.uuid4(), requested_model=None)

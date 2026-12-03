@@ -3033,6 +3033,98 @@ def _stream_id_for_state(session_id: str, state: Dict[str, Any]) -> str:
     return str(state.get("execution_id") or session_id)
 
 
+def _turn_continuation_payload(content: str, tools_called: Any) -> dict:
+    calls: list = []
+    by_id: dict = {}
+    for event in normalize_tool_events(tools_called):
+        key = str(event.get("tool_use_id") or event.get("tool_name") or "")
+        if event["type"] == "tool_use":
+            item = {"tool_name": event["tool_name"],
+                    "arguments": json.dumps(event.get("tool_input") or {}, ensure_ascii=False)[:500],
+                    "result": ""}
+            calls.append(item)
+            by_id[key] = item
+        elif event["type"] == "tool_result":
+            if key not in by_id:
+                item = {"tool_name": event["tool_name"], "arguments": "", "result": ""}
+                calls.append(item)
+                by_id[key] = item
+            by_id[key]["result"] = str(event.get("content") or "")[:500]
+    return {"partial_content": _strip_streaming_progress_markers(content or ""), "tools": calls[-20:]}
+
+
+async def _store_turn_continuation(
+    conn: Any, session_id: Any, execution_id: Any = None, *, partial_content: str = "",
+) -> int:
+    """Write only after the execution is terminal. Existing diagnostics survive the merge."""
+    rows = await conn.fetch(
+        """-- continuation:source
+        SELECT te.id, m.content, m.tools_called
+        FROM chat_turn_executions te
+        LEFT JOIN LATERAL (
+            SELECT content, tools_called FROM chat_messages
+            WHERE role = 'assistant' AND (execution_id = te.id OR id = te.assistant_message_id)
+            ORDER BY (id = te.assistant_message_id) DESC NULLS LAST, created_at DESC LIMIT 1
+        ) m ON TRUE
+        WHERE te.session_id = $1 AND te.status = 'interrupted'
+          AND ($2::uuid IS NULL OR te.id = $2)
+          AND te.completed_at >= NOW() - INTERVAL '6 hours'
+          AND NOT (COALESCE(te.interruption_diagnostics, '{}'::jsonb) ? 'turn_continuation')
+        """, uuid.UUID(str(session_id)), uuid.UUID(str(execution_id)) if execution_id else None,
+    )
+    stored = 0
+    for row in rows:
+        state = _streaming_state.get(str(session_id)) or {}
+        use_memory = str(state.get("execution_id")) == str(row["id"])
+        payload = _turn_continuation_payload(
+            partial_content or (state.get("content") if use_memory else "") or row["content"] or "",
+            (state.get("tool_events") or state.get("tools_called")) if use_memory
+            and (state.get("tool_events") or state.get("tools_called")) else row["tools_called"],
+        )
+        result = await conn.execute(
+            """-- continuation:store
+            UPDATE chat_turn_executions SET interruption_diagnostics =
+                COALESCE(interruption_diagnostics, '{}'::jsonb) || $2::jsonb
+            WHERE id = $1 AND status = 'interrupted'
+              AND NOT (COALESCE(interruption_diagnostics, '{}'::jsonb) ? 'turn_continuation')""",
+            row["id"], json.dumps({"turn_continuation": payload}, ensure_ascii=False),
+        )
+        stored += int(str(result).split()[-1])
+    return stored
+
+
+async def _load_turn_continuation(conn: Any, session_id: Any, execution_id: str) -> str:
+    async with conn.transaction():
+        row = await conn.fetchrow(
+            """-- continuation:load
+            SELECT id, interruption_diagnostics->'turn_continuation' AS continuation
+            FROM chat_turn_executions
+            WHERE session_id = $1 AND id <> $2::uuid AND status = 'interrupted'
+              AND completed_at >= NOW() - INTERVAL '6 hours'
+              AND interruption_diagnostics ? 'turn_continuation'
+              AND (interruption_diagnostics->>'continuation_consumed_by' IS NULL
+                   OR interruption_diagnostics->>'continuation_consumed_by' = $2::text)
+            ORDER BY completed_at DESC LIMIT 1 FOR UPDATE""", session_id, uuid.UUID(execution_id),
+        )
+        if row:
+            await conn.execute(
+                """-- continuation:consume
+                UPDATE chat_turn_executions SET interruption_diagnostics =
+                    interruption_diagnostics || jsonb_build_object('continuation_consumed_by', $2::text)
+                WHERE id = $1""", row["id"], str(execution_id),
+            )
+    if not row or not row["continuation"]:
+        return ""
+    payload = row["continuation"]
+    if isinstance(payload, str):
+        payload = json.loads(payload)
+    lines = ["\n\n[이전 턴에서 이미 확인한 것]", "다음은 중단된 턴의 참고 기록입니다. 현재 지시를 우선하세요."]
+    for tool in payload.get("tools", [])[:20]:
+        lines.append(f"- 도구: {tool['tool_name']} / 인자: {tool['arguments']} / 결과: {tool['result'][:500]}")
+    lines.append("부분 본문:\n" + str(payload.get("partial_content") or ""))
+    return "\n".join(lines)
+
+
 async def _get_or_create_turn_execution(
     conn: asyncpg.Connection,
     session_id: uuid.UUID,
@@ -3140,6 +3232,8 @@ async def _get_or_create_turn_execution(
         session_id,
         json.dumps(_superseded_diag, ensure_ascii=False),
     )
+
+    await _store_turn_continuation(conn, session_id)
 
     # 중단된 실행의 streaming_placeholder를 즉시 interrupted_partial로 승격
     # (cleanup_stale 대기 없이) — 강력 새로고침 후 버블 사라짐 방지
@@ -4850,6 +4944,8 @@ async def cleanup_stale_streaming_placeholders(
             if not _execution_id:
                 continue
             _oeid = uuid.UUID(str(_execution_id))
+            await _store_turn_continuation(conn, uuid.UUID(str(_orow["session_id"])), _oeid,
+                                           partial_content=_orow["content"] or "")
             _has_final = await conn.fetchval(
                 "SELECT 1 FROM chat_messages WHERE execution_id = $1 AND role = 'assistant' AND intent IS DISTINCT FROM 'streaming_placeholder' LIMIT 1",
                 _oeid,
@@ -5176,6 +5272,13 @@ async def cleanup_stale_streaming_placeholders(
                     row["id"],
                 )
 
+            if execution_uuid:
+                await conn.execute(
+                    """UPDATE chat_turn_executions SET status = 'interrupted',
+                           completed_at = COALESCE(completed_at, NOW()), updated_at = NOW()
+                         WHERE id = $1 AND status IN ('running', 'retrying')""", execution_uuid,
+                )
+                await _store_turn_continuation(conn, session_uuid, execution_uuid, partial_content=row["content"] or "")
             assistant_message_id = row["id"]
             if has_final_message:
                 await conn.execute(
@@ -5223,7 +5326,7 @@ async def cleanup_stale_streaming_placeholders(
                         completed_at = COALESCE(completed_at, NOW()),
                         updated_at = NOW()
                     WHERE id = $1
-                      AND status IN ('running', 'retrying')
+                      AND status IN ('running', 'retrying', 'interrupted')
                     """,
                     execution_uuid,
                     assistant_message_id,
@@ -5370,6 +5473,10 @@ async def _stale_placeholder_cleanup_loop() -> None:
         while True:
             await _heartbeat_asyncio.sleep(get_stale_cleanup_interval_sec())
             try:
+                try:
+                    await _process_instruction_followups_once()
+                except Exception as exc:
+                    logger.warning("instruction_followup_scan_failed: %s", exc)
                 await _reconcile_streaming_state_with_db()
                 await cleanup_overlong_running_executions()
                 await cleanup_stale_streaming_placeholders()
@@ -5897,6 +6004,8 @@ async def _mark_execution_interrupted(
             reason[:160],
         )
         return
+
+    await _store_turn_continuation(conn, sid, eid, partial_content=partial_content)
 
     if pid is None:
         pid = await conn.fetchval(
@@ -13022,11 +13131,12 @@ async def _defer_automatic_input_for_protected_turn(
                     LEFT JOIN chat_interrupt_states s ON s.message_id = m.id
                     WHERE m.session_id = $1 AND m.role = 'user'
                       AND m.intent = 'interrupt_applied'
+                      AND COALESCE(to_jsonb(s)->>'followup_status', '') <> 'FAILED'
                       AND (s.applied_execution_id = $2 OR s.applied_execution_id IS NULL)
                     """,
                     uuid.UUID(str(session_id)), turn["id"],
                 )
-                protected = any(row["state"] != "DONE" for row in interrupts)
+                protected = any(row["state"] not in ("DONE", "FAILED", "CANCELLED", "EXPIRED") for row in interrupts)
     except Exception as exc:
         # A failed lookup must not grant permission to replace CEO work.
         logger.warning("ceo_instruction_guard_lookup_failed session=%s error=%s",
@@ -13185,6 +13295,191 @@ async def _find_stale_approval_job_status(
         )
         return None
     return job_status if job_status in TERMINAL_JOB_STATUSES else None
+
+
+# The migration records the actual introduction time in feature_flags. No flag
+# means no retrospective processing during a partial rollout.
+_CEO_FOLLOWUP_FLAG = "ceo_instruction_followup"
+
+
+def _followup_candidate_in_window(ended_at: datetime, introduced_at: datetime, now: datetime) -> bool:
+    return now - timedelta(hours=6) <= ended_at <= now and ended_at >= introduced_at
+
+
+async def _fail_instruction_followups(conn: Any, message_ids: list) -> int:
+    """Terminal projection and one durable conversation notice, in the caller's transaction."""
+    rows = await conn.fetch(
+        """
+        -- followup:fail
+        UPDATE chat_interrupt_states SET followup_status = 'FAILED', updated_at = NOW()
+        WHERE message_id = ANY($1::uuid[]) AND state IN ('APPLIED', 'WORKING')
+          AND COALESCE(followup_status, '') <> 'FAILED'
+        RETURNING message_id, session_id, followup_queue_id
+        """, message_ids,
+    )
+    sessions: Dict[str, list] = {}
+    for row in rows:
+        sessions.setdefault(str(row["session_id"]), []).append(row)
+    for sid, failed in sessions.items():
+        await conn.execute(
+            """UPDATE chat_deferred_reactions SET status = 'failed',
+                   lease_expires_at = NULL, completed_at = NOW(), updated_at = NOW(),
+                   error_message = 'instruction followup failed'
+                 WHERE id = ANY($1::uuid[])""",
+            [row["followup_queue_id"] for row in failed if row["followup_queue_id"]],
+        )
+        await conn.execute(
+            """INSERT INTO chat_messages (session_id, role, content, intent)
+               VALUES ($1, 'assistant', $2, 'interruption_notice')""",
+            uuid.UUID(sid), f"답하지 못한 지시 {len(failed)}건\n" +
+            "\n".join(str(row["message_id"]) for row in failed),
+        )
+    return len(rows)
+
+
+async def _process_instruction_followups_once() -> int:
+    """Reserve at most one dedicated followup per applied instruction on the active slot."""
+    if not _is_local_active_api_slot():
+        return 0
+    async with get_pool().acquire() as conn:
+        async with conn.transaction():
+            if not await conn.fetchval("SELECT pg_try_advisory_xact_lock(hashtext('ceo_instruction_followup'))"):
+                return 0
+            introduced_at = await conn.fetchval(
+                "SELECT last_changed_at FROM feature_flags WHERE flag_key = $1 AND enabled", _CEO_FOLLOWUP_FLAG,
+            )
+            if introduced_at is None:
+                return 0
+            stranded = await conn.fetch(
+                """
+                -- followup:stranded
+                SELECT s.message_id FROM chat_interrupt_states s
+                LEFT JOIN chat_deferred_reactions q ON q.id = s.followup_queue_id
+                WHERE s.state IN ('APPLIED', 'WORKING')
+                  AND s.followup_status = 'SCHEDULED'
+                  AND s.followup_scheduled_at <= NOW() - INTERVAL '15 minutes'
+                  AND (s.followup_execution_id IS NULL OR q.id IS NULL
+                       OR q.status IN ('failed', 'error', 'cancelled', 'skipped_stale', 'completed'))
+                FOR UPDATE OF s SKIP LOCKED
+                """,
+            )
+            await _fail_instruction_followups(conn, [row["message_id"] for row in stranded])
+            rows = await conn.fetch(
+                """
+                -- followup:candidates
+                WITH ranked AS (
+                    SELECT s.message_id, ROW_NUMBER() OVER (
+                        PARTITION BY s.session_id ORDER BY te.completed_at, s.message_id) AS session_rank
+                    FROM chat_interrupt_states s
+                    JOIN chat_turn_executions te ON te.id = s.applied_execution_id
+                    WHERE s.state IN ('APPLIED', 'WORKING')
+                      AND s.applied_execution_id IS NOT NULL
+                      AND (s.followup_status IS NULL OR s.followup_status = 'BOUND')
+                      AND te.status IN ('completed', 'interrupted')
+                      AND te.completed_at >= NOW() - INTERVAL '6 hours'
+                      AND te.completed_at >= $1
+                )
+                SELECT s.*, m.content, te.completed_at
+                FROM ranked r JOIN chat_interrupt_states s USING (message_id)
+                JOIN chat_messages m ON m.id = s.message_id
+                JOIN chat_turn_executions te ON te.id = s.applied_execution_id
+                WHERE r.session_rank <= 3
+                ORDER BY te.completed_at, s.message_id LIMIT 20
+                FOR UPDATE OF s SKIP LOCKED
+                """, introduced_at,
+            )
+            counts: Dict[str, int] = {}
+            scheduled = 0
+            now = datetime.now(timezone.utc)
+            for row in rows:
+                sid = str(row["session_id"])
+                # Also validate the materialized row before changing its state.
+                if (not row["applied_execution_id"] or row["state"] not in ('APPLIED', 'WORKING')
+                        or row["followup_status"] not in (None, 'BOUND')
+                        or not _followup_candidate_in_window(row["completed_at"], introduced_at, now)
+                        or counts.get(sid, 0) >= 3 or scheduled >= 20):
+                    continue
+                if row["followup_attempts"] >= 1:
+                    await _fail_instruction_followups(conn, [row["message_id"]])
+                    continue
+                changed = await conn.fetchval(
+                    """-- followup:reserve
+                    UPDATE chat_interrupt_states SET followup_status = 'SCHEDULED',
+                        followup_attempts = followup_attempts + 1, followup_scheduled_at = NOW(), updated_at = NOW()
+                    WHERE message_id = $1 AND followup_status IS NOT DISTINCT FROM $2::text
+                    RETURNING message_id""", row["message_id"], row["followup_status"],
+                )
+                if not changed:
+                    continue
+                message = (f"[시스템] [지시 재처리:{row['message_id']}]\n앞 턴에서 답하지 못한 지시\n"
+                           + row["content"] + "\n\n이 지시만 처리하고 결과를 답하세요.")
+                queue_id = await conn.fetchval(
+                    """-- followup:enqueue
+                    INSERT INTO chat_deferred_reactions (session_id, system_message, dedupe_key)
+                    VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING id""",
+                    row["session_id"], message, f"ceo_followup:{row['message_id']}",
+                )
+                await conn.execute(
+                    "UPDATE chat_interrupt_states SET followup_queue_id = $2 WHERE message_id = $1",
+                    row["message_id"], queue_id,
+                )
+                # A conflict without a row is a failed delivery, never a successful reservation.
+                if queue_id is None:
+                    await _fail_instruction_followups(conn, [row["message_id"]])
+                scheduled += 1
+                counts[sid] = counts.get(sid, 0) + 1
+            return scheduled
+
+
+async def _create_instruction_followup_execution(
+    conn: Any, session_id: Any, content: str, **kwargs: Any,
+) -> str:
+    ids = [uuid.UUID(value) for value in re.findall(r"\[지시 재처리:([0-9a-fA-F-]{36})\]", content)]
+    async with conn.transaction():
+        eligible = await conn.fetch(
+            """-- followup:admit
+            SELECT message_id FROM chat_interrupt_states
+            WHERE session_id = $1 AND message_id = ANY($2::uuid[])
+              AND followup_status = 'SCHEDULED' AND state IN ('APPLIED', 'WORKING')
+            FOR UPDATE""", session_id, ids,
+        )
+        if not ids or len(eligible) != len(set(ids)):
+            raise _AutoReactionDeferred("instruction followup already consumed or failed")
+        execution_id = await _get_or_create_turn_execution(conn, session_id, **kwargs)
+        await _bind_instruction_followup(conn, session_id, execution_id, content)
+        return execution_id
+
+
+async def _bind_instruction_followup(conn: Any, session_id: Any, execution_id: str, content: str) -> None:
+    ids = [uuid.UUID(value) for value in re.findall(r"\[지시 재처리:([0-9a-fA-F-]{36})\]", content)]
+    if not ids:
+        return
+    rows = await conn.fetch(
+        """-- followup:bind
+        UPDATE chat_interrupt_states SET followup_status = 'BOUND',
+            followup_execution_id = $3::uuid, applied_execution_id = $3::uuid,
+            state = 'APPLIED', applied_at = clock_timestamp(), working_at = NULL,
+            wait_reason = 'none', updated_at = NOW()
+        WHERE session_id = $1 AND message_id = ANY($2::uuid[]) AND followup_status = 'SCHEDULED'
+          AND state IN ('APPLIED', 'WORKING') AND followup_attempts = 1
+        RETURNING followup_queue_id""", session_id, ids, uuid.UUID(execution_id),
+    )
+    if len(rows) != len(set(ids)):
+        raise _AutoReactionDeferred("instruction followup already consumed or failed")
+    # Keep the original message attached to the execution that is now applying it.
+    # Recovered interrupts use a different intent until this dedicated followup;
+    # promote them here so the existing CEO turn guard protects this execution too.
+    await conn.execute(
+        """-- followup:message
+        UPDATE chat_messages SET intent = 'interrupt_applied', execution_id = $3::uuid, edited_at = NOW()
+        WHERE session_id = $1 AND id = ANY($2::uuid[])""", session_id, ids, uuid.UUID(execution_id),
+    )
+    # Binding consumes the durable delivery; a lost completion callback cannot redeliver it.
+    await conn.execute(
+        """UPDATE chat_deferred_reactions SET status = 'completed', completed_at = NOW(),
+               lease_expires_at = NULL, updated_at = NOW() WHERE id = ANY($1::uuid[])""",
+        [row["followup_queue_id"] for row in rows],
+    )
 
 
 async def _enqueue_deferred_reaction(
@@ -13529,7 +13824,9 @@ async def _process_deferred_reactions_once(max_rows: int = 3) -> int:
     # retains its own completion and retry tracking.
     batches: Dict[str, list] = {}
     for row in ready:
-        batches.setdefault(row["session_id"], []).append(row)
+        # Each instruction receives a dedicated turn rather than unrelated queue inputs.
+        batch_key = row["id"] if str(row.get("dedupe_key") or "").startswith("ceo_followup:") else row["session_id"]
+        batches.setdefault(batch_key, []).append(row)
     for batch in batches.values():
         row = batch[0]
         sid = row["session_id"]
@@ -14772,13 +15069,16 @@ async def send_message_stream(
                     uuid.UUID(branch_id),
                 )
 
-            _execution_id_str = await _get_or_create_turn_execution(
-                conn,
-                sid,
-                user_message_id=_saved_user_message_id,
-                requested_model=model_override,
-                response_mode=response_mode,
-            )
+            if intent_override and "[지시 재처리:" in content:
+                _execution_id_str = await _create_instruction_followup_execution(
+                    conn, sid, content, user_message_id=_saved_user_message_id,
+                    requested_model=model_override, response_mode=response_mode,
+                )
+            else:
+                _execution_id_str = await _get_or_create_turn_execution(
+                    conn, sid, user_message_id=_saved_user_message_id,
+                    requested_model=model_override, response_mode=response_mode,
+                )
             if _recovered_interrupt_ids:
                 try:
                     await _interrupt_lifecycle.mark_applied(
@@ -14930,6 +15230,7 @@ async def send_message_stream(
                 system_prompt = base_prompt or "You are a helpful AI assistant."
                 messages = [{"role": m["role"], "content": m["content"]} for m in raw_messages[-20:]]
             _timer.mark("ctx_done")
+            system_prompt += await _load_turn_continuation(conn, sid, _execution_id_str)
             _timer.prompt_chars = len(system_prompt or "")
             _timer.history_count = len(messages or [])
             system_prompt = (

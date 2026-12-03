@@ -40,6 +40,15 @@ class StatefulConn:
             "execution_id": self.eid,
         }}
 
+    async def fetch(self, q, *a):
+        if "continuation:source" in q:
+            if self.exec["status"] != "interrupted" or "turn_continuation" in self.exec["diag"]:
+                return []
+            message = self.msgs.get(self.mid) or {}
+            return [{"id": self.eid, "content": message.get("content", ""),
+                     "tools_called": message.get("tools_called", [])}]
+        raise AssertionError(f"unexpected fetch: {q[:80]}")
+
     async def fetchrow(self, q, *a):
         if "lease_valid" in q:
             return {"status": self.exec["status"], "owner_instance": None,
@@ -70,6 +79,9 @@ class StatefulConn:
         raise AssertionError(f"unexpected fetchval: {q[:80]}")
 
     async def execute(self, q, *a):
+        if "continuation:store" in q:
+            self.exec["diag"].update(json.loads(a[1]))
+            return "UPDATE 1"
         if "DELETE FROM chat_messages" in q:
             self.msgs.pop(a[0], None)
         elif "UPDATE chat_messages" in q and "SET content = $1" in q:

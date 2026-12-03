@@ -22,8 +22,8 @@ from typing import Any, Iterable, Optional
 
 logger = logging.getLogger(__name__)
 
-STATES = ("RECEIVED", "QUEUED", "APPLIED", "WORKING", "DONE", "CANCELLED", "EXPIRED")
-TERMINAL_STATES = frozenset({"DONE", "CANCELLED", "EXPIRED"})
+STATES = ("RECEIVED", "QUEUED", "APPLIED", "WORKING", "DONE", "CANCELLED", "EXPIRED", "FAILED")
+TERMINAL_STATES = frozenset({"DONE", "CANCELLED", "EXPIRED", "FAILED"})
 WAIT_REASONS = ("tool_running", "relay_wait", "model_pre_output", "none")
 
 SUMMARY_LIMIT = 120
@@ -124,7 +124,7 @@ def _item(row: Any) -> dict[str, Any]:
     r = dict(row)
     return {
         "id": str(r["message_id"]),
-        "state": r["state"],
+        "state": "FAILED" if r.get("followup_status") == "FAILED" else r["state"],
         "wait_reason": r.get("wait_reason") or "none",
         "summary": r.get("summary") or "",
         "public_reply": r.get("public_reply"),
@@ -385,6 +385,7 @@ async def mark_working(conn: Any, session_id: Any, execution_id: Optional[str] =
         UPDATE chat_interrupt_states
            SET state = 'WORKING', working_at = clock_timestamp(), updated_at = NOW()
          WHERE session_id = $1 AND state = 'APPLIED'
+           AND COALESCE(to_jsonb(chat_interrupt_states)->>'followup_status', '') <> 'FAILED'
            AND ($2::uuid IS NULL OR applied_execution_id IS NULL OR applied_execution_id = $2::uuid)
         """,
         session_id,
@@ -405,6 +406,7 @@ async def promote_applied_messages_completed(conn: Any, session_id: Any, executi
                 OR EXISTS (SELECT 1 FROM chat_interrupt_states s
                             WHERE s.message_id = m.id AND s.session_id = $1
                               AND s.state IN ('APPLIED', 'WORKING')
+                              AND COALESCE(to_jsonb(s)->>'followup_status', '') <> 'FAILED'
                               AND (s.applied_execution_id IS NULL OR s.applied_execution_id = $2::uuid))
                 OR NOT EXISTS (SELECT 1 FROM chat_interrupt_states s WHERE s.message_id = m.id))
         """,
@@ -421,6 +423,7 @@ async def mark_done(conn: Any, session_id: Any, execution_id: Optional[str] = No
         UPDATE chat_interrupt_states
            SET state = 'DONE', done_at = clock_timestamp(), wait_reason = 'none', updated_at = NOW()
          WHERE session_id = $1 AND state IN ('APPLIED', 'WORKING')
+           AND COALESCE(to_jsonb(chat_interrupt_states)->>'followup_status', '') <> 'FAILED'
            AND ($2::uuid IS NULL OR applied_execution_id IS NULL OR applied_execution_id = $2::uuid)
         """,
         session_id,
@@ -524,6 +527,7 @@ async def fetch_snapshot(
             SELECT * FROM (
                 SELECT * FROM chat_interrupt_states
                  WHERE session_id = $1
+                   AND COALESCE(to_jsonb(chat_interrupt_states)->>'followup_status', '') <> 'FAILED'
                    AND (state NOT IN ('DONE', 'CANCELLED', 'EXPIRED')
                         OR received_at > NOW() - INTERVAL '24 hours')
                  ORDER BY received_at DESC

@@ -128,6 +128,10 @@ async def test_interrupt_claims_execution_before_touching_message():
     calls: list[str] = []
 
     class _Conn:
+        async def fetch(self, query, *args):
+            calls.append(" ".join(query.split()))
+            return []
+
         async def fetchrow(self, query, *args):
             return {
                 "status": "running",
