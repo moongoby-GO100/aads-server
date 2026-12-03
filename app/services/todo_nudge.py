@@ -30,6 +30,46 @@ def allowed_sessions() -> set[str] | None:
             if sid.strip()}
 
 
+def _env_enabled() -> bool:
+    return os.getenv("TODO_NUDGE_ENABLED", "0").lower() in ("1", "true", "yes")
+
+
+async def _flag_row() -> dict | None:
+    """feature_flags 의 todo_nudge 행. 없거나 조회에 실패하면 None."""
+    try:
+        async with get_pool().acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT enabled, scope FROM feature_flags WHERE flag_key='todo_nudge'"
+            )
+    except Exception as exc:  # noqa: BLE001 — 테이블 없음·풀 미초기화 모두 환경변수로 대체한다.
+        logger.warning("todo_nudge_flag_lookup_failed", error=str(exc))
+        return None
+    return dict(row) if row is not None else None
+
+
+def _row_sessions(scope: str) -> set[str] | None:
+    """DB scope 를 세션 허용 집합으로 바꾼다. global 은 None(전체), 그 밖의 알 수 없는 값은 빈 집합."""
+    if scope == "global":
+        return None
+    if scope.startswith("session:"):
+        return {sid.strip() for sid in scope[len("session:"):].split(",") if sid.strip()}
+    return set()
+
+
+async def _resolve() -> tuple[bool, set[str] | None, str]:
+    row = await _flag_row()
+    if row is None:
+        return _env_enabled(), allowed_sessions(), "env"
+    scope = str(row.get("scope") or "").strip()
+    return bool(row.get("enabled")), _row_sessions(scope), "db"
+
+
+async def resolve_settings() -> tuple[bool, set[str] | None]:
+    """(켜짐 여부, 허용 세션). DB 행이 있으면 DB 가 정하고, 없으면 환경변수를 쓴다."""
+    enabled, sessions, _source = await _resolve()
+    return enabled, sessions
+
+
 async def fetch_candidates(conn, *, now, sessions) -> list[dict]:
     idle_min = int(os.getenv("TODO_NUDGE_IDLE_MIN", "120"))
     params = [
@@ -150,13 +190,13 @@ async def _send(session_id, message) -> None:
 
 
 async def run_todo_nudge_cycle() -> dict:
-    if os.getenv("TODO_NUDGE_ENABLED", "0").lower() not in ("1", "true", "yes"):
-        result = {"enabled": False}
+    enabled, sessions, source = await _resolve()
+    if not enabled:
+        result = {"enabled": False, "source": source}
         logger.info("todo_nudge_cycle", **result)
         return result
-    sessions = allowed_sessions()
     if sessions == set():
-        result = {"enabled": True, "sent": 0, "reason": "no_sessions"}
+        result = {"enabled": True, "sent": 0, "reason": "no_sessions", "source": source}
         logger.info("todo_nudge_cycle", **result)
         return result
 
@@ -166,7 +206,7 @@ async def run_todo_nudge_cycle() -> dict:
     async with get_pool().acquire() as conn, conn.transaction():
         locked = await conn.fetchval("SELECT pg_try_advisory_xact_lock(hashtext('todo_nudge'))")
         if not locked:
-            result = {"enabled": True, "sent": 0, "reason": "locked"}
+            result = {"enabled": True, "sent": 0, "reason": "locked", "source": source}
             logger.info("todo_nudge_cycle", **result)
             return result
         exhausted = await mark_exhausted(conn, now=now)
@@ -182,6 +222,7 @@ async def run_todo_nudge_cycle() -> dict:
         task = asyncio.create_task(_send(session_id, message))
         _send_tasks.add(task)
         task.add_done_callback(_send_tasks.discard)
-    result = {"enabled": True, "sent": len(messages), "exhausted": len(exhausted)}
+    result = {"enabled": True, "sent": len(messages), "exhausted": len(exhausted),
+              "source": source}
     logger.info("todo_nudge_cycle", **result)
     return result

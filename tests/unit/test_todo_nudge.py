@@ -17,6 +17,8 @@ from app.services import todo_nudge as nudge
 from app.services.runner_todo_sync import ACTIVE
 
 NOW = datetime(2026, 12, 3, 6, tzinfo=UTC)
+# 픽스처가 _flag_row 를 가짜로 바꾸기 전에 진짜 함수를 잡아 둔다.
+REAL_FLAG_ROW = nudge._flag_row
 
 
 def row(n, *, session=1, priority="P1", age=0):
@@ -38,8 +40,16 @@ def isolated_environment(monkeypatch):
     return pool
 
 
+@pytest.fixture(autouse=True)
+def flag_row(monkeypatch):
+    """기본은 feature_flags 행 없음 → 환경변수 판정. DB 행이 필요한 사례만 return_value 를 바꾼다."""
+    stub = AsyncMock(return_value=None)
+    monkeypatch.setattr(nudge, "_flag_row", stub)
+    return stub
+
+
 async def test_disabled_by_default_never_accesses_db(isolated_environment):
-    assert await nudge.run_todo_nudge_cycle() == {"enabled": False}
+    assert await nudge.run_todo_nudge_cycle() == {"enabled": False, "source": "env"}
     isolated_environment.assert_not_called()
 
 
@@ -47,7 +57,7 @@ async def test_enabled_without_sessions_never_accesses_db(monkeypatch, isolated_
     monkeypatch.setenv("TODO_NUDGE_ENABLED", "1")
     monkeypatch.setenv("TODO_NUDGE_SESSIONS", " , ")
     assert await nudge.run_todo_nudge_cycle() == {
-        "enabled": True, "sent": 0, "reason": "no_sessions",
+        "enabled": True, "sent": 0, "reason": "no_sessions", "source": "env",
     }
     isolated_environment.assert_not_called()
 
@@ -58,7 +68,7 @@ async def test_unrecognized_enabled_values_stay_disabled(
 ):
     monkeypatch.setenv("TODO_NUDGE_ENABLED", value)
     monkeypatch.setenv("TODO_NUDGE_ALL_SESSIONS", "1")
-    assert await nudge.run_todo_nudge_cycle() == {"enabled": False}
+    assert await nudge.run_todo_nudge_cycle() == {"enabled": False, "source": "env"}
     isolated_environment.assert_not_called()
 
 
@@ -246,7 +256,7 @@ async def test_cycle_claims_two_before_scheduling_after_commit(monkeypatch, enab
     monkeypatch.setattr(nudge, "_send", send)
     monkeypatch.setattr(nudge.asyncio, "create_task", schedule)
     result = await nudge.run_todo_nudge_cycle()
-    assert result == {"enabled": True, "sent": 2, "exhausted": 1}
+    assert result == {"enabled": True, "sent": 2, "exhausted": 1, "source": "env"}
     assert conn.events == ["acquire", "begin", "lock", "exhausted", "candidates",
                            "claim", "claim", "commit", "release"]
     tasks = list(nudge._send_tasks)
@@ -270,7 +280,7 @@ async def test_cycle_locked_schedules_nothing(monkeypatch):
     send = AsyncMock()
     monkeypatch.setattr(nudge, "_send", send)
     assert await nudge.run_todo_nudge_cycle() == {
-        "enabled": True, "sent": 0, "reason": "locked",
+        "enabled": True, "sent": 0, "reason": "locked", "source": "env",
     }
     assert conn.events == ["acquire", "begin", "lock", "commit", "release"]
     assert not nudge._send_tasks
@@ -288,6 +298,162 @@ async def test_cycle_commit_failure_schedules_nothing(monkeypatch):
         await nudge.run_todo_nudge_cycle()
     assert not nudge._send_tasks
     send.assert_not_called()
+
+
+# ── feature_flags DB 행: 재시작·.env 수정 없이 켜고 끈다 ────────────────────────
+
+
+def flag(enabled=True, scope="global"):
+    return {"enabled": enabled, "scope": scope}
+
+
+class FlagPool:
+    """feature_flags 조회 하나만 흉내 내는 가짜 풀."""
+
+    def __init__(self, fetchrow):
+        self.conn = SimpleNamespace(fetchrow=fetchrow)
+
+    @asynccontextmanager
+    async def acquire(self):
+        yield self.conn
+
+
+async def test_resolve_settings_global_row_enables_all_sessions_without_env(flag_row):
+    flag_row.return_value = flag(True, "global")
+    assert await nudge.resolve_settings() == (True, None)
+    flag_row.assert_awaited_once()
+
+
+async def test_resolve_settings_db_row_ignores_env_sessions(monkeypatch, flag_row):
+    flag_row.return_value = flag(True, "global")
+    monkeypatch.setenv("TODO_NUDGE_ENABLED", "0")
+    monkeypatch.setenv("TODO_NUDGE_SESSIONS", "env-only")
+    assert await nudge.resolve_settings() == (True, None)
+
+
+async def test_resolve_settings_without_row_uses_environment(monkeypatch, flag_row):
+    assert await nudge.resolve_settings() == (False, set())
+    monkeypatch.setenv("TODO_NUDGE_ENABLED", "yes")
+    monkeypatch.setenv("TODO_NUDGE_SESSIONS", "a, b")
+    assert await nudge.resolve_settings() == (True, {"a", "b"})
+    monkeypatch.setenv("TODO_NUDGE_ALL_SESSIONS", "1")
+    assert await nudge.resolve_settings() == (True, None)
+
+
+async def test_db_disabled_wins_over_env_and_never_touches_todos(
+    monkeypatch, flag_row, isolated_environment,
+):
+    flag_row.return_value = flag(False, "global")
+    monkeypatch.setenv("TODO_NUDGE_ENABLED", "1")
+    monkeypatch.setenv("TODO_NUDGE_ALL_SESSIONS", "1")
+    fetch = AsyncMock()
+    monkeypatch.setattr(nudge, "fetch_candidates", fetch)
+    enabled, _sessions = await nudge.resolve_settings()
+    assert enabled is False
+    assert await nudge.run_todo_nudge_cycle() == {"enabled": False, "source": "db"}
+    fetch.assert_not_called()
+    isolated_environment.assert_not_called()
+
+
+@pytest.mark.parametrize("scope, expected", [
+    ("session:a, b", {"a", "b"}),
+    ("session: a ,,b,a", {"a", "b"}),
+    ("session:only", {"only"}),
+    ("", set()),
+    (None, set()),
+    ("session:", set()),
+    ("session: , ", set()),
+    ("local", set()),
+    ("Global", set()),
+])
+async def test_resolve_settings_maps_scope_to_sessions(flag_row, scope, expected):
+    flag_row.return_value = flag(True, scope)
+    assert await nudge.resolve_settings() == (True, expected)
+
+
+@pytest.mark.parametrize("scope", ["", "session:", "unknown"])
+async def test_db_scope_without_sessions_sends_nothing_and_never_touches_todos(
+    monkeypatch, flag_row, isolated_environment, scope,
+):
+    flag_row.return_value = flag(True, scope)
+    monkeypatch.setenv("TODO_NUDGE_ENABLED", "1")
+    monkeypatch.setenv("TODO_NUDGE_ALL_SESSIONS", "1")  # DB 행이 있으면 환경변수는 무시된다.
+    fetch = AsyncMock()
+    monkeypatch.setattr(nudge, "fetch_candidates", fetch)
+    assert await nudge.run_todo_nudge_cycle() == {
+        "enabled": True, "sent": 0, "reason": "no_sessions", "source": "db",
+    }
+    fetch.assert_not_called()
+    isolated_environment.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["pool", "query"])
+async def test_flag_row_failure_returns_none_and_warns(monkeypatch, failure):
+    logger = Mock()
+    monkeypatch.setattr(nudge, "logger", logger)
+    if failure == "pool":
+        monkeypatch.setattr(nudge, "get_pool", Mock(side_effect=RuntimeError("boom")))
+    else:
+        monkeypatch.setattr(nudge, "get_pool", Mock(return_value=FlagPool(
+            AsyncMock(side_effect=RuntimeError("boom")))))
+    assert await REAL_FLAG_ROW() is None
+    logger.warning.assert_called_once_with("todo_nudge_flag_lookup_failed", error="boom")
+
+
+async def test_flag_row_failure_falls_back_to_environment(monkeypatch):
+    monkeypatch.setattr(nudge, "_flag_row", REAL_FLAG_ROW)
+    monkeypatch.setattr(nudge, "logger", Mock())
+    monkeypatch.setattr(nudge, "get_pool", Mock(side_effect=RuntimeError("no pool")))
+    assert await nudge.resolve_settings() == (False, set())
+    monkeypatch.setenv("TODO_NUDGE_ENABLED", "1")
+    monkeypatch.setenv("TODO_NUDGE_ALL_SESSIONS", "1")
+    assert await nudge.resolve_settings() == (True, None)
+
+
+async def test_flag_row_reads_only_the_todo_nudge_row(monkeypatch):
+    fetchrow = AsyncMock(return_value={"enabled": True, "scope": "global"})
+    monkeypatch.setattr(nudge, "get_pool", Mock(return_value=FlagPool(fetchrow)))
+    assert await REAL_FLAG_ROW() == {"enabled": True, "scope": "global"}
+    fetchrow.assert_awaited_once()
+    sql, *args = fetchrow.call_args.args
+    assert " ".join(sql.split()) == (
+        "SELECT enabled, scope FROM feature_flags WHERE flag_key='todo_nudge'")
+    assert args == []
+
+
+async def test_flag_row_missing_returns_none_without_warning(monkeypatch):
+    logger = Mock()
+    monkeypatch.setattr(nudge, "logger", logger)
+    monkeypatch.setattr(nudge, "get_pool", Mock(return_value=FlagPool(
+        AsyncMock(return_value=None))))
+    assert await REAL_FLAG_ROW() is None
+    logger.warning.assert_not_called()
+
+
+@pytest.mark.parametrize("scope, expected", [
+    ("global", None),
+    ("session:x, y", {"x", "y"}),
+])
+async def test_cycle_passes_db_sessions_to_fetch_candidates(
+    monkeypatch, flag_row, scope, expected,
+):
+    conn = Connection()
+    monkeypatch.setattr(nudge, "get_pool", Mock(return_value=conn))
+    flag_row.return_value = flag(True, scope)
+    fetch = AsyncMock(return_value=conn.rows)
+    monkeypatch.setattr(nudge, "fetch_candidates", fetch)
+    monkeypatch.setattr(nudge, "_send", AsyncMock())
+    result = await nudge.run_todo_nudge_cycle()
+    assert result == {"enabled": True, "sent": 2, "exhausted": 1, "source": "db"}
+    fetch.assert_awaited_once()
+    sessions = fetch.call_args.kwargs["sessions"]
+    if expected is None:
+        assert sessions is None
+    else:
+        assert sessions == expected
+    await asyncio.gather(*list(nudge._send_tasks))
+    await asyncio.sleep(0)
+    assert not nudge._send_tasks
 
 
 @pytest.fixture
