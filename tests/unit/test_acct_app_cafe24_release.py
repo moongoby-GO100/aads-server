@@ -462,6 +462,7 @@ def test_start_candidate_extra_env_file_is_optional_and_overrides_only_allowed_n
         ("DATABASE_URL=postgres://x\n", 0o600),
         ("OBYS_VAULT_KEY=\n", 0o600),
         ("OBYS_VAULT_KEY=v\n", 0o644),
+        ("OBYS_SMTP_PASSWORD=secret\n", 0o600),
     ],
 )
 def test_start_candidate_extra_env_file_refuses_unknown_names_empty_values_and_loose_modes(box, tmp_path, content, mode):
@@ -469,6 +470,38 @@ def test_start_candidate_extra_env_file_refuses_unknown_names_empty_values_and_l
     proc, env = _run_extra_env(box, tmp_path, content, mode)
     assert proc.returncode == 93
     assert "DATABASE_URL=postgres" not in proc.stdout + proc.stderr
+
+
+def test_start_candidate_extra_env_file_allows_new_mail_settings_but_still_refuses_smtp_password(box, tmp_path):
+    assert box.run().returncode == 0
+    # Test new mail config keys are allowed
+    mail_settings = (
+        "OBYS_SMTP_HOST=smtp.example.com\n"
+        "OBYS_SMTP_PORT=587\n"
+        "OBYS_SMTP_FROM=noreply@example.com\n"
+        "OBYS_SMTP_FROM_NAME=System\n"
+        "OBYS_SMTP_STARTTLS=true\n"
+        "OBYS_APP_INSTALL_URL=https://app.example.com/install\n"
+        "OBYS_DOCS_URL=https://docs.example.com\n"
+        "OBYS_CONTRACT_SIGN_BASE_URL=https://sign.example.com\n"
+        "OBYS_CONTRACT_NOTIFY_CHANNELS=email,sms\n"
+    )
+    proc, env = _run_extra_env(box, tmp_path, mail_settings)
+    assert proc.returncode == 0, proc.stderr
+    lines = env.splitlines()
+    assert "OBYS_SMTP_HOST=smtp.example.com" in lines
+    assert "OBYS_SMTP_PORT=587" in lines
+    assert "OBYS_SMTP_FROM=noreply@example.com" in lines
+    assert "OBYS_SMTP_FROM_NAME=System" in lines
+    assert "OBYS_SMTP_STARTTLS=true" in lines
+    assert "OBYS_APP_INSTALL_URL=https://app.example.com/install" in lines
+    assert "OBYS_DOCS_URL=https://docs.example.com" in lines
+    assert "OBYS_CONTRACT_SIGN_BASE_URL=https://sign.example.com" in lines
+    assert "OBYS_CONTRACT_NOTIFY_CHANNELS=email,sms" in lines
+
+    # Test OBYS_SMTP_PASSWORD is still refused
+    proc, env = _run_extra_env(box, tmp_path, "OBYS_SMTP_PASSWORD=secret\n")
+    assert proc.returncode == 93
 
 
 # ---- egress proxy (opt-in) ---------------------------------------------------------------------

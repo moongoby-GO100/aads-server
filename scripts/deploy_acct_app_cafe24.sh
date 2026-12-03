@@ -474,7 +474,7 @@ if [[ -f $extra ]]; then
     [[ -z $line || $line == \#* ]] && continue
     k=${line%%=*}
     case $k in
-      OBYS_VAULT_KEY|OBYS_PUBLIC_BASE_URL|CLOBE_OAUTH_REDIRECT_URI|CLOBE_STORE_DATABASE_URL) ;;
+      OBYS_VAULT_KEY|OBYS_PUBLIC_BASE_URL|CLOBE_OAUTH_REDIRECT_URI|CLOBE_STORE_DATABASE_URL|OBYS_SMTP_HOST|OBYS_SMTP_PORT|OBYS_SMTP_FROM|OBYS_SMTP_FROM_NAME|OBYS_SMTP_STARTTLS|OBYS_APP_INSTALL_URL|OBYS_DOCS_URL|OBYS_CONTRACT_SIGN_BASE_URL|OBYS_CONTRACT_NOTIFY_CHANNELS) ;;
       *) echo "refusing $extra: key '$k' is not allowed"; exit 93 ;;
     esac
     [[ $line == "$k="?* ]] || { echo "refusing $extra: '$k' has no value"; exit 93; }
