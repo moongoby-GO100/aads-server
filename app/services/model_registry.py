@@ -94,6 +94,8 @@ _LISTING_NON_CHAT_TOKENS = (
 )
 _LISTING_SNAPSHOT_SUFFIX = re.compile(r"-(?:\d{4}-\d{2}-\d{2}|\d{2}(?:0[1-9]|1[0-2]))$")
 _LISTING_VERSION = re.compile(r"v?\d+(?:[.-]\d+)*")
+# Parameter-size tokens (27b, 0.6b, 8x7b, 350m, 128k) are not versions: they stay in the family name.
+_LISTING_SIZE = re.compile(r"(?<![\d.])\d+(?:\.\d+)?(?:x\d+(?:\.\d+)?)?[bmk](?![a-z0-9])")
 
 
 def _listing_name(provider: str, model_id: str) -> str:
@@ -107,7 +109,9 @@ def classify_model_listing(provider: str, model_id: str) -> dict[str, Any]:
     """Name-only presentation classification; snapshot siblings are resolved by annotate_latest."""
     name = _listing_name(provider, model_id)
     base = _LISTING_SNAPSHOT_SUFFIX.sub("", name)
-    match = _LISTING_VERSION.search(base)
+    # Same-length mask keeps match offsets valid against the unmasked base.
+    masked = _LISTING_SIZE.sub(lambda m: "~" * len(m.group()), base)
+    match = _LISTING_VERSION.search(masked)
     version: tuple[int, ...] = ()
     family = base
     if match:
@@ -146,9 +150,10 @@ def annotate_latest(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
         for row in models
     }
     classified = []
+    visible = [bool(row.get("is_active")) or bool(detected_unavailable_fields(row)) for row in models]
     latest: dict[tuple[str, str], tuple[int, ...]] = {}
     has_openai_gpt6 = False
-    for row in models:
+    for row, can_show in zip(models, visible):
         provider = str(row.get("provider") or "").strip().lower()
         name = _listing_name(provider, str(row.get("model_id") or ""))
         listing = classify_model_listing(provider, name)
@@ -156,17 +161,21 @@ def annotate_latest(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
                 and (provider, _LISTING_SNAPSHOT_SUFFIX.sub("", name)) not in names):
             listing["listing_class"] = "chat"
         classified.append((provider, name, listing))
+        # Only rows that can appear in a listing compete for "latest": an
+        # admin-disabled newer row must not hide the active older one.
         if listing["listing_class"] == "chat":
-            key = (provider, listing["family"])
-            latest[key] = max(latest.get(key, ()), listing["version_key"])
+            if can_show:
+                key = (provider, listing["family"])
+                latest[key] = max(latest.get(key, ()), listing["version_key"])
             if provider == "openai" and name.startswith("gpt-") and listing["version_key"] >= (6,):
                 has_openai_gpt6 = True
 
-    for row, (provider, name, listing) in zip(models, classified):
+    for row, can_show, (provider, name, listing) in zip(models, visible, classified):
         row.update(family=listing["family"], listing_class=listing["listing_class"])
         row["is_latest"] = bool(
             listing["listing_class"] == "chat"
-            and listing["version_key"] == latest[(provider, listing["family"])]
+            and can_show
+            and listing["version_key"] == latest.get((provider, listing["family"]))
             and not (provider == "openai" and has_openai_gpt6 and re.match(r"o3(?:-|$)", name))
         )
     return models

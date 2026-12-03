@@ -137,7 +137,8 @@ def test_annotation_preserves_order_duplicates_flags_and_source_rows():
         assert {k: after[k] for k in before if k != "family"} == {
             k: v for k, v in before.items() if k != "family"
         }
-        assert after["is_latest"] is True
+        # 관리자 비활성 행은 최신 후보가 아니다(활성 행만 최신).
+        assert after["is_latest"] is bool(before["is_active"])
         assert "version_key" not in after
     assert annotate_latest([]) == []
 
@@ -153,7 +154,8 @@ async def test_api_visibility_does_not_change_latest_or_snapshot_class(monkeypat
     response = await llm_models.list_llm_models(None, True, view, False)
     assert [row["model_id"] for row in response["models"]] == [rows[0]["model_id"], rows[2]["model_id"]]
     assert [row["listing_class"] for row in response["models"]] == ["snapshot", "chat"]
-    assert all(row["is_latest"] is False for row in response["models"])
+    # 비활성 gpt-6.2-sol 은 최신 후보가 아니므로 활성 gpt-6.1-sol 이 최신이다.
+    assert [row["is_latest"] for row in response["models"]] == [False, True]
 
 
 @pytest.mark.parametrize("view", ["full", "selector"])
@@ -195,3 +197,43 @@ async def test_api_all_rows_have_boolean_latest_and_keep_visibility(monkeypatch,
                 key: value for key, value in before.items() if key != "family"
             }
     assert rows == original
+
+
+@pytest.mark.parametrize("name,family,version", [
+    ("gemma-3-27b-it", "gemma-27b-it", (3,)),
+    ("gemma-3-12b-it", "gemma-12b-it", (3,)),
+    ("llama-3.3-70b-versatile", "llama-70b-versatile", (3, 3)),
+    ("qwen3-0.6b", "qwen-0.6b", (3,)),
+])
+def test_parameter_size_is_not_a_version(name, family, version):
+    assert classify_model_listing("gemini", name) == {
+        "family": family, "version_key": version, "listing_class": "chat",
+    }
+
+
+def test_gemma_sizes_are_separate_families_and_both_latest():
+    rows = annotate_latest([model("gemini", "gemma-3-27b-it"), model("gemini", "gemma-3-12b-it")])
+    assert [row["family"] for row in rows] == ["gemma-27b-it", "gemma-12b-it"]
+    assert [row["is_latest"] for row in rows] == [True, True]
+
+
+def test_mixtral_expert_size_is_not_in_version():
+    info = classify_model_listing("mistral", "mixtral-8x7b")
+    assert info["version_key"] == ()
+    assert info["family"] == "mixtral-8x7b"
+
+
+def test_admin_disabled_newer_row_does_not_hide_active_older_row():
+    rows = annotate_latest([model("openai", "gpt-6-sol", is_active=False),
+                            model("openai", "gpt-5-sol")])
+    assert [row["is_latest"] for row in rows] == [False, True]
+
+
+def test_detected_unavailable_newer_row_stays_latest():
+    blocked = model("openai", "gpt-6-sol", is_active=False, is_selectable=False,
+                    is_executable=False, retired_at=None,
+                    verification_status="review_required", discovery_source="openai_api",
+                    metadata={"activation_candidate": True, "activation_review_reason": "http_429",
+                              "activation_probe": {"status": "failed", "error": "http_429"}})
+    rows = annotate_latest([blocked, model("openai", "gpt-5-sol")])
+    assert [row["is_latest"] for row in rows] == [True, False]
