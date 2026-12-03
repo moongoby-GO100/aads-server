@@ -333,3 +333,17 @@ def test_review4_f31f9b00_findings():
     # 파이썬 repr 안의 URL 은 따옴표 밖을 먹지 않는다
     rep = repr({"a": "postgresql://u:pw0@h/db", "b": "x"})
     assert redact_text(rep) == rep.replace("pw0", "***")
+
+
+@pytest.mark.parametrize("text,raw", [
+    ("access_token: Bearer abcdefg", "abcdefg"),
+    ("access_token: Bearer Z", "Z"),
+    ("curl -H 'X-API-Key: Bearer abcdefg' https://example.invalid", "abcdefg"),
+    ('{"Authorization": "Bearer abcdefg"}', "abcdefg"),
+    (json.dumps('{"Authorization": "Bearer abcdefg"}'), "abcdefg"),
+    ("api_key=Bearer abcdefg", "abcdefg"),
+    ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+])
+def test_auth_scheme_credentials_masked_even_after_name_value(text, raw):
+    """Bearer/Basic 은 _ENV_RE 보다 먼저 가려진다 — 이름=값 규칙이 스킴 단어만 먹고 토큰을 남기던 우회."""
+    assert raw not in redact_text(text)

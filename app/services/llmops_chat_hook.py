@@ -1,9 +1,58 @@
 """Chat -> LLMOps trace integration. Non-fatal: failures never affect chat responses."""
 from __future__ import annotations
+import json
 import logging
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
+
+_TRUNC_MARK = "…[truncated]"
+_COMMAND_LIMIT = 2000  # run_remote_command
+_DB_WRITE_LIMIT = 1000  # db_safe_write
+_PRIORITY_KEYS = ("query", "sql", "project")
+
+
+def _clip(text: str, limit: int) -> str:
+    """limit 초과 시 잘라 내고 끝에 잘림 표시를 붙인다. 표시 포함 길이는 항상 limit 이하."""
+    if len(text) <= limit:
+        return text
+    return text[: limit - len(_TRUNC_MARK)] + _TRUNC_MARK
+
+
+def _json_summary(tool_input: dict, limit: int) -> str:
+    """dict 의 모든 키를 query → sql → project → 나머지(키 이름순) 순서로 직렬화한다.
+
+    시크릿 마스킹이 먼저다: 구조 단위(redact_value) → 직렬화 → 문자열 패턴(redact_text) 후 자른다.
+    """
+    from app.core.secret_redact import redact_text, redact_value
+
+    safe = redact_value(tool_input)
+    keys = [k for k in _PRIORITY_KEYS if k in safe]
+    keys += sorted((k for k in safe if k not in _PRIORITY_KEYS), key=str)
+    ordered = {k: safe[k] for k in keys}
+    return _clip(redact_text(json.dumps(ordered, ensure_ascii=False, default=str)), limit)
+
+
+def _summarize_input(tool_name: str, tool_input: Any) -> Optional[str]:
+    """run_remote_command(command 본문 2,000자)·db_safe_write(JSON 1,000자) 입력 요약.
+
+    그 외 도구는 기록하지 않는다(None). 마스킹 실패 시 원문 대신 고정 문구(fail-closed).
+    """
+    if not isinstance(tool_input, dict):
+        return None
+    try:
+        if tool_name == "db_safe_write":
+            return _json_summary(tool_input, _DB_WRITE_LIMIT)
+        if tool_name == "run_remote_command":
+            command = tool_input.get("command")
+            if isinstance(command, str):
+                from app.core.secret_redact import redact_text
+
+                return _clip(redact_text(command), _COMMAND_LIMIT)
+            return _json_summary(tool_input, _COMMAND_LIMIT)
+    except Exception:
+        return "[redaction_failed]"
+    return None
 
 
 def pair_tool_calls(tools_called: Optional[list]) -> Optional[list]:
@@ -59,12 +108,12 @@ def pair_tool_calls(tools_called: Optional[list]) -> Optional[list]:
             "called_at": tc.get("at"),
             "_at": tc.get("at"),
         }
-        if row["tool_name"] == "run_remote_command":
-            tool_input = tc.get("tool_input") or tc.get("input") or {}
-            if isinstance(tool_input, dict) and isinstance(tool_input.get("command"), str):
-                from app.core.secret_redact import redact_text
-
-                row["input_summary"] = redact_text(tool_input["command"])[:2000]
+        if row["tool_name"] in ("run_remote_command", "db_safe_write"):
+            summary = _summarize_input(
+                row["tool_name"], tc.get("tool_input") or tc.get("input") or {}
+            )
+            if summary is not None:
+                row["input_summary"] = summary
         rows.append(row)
         if use_id:
             by_id[use_id] = row

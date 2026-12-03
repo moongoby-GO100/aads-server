@@ -86,6 +86,15 @@ _JSON_ESC_RE = re.compile(
 # mysql -pPASSWORD
 _MYSQL_P_RE = re.compile(r"(\bmysql(?:dump|admin)?\b[^\n]*?\s-p)(\S+)")
 
+# 인증 스킴(Bearer/Basic) 자격증명 — redact_text_counted 의 맨 처음(_URL_RE 보다 먼저) 돈다.
+# 뒤에 두면 _ENV_RE 가 `access_token: Bearer abcdefg` 에서 'Bearer' 한 단어만 값으로 잡아
+# `access_token: *** abcdefg` 로 만들고, 스킴이 사라져 이 패턴이 못 맞춰 토큰이 원문으로 남는다.
+# 토큰은 길이와 무관하게(1자 이상) 가린다.
+_AUTH_SCHEME_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/\-]+=*"), "Bearer ***"),
+    (re.compile(r"(?i)\bBasic\s+[A-Za-z0-9._~+/\-]+=*"), "Basic ***"),
+)
+
 _PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"sk-ant-[A-Za-z0-9_\-]{8,}"), "sk-ant-***"),
     (re.compile(r"(?<![A-Za-z0-9])sk-(?:proj-|svcacct-)?[A-Za-z0-9_\-]{20,}"), "sk-***"),
@@ -178,6 +187,8 @@ def redact_text_counted(text: str) -> tuple[str, int]:
             return m.group(0)
         return f"{m.group(1)}{m.group(2)}:{MASK}"
 
+    for pat, rep in _AUTH_SCHEME_PATTERNS:
+        _run(pat, lambda m, rep=rep: rep)
     _run(_URL_RE, _url)
     _run(_URL_TAIL_RE, _url_tail)
     _run(_ENV_RE, _env_sub)
