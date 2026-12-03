@@ -74,6 +74,7 @@ class FakeConnection:
         if sql.lstrip().startswith('UPDATE'):
             self.writes.append((sql, args))
             selected = [r for r in self.rows if r['source'] == args[0] and not r.get('deleted_at')
+                        and (len(args) < 5 or r.get('employee_name') in args[4])
                         and r['business_id'] in args[1] and args[2] <= r['work_date'] <= args[3]]
             for r in selected:
                 r['deleted_at'] = 'now'
@@ -96,10 +97,11 @@ class AttendanceTests(unittest.TestCase):
     def test_schedule_dates_override_contract_weekdays_and_night_minutes(self):
         summary, rows, _ = self.plan([dict(work_date=date(2026, 11, 3), start_time='22:00',
                                          end_time='06:00', break_minutes=60)])
-        self.assertEqual([r['work_date'] for r in rows], [date(2026, 11, 3)])
-        self.assertEqual(rows[0]['worked_minutes'], 420)
-        self.assertEqual(rows[0]['night_minutes'], 420)
-        self.assertEqual(summary['basis'], 'schedule')
+        by_day = {r['work_date']: r for r in rows}
+        self.assertEqual(sorted(by_day), [date(2026, 11, d) for d in (2, 3, 9, 16, 23, 30)])
+        self.assertEqual(by_day[date(2026, 11, 3)]['worked_minutes'], 420)
+        self.assertEqual(by_day[date(2026, 11, 3)]['night_minutes'], 420)
+        self.assertEqual(summary['basis'], 'schedule+contract')
         self.assertEqual(summary['contract_status'], 'requested')
 
     def test_contract_weekdays_existing_rejected_is_still_skipped(self):
@@ -190,6 +192,98 @@ class AttendanceTests(unittest.TestCase):
                 args.apply, args.rollback = False, True
                 self.assertEqual((await ops.execute(conn, args, self.api, self.finance))[0]['rolled_back'], 1)
                 self.assertIsNone(conn.rows[-1]['deleted_at'])
+        asyncio.run(scenario())
+
+    def test_no_break_contract_is_zero_without_flag(self):
+        self.contract.update(work_days='토,일', work_time='18:00-22:00', rest_time='휴게시간 없음',
+            start_date='2026-11-28', daily_work_schedule='토 18:00-22:00 (휴게 없음, 실근로 4시간)\n일 18:00-22:00 (휴게 없음)')
+        summary, rows, reason = self.plan()
+        self.assertEqual([r['work_date'].day for r in rows], [28, 29])
+        self.assertTrue(all(r['break_minutes'] == 0 and r['worked_minutes'] == 240 for r in rows))
+        self.assertNotIn('flags', summary)
+        self.assertIsNone(reason)
+
+    def test_sodabin_like_two_days_from_28th(self):
+        self.contract.update(work_days='토,일', work_time='18:00-22:00', rest_time='휴게시간 없음', start_date='2026-11-28')
+        self.assertEqual([r['work_date'].day for r in self.plan()[1]], [28, 29])
+        self.contract['start_date'] = '2026-11-29'
+        self.assertEqual([r['work_date'].day for r in self.plan()[1]], [29])
+
+    def test_supervision_phrase_is_zero_break_with_flag(self):
+        self.contract.update(work_days='월,화,수,목,금', work_time='오전 11시~오후 3시',
+            rest_time='근로시간 지휘·감독 대상 아님', start_date='2026-11-20')
+        summary, rows, reason = self.plan()
+        self.assertEqual([r['work_date'].day for r in rows], [20, 23, 24, 25, 26, 27, 30])
+        self.assertTrue(all(r['break_minutes'] == 0 and r['worked_minutes'] == 240 for r in rows))
+        self.assertEqual(summary['flags'], ['break_assumed_zero'])
+        self.assertIsNone(reason)
+
+    def test_clock_text_with_unparseable_break_flags_zero(self):
+        self.contract.update(work_days='월', work_time='09:00~13:00', rest_time='지휘·감독 대상 아님')
+        summary, rows, _ = self.plan()
+        self.assertEqual(summary['flags'], ['break_assumed_zero'])
+        self.assertTrue(all(r['break_minutes'] == 0 for r in rows))
+
+    def test_no_time_at_all_is_still_skipped(self):
+        self.contract.update(work_days='월', work_time='', rest_time='휴게 없음')
+        summary, rows, reason = self.plan()
+        self.assertEqual(rows, [])
+        self.assertIn('시각 미상', reason)
+
+    def test_partial_schedule_with_contract_fri_sat_sun(self):
+        self.contract.update(work_days='금,토,일', work_time='10:00-14:00', rest_time='휴게 30분')
+        summary, rows, _ = self.plan([dict(work_date=date(2026, 11, 1), start_time='10:00',
+            end_time='14:00', break_minutes=30)], existing=[date(2026, 11, 1)])
+        self.assertEqual(len(rows), 12)  # 2026-11 금·토·일=13일(11/1 포함), 기존 기록 1일 제외
+        self.assertNotIn(date(2026, 11, 1), [r['work_date'] for r in rows])
+        self.assertEqual(summary['skipped_existing'], 1)
+        self.assertEqual(summary['basis'], 'schedule+contract')
+
+    def test_schedule_off_day_is_excluded_from_contract_fill(self):
+        _, rows, _ = self.plan([dict(work_date=date(2026, 11, 9), kind='off')])
+        self.assertNotIn(date(2026, 11, 9), [r['work_date'] for r in rows])
+        self.assertEqual(len(rows), 4)
+
+    def test_employee_filter_and_scoped_rollback(self):
+        self.assertEqual(ops.employee_names(SimpleNamespace(employees=' 김기훈, 소다빈 ,')), {'김기훈', '소다빈'})
+        self.assertEqual(ops.employee_names(SimpleNamespace()), set())
+        parsed = ops.parser().parse_args(['--dry-run', '--employees', '김기훈,소다빈'])
+        self.assertEqual(parsed.employees, '김기훈,소다빈')
+
+        async def scenario():
+            conn = FakeConnection()
+            self.contract['contract_type'] = 'part_time'
+            self.finance.EMPLOYMENT_SOURCE_CONTRACT_TYPES = {'part_time'}
+            self.finance._contract_apply_day = lambda c: date(2026, 11, 1)
+            self.finance._contract_belongs_to = lambda c, **kw: True
+            self.finance._db_row_to_record = lambda name, r: r
+            original = conn.fetch
+
+            async def fetch(sql, *args):
+                if 'FROM yeoljeong_businesses' in sql:
+                    return [dict(id=b, tenant_id='fixture', name=b) for b in ops.BUSINESSES]
+                if 'FROM yeoljeong_employee_join_requests' in sql:
+                    return [self.employee] if args[0] == 'biz-mia' else []
+                if 'FROM yeoljeong_contracts' in sql:
+                    return [self.contract] if args[0] == 'biz-mia' else []
+                if 'FROM yeoljeong_work_schedules' in sql or 'FROM yeoljeong_attendance_records' in sql:
+                    return []
+                return await original(sql, *args)
+            conn.fetch = fetch
+            args = SimpleNamespace(apply=False, rollback=False, expect_total=None, employees='다른사람')
+            report, _ = await ops.execute(conn, args, self.api, self.finance)
+            self.assertEqual((report['total'], report['by_employee'], report['excluded']), (0, [], []))
+            args.employees = '김기훈'
+            self.assertEqual((await ops.execute(conn, args, self.api, self.finance))[0]['total'], 5)
+            conn.rows += [dict(id='a', business_id='biz-mia', employee_name='김기훈', employee_email='k',
+                               work_date=date(2026, 11, 2), source=ops.SOURCE, deleted_at=None),
+                          dict(id='b', business_id='biz-mia', employee_name='소다빈', employee_email='s',
+                               work_date=date(2026, 11, 2), source=ops.SOURCE, deleted_at=None)]
+            import sys
+            with patch.dict(sys.modules, {'app.services.obys_attendance_month_close': SimpleNamespace(lock=AsyncMock())}):
+                args.rollback = True
+                self.assertEqual((await ops.execute(conn, args, self.api, self.finance))[0]['rolled_back'], 1)
+            self.assertEqual([r['deleted_at'] for r in conn.rows], ['now', None])
         asyncio.run(scenario())
 
 

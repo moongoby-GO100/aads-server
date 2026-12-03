@@ -5,6 +5,7 @@ sys.path.insert(0, '/app')
 import argparse
 import asyncio
 import json
+import re
 from datetime import date, timedelta
 
 BUSINESSES = ('biz-junghwa', 'biz-sungshin', 'biz-mia')
@@ -12,7 +13,22 @@ FIRST, LAST = date(2026, 11, 1), date(2026, 11, 30)
 SOURCE = 'ceo_presumed_2026-11'
 ACTOR = 'system:cto-acc75e55'
 MEMO = '대표 지시(2026-12-02) 근태 없는 직원 출근 간주 — 승인 카드 2026-12-03'
-EXCLUDED = {'양재혁': '일정 협의형 회차 프리랜서', '정윤선': '시간 미정'}
+EXCLUDED = {'양재혁': '일정 협의형 회차 프리랜서', '정윤선': '시간 미정',
+            '김영주': '본인 정정신청(obys_attendance_corrections) 사용'}
+NO_BREAK = re.compile(r'휴게\s*(?:시간)?\s*없음')
+KOREAN_CLOCK = re.compile(r'(오전|오후)?\s*(\d{1,2})시(?:\s*(\d{1,2})분)?\s*[~\-–]\s*(?:익일\s*)?(오전|오후)?\s*(\d{1,2})시(?:\s*(\d{1,2})분)?')
+
+
+def korean_clock(text):
+    """'오전 11시~오후 3시' 형태만 해석한다. 못 읽으면 None."""
+    m = KOREAN_CLOCK.search(str(text or ''))
+    if not m:
+        return None
+
+    def hhmm(ampm, hour, minute):
+        h = int(hour) % 12 + (12 if ampm == '오후' else 0) if ampm else int(hour)
+        return f'{h:02d}:{int(minute or 0):02d}'
+    return dict(start_time=hhmm(m[1], m[2], m[3]), end_time=hhmm(m[4] or m[1], m[5], m[6]))
 
 
 def dependencies():
@@ -29,7 +45,14 @@ def parser(payroll=False):
     modes.add_argument('--rollback', action='store_true')
     p.add_argument('--expect-count' if payroll else '--expect-total', type=int)
     p.add_argument('--confirm-rollback', action='store_true')
+    if not payroll:
+        p.add_argument('--employees', default='', help='쉼표로 구분한 대상 직원 이름(미지정=전체)')
     return p
+
+
+def employee_names(args):
+    raw = getattr(args, 'employees', '') or ''
+    return {n.strip() for n in raw.split(',') if n.strip()}
 
 
 def validate(p, args, payroll=False):
@@ -70,40 +93,56 @@ def plan_employee(api, finance, business, employee, contract, schedules, existin
         end = min(LAST, date.fromisoformat(str(terms.get('end_date') or LAST)[:10]))
     except ValueError:
         return None, [], '계약 기간 해석 불가'
-    basis = 'schedule' if schedules else 'contract'
-    candidates = schedules if schedules else [dict(work_date=FIRST + timedelta(days=i),
-        **suggested['weekdays'].get((FIRST + timedelta(days=i)).weekday(), {}))
-        for i in range(30) if (FIRST + timedelta(days=i)).weekday() in suggested['workdays']]
+    scheduled = {date.fromisoformat(str(i['work_date'])[:10]) for i in schedules}
+    candidates = list(schedules)
+    for i in range(30):
+        day = FIRST + timedelta(days=i)
+        if day.weekday() in suggested['workdays'] and day not in scheduled:
+            item = dict(suggested['weekdays'].get(day.weekday(), {}))
+            if not (item.get('start_time') and item.get('end_time')):
+                item.update(korean_clock(terms.get('work_time')) or {})
+            candidates.append(dict(item, work_date=day, _contract=True))
+    no_break_text = ' '.join(str(terms.get(k) or '') for k in ('rest_time', 'work_time', 'daily_work_schedule'))
+    flags = []
     email = str(employee.get('email') or contract.get('employee_email') or '').lower()
     rate = finance._payroll_defaults_from_employment({'contract_id': contract['id'], 'employment': terms}).get('hourly_wage') or 0
-    values, skipped, missing = [], 0, 0
+    values, skipped, missing, used = [], 0, 0, set()
     for item in candidates:
         if item.get('kind', 'work') != 'work':
             continue
         day = date.fromisoformat(str(item['work_date'])[:10])
         if not start <= day <= end or not finance.employee_work_date_allowed(employee, day):
             continue
+        used.add('contract' if item.get('_contract') else 'schedule')
         if day in existing:
             skipped += 1
             continue
-        if any(item.get(k) is None for k in ('start_time', 'end_time', 'break_minutes')):
+        if not item.get('start_time') or not item.get('end_time'):
             missing += 1
             continue
+        break_minutes = item.get('break_minutes')
+        if break_minutes is None:
+            break_minutes = 0
+            if not NO_BREAK.search(no_break_text) and 'break_assumed_zero' not in flags:
+                flags.append('break_assumed_zero')
         payload = api.AttendanceRecordIn(employee_name=name, employee_email=email,
             branch=contract.get('branch') or employee.get('branch') or business.get('name') or '',
             work_date=day.isoformat(), start_at=str(item['start_time'])[:5], end_at=str(item['end_time'])[:5],
-            break_minutes=item['break_minutes'], hourly_wage=rate, status='pending', memo=MEMO)
+            break_minutes=break_minutes, hourly_wage=rate, status='pending', memo=MEMO)
         values.append(api._attendance_values(business['id'], payload))
+    basis = '+'.join(k for k in ('schedule', 'contract') if k in used) or ('schedule' if schedules else 'contract')
     dates = sorted(v['work_date'].isoformat() for v in values)
     local, _, domain = email.partition('@')
     summary = dict(business_id=business['id'], branch=contract.get('branch') or business.get('name'),
         employee_name=name, employee_email_masked=f'{local[:1]}***@{domain}', basis=basis,
         contract_status=contract.get('status'), dates_count=len(values), skipped_existing=skipped,
         first_date=dates[0] if dates else None, last_date=dates[-1] if dates else None)
+    if flags:
+        summary['flags'] = flags
     return summary, values, f'시각 미상 {missing}일 제외' if missing else None
 
 
-async def plan(conn, api, finance):
+async def plan(conn, api, finance, names=None):
     report, records = dict(total=0, by_employee=[], excluded=[]), []
     for business in await businesses(conn):
         employees = await ledger(conn, finance, 'employee_join_requests', business)
@@ -114,6 +153,8 @@ async def plan(conn, api, finance):
             WHERE business_id=$1 AND deleted_at IS NULL AND work_date BETWEEN $2 AND $3''', business['id'], FIRST, LAST)
         for employee in employees:
             if employee.get('status') != 'approved':
+                continue
+            if names and employee.get('name') not in names:
                 continue
             email = str(employee.get('email') or '').lower()
             matches = [c for c in contracts if c.get('contract_type') in finance.EMPLOYMENT_SOURCE_CONTRACT_TYPES
@@ -167,15 +208,20 @@ async def execute(conn, args, api=None, finance=None):
             for business_id in sorted(BUSINESSES):
                 await lock(conn, business_id)
             await conn.execute('LOCK TABLE yeoljeong_attendance_records IN SHARE ROW EXCLUSIVE MODE')
+        names = employee_names(args)
         if args.rollback:
-            rows = await conn.fetch('''UPDATE yeoljeong_attendance_records SET deleted_at=now(),updated_at=now()
+            sql = '''UPDATE yeoljeong_attendance_records SET deleted_at=now(),updated_at=now()
                 WHERE source=$1 AND business_id=ANY($2::text[]) AND work_date BETWEEN $3 AND $4
-                AND deleted_at IS NULL RETURNING id,business_id,employee_email,work_date''', SOURCE, list(BUSINESSES), FIRST, LAST)
+                AND deleted_at IS NULL{} RETURNING id,business_id,employee_email,work_date'''
+            params = [SOURCE, list(BUSINESSES), FIRST, LAST]
+            if names:
+                params.append(sorted(names))
+            rows = await conn.fetch(sql.format(' AND employee_name=ANY($5::text[])' if names else ''), *params)
             for row in rows:
                 await api._attendance_audit(conn, row['business_id'], {'email': ACTOR}, 'attendance.delete', str(row['id']), {'source': SOURCE})
                 await api._recompute_attendance_week(conn, row['business_id'], row['employee_email'], row['work_date'])
             return {'rolled_back': len(rows)}, 0
-        report, records = await plan(conn, api, finance)
+        report, records = await plan(conn, api, finance, names)
         if args.apply:
             if report['total'] != args.expect_total:
                 return {**report, 'error': 'expect-total mismatch', 'inserted': 0}, 3
