@@ -3090,23 +3090,6 @@ async def _get_or_create_turn_execution(
             )
             return str(existing_execution_id)
 
-    # P1 FIX: Runner/system notifications must not supersede active executions
-    if user_message_id:
-        _incoming_content = await conn.fetchval(
-            "SELECT content FROM chat_messages WHERE id = $1", user_message_id
-        )
-        if _incoming_content and _looks_like_runner_notification(_incoming_content):
-            _running_exec = await conn.fetchval(
-                "SELECT id FROM chat_turn_executions WHERE session_id = $1 AND status IN ('running', 'retrying') LIMIT 1",
-                session_id,
-            )
-            if _running_exec:
-                logger.info(
-                    "skip_supersede_runner_notification session=%s running_exec=%s",
-                    str(session_id)[:8], str(_running_exec)[:8],
-                )
-                return str(_running_exec)
-
     # 새 지시가 기존 실행을 supersede하기 전에 메모리의 최신 partial을 DB에 먼저 flush한다.
     # 기존에는 state["content"]가 있어도 "_accumulated_content" 키가 없으면 취소 직전 저장이
     # 건너뛰어져, 화면에 잠깐 보인 "응답 중단/이어서" 버블이 강력 새로고침 후 사라질 수 있었다.
@@ -12986,9 +12969,97 @@ async def _resolve_auto_reaction_model_override(session_id: str) -> Optional[str
     ) from last_error
 
 
-async def _consume_internal_reaction_stream(session_id: str, content: str) -> Optional[str]:
+def _is_automatic_turn_input(content: str, intent_override: Optional[str]) -> bool:
+    """Explicit call provenance wins; prefixes are only for legacy producers."""
+    if intent_override is not None:
+        return intent_override in {"system_trigger", "auto_reaction"}
+    return _looks_like_runner_notification(content) or str(content or "").startswith("[세션 자동보고]")
+
+
+async def _defer_automatic_input_for_protected_turn(
+    session_id: str,
+    content: str,
+    intent_override: Optional[str],
+    *,
+    ohvis_task_id: Optional[str] = None,
+    already_queued: bool = False,
+) -> bool:
+    """Before any stream-state/message mutation, preserve unfinished human work.
+
+    Read the durable execution, rather than this slot's task/lease cache. An
+    expired lease does not mean that the attached CEO instruction is DONE.
+    """
+    if not _is_automatic_turn_input(content, intent_override):
+        return False
+    try:
+        async with get_pool().acquire() as conn:
+            turn = await conn.fetchrow(
+                """
+                SELECT te.id, um.role, um.intent, um.content
+                FROM chat_turn_executions te
+                LEFT JOIN chat_messages um ON um.id = te.user_message_id
+                WHERE te.session_id = $1
+                  AND te.status IN ('running', 'retrying')
+                  AND te.completed_at IS NULL
+                ORDER BY te.created_at DESC
+                LIMIT 1
+                """,
+                uuid.UUID(str(session_id)),
+            )
+            if not turn:
+                return False
+            # Persisted system_trigger is authoritative. Prefix fallback only
+            # applies to old rows without an intent, never to an explicit intent.
+            human_turn = turn["role"] == "user" and not _is_automatic_turn_input(
+                turn["content"], turn["intent"],
+            )
+            protected = human_turn
+            if not protected:
+                interrupts = await conn.fetch(
+                    """
+                    SELECT m.id, s.state
+                    FROM chat_messages m
+                    LEFT JOIN chat_interrupt_states s ON s.message_id = m.id
+                    WHERE m.session_id = $1 AND m.role = 'user'
+                      AND m.intent = 'interrupt_applied'
+                      AND (s.applied_execution_id = $2 OR s.applied_execution_id IS NULL)
+                    """,
+                    uuid.UUID(str(session_id)), turn["id"],
+                )
+                protected = any(row["state"] != "DONE" for row in interrupts)
+    except Exception as exc:
+        # A failed lookup must not grant permission to replace CEO work.
+        logger.warning("ceo_instruction_guard_lookup_failed session=%s error=%s",
+                       session_id[:8], str(exc)[:160])
+        protected = True
+    if not protected:
+        return False
+    if not already_queued:
+        await _enqueue_deferred_reaction(session_id, content, ohvis_task_id)
+    logger.info("ceo_instruction_guard_deferred session=%s source=%s",
+                session_id[:8], intent_override or "legacy")
+    return True
+
+
+class _AutoReactionDeferred(RuntimeError):
+    """Admission changed while a reaction was being prepared; retry its queue row."""
+
+
+async def _consume_internal_reaction_stream(
+    session_id: str, content: str, *, already_queued: bool = False,
+) -> Optional[str]:
     """Consume an internal turn through the same lease/heartbeat wrapper as HTTP SSE."""
+    # with_background_completion resets the session snapshot on entry, so the
+    # same protection must run before opening that wrapper as well.
+    if await _defer_automatic_input_for_protected_turn(
+        session_id, content, "auto_reaction", already_queued=already_queued,
+    ):
+        raise _AutoReactionDeferred(session_id)
     model_override = await _resolve_auto_reaction_model_override(session_id)
+    if await _defer_automatic_input_for_protected_turn(
+        session_id, content, "auto_reaction", already_queued=already_queued,
+    ):
+        raise _AutoReactionDeferred(session_id)
     stream = send_message_stream(
         session_id=session_id,
         content=content,
@@ -13337,6 +13408,7 @@ async def _process_deferred_reactions_once(max_rows: int = 3) -> int:
             )
 
     started = 0
+    ready = []
     for row in rows:
         sid = row["session_id"]
         if str(row.get("dedupe_key") or "").startswith("next_step:auto:"):
@@ -13451,13 +13523,32 @@ async def _process_deferred_reactions_once(max_rows: int = 3) -> int:
                 )
                 continue
 
-        task = await trigger_ai_reaction(
-            sid,
-            message,
-            row["ohvis_task_id"],
-            _already_safe=True,
-            _from_deferred_queue=True,
-        )
+        ready.append({**dict(row), "system_message": message})
+
+    # Concurrent notifications share one turn; every queue row and Ohvis task
+    # retains its own completion and retry tracking.
+    batches: Dict[str, list] = {}
+    for row in ready:
+        batches.setdefault(row["session_id"], []).append(row)
+    for batch in batches.values():
+        row = batch[0]
+        sid = row["session_id"]
+        message = "\n\n".join(item["system_message"] for item in batch)
+        if (sid in _ai_reaction_active
+                or (sid in _active_bg_tasks and not _active_bg_tasks[sid].done())):
+            task = None
+        else:
+            task = await trigger_ai_reaction(
+                sid,
+                message,
+                row["ohvis_task_id"] if len(batch) == 1 else None,
+                _already_safe=True,
+                _from_deferred_queue=True,
+                _ohvis_reactions=[
+                    {"task_id": item["ohvis_task_id"], "system_message": item["system_message"]}
+                    for item in batch if item["ohvis_task_id"]
+                ],
+            )
         if task is None:
             async with get_pool().acquire() as conn:
                 await conn.execute(
@@ -13468,9 +13559,9 @@ async def _process_deferred_reactions_once(max_rows: int = 3) -> int:
                         claimed_by = NULL,
                         lease_expires_at = NULL,
                         updated_at = NOW()
-                    WHERE id = $1 AND claimed_by = $2
+                    WHERE id = ANY($1::uuid[]) AND claimed_by = $2
                     """,
-                    uuid.UUID(row["id"]),
+                    [uuid.UUID(item["id"]) for item in batch],
                     _EXECUTION_OWNER_INSTANCE,
                 )
             continue
@@ -13526,7 +13617,12 @@ async def _process_deferred_reactions_once(max_rows: int = 3) -> int:
 
             _heartbeat_asyncio.create_task(_persist_finish())
 
-        task.add_done_callback(_finish_deferred_reaction)
+        for item in batch:
+            task.add_done_callback(
+                lambda done, item=item, finish=_finish_deferred_reaction: finish(
+                    done, item["id"], item["attempts"],
+                )
+            )
     return started
 
 
@@ -13613,6 +13709,7 @@ async def trigger_ai_reaction(
     ohvis_task_id: str = None,
     _already_safe: bool = False,
     _from_deferred_queue: bool = False,
+    _ohvis_reactions: Optional[List[Dict[str, str]]] = None,
 ) -> Optional[_heartbeat_asyncio.Task]:
     """
     채팅방에 시스템 사용자 메시지를 삽입한 후 AI가 자동 반응하도록 트리거.
@@ -13641,6 +13738,12 @@ async def trigger_ai_reaction(
 
     if not _is_local_active_api_slot():
         await _enqueue_deferred_reaction(session_id, safe_message, ohvis_task_id)
+        return None
+
+    if await _defer_automatic_input_for_protected_turn(
+        session_id, safe_message, "auto_reaction", ohvis_task_id=ohvis_task_id,
+        already_queued=_from_deferred_queue,
+    ):
         return None
 
     if await _session_has_live_execution(session_id):
@@ -13735,6 +13838,16 @@ async def trigger_ai_reaction(
     begin_fact_recall_turn()
     current_chat_session_id.set(session_id)
 
+    completion_targets: Dict[str, str] = {}
+    for item in _ohvis_reactions or []:
+        task_id = item["task_id"]
+        previous = completion_targets.get(task_id)
+        completion_targets[task_id] = (
+            previous + "\n\n" + item["system_message"] if previous else item["system_message"]
+        )
+    if ohvis_task_id and ohvis_task_id not in completion_targets:
+        completion_targets[ohvis_task_id] = system_message
+
     async def _consume_stream() -> Optional[str]:
         _reaction_summary = ""
         _trigger_execution_id: Optional[str] = None
@@ -13747,6 +13860,7 @@ async def trigger_ai_reaction(
             _trigger_execution_id = await _consume_internal_reaction_stream(
                 session_id,
                 safe_message,
+                already_queued=_from_deferred_queue,
             )
             # message_count 보정 + P1-2 AI 반응 텍스트 조회 (task_card용)
             try:
@@ -13799,6 +13913,10 @@ async def trigger_ai_reaction(
                         }
             except Exception as _mc_err:
                 logger.warning(f"trigger_ai_reaction: post_stream_update failed session={session_id[:8]}: {_mc_err}")
+        except _AutoReactionDeferred:
+            # A deferred claim is returned to pending instead of being completed
+            # without a model call. Direct callers already persisted the input.
+            _retry_scheduled = True
         except _AutoReactionModelLookupError as e:
             logger.warning(f"trigger_ai_reaction model lookup failed session={session_id}: {e}")
             if _from_deferred_queue:
@@ -13818,19 +13936,29 @@ async def trigger_ai_reaction(
             _ai_reaction_active.pop(session_id, None)
             # OHVIS 3-Tier: trigger 완료 후 ohvis_tasks 갱신 + 아티팩트 카드 (AI 반응 내용 포함)
             # 모델 조회 실패로 재시도가 예약됐으면 재시도가 이 태스크를 마무리한다.
-            if ohvis_task_id and not _retry_scheduled:
+            for target_id, target_message in completion_targets.items():
+                if _retry_scheduled:
+                    continue
+                target_validation = dict(_reaction_validation)
+                if (_reaction_summary and target_validation.get("valid")
+                        and target_message != system_message):
+                    target_alignment = _assess_auto_reaction_alignment(target_message, _candidate)
+                    target_validation.update(target_alignment)
+                    target_validation["valid"] = bool(target_alignment.get("aligned"))
+                    if not target_validation["valid"]:
+                        target_validation["reason"] = "individual_reaction_alignment_failed"
                 try:
                     from app.services.ohvis_task_manager import complete_task as _otm_done
-                    if _reaction_summary and _reaction_validation.get("valid"):
-                        await _otm_done(ohvis_task_id, status="done",
+                    if _reaction_summary and target_validation.get("valid"):
+                        await _otm_done(target_id, status="done",
                                         result={"ai_reaction": _reaction_summary,
-                                                "validation": _reaction_validation},
+                                                "validation": target_validation},
                                         ohvis_judgement=_reaction_summary[:500])
                     else:
                         await _otm_done(
-                            ohvis_task_id,
+                            target_id,
                             status="error",
-                            result={"validation": _reaction_validation},
+                            result={"validation": target_validation},
                             ohvis_judgement=(
                                 "오비스 자동 확인 실패 — 현재 지시가 프롬프트에 결합되고 "
                                 "정확한 execution의 관련 응답으로 완료됐는지 검증하지 못했습니다"
@@ -14126,6 +14254,9 @@ async def send_message_stream(
     AADS-185: 3계층 Context Engineering + IntentRouter + ModelSelector + Tool Use 루프.
     SSE 청크: data: {"type": "delta"|"thinking"|"tool_use"|"tool_result"|"done"|"error", ...}
     """
+    if await _defer_automatic_input_for_protected_turn(session_id, content, intent_override):
+        yield f'data: {json.dumps({"type": "deferred", "reason": "ceo_instruction_guard"})}\n\n'
+        return
     await _mr.ensure_loaded()  # 루프 비차단 선적재(동기 role_* 조회 전)
     _reconciliation_request_override = model_override
     _reconciliation_intent_override = intent_override

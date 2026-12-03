@@ -429,6 +429,10 @@ class _SelectedModelPool:
         self.reads.append(str(sid))
         return self.selected[str(sid)]
 
+    async def fetchrow(self, query, *args):
+        # CEO instruction guard lookup: no unfinished CEO turn in this fixture.
+        return None
+
 
 @pytest.mark.parametrize("selected", ["codex:gpt-6.1-sol", "mixture", "auto", None, "", "   "])
 def test_relay_question_inherits_target_selection_without_writing(monkeypatch, selected):
@@ -466,7 +470,7 @@ def test_relay_reply_uses_origin_selection_on_active_and_after_handoff(monkeypat
     monkeypatch.setattr(chat_service, "_is_local_active_api_slot", lambda: not standby)
     queued = []
 
-    async def enqueue(sid, content):
+    async def enqueue(sid, content, ohvis_task_id=None):
         queued.append((sid, content))
         return "deferred-id"
 

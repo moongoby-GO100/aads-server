@@ -144,6 +144,10 @@ class _SessionModelConn:
         self.values = list(values)
         self.queries = []
 
+    async def fetchrow(self, query, *args):
+        # This model-selection fixture has no unfinished chat execution.
+        return None
+
     async def fetchval(self, query, *args):
         self.queries.append((query, args))
         value = self.values.pop(0) if len(self.values) > 1 else self.values[0]
@@ -410,6 +414,10 @@ class _DeferredRowStore:
                     "runner_job_id": None,
                     "dedupe_key": None,
                 }]
+
+            async def fetchrow(self, query, *args):
+                # Queue delivery tests run with no active CEO turn.
+                return None
 
             async def fetchval(self, *_a):
                 return None
