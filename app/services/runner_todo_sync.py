@@ -8,12 +8,24 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from app.core.db_pool import get_pool
-from app.services.chat_todo_service import _append_audit, _normalize_metadata
+from app.services.chat_todo_service import _append_audit, _normalize_metadata, more_urgent, todo_priority
 
 ACTIVE = ('queued', 'running', 'awaiting_approval', 'claude_code_work', 'ai_review',
           'revision', 'deploying', 'verifying')
 LINK = re.compile(r'^\s*(?:RETRY_OF_LINK|REWORK_OF|AUTO_REWORK_OF)\s*:\s*(runner-[0-9a-f]{8})\b', re.M)
 RUNNER_ID = re.compile(r'\brunner-[0-9a-f]{8}\b')
+GOAL = re.compile(r'^\s*GOAL_ID:\s*([0-9a-fA-F-]{36})\s*$', re.M)
+
+
+def goal_id_of(text):
+    """지시서의 GOAL_ID 를 소문자 uuid 문자열로. 형식이 틀리면 None (::uuid[] 캐스트 오류 방지)."""
+    match = GOAL.search(text or '')
+    if not match:
+        return None
+    try:
+        return str(uuid.UUID(match.group(1)))
+    except ValueError:
+        return None
 
 
 def enabled():
@@ -125,13 +137,17 @@ async def ensure_approved_card_todos(conn, session_id, rows):
                 uuid.UUID(str(session_id)), str(row['id']))
             if old:
                 continue
+            card_meta = {'card_id': str(row['id']), 'kind': 'approved_card',
+                         'runner_ids': sorted(ids), 'decided_at': decided_at.isoformat(),
+                         'card_title': title_of(text, limit=60),
+                         'reason': f'이미 제출됨: {successor} — 중복 제출 금지' if successor else ''}
+            priority = todo_priority(text)
+            if priority:
+                card_meta['priority'] = priority
             await _save(conn, session_id=session_id, key='card_id', value=str(row['id']),
                         title=f'[승인됨·미제출] {title_of(text, limit=60)}',
                         status='skipped' if successor else 'pending', source='approved_card', now=now,
-                        metadata={'card_id': str(row['id']), 'kind': 'approved_card',
-                                  'runner_ids': sorted(ids), 'decided_at': decided_at.isoformat(),
-                                  'card_title': title_of(text, limit=60),
-                                  'reason': f'이미 제출됨: {successor} — 중복 제출 금지' if successor else ''})
+                        metadata=card_meta)
 
 
 async def sync_runner_todos(*, lookback_hours=48) -> dict:
@@ -145,6 +161,12 @@ async def sync_runner_todos(*, lookback_hours=48) -> dict:
                 "SELECT job_id,chat_session_id,instruction,status,phase,updated_at,created_at FROM pipeline_jobs "
                 "WHERE chat_session_id IS NOT NULL AND (status=ANY($1::text[]) OR updated_at >= $2)",
                 list(ACTIVE), now - timedelta(hours=lookback_hours))]
+            # 목표 우선순위는 GOAL_ID 가 하나라도 있을 때만, 전체 job 에 대해 1회 조회한다.
+            goal_ids = {gid for gid in (goal_id_of(j.get('instruction')) for j in jobs) if gid}
+            goal_priority = {}
+            if goal_ids:
+                goal_priority = {r['id']: str(r['priority'] or '').strip().upper() for r in await conn.fetch(
+                    "SELECT id::text AS id, priority FROM goals WHERE id = ANY($1::uuid[])", sorted(goal_ids))}
             for job in jobs:
                 # Successors may be outside the lookback; do not create TODOs for them.
                 linked = await conn.fetch(
@@ -152,11 +174,17 @@ async def sync_runner_todos(*, lookback_hours=48) -> dict:
                     "AND instruction ~ $2 ORDER BY created_at,job_id",
                     str(job['chat_session_id']), r'(RETRY_OF_LINK|REWORK_OF|AUTO_REWORK_OF)\s*:\s*' + job['job_id']) if job['status'] in ('error', 'review_failed') or job.get('phase') in ('error', 'review_failed') else []
                 status, label, reason = state_of(job, [dict(j) for j in linked], now)
+                job_meta = {'runner_job_id': job['job_id'], 'runner_phase': job.get('phase'),
+                            'runner_status': job['status'], 'kind': 'runner_job', 'reason': reason}
+                # 값이 없으면 키를 넣지 않는다 — 기존 행의 metadata 가 바뀌어 매번 UPDATE 되는 것을 막는다.
+                priority = more_urgent(todo_priority(title_of(job.get('instruction'))),
+                                       goal_priority.get(goal_id_of(job.get('instruction'))))
+                if priority:
+                    job_meta['priority'] = priority
                 await _save(conn, session_id=job['chat_session_id'], key='runner_job_id', value=job['job_id'],
                             title=f"[{label}] {title_of(job.get('instruction'))} ({job['job_id']})",
                             status=status, source='runner_job', now=now, heartbeat=job['status'] in ACTIVE,
-                            metadata={'runner_job_id': job['job_id'], 'runner_phase': job.get('phase'),
-                                      'runner_status': job['status'], 'kind': 'runner_job', 'reason': reason})
+                            metadata=job_meta)
             cards = await conn.fetch("SELECT * FROM chat_todo_items WHERE source='approved_card' AND status IN ('pending','in_progress')")
             for card in cards:
                 meta = _normalize_metadata(card['metadata'])

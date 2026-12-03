@@ -30,6 +30,8 @@ class Connection:
         self.writes = 0
         self.locked = False
         self.sqls = []
+        self.goals = {}
+        self.goal_queries = 0
 
     @asynccontextmanager
     async def transaction(self):
@@ -70,6 +72,9 @@ class Connection:
                      and t['metadata'].get(key) == value), None)
 
     async def fetch(self, sql, *args):
+        if 'FROM goals' in sql:
+            self.goal_queries += 1
+            return [{'id': g, 'priority': p} for g, p in self.goals.items() if g in args[0]]
         if 'FROM chat_todo_items' in sql:
             return [copy.deepcopy(t) for t in self.todos if t['source'] == 'approved_card'
                     and t['status'] in ('pending', 'in_progress')]
@@ -349,3 +354,86 @@ async def test_update_sql_has_varchar_cast_for_case_condition(db):
     for sql in update_sqls:
         assert "$3::varchar IN ('completed','skipped','failed')" in sql, \
             f"UPDATE SQL missing $3::varchar cast: {sql}"
+
+
+@run_async
+async def test_priority_from_title_tag(db):
+    db.jobs[0]['instruction'] = 'TITLE: [P0/XS] 핫픽스'
+    await sync.sync_runner_todos()
+    assert db.todos[0]['metadata']['priority'] == 'P0'
+    assert db.goal_queries == 0
+
+
+@run_async
+async def test_priority_inherited_from_goal(db):
+    goal_id = str(uuid4())
+    db.goals = {goal_id: 'P1'}
+    db.jobs[0]['instruction'] = f'TITLE: 태그 없는 업무\nGOAL_ID: {goal_id}\n본문'
+    await sync.sync_runner_todos()
+    assert db.todos[0]['metadata']['priority'] == 'P1'
+    assert db.goal_queries == 1
+
+
+@run_async
+async def test_priority_takes_more_urgent_of_title_and_goal(db):
+    goal_id = str(uuid4())
+    db.goals = {goal_id: 'p1'}
+    db.jobs[0]['instruction'] = f'TITLE: [P2] 낮은 제목\nGOAL_ID: {goal_id}'
+    await sync.sync_runner_todos()
+    assert db.todos[0]['metadata']['priority'] == 'P1'
+
+
+@run_async
+async def test_goal_lookup_is_one_query_and_only_with_goal_id(db):
+    # GOAL_ID 가 없는 기존 job 데이터 — goals 조회가 일어나지 않고 priority 키도 생기지 않는다.
+    await sync.sync_runner_todos()
+    assert db.goal_queries == 0
+    assert 'priority' not in db.todos[0]['metadata']
+    # 서로 다른 목표를 가진 job 여럿이어도 조회는 1회.
+    ids = [str(uuid4()) for _ in range(3)]
+    db.goals = {ids[0]: 'P0', ids[1]: 'P3'}
+    db.jobs = []
+    for n, goal_id in enumerate(ids):
+        extra = job()
+        extra.update(job_id=f'runner-0000000{n}', instruction=f'TITLE: 업무 {n}\nGOAL_ID: {goal_id}')
+        db.jobs.append(extra)
+    await sync.sync_runner_todos()
+    assert db.goal_queries == 1
+    by_job = {t['metadata']['runner_job_id']: t['metadata'].get('priority') for t in db.todos
+              if t['source'] == 'runner_job' and t['metadata']['runner_job_id'].startswith('runner-0000000')}
+    assert by_job == {'runner-00000000': 'P0', 'runner-00000001': 'P3', 'runner-00000002': None}
+
+
+@run_async
+async def test_invalid_goal_priority_or_malformed_goal_id_is_ignored(db):
+    goal_id = str(uuid4())
+    db.goals = {goal_id: 'P9'}
+    db.jobs[0]['instruction'] = f'TITLE: 업무\nGOAL_ID: {goal_id}'
+    bad = job()
+    bad.update(job_id='runner-badbad01', instruction='TITLE: 깨진 id\nGOAL_ID: ' + '-' * 36)
+    db.jobs.append(bad)
+    await sync.sync_runner_todos()
+    assert all('priority' not in t['metadata'] for t in db.todos)
+
+
+@run_async
+async def test_priority_does_not_cause_repeated_updates(db):
+    db.jobs[0]['instruction'] = 'TITLE: [P1/S] 업무'
+    await sync.sync_runner_todos()
+    await sync.sync_runner_todos()
+    assert db.writes == 1
+
+
+@run_async
+async def test_approved_card_gets_priority_from_text(db):
+    db.jobs = []
+    row = card()
+    row['action_summary'] = 'TITLE: [P1/M] 재작업 승인\nrunner-1234abcd'
+    await sync.ensure_approved_card_todos(db, SID, [row])
+    assert db.todos[0]['metadata']['priority'] == 'P1'
+    await sync.sync_runner_todos()
+    assert db.todos[0]['metadata']['priority'] == 'P1'
+    plain = card()
+    plain['id'] = str(uuid4())
+    await sync.ensure_approved_card_todos(db, SID, [plain])
+    assert 'priority' not in db.todos[1]['metadata']

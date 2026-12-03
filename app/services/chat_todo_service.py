@@ -110,6 +110,30 @@ def _normalize_todo_row(row: Any) -> dict[str, Any]:
     return item
 
 
+_PRIORITY_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+_PRIORITY_TAG = re.compile(r"\[(P[0-3])(?:/(?:XS|S|M|L|XL))?\]")
+
+
+def todo_priority(title: str | None, metadata: Any = None) -> str | None:
+    """metadata.priority 가 유효하면 그것, 아니면 제목의 [P0]·[P1/XS] 태그."""
+    meta = _normalize_metadata(metadata)
+    value = str(meta.get("priority") or "").strip().upper()
+    if value in _PRIORITY_RANK:
+        return value
+    match = _PRIORITY_TAG.search(title or "")
+    return match.group(1) if match else None
+
+
+def more_urgent(*values: str | None) -> str | None:
+    ranked = [v for v in values if v in _PRIORITY_RANK]
+    return min(ranked, key=_PRIORITY_RANK.__getitem__) if ranked else None
+
+
+def priority_rank(item: dict[str, Any]) -> int:
+    value = todo_priority(item.get("title"), item.get("metadata"))
+    return _PRIORITY_RANK[value] if value else len(_PRIORITY_RANK)
+
+
 def _append_audit(
     metadata: Optional[dict[str, Any]],
     *,
@@ -348,6 +372,8 @@ def build_todo_prompt_block(todo_items: Iterable[dict[str, Any]], *, session_id:
     items = list(todo_items)
     if not items:
         return ""
+    # 안정 정렬: 우선순위가 같은 항목은 기존 순서를 유지한다.
+    items = sorted(items, key=priority_rank)
     lines = [
         "",
         "[세션 TODO 운영 규칙]",
@@ -356,14 +382,19 @@ def build_todo_prompt_block(todo_items: Iterable[dict[str, Any]], *, session_id:
         "- 작업 시작/완료/실패/추가 항목 발생 시 가능하면 todo_write 도구로 TODO 상태를 명시적으로 갱신하라.",
         "- todo_write가 실패한 경우에만 최종 응답의 수행 내역으로 보조 판정한다.",
         "- 최종 응답 전 TODO 누락 여부를 다시 점검하라.",
+        "- 우선순위(P0→P1→P2→P3, 표시 없음은 마지막) 순서로 진행하라.",
     ]
     from app.services.session_mission import enabled, scoped_todos
     extra = 0
     if enabled('MEMORY_RESPONSIBILITY_LEDGER', session_id):
         items, extra = scoped_todos(items)
     for index, item in enumerate(items[:8], start=1):
+        title = item.get("title", "")
+        priority = todo_priority(title, item.get("metadata"))
+        # 제목에 이미 [P1] 같은 태그가 있으면 중복 표시하지 않는다.
+        tag = f" [{priority}]" if priority and not _PRIORITY_TAG.search(title or "") else ""
         lines.append(
-            f"{index}. [{item.get('status', 'pending')}] {item.get('title', '')} "
+            f"{index}. [{item.get('status', 'pending')}]{tag} {title} "
             f"(todo_id={item.get('id', '')})"
         )
     if extra:
@@ -606,6 +637,9 @@ async def create_todo_items(
             item_metadata.setdefault("match_terms", _derive_match_terms(title))
             item_metadata.setdefault("requires_tool", bool(item_metadata.get("requires_tool")))
             item_metadata.setdefault("is_generic", len(prepared_titles) == 1 and bool(item_metadata.get("requires_tool")))
+            priority = todo_priority(title, item_metadata)
+            if priority and "priority" not in item_metadata:
+                item_metadata["priority"] = priority
             item_metadata = _append_audit(
                 item_metadata,
                 action="create",
