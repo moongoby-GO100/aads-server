@@ -279,6 +279,116 @@ async def test_policy_save_creates_peer_todos_once_per_revision(ledger):
     assert [t["metadata"]["revision"] for t in conn.todos] == [1, 2]
 
 
+def add_target_sessions(conn):
+    """후보 3곳: 제목에 #119 / role_key 보유 / 무관(디자이너)."""
+    # 테스트 UUID(int=N)는 앞 8자가 전부 0 이라 prefix 매칭 시험에 쓸 수 없다 — 앞자리가 다른 id 를 쓴다.
+    ids = {"scalping": "a1b2c3d4-0000-4000-8000-000000000001",
+           "engine": "b2c3d4e5-0000-4000-8000-000000000002",
+           "designer": "c3d4e5f6-0000-4000-8000-000000000003"}
+    conn.sessions += [
+        dict(id=ids["scalping"], tenant_id=TENANT, workspace_id=WORKSPACE, updated_at=NOW,
+             title="#119 kiwoom-scalping 전환", role_key="trader"),
+        dict(id=ids["engine"], tenant_id=TENANT, workspace_id=WORKSPACE, updated_at=NOW,
+             title="실매매엔진 점검", role_key="Engine-Owner"),
+        dict(id=ids["designer"], tenant_id=TENANT, workspace_id=WORKSPACE, updated_at=NOW,
+             title="디자이너", role_key="designer"),
+    ]
+    return ids
+
+
+def todo_sessions(conn):
+    return sorted(t["session_id"] for t in conn.todos)
+
+
+async def test_policy_without_targets_reaches_every_candidate(ledger):
+    conn, _, _ = ledger
+    ids = add_target_sessions(conn)
+    for empty in (None, [], "", "   "):
+        conn.todos.clear()
+        conn.entry = None
+        metadata = {"policy_broadcast": True} if empty is None else {"policy_broadcast": True, "policy_targets": empty}
+        await handover_store.upsert_handover_entry(**dict(save_kwargs(conn), metadata=metadata))
+        assert todo_sessions(conn) == sorted([PEER, *ids.values()]), empty
+
+
+async def test_policy_targets_title_substring_only(ledger):
+    conn, _, creator = ledger
+    ids = add_target_sessions(conn)
+    await handover_store.upsert_handover_entry(
+        **dict(save_kwargs(conn), metadata={"policy_broadcast": True, "policy_targets": ["#119"]}))
+    assert todo_sessions(conn) == [ids["scalping"]]
+    assert creator.await_count == 1
+
+
+async def test_policy_targets_match_role_key_and_session_id_prefix(ledger):
+    conn, _, _ = ledger
+    ids = add_target_sessions(conn)
+    prefix = ids["designer"][:8]
+    targets = ["ENGINE-owner", prefix, "trade"]  # role_key 대소문자 무시 · id 앞 8자 · role_key 부분 일치는 불가
+    await handover_store.upsert_handover_entry(
+        **dict(save_kwargs(conn), metadata={"policy_broadcast": True, "policy_targets": targets}))
+    assert todo_sessions(conn) == sorted([ids["engine"], ids["designer"]])
+    # 전체 id 도 매칭, 8자 미만 prefix 는 id 매칭에 쓰지 않는다.
+    conn.todos.clear()
+    conn.entry = None
+    await handover_store.upsert_handover_entry(
+        **dict(save_kwargs(conn), metadata={"policy_broadcast": True, "policy_targets": [ids["scalping"], ids["engine"][:7]]}))
+    assert todo_sessions(conn) == [ids["scalping"]]
+
+
+async def test_policy_targets_no_match_creates_nothing_and_warns(ledger, caplog):
+    conn, _, creator = ledger
+    add_target_sessions(conn)
+    with caplog.at_level("WARNING", logger=handover_store.logger.name):
+        entry, changed = await handover_store.upsert_handover_entry(
+            **dict(save_kwargs(conn), metadata={"policy_broadcast": True, "policy_targets": ["없는세션"]}))
+    assert changed and len(conn.events) == 1  # 핸드오버 저장 자체는 성공
+    assert conn.todos == [] and creator.await_count == 0
+    warnings = [r.getMessage() for r in caplog.records if "policy_broadcast_no_target_match" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "memory-policy" in warnings[0] and "없는세션" in warnings[0]
+
+
+@pytest.mark.parametrize("malformed", [[""], [" ", 119, None], {"a": 1}, 119])
+async def test_policy_targets_malformed_never_widens_to_all_sessions(ledger, caplog, malformed):
+    conn, _, creator = ledger
+    add_target_sessions(conn)
+    with caplog.at_level("WARNING", logger=handover_store.logger.name):
+        await handover_store.upsert_handover_entry(
+            **dict(save_kwargs(conn), metadata={"policy_broadcast": True, "policy_targets": malformed}))
+    assert conn.todos == [] and creator.await_count == 0
+    assert any("policy_broadcast_no_target_match" in r.getMessage() for r in caplog.records)
+
+
+async def test_policy_targets_exclude_source_session(ledger):
+    conn, _, _ = ledger
+    ids = add_target_sessions(conn)
+    # 발신 세션(SOURCE)을 전체 id·제목으로 지목해도 제외, 다른 후보만 생성.
+    conn.sessions[0]["title"] = "발신 세션 #119"
+    targets = [SOURCE, "#119", ids["engine"]]
+    await handover_store.upsert_handover_entry(
+        **dict(save_kwargs(conn), metadata={"policy_broadcast": True, "policy_targets": targets}))
+    assert SOURCE not in todo_sessions(conn)
+    assert todo_sessions(conn) == sorted([ids["scalping"], ids["engine"]])
+
+
+async def test_policy_targets_same_revision_replay_creates_no_duplicates(ledger):
+    conn, _, creator = ledger
+    ids = add_target_sessions(conn)
+    kwargs = dict(save_kwargs(conn), metadata={"policy_broadcast": True, "policy_targets": ["#119", "실매매엔진"]})
+    entry, changed = await handover_store.upsert_handover_entry(**kwargs)
+    assert changed and todo_sessions(conn) == sorted([ids["scalping"], ids["engine"]])
+    entry, changed = await handover_store.upsert_handover_entry(**kwargs)
+    assert not changed and len(conn.todos) == 2
+    await handover_store._broadcast_policy_todos(entry, pool=Pool(conn))  # 명시 재실행
+    assert len(conn.todos) == 2 and creator.await_count == 2
+    # 새 revision 은 대상 세션에만 다시 한 건씩.
+    await handover_store.upsert_handover_entry(**dict(kwargs, body="갱신된 정책"))
+    assert len(conn.todos) == 4
+    assert {t["metadata"]["revision"] for t in conn.todos} == {1, 2}
+    assert ids["designer"] not in todo_sessions(conn)
+
+
 async def test_policy_broadcast_only_latest_50_sessions(ledger):
     conn, _, _ = ledger
     conn.sessions += [dict(id=str(uuid.UUID(int=200 + i)), tenant_id=TENANT, workspace_id=WORKSPACE,

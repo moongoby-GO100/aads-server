@@ -318,12 +318,64 @@ async def upsert_handover_entry(
     return serialized, True
 
 
+MIN_SESSION_ID_PREFIX = 8
+
+
+def _normalize_policy_targets(raw: Any) -> list[str] | None:
+    """Return the requested targets, or None when the policy is not targeted.
+
+    None  -> `policy_targets` absent/empty: broadcast to every candidate session.
+    list  -> targeted broadcast. The list may be empty after cleaning (blank or
+             non-string items, or a malformed value); that matches no session, so
+             a typo can never silently widen the audience to every session.
+    """
+    if isinstance(raw, str):
+        raw = [raw] if raw.strip() else None
+    if not raw:
+        return None
+    if not isinstance(raw, (list, tuple)):
+        return []
+    targets: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip().lower()
+        if cleaned and cleaned not in targets:
+            targets.append(cleaned)
+    return targets
+
+
+def _session_matches_policy_targets(session: Any, targets: list[str]) -> bool:
+    """Match by session id (full or >=8-char prefix), exact role_key, or title substring.
+
+    `targets` must already be normalized (stripped, lower-cased) by
+    `_normalize_policy_targets`. Matching is case-insensitive.
+    """
+    session_id = str(session.get("id") or "").lower()
+    role_key = str(session.get("role_key") or "").strip().lower()
+    title = str(session.get("title") or "").lower()
+    for target in targets:
+        if len(target) >= MIN_SESSION_ID_PREFIX and session_id.startswith(target):
+            return True
+        if role_key and target == role_key:
+            return True
+        if target in title:
+            return True
+    return False
+
+
 async def _broadcast_policy_todos(entry: dict[str, Any], *, pool: Any | None = None) -> None:
-    """Append one impact-check TODO per active peer session and ledger revision."""
+    """Append one impact-check TODO per target peer session and ledger revision.
+
+    Candidates are the sessions of the same project active in the last 14 days
+    (latest 50, sender excluded). Without `metadata.policy_targets` every
+    candidate gets the TODO; with it only candidates matching a target do.
+    """
     from app.services.chat_service import _workspace_project_key_from_context
     from app.services.chat_todo_service import create_todo_items
 
     tenant_id = entry["tenant_id"]
+    targets = _normalize_policy_targets(_json_object(entry.get("metadata")).get("policy_targets"))
     async with _connection(pool) as conn:
         workspaces = await conn.fetch(
             "SELECT id, name, settings FROM chat_workspaces WHERE tenant_id = $1::uuid",
@@ -339,7 +391,7 @@ async def _broadcast_policy_todos(entry: dict[str, Any], *, pool: Any | None = N
             return
         sessions = await conn.fetch(
             """
-            SELECT id FROM chat_sessions
+            SELECT id, title, role_key FROM chat_sessions
             WHERE tenant_id = $1::uuid
               AND workspace_id = ANY($2::uuid[])
               AND updated_at >= NOW() - interval '14 days'
@@ -349,7 +401,17 @@ async def _broadcast_policy_todos(entry: dict[str, Any], *, pool: Any | None = N
             """,
             tenant_id, workspace_ids, entry.get("source_session_id"),
         )
-        for session in sessions[:50]:
+        recipients = list(sessions[:50])
+        if targets is not None:
+            recipients = [s for s in recipients if _session_matches_policy_targets(s, targets)]
+            if not recipients:
+                # Never fall back to a full broadcast when targets were requested.
+                logger.warning(
+                    "policy_broadcast_no_target_match entry_key=%s targets=%s",
+                    entry["entry_key"], targets,
+                )
+                return
+        for session in recipients:
             session_id = str(session["id"])
             try:
                 async with conn.transaction():

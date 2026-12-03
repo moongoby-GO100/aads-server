@@ -3705,7 +3705,10 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
         "description": (
             "현재 테넌트의 프로젝트 핸드오버 정본을 생성하거나 갱신합니다. "
             "entry_key를 재사용하면 멱등 갱신되고 모든 리비전은 감사 이벤트로 보존됩니다. "
-            "metadata.policy_broadcast=true 면 같은 프로젝트 전 세션에 영향 확인 TODO 생성."
+            "metadata.policy_broadcast=true 면 같은 프로젝트 전 세션에 영향 확인 TODO 생성. "
+            "metadata.policy_targets(문자열 배열: 세션 id 앞 8자 이상 / role_key 완전 일치 / 세션 제목 일부, 예 "
+            "[\"#119\", \"실매매엔진\"])를 주면 그 세션에만 만들고, 생략하거나 빈 배열이면 전 세션이며, "
+            "매칭 0곳이면 아무 세션에도 만들지 않는다."
         ),
         "input_schema": {
             "type": "object",
