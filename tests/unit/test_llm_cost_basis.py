@@ -907,3 +907,21 @@ def test_per_success_endpoint_does_not_leak_db_error(monkeypatch):
     assert ei.value.status_code == 500
     assert "oauth_usage_log" not in str(ei.value.detail)
     assert "cost_source" not in str(ei.value.detail)
+
+
+def test_insert_catalog_args_pin_column_types_before_function_cast():
+    entry = {"account_slot": "1", "token_prefix": "", "model": "claude-opus-5",
+             "input_tokens": 10, "output_tokens": 20, "cache_creation_tokens": 0, "cache_read_tokens": 0,
+             "cost_usd": None, "cost_source": "unknown", "rl": {}, "call_source": "x", "session_id": "s",
+             "error_code": None, "duration_ms": 0, "tenant_id": None, "job_id": None}
+    sql, _ = tracker._build_usage_insert([entry, entry], tracker._USAGE_LOG_COLUMNS, with_catalog=True)
+    n = len(tracker._USAGE_LOG_COLUMNS)
+    mi = tracker._USAGE_LOG_COLUMNS.index("model") + 1
+    ii = tracker._USAGE_LOG_COLUMNS.index("input_tokens") + 1
+    oi = tracker._USAGE_LOG_COLUMNS.index("output_tokens") + 1
+    expected = [
+        f"llm_catalog_cost_usd(${b + mi}::varchar::text, ${b + ii}::integer::bigint, ${b + oi}::integer::bigint)"
+        for b in (0, n)
+    ]
+    assert [e in sql for e in expected] == [True, True]
+    assert "::text, $" not in sql.replace("::varchar::text, $", "")

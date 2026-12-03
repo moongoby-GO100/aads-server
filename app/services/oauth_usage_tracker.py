@@ -306,9 +306,10 @@ def _build_usage_insert(
             for column_index in range(column_count)
         )
         if with_catalog:
+            # 같은 파라미터가 열(varchar·integer)에도 쓰이므로 열 타입으로 먼저 고정한 뒤 함수 인자 타입으로 바꾼다(2026-12-03 inconsistent types 장애).
             placeholders += (
-                f", llm_catalog_cost_usd(${base + model_idx + 1}::text, "
-                f"${base + in_idx + 1}::bigint, ${base + out_idx + 1}::bigint)"
+                f", llm_catalog_cost_usd(${base + model_idx + 1}::varchar::text, "
+                f"${base + in_idx + 1}::integer::bigint, ${base + out_idx + 1}::integer::bigint)"
             )
         values_sql.append(f"({placeholders})")
         values = _usage_log_values(entry)
