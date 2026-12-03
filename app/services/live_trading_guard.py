@@ -594,6 +594,41 @@ TIER_NOTIFY = "notify"     # 막지 않고 알린다
 TIER_PASS = ""             # 아무것도 안 한다
 
 
+# 실매매 규칙 테이블 쓰기 — 셸·SQL 을 해석하지 않고 '동시 출현' 만 본다(fail-closed).
+# 리터럴·주석 안의 문자열도 일부러 걸린다(오탐 비용=승인 1회, 미탐 비용=승인 없는 실매매 변경).
+_RULE_TABLE_NAME = re.compile(
+    r'(?<![A-Za-z0-9_$])(?:go100_global_trading_rules|go100_trading_rules)(?![A-Za-z0-9_$])', re.I)
+_RULE_WRITE_KEYWORD = re.compile(
+    r'(?<![A-Za-z0-9_])(?:INSERT|UPDATE|DELETE|MERGE|TRUNCATE|COPY|ALTER|DROP|EXECUTE|CALL|DO|PREPARE'
+    r'|DBLINK\w*|QUERY_TO_XML\w*|CURSOR_TO_XML)(?![A-Za-z0-9_])|\\gexec|\\g\b', re.I)
+_SQL_CARRIER = re.compile(
+    r'(?<![A-Za-z0-9_])(?:psql|pg_dump|pg_restore|sqlite3|mysql|mariadb|python\d*(?:\.\d+)?|node|ruby|perl'
+    r'|psycopg\w*|asyncpg|sqlalchemy)(?![A-Za-z0-9_])', re.I)
+_DB_WRITE_TOOLS = frozenset({"db_safe_write"})
+
+
+def _writes_live_rule_table(tool_name: str, tool_input: Dict[str, Any]) -> Optional[str]:
+    """실매매 규칙 테이블을 쓸 수 있는 호출이면 사유 문자열, 아니면 None."""
+    if tool_name in _DB_WRITE_TOOLS:
+        text = "\n".join(
+            str(tool_input.get(k)) for k in ("query", "sql") if isinstance(tool_input.get(k), str))
+        carrier = None
+    elif tool_name in _COMMAND_TOOLS:
+        text = str(tool_input.get("command") or "")
+        m = _SQL_CARRIER.search(text)
+        if not m:
+            return None
+        carrier = m.group(0)
+    else:
+        return None
+    t = _RULE_TABLE_NAME.search(text)
+    k = _RULE_WRITE_KEYWORD.search(text)
+    if not (t and k):
+        return None
+    via = f", 실행 매개 {carrier}" if carrier else ""
+    return f"실매매 규칙 테이블 {t.group(0)} 쓰기 의심(키워드 {k.group(0)}{via})"
+
+
 def classify_tier(tool_name: str, tool_input: Dict[str, Any]) -> Tuple[str, str, str]:
     """(등급, 위험도, 사유).
 
@@ -610,6 +645,10 @@ def classify_tier(tool_name: str, tool_input: Dict[str, Any]) -> Tuple[str, str,
     blob = _text_of(tool_input)
     if not blob:
         return TIER_PASS, "", ""
+
+    rule_reason = _writes_live_rule_table(tool_name, tool_input)
+    if rule_reason:
+        return TIER_APPROVE, "critical", rule_reason
 
     if tool_name in _COMMAND_TOOLS:
         cmd = str(tool_input.get("command") or "")
