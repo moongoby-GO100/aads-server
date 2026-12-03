@@ -759,7 +759,7 @@ async def request_approval(
 
         # 기본 만료가 10분이다. CEO 가 10분 안에 못 보면 요청이 사라진다 —
         # 그러면 담당은 막히기만 하고 승인받을 방법이 없다. 24시간으로 둔다.
-        return await pool.fetchval(
+        request_id = await pool.fetchval(
             """
             INSERT INTO agent_permission_requests
                 (tenant_id, work_key, origin, action_type, action_summary,
@@ -793,6 +793,12 @@ async def request_approval(
             gate_source, tier,
             bubble_id,
         )
+        if tier == TIER_APPROVE and session_id:
+            from app.services.session_auto_approve_policy import try_apply_policy
+
+            async with pool.acquire() as conn:
+                await try_apply_policy(conn, request_id, tid, session_id)
+        return request_id
     except Exception as exc:
         logger.warning("live_trading_gate_request_failed", error=str(exc))
         return None

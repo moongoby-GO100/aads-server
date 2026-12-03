@@ -11,7 +11,7 @@ import time
 import asyncio
 import structlog
 from datetime import datetime, timedelta as _dt_timedelta, timezone as _dt_timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from uuid import UUID
 import uuid
 
@@ -1161,6 +1161,60 @@ async def get_session(
     if not result:
         raise _NOT_FOUND("session")
     return result
+
+
+class SessionAutoApprovePolicyIn(BaseModel):
+    enabled: bool = True
+    hours: Literal[1, 8, 24] = 1
+    max_count: Literal[20, 50, 100] = 20
+    excluded_categories: List[Literal[
+        "production_deploy", "db_write", "live_trading", "cost_over_5", "external_send", "read_only",
+    ]] = Field(default_factory=list)
+
+
+async def _auto_approve_session(session_id, context):
+    if not await svc.get_session_detail(str(session_id), tenant_id=_tenant_id(context)):
+        raise _NOT_FOUND("session")
+
+
+@router.get("/chat/sessions/{session_id}/auto-approve-policy", tags=["chat-session"])
+async def get_session_auto_approve_policy(
+    session_id: UUID, context: TenantContext = Depends(require_tenant_viewer),
+):
+    from app.core.db_pool import get_pool
+    from app.services.session_auto_approve_policy import read_policy
+
+    await _auto_approve_session(session_id, context)
+    async with get_pool().acquire() as conn:
+        return await read_policy(conn, _tenant_id(context), session_id)
+
+
+@router.put("/chat/sessions/{session_id}/auto-approve-policy", tags=["chat-session"])
+async def put_session_auto_approve_policy(
+    session_id: UUID, req: SessionAutoApprovePolicyIn,
+    context: TenantContext = Depends(require_tenant_admin),
+):
+    from app.core.db_pool import get_pool
+    from app.services.session_auto_approve_policy import put_policy, require_human_owner
+
+    require_human_owner(context["user"])
+    await _auto_approve_session(session_id, context)
+    async with get_pool().acquire() as conn:
+        return await put_policy(
+            conn, _tenant_id(context), session_id, _user_id(context), **req.model_dump(),
+        )
+
+
+@router.delete("/chat/sessions/{session_id}/auto-approve-policy", tags=["chat-session"])
+async def delete_session_auto_approve_policy(
+    session_id: UUID, context: TenantContext = Depends(require_tenant_member),
+):
+    from app.core.db_pool import get_pool
+    from app.services.session_auto_approve_policy import delete_policy
+
+    await _auto_approve_session(session_id, context)
+    async with get_pool().acquire() as conn:
+        return await delete_policy(conn, _tenant_id(context), session_id)
 
 
 @router.get("/chat/sessions/{session_id}/execution", response_model=ExecutionOut, tags=["chat-session"])

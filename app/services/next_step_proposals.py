@@ -525,6 +525,7 @@ async def _create_or_reuse_card(
 ) -> Dict[str, str]:
     """승인 카드를 만들거나, 같은 제안의 대기 카드를 재사용한다."""
     from app.services.approval_card_withdraw import extract_target
+    from app.services.session_auto_approve_policy import policy_tool_for_step, try_apply_policy
 
     step = dict(step)
     for field in ("title", "detail", "tool", "rollback", "index", "risk"):
@@ -560,18 +561,23 @@ async def _create_or_reuse_card(
                 -- 전체" 를 눌러도 여기가 비어 있으면 다음 카드가
                 -- 그 승인을 찾지 못한다(2026-09-17).
                 jsonb_build_object('scope', 'single_call',
-                                   'project', $9::text, 'target', $10::jsonb),
+                                   'project', $9::text, 'policy_tool', $10::text,
+                                   'target', $11::jsonb),
                 1, now() + interval '24 hours', now(), $7, 'approve',
                 NULLIF($8, '')::uuid)
         RETURNING id::text
         """,
         tid, work_key, ACTION_TYPE, _summary_of(step, context),
         step["risk"], session_id, GATE_SOURCE, bubble_id or "",
-        project, json.dumps(target),
+        project, policy_tool_for_step(step), json.dumps(target),
     )
     if not new_id:
         raise RuntimeError("card insert returned no id")
     card = {"id": str(new_id), "title": step["title"]}
+    approved = await try_apply_policy(conn, str(new_id), tid, session_id)
+    if approved:
+        card["decision"] = "approved"
+        card["decided_by"] = approved["decided_by"]
     if reason:
         card["reason"] = reason
     return card
@@ -753,10 +759,14 @@ async def propose(
                         auto.append({**step, "reason": "auto_class"})
                         continue
                     reason = "auto_daily_cap"
-                cards.append(await _create_or_reuse_card(
+                card = await _create_or_reuse_card(
                     conn, tid, session_id, step, context, bubble_id, project,
                     "require_card" if require_card else reason,
-                ))
+                )
+                if card.get("decision") == "approved":
+                    auto.append({**step, "reason": "session_policy", "approval_request_id": card["id"]})
+                else:
+                    cards.append(card)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("next_step_proposal_failed", title=step["title"][:40], error=str(exc)[:160])
 
@@ -773,6 +783,8 @@ async def propose(
                 "이미 끝낸 항목은 다시 하지 마세요.\n"
                 "**같은 항목을 propose_next_steps 로 다시 올리지 마세요** — 중복 실행이 됩니다."
             )
+            if item.get("approval_request_id"):
+                prompt = "[session_policy_approval] " + item["approval_request_id"] + "\n" + prompt
             prompt += "\n" + NEXT_STEP_METADATA_PREFIX + json.dumps({
                 "risk": item["original_risk"], "tool": item["original_tool"],
             }, ensure_ascii=False) + "\n"

@@ -1,0 +1,467 @@
+"""Real policy functions/SQL, SQLite adapter, and production API handlers over HTTP.
+
+The adapter translates PostgreSQL syntax, never the WHERE predicates. Count
+reservations execute actual UPDATE RETURNING statements, including the race test.
+No production DB or migration is touched.
+"""
+from __future__ import annotations
+
+import asyncio
+import ast
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import re
+import sqlite3
+import sys
+from types import ModuleType, SimpleNamespace
+from typing import List, Literal
+from uuid import UUID, uuid4
+
+from fastapi import Depends, FastAPI, HTTPException
+import httpx
+from pydantic import BaseModel, Field
+import pytest
+
+from app.services import session_auto_approve_policy as policy
+
+TENANT = '00000000-0000-0000-0000-000000000001'
+OTHER_TENANT = '00000000-0000-0000-0000-000000000002'
+SESSION = '00000000-0000-0000-0000-000000000003'
+OTHER_SESSION = '00000000-0000-0000-0000-000000000004'
+NOW = 2000000000.0
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+class DB:
+    def __init__(self):
+        self.db = sqlite3.connect(':memory:', isolation_level=None, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.db.create_function('now', 0, lambda: NOW)
+        self.db.create_function('gen_random_uuid', 0, lambda: str(uuid4()))
+        self.db.executescript('''
+        CREATE TABLE session_auto_approve_policies (
+            id TEXT PRIMARY KEY DEFAULT (gen_random_uuid()), tenant_id TEXT, session_id TEXT,
+            enabled BOOL, expires_at REAL, max_count INT, used_count INT DEFAULT 0,
+            excluded_categories TEXT, created_by TEXT, created_at REAL DEFAULT (now()),
+            disabled_at REAL, disabled_reason TEXT, UNIQUE(tenant_id,session_id));
+        CREATE TABLE agent_permission_requests (
+            id TEXT PRIMARY KEY, tenant_id TEXT, requested_by TEXT, decision TEXT,
+            action_type TEXT, gate_source TEXT, risk_level TEXT, tier TEXT,
+            approval_scope TEXT, action_summary TEXT DEFAULT 'ordinary', reason TEXT DEFAULT '',
+            expires_at REAL, decided_by TEXT, decided_at REAL, updated_at REAL);
+        CREATE TABLE chat_sessions (id TEXT, tenant_id TEXT);
+        ''')
+        self.db.execute('INSERT INTO chat_sessions VALUES (?,?)', (SESSION, TENANT))
+        self.lock = asyncio.Lock()
+        self.fail_approval = False
+
+    def query(self, sql, args):
+        if self.fail_approval and "SET decision='approved'" in sql:
+            raise RuntimeError('simulated card write failure')
+        sql = re.sub(r'::(?:uuid|int|text)(?:\[\])?', '', sql)
+        sql = sql.replace(' FOR UPDATE', '')
+        sql = sql.replace('make_interval(hours => $4)', '($4 * 3600)')
+        sql = re.sub(r'\$(\d+)', r':p\1', sql)
+        values = {f'p{i}': json.dumps(v) if isinstance(v, list) else str(v) if isinstance(v, UUID) else v
+                  for i, v in enumerate(args, 1)}
+        return self.db.execute(sql, values)
+
+    async def execute(self, sql, *args):
+        self.query(sql, args)
+
+    async def fetchrow(self, sql, *args):
+        # Allow tasks to race at the statement boundary. The SQL WHERE, not
+        # a Python stub of used_count, decides whether a reservation succeeds.
+        await asyncio.sleep(0)
+        row = self.query(sql, args).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        if 'excluded_categories' in result:
+            result['excluded_categories'] = json.loads(result['excluded_categories'])
+            result['expires_at'] = datetime.fromtimestamp(result['expires_at'], timezone.utc)
+        return result
+
+    async def fetchval(self, sql, *args):
+        row = await self.fetchrow(sql, *args)
+        return next(iter(row.values())) if row else None
+
+    async def fetch(self, sql, *args):
+        return [dict(row) for row in self.query(sql, args).fetchall()]
+
+    @asynccontextmanager
+    async def transaction(self):
+        async with self.lock:
+            self.db.execute('BEGIN')
+            try:
+                yield
+                self.db.execute('COMMIT')
+            except BaseException:
+                self.db.execute('ROLLBACK')
+                raise
+
+    @asynccontextmanager
+    async def acquire(self):
+        yield self
+
+    def grant(self, tenant=TENANT, session=SESSION, used=0, expires=NOW+3600, excluded=None):
+        id = str(uuid4())
+        self.db.execute('''INSERT INTO session_auto_approve_policies
+            (id,tenant_id,session_id,enabled,expires_at,max_count,used_count,excluded_categories,created_by)
+            VALUES(?,?,?,true,?,20,?,?,?)''',
+            (id, tenant, session, expires, used, json.dumps(excluded or list(policy.DEFAULT_EXCLUSIONS)), 'ceo'))
+        return id
+
+    def card(self, tenant=TENANT, session=SESSION, action='read_file', gate='general', risk='low', scope=None):
+        id = str(uuid4())
+        self.db.execute('''INSERT INTO agent_permission_requests
+            (id,tenant_id,requested_by,decision,action_type,gate_source,risk_level,tier,approval_scope,expires_at)
+            VALUES(?,?,?,'pending',?,?,?,'approve',?,?)''',
+            (id, tenant, session, action, gate, risk, json.dumps(scope or {}), NOW+86400))
+        return id
+
+    def state(self, id):
+        return dict(self.db.execute('SELECT * FROM agent_permission_requests WHERE id=?', (id,)).fetchone())
+
+    def grant_state(self, id):
+        return dict(self.db.execute('SELECT * FROM session_auto_approve_policies WHERE id=?', (id,)).fetchone())
+
+
+def test_a_valid_policy_approves_card():
+    db = DB()
+    grant = db.grant()
+    card = db.card(action='next_step', gate='next_step', scope={'policy_tool': 'read_file', 'target': {'id': 'original'}})
+    assert run(policy.apply_policy(db, card, TENANT, SESSION))['decision'] == 'approved'
+    state = db.state(card)
+    assert state['decided_by'] == 'policy:' + grant
+    assert '자동승인(정책)' in state['reason']
+    assert json.loads(state['approval_scope'])['target'] == {'id': 'original'}
+    assert db.grant_state(grant)['used_count'] == 1
+    assert run(policy.apply_policy(db, card, TENANT, SESSION)) is None
+    assert db.grant_state(grant)['used_count'] == 1
+
+
+@pytest.mark.parametrize(('action', 'gate', 'scope'), [
+    ('deploy_safe', 'general', {}),
+    ('db_safe_write', 'general', {}),
+    ('read_file', 'live_trading', {}),
+    ('read_file', 'general', {'estimated_cost_usd': 5.01}),
+    ('send_email', 'general', {}),
+], ids=['deploy', 'database', 'live-trading', 'cost', 'external-send'])
+def test_b_excluded_cards_stay_pending(action, gate, scope):
+    db = DB()
+    grant = db.grant()
+    card = db.card(action=action, gate=gate, scope=scope)
+    assert run(policy.apply_policy(db, card, TENANT, SESSION)) is None
+    assert db.state(card)['decision'] == 'pending'
+    assert db.grant_state(grant)['used_count'] == 0
+
+
+@pytest.mark.parametrize(('action', 'gate', 'scope'), [
+    ('run_remote_command', 'general', {}), ('next_step', 'next_step', {}),
+    ('read_file', 'unrecognized', {}), ('read_file', 'general', {'estimated_cost_usd': 'NaN'}),
+    ('next_step', 'next_step', {'policy_tool': 'run_remote_command'}),
+])
+def test_c_unknown_structure_stays_pending(action, gate, scope):
+    db = DB()
+    db.grant()
+    card = db.card(action=action, gate=gate, scope=scope)
+    assert run(policy.apply_policy(db, card, TENANT, SESSION)) is None
+    assert db.state(card)['decision'] == 'pending'
+
+
+@pytest.mark.parametrize(('used', 'expires', 'reason'), [(0, NOW-1, 'expired'), (20, NOW+10, 'count_exhausted')])
+def test_d_spent_policy_is_disabled(used, expires, reason):
+    db = DB()
+    grant = db.grant(used=used, expires=expires)
+    card = db.card()
+    assert run(policy.apply_policy(db, card, TENANT, SESSION)) is None
+    assert db.state(card)['decision'] == 'pending'
+    assert not db.grant_state(grant)['enabled']
+    assert db.grant_state(grant)['disabled_reason'] == reason
+
+
+def test_e_two_requests_one_remaining():
+    db = DB()
+    grant = db.grant(used=19)
+    cards = [db.card(), db.card()]
+
+    async def race():
+        return await asyncio.gather(*(policy.apply_policy(db, card, TENANT, SESSION) for card in cards))
+
+    results = run(race())
+    assert sum(row is not None for row in results) == 1
+    assert sorted(db.state(card)['decision'] for card in cards) == ['approved', 'pending']
+    assert db.grant_state(grant)['used_count'] == 20
+    assert not db.grant_state(grant)['enabled']
+
+
+def test_e_atomic_count_reservations_race():
+    db = DB()
+    grant = db.grant(used=19)
+
+    async def race():
+        return await asyncio.gather(*(policy.consume_policy(db, TENANT, grant) for _ in range(2)))
+
+    assert sum(row is not None for row in run(race())) == 1
+    assert db.grant_state(grant)['used_count'] == 20
+
+
+@pytest.mark.parametrize(('tenant', 'session'), [(OTHER_TENANT, SESSION), (TENANT, OTHER_SESSION)])
+def test_f_other_tenant_or_session_never_applies(tenant, session):
+    db = DB()
+    grant = db.grant(tenant=tenant, session=session)
+    card = db.card()
+    assert run(policy.apply_policy(db, card, TENANT, SESSION)) is None
+    assert db.state(card)['decision'] == 'pending'
+    assert db.grant_state(grant)['used_count'] == 0
+    assert run(policy.consume_policy(db, OTHER_TENANT if tenant == TENANT else TENANT, grant)) is None
+
+
+@pytest.mark.parametrize(('tool', 'inp'), [
+    ('run_remote_command', {'command': 'git push origin main --force'}),
+    ('Bash', {'command': 'DROP TABLE users'}),
+    ('Bash', {'command': 'truncate --all'}),
+    ('query_project_database', {'query': 'TRUNCATE TABLE users'}),
+    ('Write', {'file_path': '/root/.ssh/authorized_keys', 'content': 'x'}),
+])
+def test_g_existing_absolute_denials(tool, inp):
+    from app.services.agent_hooks import pre_tool_use_hook
+
+    db = DB()
+    db.grant()
+    result = run(pre_tool_use_hook({'tool_name': tool, 'tool_input': inp}))
+    assert result['hookSpecificOutput']['permissionDecision'] == 'deny'
+
+
+def load_chat_handlers():
+    """Execute production handler ASTs, excluding unrelated model SDK startup."""
+    names = {'SessionAutoApprovePolicyIn', 'put_session_auto_approve_policy',
+             'get_session_auto_approve_policy', 'delete_session_auto_approve_policy', '_auto_approve_session'}
+    tree = ast.parse(Path('app/routers/chat.py').read_text())
+    nodes = [node for node in tree.body if isinstance(node, (ast.ClassDef, ast.AsyncFunctionDef)) and node.name in names]
+    for node in nodes:
+        node.decorator_list = []
+    ns = dict(BaseModel=BaseModel, Field=Field, Literal=Literal, List=List,
+              Depends=Depends, UUID=UUID, TenantContext=dict,
+              require_tenant_admin=lambda: None, require_tenant_viewer=lambda: None,
+              require_tenant_member=lambda: None,
+              _NOT_FOUND=lambda name: HTTPException(status_code=404, detail=name),
+              _tenant_id=lambda ctx: ctx['tenant']['id'], _user_id=lambda ctx: ctx['user']['user_id'])
+    module = ast.Module(body=nodes, type_ignores=[])
+    ns['__name__'] = __name__
+    exec(compile(module, 'app/routers/chat.py', 'exec', dont_inherit=True), ns)
+    return ns
+
+
+def api_client(monkeypatch, db, user):
+    import app.core.db_pool as pool
+
+    handlers = load_chat_handlers()
+    context = {'tenant': {'id': TENANT}, 'user': user}
+
+    async def session_detail(session_id, *, tenant_id):
+        return {'id': session_id} if str(session_id) == SESSION and tenant_id == TENANT else None
+
+    handlers['svc'] = SimpleNamespace(get_session_detail=session_detail)
+    monkeypatch.setattr(pool, 'get_pool', lambda: db)
+    app = FastAPI()
+    for verb in ['put', 'get', 'delete']:
+        dep = handlers['require_tenant_admin' if verb == 'put' else 'require_tenant_viewer' if verb == 'get' else 'require_tenant_member']
+        async def authenticated_context():
+            return context
+
+        app.dependency_overrides[dep] = authenticated_context
+        app.add_api_route('/api/v1/chat/sessions/{session_id}/auto-approve-policy',
+                          handlers[f'{verb}_session_auto_approve_policy'], methods=[verb.upper()])
+    class Client:
+        def request(self, method, url, **kwargs):
+            async def send():
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+                    return await client.request(method, url, **kwargs)
+
+            return run(send())
+
+        def put(self, url, **kwargs):
+            return self.request('PUT', url, **kwargs)
+
+        def get(self, url):
+            return self.request('GET', url)
+
+        def delete(self, url):
+            return self.request('DELETE', url)
+
+    return Client()
+
+
+@pytest.mark.parametrize('user', [
+    {'auth_type': 'agent', 'user_id': 'agent:1', 'is_admin': True},
+    {'auth_type': 'session_token', 'user_id': SESSION, 'is_admin': True},
+    {'user_id': 'system:service-api', 'is_admin': True},
+    {'auth_type': 'human_session', 'user_id': 'ordinary-human', 'is_admin': False},
+])
+def test_h_put_rejects_non_ceo_human_auth(monkeypatch, user):
+    db = DB()
+    client = api_client(monkeypatch, db, user)
+    response = client.put(f'/api/v1/chat/sessions/{SESSION}/auto-approve-policy', json={})
+    assert response.status_code == 403
+    assert db.db.execute('SELECT count(*) FROM session_auto_approve_policies').fetchone()[0] == 0
+
+
+def test_api_human_put_get_delete_and_limits(monkeypatch):
+    db = DB()
+    client = api_client(monkeypatch, db, {'auth_type': 'human_session', 'user_id': 'ceo', 'is_admin': True})
+    url = f'/api/v1/chat/sessions/{SESSION}/auto-approve-policy'
+    response = client.put(url, json={'hours': 8, 'max_count': 50})
+    assert response.status_code == 200, response.text
+    assert response.json()['enabled']
+    assert response.json()['remaining_count'] == 50
+    assert set(response.json()['excluded_categories']) == set(policy.DEFAULT_EXCLUSIONS)
+    assert response.json()['remaining_seconds'] > 0
+    assert client.put(url, json={'hours': 2}).status_code == 422
+    assert client.put(url, json={'max_count': 1000}).status_code == 422
+    assert client.get(url).json()['remaining_count'] == 50
+    assert not client.delete(url).json()['enabled']
+    assert db.db.execute('SELECT disabled_reason FROM session_auto_approve_policies').fetchone()[0] == 'manual'
+    assert client.get(url.replace(SESSION, OTHER_SESSION)).status_code == 404
+
+
+def test_approval_failure_rolls_back_count():
+    db = DB()
+    grant = db.grant()
+    card = db.card()
+    db.fail_approval = True
+    with pytest.raises(RuntimeError, match='simulated'):
+        run(policy.apply_policy(db, card, TENANT, SESSION))
+    assert db.grant_state(grant)['used_count'] == 0
+    assert db.state(card)['decision'] == 'pending'
+
+
+def test_disabled_policy_and_renewal(monkeypatch):
+    db = DB()
+    grant = db.grant(used=19)
+    client = api_client(monkeypatch, db, {'auth_type': 'human_session', 'user_id': 'ceo', 'is_admin': True})
+    url = f'/api/v1/chat/sessions/{SESSION}/auto-approve-policy'
+    assert client.put(url, json={'enabled': False}).status_code == 200
+    assert run(policy.apply_policy(db, db.card(), TENANT, SESSION)) is None
+    renewed = client.put(url, json={'hours': 24, 'max_count': 100}).json()
+    assert renewed['enabled'] and renewed['used_count'] == 0
+    assert renewed['remaining_count'] == 100
+    assert renewed['id'] != grant
+
+
+def test_policy_store_failure_leaves_pending():
+    db = DB()
+    grant = db.grant()
+    card = db.card()
+    db.fail_approval = True
+    assert run(policy.try_apply_policy(db, card, TENANT, SESSION)) is None
+    assert db.state(card)['decision'] == 'pending'
+    assert db.grant_state(grant)['used_count'] == 0
+
+
+def test_custom_exclusion_and_recent_history():
+    db = DB()
+    grant = db.grant()
+    for _ in range(12):
+        card = db.card()
+        run(policy.apply_policy(db, card, TENANT, SESSION))
+    response = run(policy.read_policy(db, TENANT, SESSION))
+    assert response['remaining_count'] == 8
+    assert len(response['recent_auto_approvals']) == 10
+    db.db.execute('UPDATE session_auto_approve_policies SET excluded_categories=? WHERE id=?', ('["read_only"]', grant))
+    assert run(policy.apply_policy(db, db.card(), TENANT, SESSION)) is None
+    assert run(policy.read_policy(db, OTHER_TENANT, SESSION))['recent_auto_approvals'] == []
+
+
+def test_existing_revoke_blocks_queued_policy_action(monkeypatch):
+    import app.core.db_pool as pool
+
+    db = DB()
+    db.grant()
+    card = db.card()
+    run(policy.apply_policy(db, card, TENANT, SESSION))
+    msg = '[session_policy_approval] ' + card
+    assert run(policy.reaction_reason(db, SESSION, msg)) is None
+    # Invoke the existing revoke handler with its DB boundary injected.
+    tree = ast.parse(Path('app/api/project_docs.py').read_text())
+    node = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == 'approvals_revoke')
+    node.decorator_list = []
+    ns = dict(HTTPException=HTTPException, Depends=Depends, TenantContext=dict,
+              require_tenant_member=lambda: None, _tenant_id=lambda ctx: TENANT,
+              logger=SimpleNamespace(warning=lambda *a, **kw: None))
+    exec(compile(ast.Module(body=[node], type_ignores=[]), 'app/api/project_docs.py', 'exec'), ns)
+    monkeypatch.setattr(pool, 'get_pool', lambda: db)
+    assert run(ns['approvals_revoke'](card, {}))['revoked']
+    assert run(policy.reaction_reason(db, SESSION, msg)) == 'policy_approval_revoked'
+    assert run(policy.reaction_reason(db, OTHER_SESSION, msg)) == 'policy_approval_revoked'
+    assert run(policy.reaction_reason(db, SESSION, '[session_policy_approval] bad')) == 'invalid_policy_approval'
+
+
+def test_card_producer_calls_policy_and_preserves_target(monkeypatch):
+    from app.services import next_step_proposals as proposals
+
+    inserts = []
+
+    class Conn:
+        async def fetchval(self, query, *args):
+            if query.lstrip().startswith('INSERT'):
+                inserts.append(args)
+                return 'card-id'
+            return None
+
+    async def approve(conn, request_id, tenant_id, session_id):
+        assert (request_id, tenant_id, session_id) == ('card-id', TENANT, SESSION)
+        return {'decided_by': 'policy:grant'}
+
+    monkeypatch.setattr(policy, 'try_apply_policy', approve)
+    step = {'title': '소스 조회', 'detail': '', 'tool': 'read_file', 'risk': 'low', 'index': '1', 'rollback': ''}
+    card = run(proposals._create_or_reuse_card(Conn(), TENANT, SESSION, step, '', '', 'AADS'))
+    assert card['decision'] == 'approved'
+    assert inserts[0][-2] == 'read_file'
+    assert json.loads(inserts[0][-1])['kind'] == 'proposal_key'
+
+
+def test_policy_proposal_is_enqueued_with_revocable_card(monkeypatch):
+    from app.core import db_pool
+    from app.services import next_step_proposals as proposals
+
+    card_id = str(uuid4())
+    delivered = []
+
+    class Pool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield self
+
+        async def fetchval(self, query, *args):
+            return card_id if query.lstrip().startswith('INSERT') else None
+
+    async def approve(*args):
+        return {'decided_by': 'policy:grant'}
+
+    async def enqueue(session_id, message, **kwargs):
+        assert session_id == SESSION
+        delivered.append(message)
+        return {'queue_id': 'queue', 'queue_status': 'pending', 'created': True}
+
+    # Inject only the queue boundary, avoiding unrelated model SDK imports.
+    queue_module = ModuleType('app.services.chat_service')
+    queue_module.enqueue_next_step_reaction = enqueue
+    monkeypatch.setitem(sys.modules, 'app.services.chat_service', queue_module)
+    monkeypatch.setattr(db_pool, 'get_pool', Pool)
+    monkeypatch.setattr(policy, 'try_apply_policy', approve)
+    result = run(proposals.propose(SESSION, [
+        {'title': '소스 조회', 'tool': 'read_remote_file', 'risk': 'low'},
+    ], tenant_id=TENANT, require_card=True))
+    assert result['cards'] == []
+    assert result['auto_fired'] == 1
+    assert result['auto'][0]['approval_request_id'] == card_id
+    assert result['auto'][0]['queue_id'] == 'queue'
+    assert proposals.reinjected_message_reason(delivered[0]) is None
+    assert '[session_policy_approval] ' + card_id in delivered[0]

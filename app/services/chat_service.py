@@ -13343,6 +13343,11 @@ async def _process_deferred_reactions_once(max_rows: int = 3) -> int:
             from app.services import next_step_proposals as _nsp
 
             reason = _nsp.reinjected_message_reason(row["system_message"])
+            if not reason:
+                from app.services.session_auto_approve_policy import reaction_reason
+
+                async with get_pool().acquire() as policy_conn:
+                    reason = await reaction_reason(policy_conn, sid, row["system_message"])
             if reason:
                 try:
                     card = await _nsp.return_to_card(sid, row["system_message"], reason)
