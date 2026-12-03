@@ -31,6 +31,12 @@ from app.services.runner_approval_precheck import (
     is_deploy_only_instruction,
 )
 from app.services.runner_approval_precheck import precheck as precheck_approval
+from app.services.runner_title_dedup import (
+    TitleDedupLockError,
+    acquire_title_locks,
+    block_reason as title_dedup_block_reason,
+    find_cross_session_title_conflict,
+)
 
 router = APIRouter()
 logger = structlog.get_logger(__name__)
@@ -1146,8 +1152,10 @@ async def _find_active_duplicate(conn, project: str, instruction_hash: str, para
 
 
 async def _record_dedup_blocked(conn, *, job_id: str, req: "JobSubmitRequest",
-                                instruction_hash: str, existing, tenant_id: str) -> str:
-    detail = (
+                                instruction_hash: str, existing, tenant_id: str,
+                                reason: str | None = None) -> str:
+    # reason 은 선택 인자다. 주지 않으면(기존 호출부 전부) 문구가 예전과 똑같다.
+    detail = reason or (
         f"dedup_blocked: existing job {existing['job_id']} "
         f"is {existing['status']}/{existing['phase']}"
     )
@@ -2365,6 +2373,22 @@ async def _persist_job_goal_context(
         logger.debug("pipeline_runner.goal_context_persist_skipped", job_id=job_id, error=str(exc))
 
 
+def _title_dedup_lock_failed(exc: TitleDedupLockError) -> HTTPException:
+    """제목 잠금 실패 → 재시도 가능한 503. 기존 오류 형식(detail={code, message} + Retry-After)을 따른다.
+
+    이 제출은 중복 검사를 거치지 못했으므로 통과시키지 않는다(fail-closed). 호출자는 이미 트랜잭션을
+    롤백했고 작업 행은 하나도 없다 — 같은 요청을 그대로 다시 보내면 된다.
+    """
+    return HTTPException(
+        status_code=503,
+        detail={
+            "code": "title_dedup_lock_failed",
+            "message": "title_dedup_lock_failed — 잠시 후 다시 제출",
+        },
+        headers={"Retry-After": "5"},
+    )
+
+
 def _raise_goal_pair_denial(verdict, *, key: str = "") -> None:
     """GOAL_ID/MILESTONE_ID 짝 검증 거부를 422 로 낸다 (작업 행을 만들기 전)."""
     detail = verdict.as_detail()
@@ -2596,6 +2620,12 @@ async def submit_job(
                 )
                 if not session_tenant:
                     raise HTTPException(status_code=404, detail="세션을 찾을 수 없습니다")
+                # 제목 잠금은 바깥 트랜잭션에서, 지시서 해시 잠금(_lock_instruction_hash)보다 먼저 잡는다.
+                # 배치도 같은 순서(제목 → 해시)라 두 경로 사이에 제목↔해시 순환 대기가 생기지 않는다.
+                # 실패하면 TitleDedupLockError 가 올라가 트랜잭션이 롤백되고 503 으로 응답한다(fail-closed).
+                await acquire_title_locks(
+                    conn, project=req.project, tenant_id=tenant_id, instructions=[req.instruction],
+                )
                 from app.services.goal_failure_retry import check_resubmit_cap, record_resubmit_override
                 _, override_reason = await check_resubmit_cap(conn, tenant_id, req.instruction)
                 try:
@@ -2628,6 +2658,28 @@ async def submit_job(
                         status="dedup_blocked",
                         message=f"{detail}. 기존 작업을 계속 진행합니다.",
                     )
+                # Step 1b: 다른 세션이 같은 제목으로 진행 중인 작업이 있으면 차단 (지시서 해시가 달라도).
+                # 후보 조회만 한다 — 잠금은 위에서 이미 잡았다.
+                title_conflict = await find_cross_session_title_conflict(
+                    conn,
+                    project=req.project,
+                    tenant_id=tenant_id,
+                    session_id=session_id,
+                    instruction=req.instruction,
+                    active_statuses=_ACTIVE_PIPELINE_STATUSES,
+                )
+                if title_conflict:
+                    detail = await _record_dedup_blocked(
+                        conn,
+                        job_id=job_id,
+                        req=req,
+                        instruction_hash=instruction_hash,
+                        existing=title_conflict,
+                        tenant_id=tenant_id,
+                        reason=title_dedup_block_reason(title_conflict),
+                    )
+                    await _store_runner_effort(conn, job_id, req.reasoning_effort, session_id, req.instruction, tenant_id)
+                    return JobSubmitResponse(job_id=job_id, status="dedup_blocked", message=detail)
                 # Step 2: 동일 hash + error + 2시간 내 → 기존 작업 queued로 리셋하여 재시도
                 failed = await conn.fetchrow(
                     """
@@ -2816,6 +2868,8 @@ async def submit_job(
                 )
     except HTTPException:
         raise
+    except TitleDedupLockError as exc:
+        raise _title_dedup_lock_failed(exc) from exc
     except Exception as e:
         logger.error("pipeline_runner.submit_fail", error=str(e))
         raise HTTPException(status_code=500, detail="작업 저장 실패")
@@ -5055,6 +5109,13 @@ async def submit_batch(
                 )
                 if not session_tenant:
                     raise HTTPException(status_code=404, detail="세션을 찾을 수 없습니다")
+                # 모든 항목의 제목 잠금을 정렬 순서로 한 번씩, 항목 루프(와 해시 잠금)에 들어가기 전에 잡는다.
+                # 항목 순서대로 잡으면 다른 세션의 [X,Y] 와 [Y,X] 가 교착한다. 항목별 Step 1b 는 잠금을 다시 잡지 않는다.
+                # 실패하면 TitleDedupLockError 가 올라가 배치 전체가 롤백되고 503 으로 응답한다(fail-closed).
+                await acquire_title_locks(
+                    conn, project=req.project, tenant_id=tenant_id,
+                    instructions=[item.instruction for item in req.jobs],
+                )
                 from app.services.goal_failure_retry import check_resubmit_cap, record_resubmit_override
                 override_reasons = {}
                 for item in req.jobs:
@@ -5162,6 +5223,46 @@ async def submit_batch(
                             existing["job_id"],
                             _parallel_scope(pg),
                             tenant_id,
+                        )
+                        await _store_runner_effort(conn, job_id, item.reasoning_effort, req.session_id, item.instruction, tenant_id)
+                        results.append({
+                            "key": item.key,
+                            "job_id": job_id,
+                            "model": model,
+                            "depends_on": depends_on,
+                            "skipped": True,
+                            "status": "dedup_blocked",
+                            "reason": detail,
+                        })
+                        continue
+
+                    # Step 1b: 다른 세션이 같은 제목으로 진행 중인 작업이 있으면 차단 (submit_job 과 동일 규칙).
+                    # 같은 배치의 앞선 항목은 같은 세션이라 여기에 걸리지 않는다. 후보 조회만 한다 — 잠금은 루프 전에 잡았다.
+                    title_conflict = await find_cross_session_title_conflict(
+                        conn,
+                        project=req.project,
+                        tenant_id=tenant_id,
+                        session_id=req.session_id,
+                        instruction=item.instruction,
+                        active_statuses=_ACTIVE_PIPELINE_STATUSES,
+                    )
+                    if title_conflict:
+                        detail = await _record_dedup_blocked(
+                            conn,
+                            job_id=job_id,
+                            req=JobSubmitRequest.model_construct(
+                                project=req.project,
+                                instruction=item.instruction,
+                                session_id=req.session_id,
+                                max_cycles=req.max_cycles,
+                                size=size,
+                                parallel_group=pg,
+                                depends_on=depends_on or "",
+                            ),
+                            instruction_hash=instruction_hash,
+                            existing=title_conflict,
+                            tenant_id=tenant_id,
+                            reason=title_dedup_block_reason(title_conflict),
                         )
                         await _store_runner_effort(conn, job_id, item.reasoning_effort, req.session_id, item.instruction, tenant_id)
                         results.append({
@@ -5307,6 +5408,8 @@ async def submit_batch(
         raise
     except HTTPException:
         raise
+    except TitleDedupLockError as exc:
+        raise _title_dedup_lock_failed(exc) from exc
     except Exception as e:
         logger.error("pipeline_runner.batch_submit_fail", error=str(e))
         raise HTTPException(status_code=500, detail="배치 저장 실패")
