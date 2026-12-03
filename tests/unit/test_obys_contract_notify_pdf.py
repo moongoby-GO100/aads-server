@@ -44,7 +44,8 @@ def isolated(tmp_path, monkeypatch):
     """파일 모드로만 돈다 — 운영 DB·운영 업로드 경로·실제 알리고를 절대 건드리지 않는다."""
     for name in ("OBYS_DATABASE_URL", "YEOLJEONG_FINANCE_DATABASE_URL", "OBYS_CONTRACT_NOTIFY_CHANNELS",
                  "OBYS_CONTRACT_ALIMTALK_TEMPLATE_SIGN_REQUEST", "OBYS_CONTRACT_ALIMTALK_TEMPLATE_SIGNED",
-                 "OBYS_CONTRACT_PDF_FONT_PATH", "OBYS_CONTRACT_SIGN_BASE_URL"):
+                 "OBYS_CONTRACT_PDF_FONT_PATH", "OBYS_CONTRACT_SIGN_BASE_URL",
+                 "OBYS_SMTP_HOST", "OBYS_SMTP_FROM", "OBYS_APP_INSTALL_URL"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("OBYS_UPLOAD_ROOT", str(tmp_path / "upload-root"))
     monkeypatch.setattr(svc, "DATA_DIR", tmp_path / "data")
@@ -151,6 +152,8 @@ def test_signature_request_records_history_per_channel(isolated):
     assert notify["status"] == "sent"
     by_channel = {item["channel"]: item for item in notify["channels"]}
     assert by_channel["inapp"]["status"] == "sent"
+    assert by_channel["email"]["status"] == "skipped"
+    assert by_channel["email"]["error_detail"] == "smtp_not_configured"
     assert by_channel["sms"]["status"] == "skipped"
     assert by_channel["alimtalk"]["status"] == "skipped"
 
@@ -163,7 +166,9 @@ def test_signature_request_records_history_per_channel(isolated):
     assert call["business_id"] == "biz-mia"
 
     rows = _history()
-    assert {(row["channel"], row["status"]) for row in rows} == {("inapp", "sent"), ("sms", "skipped"), ("alimtalk", "skipped")}
+    assert {(row["channel"], row["status"]) for row in rows} == {
+        ("inapp", "sent"), ("email", "skipped"), ("sms", "skipped"), ("alimtalk", "skipped"),
+    }
     assert all(row["event"] == "signature_requested" and row["tenant_id"] == TENANT for row in rows)
     assert all(row["contract_id"] == contract["id"] for row in rows)
     # 수신 원문은 이력에 남지 않는다.

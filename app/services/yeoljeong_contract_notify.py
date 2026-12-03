@@ -1,8 +1,9 @@
 """계약서 서명요청/서명완료 알림 발송 (오비서/열정국밥).
 
-채널은 사내 알림센터(inapp) → SMS → 알림톡 순서로 본다. 외부 발송(SMS·알림톡)은
-``OBYS_CONTRACT_NOTIFY_CHANNELS`` 로 opt-in 해야만 나간다. 기본값은 ``inapp`` 이라
-기본 설정에서는 실제 직원에게 문자가 가지 않는다.
+채널은 사내 알림센터(inapp) → 이메일 → SMS → 알림톡 순서로 본다. 문자 계열(SMS·알림톡)은
+``OBYS_CONTRACT_NOTIFY_CHANNELS`` 로 opt-in 해야만 나간다. 기본값은 ``inapp,email`` 이라
+기본 설정에서는 직원에게 문자가 가지 않는다. 이메일은 SMTP(``OBYS_SMTP_HOST``·
+``OBYS_SMTP_FROM``)가 설정된 경우에만 나간다.
 
 이 모듈은 발송만 하고 저장은 하지 않는다. 발송 결과(채널별 sent/failed/skipped)를
 돌려주면 호출자(yeoljeong_finance_service)가 이력 테이블에 남긴다.
@@ -11,6 +12,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
@@ -19,8 +21,9 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 CHANNELS_ENV = "OBYS_CONTRACT_NOTIFY_CHANNELS"
-DEFAULT_CHANNELS = ("inapp",)
-KNOWN_CHANNELS = ("inapp", "sms", "alimtalk")
+DEFAULT_CHANNELS = ("inapp", "email")
+KNOWN_CHANNELS = ("inapp", "email", "sms", "alimtalk")
+APP_URL_ENV = "OBYS_APP_INSTALL_URL"
 SIGN_URL_ENV = "OBYS_CONTRACT_SIGN_BASE_URL"
 ALIMTALK_TEMPLATE_ENV = {
     "signature_requested": "OBYS_CONTRACT_ALIMTALK_TEMPLATE_SIGN_REQUEST",
@@ -92,6 +95,15 @@ def compose_message(contract: dict[str, Any], event: str) -> tuple[str, str]:
     return f"{title} 서명 요청", body
 
 
+def compose_email(contract: dict[str, Any], event: str) -> tuple[str, str]:
+    """메일 (제목, 본문). 서명 링크를 만들 수 없으면 오비서 바로가기를 덧붙인다."""
+    title, body = compose_message(contract, event)
+    app_url = str(os.getenv(APP_URL_ENV) or "").strip()
+    if app_url and not sign_url(contract):
+        body += f"\n오비서 바로가기: {app_url}"
+    return title, body
+
+
 def _result(channel: str, status: str, target_masked: str, error_detail: str = "") -> dict[str, Any]:
     return {
         "channel": channel,
@@ -134,6 +146,27 @@ async def dispatch(contract: dict[str, Any], event: str) -> list[dict[str, Any]]
             logger.warning("contract notify inapp failed: contract=%s err=%s", contract.get("id"), type(exc).__name__)
             results.append(_result("inapp", "failed", mask_email(email), f"{type(exc).__name__}: {exc}"))
 
+    # 2) 이메일 — smtplib 는 블로킹이라 스레드에서 돌린다.
+    if "email" not in channels:
+        results.append(_result("email", "skipped", mask_email(email), "channel_disabled"))
+    elif not email:
+        results.append(_result("email", "skipped", "", "no_employee_email"))
+    else:
+        try:
+            from app.services import obys_mailer
+
+            if not obys_mailer.is_available():
+                results.append(_result("email", "skipped", mask_email(email), "smtp_not_configured"))
+            else:
+                subject, mail_body = compose_email(contract, event)
+                await asyncio.to_thread(obys_mailer.send_mail, email, subject, mail_body)
+                results.append(_result("email", "sent", mask_email(email)))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("contract notify email failed: contract=%s err=%s", contract.get("id"), type(exc).__name__)
+            # SMTP 오류 문구에는 수신 주소 원문이 실릴 수 있어 가린 뒤 남긴다.
+            detail = re.sub(re.escape(email), lambda _: mask_email(email), f"{type(exc).__name__}: {exc}", flags=re.IGNORECASE)
+            results.append(_result("email", "failed", mask_email(email), detail))
+
     # 외부 채널이 꺼져 있으면 알리고 클라이언트를 아예 건드리지 않는다.
     aligo = None
     if channels & {"sms", "alimtalk"}:
@@ -142,7 +175,7 @@ async def dispatch(contract: dict[str, Any], event: str) -> list[dict[str, Any]]
         except Exception as exc:  # noqa: BLE001
             logger.warning("aligo client import failed: %s", exc)
 
-    # 2) SMS
+    # 3) SMS
     if "sms" not in channels:
         results.append(_result("sms", "skipped", mask_phone(phone), "channel_disabled"))
     elif aligo is None or not aligo.is_available():
@@ -161,7 +194,7 @@ async def dispatch(contract: dict[str, Any], event: str) -> list[dict[str, Any]]
         except Exception as exc:  # noqa: BLE001
             results.append(_result("sms", "failed", mask_phone(phone), f"{type(exc).__name__}: {exc}"))
 
-    # 3) 알림톡 — 사전심사된 템플릿 코드가 환경변수로 있을 때만
+    # 4) 알림톡 — 사전심사된 템플릿 코드가 환경변수로 있을 때만
     template_code = str(os.getenv(ALIMTALK_TEMPLATE_ENV[event]) or "").strip()
     if "alimtalk" not in channels:
         results.append(_result("alimtalk", "skipped", mask_phone(phone), "channel_disabled"))
