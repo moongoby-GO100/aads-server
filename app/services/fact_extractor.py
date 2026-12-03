@@ -22,7 +22,7 @@ def _normalize_project(raw: str | None) -> str | None:
     """DB 저장용 프로젝트 라벨을 중앙 규칙으로 정규화한다."""
     return normalize_project_label(raw)
 
-_HAIKU_MODEL = os.getenv("FACT_EXTRACTOR_MODEL", "qwen-turbo")
+_HAIKU_MODEL = os.getenv("FACT_EXTRACTOR_MODEL", "qwen-flash")
 _MAX_FACTS_PER_TURN = int(os.getenv("FACT_EXTRACTOR_MAX_FACTS", "5"))
 
 _EXTRACTION_PROMPT = """다음 대화 턴에서 핵심 사실을 최대 {max_facts}건 추출하세요.
