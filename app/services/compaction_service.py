@@ -19,6 +19,8 @@ logger = logging.getLogger(__name__)
 COMPACTION_TRIGGER_TOKENS = int(os.getenv("COMPACTION_TRIGGER_TOKENS", "80000"))
 COMPACTION_KEEP_RECENT = int(os.getenv("COMPACTION_KEEP_RECENT", "20"))
 _DB_URL_ENV = "DATABASE_URL"
+_COMPACTION_MODEL = "qwen-flash"
+_COMPACTION_ERROR_PREFIX = "[압축 오류"
 
 STRUCTURED_TEMPLATE = """## 현재 목표
 (CEO가 달성하려는 것)
@@ -195,7 +197,18 @@ async def check_and_compact(
         else:
             filtered_to_compress.append(msg)
     compressed_messages = _compress_tool_outputs_in_messages(filtered_to_compress)
-    new_summary = await _summarize(compressed_messages)
+    try:
+        new_summary = await _summarize(compressed_messages)
+    except Exception as e:
+        logger.warning(f"compaction_service: 요약 실패 — 압축 중단(DB 미변경, session={session_id}): {e}")
+        return messages
+    if not new_summary or not new_summary.strip():
+        logger.warning(f"compaction_service: 요약 비어 있음 — 압축 중단(DB 미변경, session={session_id})")
+        return messages
+
+    # 이전 실패 자리표시는 병합 입력에서 제외
+    if existing_summary and existing_summary.startswith(_COMPACTION_ERROR_PREFIX):
+        existing_summary = None
 
     # 기존 요약이 있으면 증분 병합
     if existing_summary:
@@ -222,22 +235,31 @@ async def check_and_compact(
                     "INSERT INTO session_notes (session_id, note_type, summary, content) VALUES ($1, 'compaction_hash', $2, $2)",
                     uuid.UUID(session_id) if isinstance(session_id, str) else session_id, _msg_hash,
                 )
-                # 2. chat_messages UPDATE (is_compacted 마킹)
-                await db_conn.execute(
+                # 2. chat_messages UPDATE (is_compacted 마킹) — 최근 N개 경계 created_at 을 먼저 구한다
+                _sid = uuid.UUID(session_id) if len(session_id) == 36 else session_id
+                _keep_n = COMPACTION_KEEP_RECENT * 2
+                _cutoff = await db_conn.fetchval(
                     """
-                    UPDATE chat_messages
-                    SET is_compacted = true
+                    SELECT created_at FROM chat_messages
                     WHERE session_id = $1
-                      AND id NOT IN (
-                          SELECT id FROM chat_messages
-                          WHERE session_id = $1
-                          ORDER BY created_at DESC
-                          LIMIT $2
-                      )
+                    ORDER BY created_at DESC
+                    OFFSET $2 LIMIT 1
                     """,
-                    uuid.UUID(session_id) if len(session_id) == 36 else session_id,
-                    COMPACTION_KEEP_RECENT * 2,
+                    _sid,
+                    _keep_n - 1,
                 )
+                if _cutoff is not None:
+                    await db_conn.execute(
+                        """
+                        UPDATE chat_messages
+                        SET is_compacted = true
+                        WHERE session_id = $1
+                          AND created_at < $2
+                          AND is_compacted IS NOT TRUE
+                        """,
+                        _sid,
+                        _cutoff,
+                    )
                 # 3. ai_observations UPSERT (양방향 메모리 동기화) — 별도 커넥션 (트랜잭션 격리)
                 try:
                     from app.core.db_pool import get_pool as _get_compact_pool
@@ -305,7 +327,7 @@ async def _summarize(messages: List[Dict[str, Any]]) -> str:
 
     try:
         msg = await call_llm_messages_with_fallback(
-            model="qwen-turbo",
+            model=_COMPACTION_MODEL,
             max_tokens=2048,
             messages=[{"role": "user", "content": prompt}],
         )
@@ -316,7 +338,7 @@ async def _summarize(messages: List[Dict[str, Any]]) -> str:
         return result
     except Exception as e:
         logger.warning(f"compaction_service summarize error: {e}")
-        return f"[압축 오류, 원본 {len(messages)}개 메시지 — 최근 내용 우선 참고]"
+        raise  # 호출자(check_and_compact)가 실패를 구분해 압축을 중단한다
 
 
 async def _merge_summaries(existing_summary: str, new_summary: str) -> str:
@@ -362,7 +384,7 @@ async def _merge_summaries(existing_summary: str, new_summary: str) -> str:
 
     try:
         msg = await call_llm_messages_with_fallback(
-            model="qwen-turbo",
+            model=_COMPACTION_MODEL,
             max_tokens=2048,
             messages=[{"role": "user", "content": prompt}],
         )
