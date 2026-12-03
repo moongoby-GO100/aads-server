@@ -460,12 +460,20 @@ def _fake_regenerate_pool(monkeypatch, origin_mode, *, lookup_error=False):
          "created_at": "t2", "content": "answer"},
         {"id": uuid.uuid4(), "content": "do it", "attachments": None},
     ])
-    if lookup_error:
-        conn.fetchval = AsyncMock(
-            side_effect=RuntimeError("db down") if lookup_error is True else lookup_error
-        )
-    else:
-        conn.fetchval = AsyncMock(return_value=origin_mode)
+    # 핸들러는 fetchval 을 두 번 쓴다 — 세션의 현재 모델(chat_sessions.current_model, b89ac8bf)과
+    # 원 턴의 response_mode(chat_turn_executions). 시험이 보는 것은 뒤쪽뿐이므로 SQL 로 갈라
+    # 모드 조회에만 값/오류를 준다. 모든 fetchval 에 오류를 주면 try 바깥인 모델 조회에서 먼저 터져
+    # "원 턴 모드를 못 읽으면 plan 으로 닫는다" 는 분기에 닿지도 못한다.
+    mode_error = (RuntimeError("db down") if lookup_error is True else lookup_error) if lookup_error else None
+
+    async def fetchval(query, *args):
+        if "chat_turn_executions" in query:
+            if mode_error is not None:
+                raise mode_error
+            return origin_mode
+        return None  # chat_sessions.current_model — 세션에 지정 모델 없음
+
+    conn.fetchval = AsyncMock(side_effect=fetchval)
     conn.execute = AsyncMock()
     acquire = MagicMock()
     acquire.__aenter__ = AsyncMock(return_value=conn)

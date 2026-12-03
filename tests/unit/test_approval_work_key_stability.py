@@ -126,9 +126,15 @@ def test_decide_endpoint_preserves_target():
     """승인 시점에 대상 지문을 덮어 없애면 범위가 다시 벌어진다."""
     api = REPO / "app" / "api" / "project_docs.py"
     src = api.read_text()
+    # 파일 전체가 아니라 결정 엔드포인트 본문만 본다(다음 라우트 직전까지).
+    start = src.index("async def approvals_decide(")
+    body = src[start:src.index("\n@router.", start)]
     # 2026-09-15 범위 확장으로 UPDATE 가 `... a FROM eff` 형태가 되면서
     # 컬럼 참조에 별칭이 붙었다. 보존한다는 사실 자체는 그대로다.
-    assert "'target', COALESCE(a.approval_scope->>'target', '')" in src
+    # 2026-12-03 abd76f8d(runner-9ff24619) — "대상은 명시 필드로만" 이라 `->>`(텍스트)로 문자열화하던
+    # 것을 `->`(jsonb)로 바꿨다. 문자열 대상은 값이 같고(없으면 ""), 객체 대상은 뭉개지지 않고 그대로
+    # 남는다. 요청 시점 대상을 승인 UPDATE 가 옮겨 싣는다는 점은 그대로이므로 새 표기를 기대한다.
+    assert "'target', COALESCE(a.approval_scope->'target', '\"\"'::jsonb)" in body
 
 
 def test_goal_policy_defaults_critical_off():

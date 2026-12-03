@@ -338,9 +338,21 @@ async def test_is_approved_aads_default_path_unchanged():
 async def test_request_approval_records_empty_project_for_db_safe_write():
     import json
 
+    class _Acquire:
+        # 9afa3d57(2026-12-03) 이후 request_approval 은 INSERT 뒤 `pool.acquire()` 로 커넥션을 열어
+        # 세션 자동승인 정책을 적용한다. acquire 가 없으면 INSERT 가 성공해도 바깥 try 에 걸려 None 이 된다.
+        async def __aenter__(self):
+            return "conn"
+
+        async def __aexit__(self, *exc):
+            return False
+
     class _P:
         def __init__(self):
             self.scope_json = None
+
+        def acquire(self):
+            return _Acquire()
 
         async def fetchval(self, query, *args):
             if "INSERT INTO agent_permission_requests" in query:
@@ -351,9 +363,12 @@ async def test_request_approval_records_empty_project_for_db_safe_write():
             return None
 
     pool = _P()
+    apply_policy = AsyncMock(return_value=None)
     with (
         patch("app.core.db_pool.get_pool", return_value=pool),
         patch("app.services.next_step_proposals._current_bubble_id", AsyncMock(return_value=None)),
+        # 정책 적용은 이 시험의 대상이 아니다(전용 시험: test_session_auto_approve_policy.py).
+        patch("app.services.session_auto_approve_policy.try_apply_policy", apply_policy),
     ):
         rid = await guard.request_approval(
             "db_safe_write", {"project": "GO100", "sql": UPDATE_SQL}, "reason",
@@ -362,3 +377,8 @@ async def test_request_approval_records_empty_project_for_db_safe_write():
         )
     assert rid == "req-1"
     assert json.loads(pool.scope_json)["project"] == ""
+    # 만든 카드 id 로 정책 적용을 시도했다 — 승인 카드 생성 계약이 이 시험에서도 지켜진다.
+    apply_policy.assert_awaited_once_with(
+        "conn", "req-1", "00000000-0000-0000-0000-000000000001",
+        "00000000-0000-0000-0000-0000000000aa",
+    )

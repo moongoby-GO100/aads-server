@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from typing import Any, Optional
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from app.services import canonical_gate as cg
@@ -51,6 +51,13 @@ class HandlerConn:
     async def fetchval(self, sql: str, *args: Any):
         return self.pool.handler_fetchval
 
+    async def fetch(self, sql: str, *args: Any):
+        # de9ee230(2026-11-30) 이후 submit_job/submit_batch 는 INSERT 전에 enforce_submission_binding →
+        # check_submission_binding → _auto_match 를 실제로 태워 같은 마일스톤의 열린 업무 카드를
+        # `conn.fetch` 로 읽는다. 기본은 "열린 카드 없음" — 카드 연결이 필요 없는 제출이라 통과한다.
+        self.pool.binding_queries.append(sql)
+        return self.pool.handler_fetch
+
     async def fetchrow(self, sql: str, *args: Any):
         if "project_document_heads" in sql:
             self.pool.gate_queries.append("judge")
@@ -82,6 +89,8 @@ class HandlerPool:
         self.record_delay = record_delay
         self.handler_fetchval = "tenant-1"
         self.handler_fetchrow: Optional[dict] = None
+        self.handler_fetch: list[dict] = []  # 같은 마일스톤의 열린 업무 카드(work_items) 행
+        self.binding_queries: list[str] = []  # 제출 카드 연결 게이트가 실제로 읽은 쿼리
         self.gate_queries: list[str] = []
         self.events: list[tuple] = []
         self.acquires = 0
@@ -162,7 +171,21 @@ def runner_env(monkeypatch):
     # 업무 카드 연결은 DB 가 필요하다 — 게이트 응답 shape 검증과 무관하므로 고정 결과로 대체한다.
     monkeypatch.setattr("app.services.goal_work_item_sync.bind_work_items", bound)
     monkeypatch.setattr("app.services.goal_autolink._record_work_item_binding", noop)
+    # 기준 문서(SPEC_REF) 확인은 별개 진입점(runner_spec_ref)이고 전용 시험(test_runner_spec_ref.py)이 있다.
+    # 이 파일은 runner_submit 게이트만 본다. 예전에는 HandlerConn 에 fetch 가 없어 이 경로가
+    # AttributeError → fail-open 으로 우연히 꺼져 있었다 — fetch 를 달았으니 이제 명시적으로 끈다.
+    monkeypatch.setattr("app.services.spec_ref.bind_runner_specs", noop)
     monkeypatch.setattr(db_pool, "get_pool", lambda: env.pool)
+
+    # 제출 카드 연결 게이트(enforce_submission_binding)는 noop 으로 바꾸지 않고 실제 코드를 태운다.
+    # 가짜 연결이 work_items 조회(HandlerConn.fetch)에 답하므로 DB 없이도 끝까지 돈다.
+    # 플래그만 DB 없는 환경의 기본값으로 고정해, 다른 시험이 남긴 플래그 캐시에 좌우되지 않게 한다.
+    import app.core.feature_flags as feature_flags
+
+    async def flag_default(_key, default=True):
+        return default
+
+    monkeypatch.setattr(feature_flags, "get_flag", flag_default)
     return env
 
 
@@ -223,17 +246,23 @@ def test_submit_job_survives_injected_gate_faults(runner_env, monkeypatch, fault
 def test_submit_job_survives_gate_pool_unavailable(runner_env, monkeypatch):
     import app.core.db_pool as db_pool
 
-    calls = {"n": 0}
+    calls = {"handler": 0, "gate": 0}
 
     def get_pool():
-        calls["n"] += 1
-        if calls["n"] > 1:  # 핸들러의 첫 호출은 성공, 게이트의 호출은 실패
+        # 핸들러와 카드 연결 게이트(enforce_submission_binding, de9ee230)는 성공하고,
+        # 정본 게이트(app.services.canonical_gate)가 부른 호출만 실패한다.
+        # 예전처럼 "두 번째 호출부터 실패" 로 세면 새로 끼어든 호출이 게이트 몫을 가로챈다.
+        if sys._getframe(1).f_globals.get("__name__") == "app.services.canonical_gate":
+            calls["gate"] += 1
             raise RuntimeError("pool closed")
+        calls["handler"] += 1
         return runner_env.pool
 
     monkeypatch.setattr(db_pool, "get_pool", get_pool)
     resp = _submit(runner_env)
-    assert resp.status == "queued" and resp.canonical_gate is None and calls["n"] >= 2
+    assert resp.status == "queued" and resp.canonical_gate is None
+    assert calls["gate"] >= 1, "정본 게이트가 풀을 요청하지 않았다 — 실패 주입이 닿지 않았다"
+    assert calls["handler"] >= 1
 
 
 def test_submit_job_mode_off_issues_zero_gate_queries_and_same_result(runner_env, monkeypatch):
@@ -258,6 +287,31 @@ def test_submit_job_goal_link_failure_does_not_run_gate(runner_env):
     resp = _submit(runner_env)
     assert resp.status == "queued" and resp.canonical_gate is None
     assert runner_env.pool.gate_queries == []
+
+
+# ── 제출 카드 연결 게이트가 실제로 돈다는 증거 ───────────────────────
+# 위 시험들은 가짜 연결이 work_items 조회에 답해 주므로 통과한다. enforce_submission_binding 을
+# noop 으로 바꿔도 그대로 통과하기 때문에(runner-da7643cd R1 반려 사유), 게이트가 실제로 읽고
+# 실제로 거절한다는 것을 따로 못 박는다.
+
+_UNRELATED_CARD = {
+    "id": "c-1", "type": "task", "title": "전혀 다른 업무 카드", "idempotency_key": "other-key",
+}
+
+
+def test_submit_job_really_runs_card_binding_gate(runner_env):
+    _submit(runner_env)
+    assert any("work_items" in q for q in runner_env.pool.binding_queries), \
+        "제출이 카드 연결 게이트(work_items 조회)를 거치지 않았다"
+
+
+def test_submit_job_rejected_when_open_cards_exist_but_none_match(runner_env):
+    runner_env.pool.handler_fetch = [_UNRELATED_CARD]
+    with pytest.raises(HTTPException) as err:
+        _submit(runner_env)
+    assert err.value.status_code == 422
+    assert err.value.detail["error"] == "work_item_binding_required"
+    assert runner_env.pool.events == []  # 카드 연결에서 거절됐으니 정본 게이트 기록까지 가지 않았다
 
 
 # ── submit_batch: 실제 본문 실행 ──────────────────────────────────────
@@ -291,6 +345,16 @@ def test_submit_batch_hung_gate_adds_at_most_one_budget_not_one_per_job(runner_e
     elapsed = time.monotonic() - started
     assert len(out["jobs"]) == 10
     assert elapsed < 0.9, f"10 잡 배치가 게이트로 {elapsed:.2f}s 지연 — 잡마다 순차 대기 중"
+
+
+def test_submit_batch_really_runs_card_binding_gate_and_rejects_whole_batch(runner_env):
+    out = _batch(runner_env)
+    assert len(out["jobs"]) == 3 and any("work_items" in q for q in runner_env.pool.binding_queries)
+    runner_env.pool.handler_fetch = [_UNRELATED_CARD]
+    with pytest.raises(HTTPException) as err:
+        _batch(runner_env)
+    assert err.value.status_code == 422
+    assert err.value.detail["error"] == "work_item_binding_required"
 
 
 def test_submit_batch_mode_off_issues_zero_gate_queries(runner_env, monkeypatch):
