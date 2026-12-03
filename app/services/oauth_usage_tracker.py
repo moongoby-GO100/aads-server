@@ -959,9 +959,10 @@ async def get_latest_claude_max_snapshot(max_age_sec: int = 300) -> Optional[Dic
                        five_hour_utilization, five_hour_resets_at,
                        seven_day_utilization, seven_day_resets_at, raw_data
                 FROM claude_max_usage_snapshot
-                WHERE fetched_at >= NOW() - ($1 || ' seconds')::INTERVAL
+                WHERE account_slot = $2
+                  AND fetched_at >= NOW() - ($1 || ' seconds')::INTERVAL
                 ORDER BY fetched_at DESC LIMIT 1
-            """, str(max_age_sec))
+            """, str(max_age_sec), os.getenv("CLAUDE_SESSION_ACCOUNT_SLOT", ""))
         if not row:
             return None
         return {
@@ -982,7 +983,10 @@ async def get_latest_claude_max_snapshot(max_age_sec: int = 300) -> Optional[Dic
         return None
 
 
-async def _save_claude_max_snapshot(data: Dict[str, Any]) -> None:
+async def _save_claude_max_snapshot(
+    data: Dict[str, Any], account_slot: str = "", fetched_at: Optional[datetime] = None,
+    raw_data: Optional[Dict[str, Any]] = None,
+) -> bool:
     """claude.ai 실측 데이터를 DB에 영속 저장."""
     import os
     import json as _json
@@ -1006,8 +1010,8 @@ async def _save_claude_max_snapshot(data: Dict[str, Any]) -> None:
             await conn.execute("""
                 INSERT INTO claude_max_usage_snapshot
                     (fetched_at, source, plan_type, five_hour_utilization, five_hour_resets_at,
-                     seven_day_utilization, seven_day_resets_at, raw_data)
-                VALUES (NOW(), $1, $2, $3, $4, $5, $6, $7::jsonb)
+                     seven_day_utilization, seven_day_resets_at, raw_data, account_slot)
+                VALUES ($9, $1, $2, $3, $4, $5, $6, $7::jsonb, $8)
             """,
                 "claude_ai_api",
                 os.getenv("CLAUDE_MAX_PLAN_TYPE", "max_20x"),
@@ -1015,10 +1019,14 @@ async def _save_claude_max_snapshot(data: Dict[str, Any]) -> None:
                 five_reset,
                 float(seven.get("utilization") or 0),
                 seven_reset,
-                _json.dumps(data, default=str),
+                _json.dumps(raw_data if raw_data is not None else data, default=str),
+                account_slot,
+                fetched_at or datetime.now(timezone.utc),
             )
+        return True
     except Exception as e:
-        logger.warning("_save_claude_max_snapshot failed: %s", str(e)[:120])
+        logger.warning("_save_claude_max_snapshot failed: %s", type(e).__name__)
+        return False
 
 
 async def fetch_claude_ai_usage(prefer_db: bool = True) -> Optional[Dict[str, Any]]:
@@ -1085,11 +1093,14 @@ async def fetch_claude_ai_usage(prefer_db: bool = True) -> Optional[Dict[str, An
         five_h = data.get("five_hour") or {}
         seven_d = data.get("seven_day") or {}
         result = {
+            **data,
             "five_hour": {
+                **five_h,
                 "utilization": five_h.get("utilization", 0),
                 "resets_at": five_h.get("resets_at"),
             },
             "seven_day": {
+                **seven_d,
                 "utilization": seven_d.get("utilization", 0),
                 "resets_at": seven_d.get("resets_at"),
             },
@@ -1099,7 +1110,9 @@ async def fetch_claude_ai_usage(prefer_db: bool = True) -> Optional[Dict[str, An
         _CLAUDE_AI_USAGE_CACHE["data"] = result
         _CLAUDE_AI_USAGE_CACHE["ts"] = now
         # DB 영속 저장 (실패해도 호출은 성공으로 처리)
-        await _save_claude_max_snapshot(result)
+        await _save_claude_max_snapshot(
+            result, os.getenv("CLAUDE_SESSION_ACCOUNT_SLOT", ""), raw_data=data,
+        )
         return result
     except Exception as e:
         logger.warning("claude_ai_usage_error: %s", str(e)[:120])
@@ -1108,11 +1121,88 @@ async def fetch_claude_ai_usage(prefer_db: bool = True) -> Optional[Dict[str, An
         return snap or cached
 
 
+_ACCOUNT_USAGE_ATTEMPTS: Dict[str, float] = {}
+_ACCOUNT_USAGE_LOCK = asyncio.Lock()
+
+
+async def _clear_recovered_oauth_limit(key_name: str, data: Dict[str, Any], fetched_at: datetime) -> bool:
+    """Clear only with fresh, complete evidence newer than the last key mutation.
+
+    updated_at is also advanced by mark_key_rate_limited. The atomic UPDATE
+    rechecks it after any concurrent 429; unknown timestamps never qualify.
+    """
+    try:
+        age = (datetime.now(timezone.utc) - fetched_at).total_seconds()
+        if not 0 <= age <= 1800:
+            return False
+        for window in ("five_hour", "seven_day"):
+            value = float(data[window]["utilization"])
+            if not 0 <= value < 100:
+                return False
+        async with get_pool().acquire() as conn:
+            row = await conn.fetchrow("""
+                UPDATE llm_api_keys
+                SET rate_limited_until = NULL, updated_at = NOW()
+                WHERE key_name = $1 AND provider = 'anthropic' AND is_active = TRUE
+                  AND rate_limited_until IS NOT NULL
+                  AND updated_at IS NOT NULL AND updated_at < $2
+                  AND $2 >= NOW() - INTERVAL '30 minutes' AND $2 <= NOW()
+                RETURNING key_name
+            """, key_name, fetched_at)
+        if not row:
+            return False
+        from app.core.llm_key_provider import invalidate_key_cache
+        from app.services.model_registry import invalidate_registry_cache
+        invalidate_key_cache(key_name)
+        invalidate_registry_cache()
+        return True
+    except (KeyError, TypeError, ValueError):
+        return False
+    except Exception as exc:
+        logger.warning("oauth_limit_clear_failed type=%s", type(exc).__name__)
+        return False
+
+
+async def collect_account_oauth_usage() -> None:
+    """Independent OAuth snapshots; never changes the cookie usage result."""
+    import httpx
+    from app.core.auth_provider import get_oauth_key_records_async
+
+    async with _ACCOUNT_USAGE_LOCK:
+        records = await get_oauth_key_records_async(include_rate_limited=True)
+        for record in records:
+            slot, key_name = record.get("slot"), record.get("key_name")
+            token = record.get("value")
+            if not slot or not key_name or not token:
+                continue
+            now = _time.monotonic()
+            if now - _ACCOUNT_USAGE_ATTEMPTS.get(key_name, float("-inf")) < 60:
+                continue
+            _ACCOUNT_USAGE_ATTEMPTS[key_name] = now
+            # Use request start, so a 429 arriving during the request wins too.
+            fetched_at = datetime.now(timezone.utc)
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=3.0)) as client:
+                    response = await client.get(
+                        "https://api.anthropic.com/api/oauth/usage",
+                        headers={"Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20"},
+                    )
+                if response.status_code != 200:
+                    logger.warning("account_usage_fetch_failed slot=%s status=%s", slot, response.status_code)
+                    continue
+                data = response.json()
+                if await _save_claude_max_snapshot(data, str(slot), fetched_at, raw_data=data):
+                    await _clear_recovered_oauth_limit(key_name, data, fetched_at)
+            except Exception as exc:
+                logger.warning("account_usage_fetch_failed slot=%s type=%s", slot, type(exc).__name__)
+
+
 async def claude_max_usage_poller(interval_sec: int = 60) -> None:
     """백그라운드 폴러: 사용자 접속과 무관하게 주기적으로 claude.ai 사용량을 DB에 적재."""
     logger.info("claude_max_usage_poller started (interval=%ds)", interval_sec)
     while True:
         try:
+            await collect_account_oauth_usage()
             await fetch_claude_ai_usage(prefer_db=False)
         except Exception as e:
             logger.warning("claude_max_usage_poller iter failed: %s", str(e)[:120])
