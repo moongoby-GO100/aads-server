@@ -1836,6 +1836,24 @@ async def approvals_decide(
     # 이번 건만이면 1회, 그 밖의 범위는 요청한 횟수 상한을 준다.
     grant_executions = max_executions if scope != "single" else 1
 
+    if decision == "approved":
+        from app.services.approval_card_withdraw import check_before_approval
+
+        try:
+            owned_card = await get_pool().fetchrow(
+                "SELECT id FROM agent_permission_requests WHERE id=$1::uuid AND tenant_id=$2::uuid",
+                request_id, _tenant_id(context),
+            )
+        except Exception as exc:
+            # 소유권 조회 자체가 실패하면 기존 승인 경로의 오류 처리를 따른다.
+            logger.warning(f"approval_card_withdraw_check_failed id={request_id} err={exc}")
+        else:
+            if owned_card is None:
+                raise HTTPException(status_code=404, detail="대기 중인 요청이 아닙니다 (이미 처리됐거나 없음)")
+            withdrawn = await check_before_approval(get_pool(), request_id, _tenant_id(context))
+            if withdrawn:
+                raise HTTPException(status_code=409, detail=f"이미 처리됨: {withdrawn}")
+
     # 레시피 등록 카드는 일반 UPDATE 로 닫지 않는다 — 사람 JWT 만 통과하는
     # decide_registration_as_human 이 유일한 결정 경로다(서비스 키·에이전트 차단).
     try:
@@ -1844,10 +1862,10 @@ async def approvals_decide(
             SELECT id::text, tenant_id::text AS tenant_id, requested_by,
                    action_summary, approval_scope::text AS scope_json
               FROM agent_permission_requests
-             WHERE id = $1::uuid AND action_type = $2
+             WHERE id = $1::uuid AND action_type = $2 AND tenant_id = $3::uuid
                AND decision = 'pending' AND expires_at > now()
             """,
-            request_id, _RECIPE_REGISTRATION_ACTION,
+            request_id, _RECIPE_REGISTRATION_ACTION, _tenant_id(context),
         )
     except Exception:  # noqa: BLE001 — 잘못된 id 는 아래 일반 경로가 같은 방식으로 거절한다
         recipe_card = None
@@ -1863,7 +1881,7 @@ async def approvals_decide(
             WITH cur AS (
                 SELECT id, risk_level
                   FROM agent_permission_requests
-                 WHERE id = $1::uuid AND decision = 'pending' AND expires_at > now()
+                 WHERE id = $1::uuid AND tenant_id = $8::uuid AND decision = 'pending' AND expires_at > now()
                    -- 보안 입력 카드는 계정이 제출돼야 닫힌다. 승인 버튼으로는
                    -- 열 수 없고(거절=입력 취소만 허용), 제출 API 만 승인으로 바꾼다.
                    AND NOT ($2 = 'approved' AND action_type = 'vault_credential_input')
@@ -1900,7 +1918,7 @@ async def approvals_decide(
                                  -- 대상 지문은 요청 시점에 박혔다. 여기서
                                  -- 덮어 없애면 미션 승인이 다시 "세션의
                                  -- 모든 쓰기" 로 벌어진다(2026-09-15).
-                                 'target', COALESCE(a.approval_scope->>'target', ''),
+                                 'target', COALESCE(a.approval_scope->'target', '""'::jsonb),
                                  -- 프로젝트 범위가 이 값으로 맞춘다. 대상
                                  -- 지문과 같은 이유로 요청 시점 값을 옮긴다.
                                  'project', COALESCE(a.approval_scope->>'project', ''),
@@ -1952,14 +1970,14 @@ async def approvals_decide(
                                      THEN now() + make_interval(hours => $7)
                                      ELSE now() END
               FROM eff
-             WHERE a.id = eff.id
+             WHERE a.id = eff.id AND a.tenant_id = $8::uuid
             RETURNING a.id::text, a.action_type, a.decision, a.max_executions,
                       a.approval_scope->>'scope' AS scope,
                       a.requested_by, a.action_summary, a.gate_source, a.tenant_id::text AS tenant_id,
                       a.approval_scope::text AS scope_json
             """,
             request_id, decision, reason, decided_by,
-            scope, grant_executions, hours,
+            scope, grant_executions, hours, _tenant_id(context),
         )
     except Exception as exc:
         logger.warning("approvals_decide_failed", error=str(exc))

@@ -485,6 +485,7 @@ def _normalize(step: Any, index: int, *, preserve_detail: bool = False) -> Optio
         risk = "high"
     return {
         "title": title[:200],
+        "document_id": str(step["document_id"]) if step.get("document_id") is not None else None,
         "source_text": title + "\n" + str(step.get("detail") or ""),
         "detail": (str(step.get("detail") or "") if preserve_detail
                    else str(step.get("detail") or "").strip()[:800]),
@@ -523,14 +524,23 @@ async def _create_or_reuse_card(
     bubble_id: str, project: str, reason: str = "",
 ) -> Dict[str, str]:
     """승인 카드를 만들거나, 같은 제안의 대기 카드를 재사용한다."""
+    from app.services.approval_card_withdraw import extract_target
+
+    step = dict(step)
+    for field in ("title", "detail", "tool", "rollback", "index", "risk"):
+        step[field] = str(step.get(field) or "")
     work_key = step.get("work_key") or _work_key(session_id, step["title"])
+    target = extract_target(step["title"], step.get("source_text", step["detail"]), step.get("tool_input"),
+                            proposal_key=work_key if step["title"] else None,
+                            document_id=step.get("document_id"),
+                            gate_source=GATE_SOURCE)
     # 같은 제안을 두 번 올리면 카드가 쌓인다. 대기 중인 같은 제안이 있으면 그것을 쓴다.
     existing = await conn.fetchval(
         "SELECT id::text FROM agent_permission_requests "
         "WHERE work_key = $1 AND decision = 'pending' "
-        "  AND expires_at > now() "
+        "  AND expires_at > now() AND tenant_id=$2::uuid "
         "ORDER BY created_at DESC LIMIT 1",
-        work_key,
+        work_key, tid,
     )
     if existing:
         card = {"id": existing, "title": step["title"], "reused": "1"}
@@ -550,14 +560,14 @@ async def _create_or_reuse_card(
                 -- 전체" 를 눌러도 여기가 비어 있으면 다음 카드가
                 -- 그 승인을 찾지 못한다(2026-09-17).
                 jsonb_build_object('scope', 'single_call',
-                                   'project', $9::text),
+                                   'project', $9::text, 'target', $10::jsonb),
                 1, now() + interval '24 hours', now(), $7, 'approve',
                 NULLIF($8, '')::uuid)
         RETURNING id::text
         """,
         tid, work_key, ACTION_TYPE, _summary_of(step, context),
         step["risk"], session_id, GATE_SOURCE, bubble_id or "",
-        project,
+        project, json.dumps(target),
     )
     if not new_id:
         raise RuntimeError("card insert returned no id")

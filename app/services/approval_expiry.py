@@ -48,4 +48,10 @@ async def expire_stale_pending_approvals(pool: Optional[Any] = None) -> int:
             key = str(r["gate_source"] or "")
             by_source[key] = by_source.get(key, 0) + 1
         logger.info("approval_expiry_closed count=%s by_gate_source=%s", len(rows), by_source)
+    from app.services.approval_card_withdraw import withdraw_pending_cards
+
+    try:
+        await withdraw_pending_cards(pool)
+    except Exception as exc:
+        logger.warning("approval_card_periodic_check_failed err=%s", exc)
     return len(rows)
