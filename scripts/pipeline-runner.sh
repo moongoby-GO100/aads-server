@@ -5699,7 +5699,7 @@ pre_validate() {
 # Submission gate: instruction text is data, never shell source.
 self_verify_extract() {
     python3 -c '
-import glob, os, re, shlex, sys
+import glob, json, os, re, shlex, sys
 workdir = sys.argv[1]
 lines = sys.stdin.readlines()
 header = re.compile(r"^#{2,3}[ \t]*검증(?:[ \t]*명령)?(?:[ \t]*\(.*\))?[ \t]*$")
@@ -5734,6 +5734,7 @@ lines = selected
 seen = set()
 count = 0
 prefix = re.compile(r"^(?:bash scripts/run_unit_tests\.sh|scripts/run_unit_tests\.sh|pytest|python(?:3)? -m pytest|npx vitest run|npm test|npm run test|(?:npx )?tsc|ruff check)(?:\s|$)")
+options_with_value = {"-k", "--keyword", "-m", "--mark", "-c", "--config", "--config-file", "-o", "--override-ini", "-p", "-r", "--report", "-W", "--warning", "-n", "--numprocesses", "--rootdir", "--ignore", "--ignore-glob", "--deselect", "--import-mode", "--capture", "--tb", "--color", "--maxfail"}
 for line in lines:
     line = line.rstrip("\r\n")
     chunks = re.findall(r"`([^`\n]+)`", line)
@@ -5746,6 +5747,22 @@ for line in lines:
         if not backticked and list_item.match(line):
             # Only a trailing, whitespace-separated parenthetical is prose.
             candidate = re.sub(r"[ \t]+\([^()\n]*\)[ \t]*$", "", candidate).rstrip()
+        if not backticked:
+            try:
+                tokens = shlex.split(candidate)
+            except ValueError:
+                tokens = []
+            for i, token in enumerate(tokens):
+                path = token.split("::", 1)[0]
+                is_path = bool(path) and os.path.exists(os.path.join(workdir, path))
+                if (i and tokens[i - 1] in options_with_value) or is_path:
+                    continue
+                if re.search(r"[\uac00-\ud7a3\u3130-\u318f]", token) or token.startswith(("→", "⇒")):
+                    trimmed = shlex.join(tokens[:i])
+                    if i >= 1 and prefix.match(trimmed):
+                        candidate = trimmed
+                        print("trimmed_prose\t" + json.dumps({"original": line, "command": candidate}, ensure_ascii=False))
+                    break
         if not candidate or candidate in seen:
             continue
         seen.add(candidate)
@@ -5770,7 +5787,6 @@ for line in lines:
             if test_args == ["--review-evidence-isolated"]:
                 test_args = None
             if test_args is not None:
-                options_with_value = {"-k", "--keyword", "-m", "--mark", "-c", "--config", "--config-file", "-o", "--override-ini", "-p", "-r", "--report", "-W", "--warning", "-n", "--numprocesses", "--rootdir", "--ignore", "--ignore-glob", "--deselect", "--import-mode", "--capture", "--tb", "--color", "--maxfail"}
                 targets = []
                 skip = False
                 end_options = False
@@ -5962,6 +5978,10 @@ pre_review_self_verify() {
     local -a argv=()
     while IFS=$'\t' read -r kind cmd; do
         [[ -n "$kind" ]] || continue
+        if [[ "$kind" == trimmed_prose ]]; then
+            record_runner_event "$jid" "trimmed_prose" "" "" "" "" "" "" "$cmd" || true
+            continue
+        fi
         if [[ "$kind" == no_section ]]; then
             record_runner_event "$jid" "self_verify_skipped_no_section" || true
             SELF_VERIFY_BAD=1

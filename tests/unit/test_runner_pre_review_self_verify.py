@@ -828,3 +828,47 @@ def test_plain_verification_list_stops_at_prose_and_ignores_rework():
 def test_list_description_keeps_command_allowlist_and_safety(line):
     result = run('self_verify_extract .', '## 검증\n' + line, raw=True)
     assert 'command\t' not in result.stdout
+
+
+@pytest.mark.parametrize(('line', 'expected', 'trimmed'), [
+    ('- python3 -m pytest tests/go100/test_c119_reentry_replay.py -q 를 실행하고 rc와 출력 원문을 문서에 남기십시오.',
+     'python3 -m pytest tests/go100/test_c119_reentry_replay.py -q', True),
+    ('- bash scripts/run_unit_tests.sh tests/unit/test_x.py → EXIT=0',
+     'bash scripts/run_unit_tests.sh tests/unit/test_x.py', True),
+    ('- pytest tests/a.py (결과 기록)', 'pytest tests/a.py', False),
+    ('pytest tests/a.py', 'pytest tests/a.py', False),
+    ('pytest tests/a.py -k 한글', "pytest tests/a.py -k '한글'", False),
+    ('`pytest tests/a.py -k 한글`', "pytest tests/a.py -k '한글'", False),
+])
+def test_trim_prose_cases(tmp_path, line, expected, trimmed):
+    result = run(f'self_verify_extract {tmp_path}', line)
+    rows = result.stdout.splitlines()
+    assert f'command\t{expected}' in rows
+    tags = [row for row in rows if row.startswith('trimmed_prose\t')]
+    assert len(tags) == int(trimmed)
+    if tags:
+        assert json.loads(tags[0].split('\t', 1)[1]) == {'original': line, 'command': expected}
+
+
+def test_trim_prose_preserves_existing_korean_path(tmp_path):
+    (tmp_path / '시험.py').touch()
+    result = run(f'self_verify_extract {tmp_path}', 'pytest 시험.py::test_case')
+    assert result.stdout.splitlines() == ["command\tpytest '시험.py::test_case'"]
+
+
+def test_trim_prose_records_event_without_unsafe(tmp_path):
+    result = gate(tmp_path, '- pytest target 를 실행')
+    assert 'EVENT:trimmed_prose:' in result.stdout
+    assert 'self_verify_skipped_unsafe' not in result.stdout
+
+
+def test_prose_only_list_emits_no_rows(tmp_path):
+    result = run(f'self_verify_extract {tmp_path}', '- 설명')
+    assert result.stdout.splitlines() == []
+
+
+def test_prose_before_backticked_command_emits_only_command(tmp_path):
+    result = run(f'self_verify_extract {tmp_path}', '설명\n`pytest tests/a.py`')
+    rows = result.stdout.splitlines()
+    assert rows == ['command\tpytest tests/a.py']
+    assert sum(row.startswith('trimmed_prose\t') for row in rows) == 0
