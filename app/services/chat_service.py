@@ -1831,23 +1831,76 @@ async def _wait_for_resume_slot_cooldown() -> None:
         await _heartbeat_asyncio.sleep(wait_seconds)
 
 
+def _canonical_document_result_metadata(event: Dict[str, Any]) -> Dict[str, Any]:
+    """전체 MCP 결과에서 카드를 검증하고, 잘린 SSE를 다시 저장할 때도 보존한다."""
+    tool_name = str(event.get("tool_name") or event.get("name") or "").strip()
+    if tool_name.startswith("mcp__"):
+        tool_name = tool_name.rsplit("__", 1)[-1]
+    if tool_name not in {"canonical_document_lookup", "canonical_document_review"}:
+        return {}
+    metadata: Dict[str, Any] = {"tool_name": tool_name}
+    if event.get("is_error"):
+        return metadata
+
+    existing = event.get("canonical_document_cards")
+    candidates = list(existing) if isinstance(existing, list) else []
+    has_cards = isinstance(existing, list)
+    failed = False
+
+    def collect(value: Any, depth: int = 0) -> None:
+        nonlocal has_cards, failed
+        if depth > 8:
+            return
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except (ValueError, TypeError):
+                return
+        if isinstance(value, list):
+            for block in value:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    collect(block.get("text"), depth + 1)
+            return
+        if not isinstance(value, dict):
+            return
+        if value.get("is_error") or value.get("isError") or "error" in value:
+            failed = True
+            return
+        if "approval_card" in value:
+            has_cards = True
+            candidates.append(value["approval_card"])
+        if isinstance(value.get("documents"), list):
+            has_cards = True
+            candidates.extend(d["approval_card"] for d in value["documents"]
+                              if isinstance(d, dict) and d.get("approval_card"))
+        # MCP content/structuredContent는 같은 결과일 수 있다. 문서 본문은 재귀하지 않는다.
+        if "approval_card" not in value and "documents" not in value:
+            for key in ("content", "structuredContent"):
+                if key in value:
+                    collect(value[key], depth + 1)
+
+    collect(event.get("content"))
+    if has_cards and not failed:
+        from app.services.canonical_document_tools import validated_approval_cards
+
+        cards = []
+        for card in validated_approval_cards(candidates):
+            if card not in cards:
+                cards.append(card)
+        metadata["canonical_document_cards"] = cards
+    return metadata
+
+
 def _tool_result_event_snapshot(event: Dict[str, Any], content_limit: int = 500) -> Dict[str, Any]:
     """tool_result 구조화 이벤트를 저장/전달용으로 정규화."""
+    canonical_metadata = _canonical_document_result_metadata(event)
     payload = {
         "type": "tool_result",
         "tool_name": event.get("tool_name", ""),
         "tool_use_id": event.get("tool_use_id", ""),
         "content": str(event.get("content", ""))[:content_limit],
     }
-    if event.get("tool_name") in {"canonical_document_lookup", "canonical_document_review"}:
-        try:
-            result = json.loads(str(event.get("content", "")))
-            cards = ([result["approval_card"]] if result.get("approval_card") else
-                     [d["approval_card"] for d in result.get("documents", []) if d.get("approval_card")])
-            from app.services.canonical_document_tools import validated_approval_cards
-            payload["canonical_document_cards"] = validated_approval_cards(cards)
-        except (ValueError, TypeError, KeyError, AttributeError):
-            pass
+    payload.update(canonical_metadata)
     if event.get("is_error"):
         payload["is_error"] = True
     if event.get("error_type"):
@@ -2088,15 +2141,14 @@ def normalize_tool_events(tools_called: Any) -> List[Dict[str, Any]]:
         elif event_type == "tool_result":
             if not tool_name:
                 continue
+            canonical_metadata = _canonical_document_result_metadata(item)
             payload = {
                 "type": "tool_result",
                 "tool_name": tool_name,
                 "tool_use_id": str(item.get("tool_use_id") or ""),
                 "content": str(item.get("content") or "")[:500],
             }
-            if tool_name in {"canonical_document_lookup", "canonical_document_review"} and isinstance(item.get("canonical_document_cards"), list):
-                from app.services.canonical_document_tools import validated_approval_cards
-                payload["canonical_document_cards"] = validated_approval_cards(item["canonical_document_cards"])
+            payload.update(canonical_metadata)
             for key in ("is_error", "error_type", "cancel_scope", "raw_error"):
                 if item.get(key):
                     payload[key] = item.get(key)
