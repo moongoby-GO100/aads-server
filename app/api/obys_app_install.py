@@ -14,3 +14,8 @@ async def ping(business_id: str, payload: svc.PingIn, request: Request, user=Dep
 @router.get("/status")
 async def status(business_id: str, user=Depends(get_current_user)):
     return await svc.status(user, business_id)
+
+
+@router.post("/invite")
+async def invite(business_id: str, payload: svc.InviteIn, user=Depends(get_current_user)):
+    return await svc.send_invite(user, business_id, payload.employee_id, payload.channels)

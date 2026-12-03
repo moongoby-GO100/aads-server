@@ -111,3 +111,101 @@ async def status(user, business_id: str):
                       **row_status(by_email.get(email))})
     used = sum(1 for i in items if i["state"] == "app_used")
     return {"items": items, "total": len(items), "app_used": used}
+
+
+class InviteIn(BaseModel):
+    model_config = {"extra": "forbid"}
+    employee_id: str
+    channels: list[Literal["email", "sms"]] = ["email", "sms"]
+
+
+def _invite_phone(user, business_id, employee):
+    phone = employee.get("phone") or employee.get("employee_phone")
+    if not phone:
+        contracts = finance.list_contracts(user)
+        current = finance._derive_current_employment(
+            contracts, employee_email=str(employee.get("email") or employee.get("employee_email") or ""),
+            employee_request_id=str(employee.get("id") or ""), business_id=business_id)
+        contract_id = (current or {}).get("contract_id") or employee.get("current_employment_contract_id")
+        for contract in contracts:
+            if (contract_id and str(contract.get("id")) == str(contract_id)
+                    and finance._contract_business_id(contract) == business_id):
+                phone = contract.get("employee_phone")
+                break
+    return re.sub(r"\D", "", str(phone or ""))
+
+
+async def send_invite(user, business_id: str, employee_id: str, channels=None):
+    import math
+    import os
+    from fastapi import HTTPException
+    from app.services import aligo_client, obys_mailer
+    from app.services.yeoljeong_ops_service import _insert_audit_log_conn
+
+    ws._require_attendance_admin(user)
+    denied = "설치 안내 대상에 접근할 수 없습니다"
+    try:
+        await ws._clock_business(user, business_id)
+    except HTTPException as exc:
+        if exc.status_code in (403, 404):
+            raise HTTPException(exc.status_code, denied) from exc
+        raise
+    employees = await run_in_threadpool(finance.list_approved_employees, user, business_id)
+    employee = next((e for e in employees if str(e.get("id")) == employee_id), None)
+    if employee is None:
+        raise HTTPException(404, denied)
+    channels = list(dict.fromkeys(["email", "sms"] if channels is None else channels))
+    if not set(channels) <= {"email", "sms"}:
+        raise HTTPException(422, "지원하지 않는 발송 채널입니다")
+    email = str(employee.get("email") or employee.get("employee_email") or "").strip()
+    phone = await run_in_threadpool(_invite_phone, user, business_id, employee) if "sms" in channels else ""
+    targets = {"email": email, "sms": phone}
+    masked = {"email": (email[:1] + "***@***") if email else "", "sms": ("***" + phone[-4:]) if phone else ""}
+    url = os.getenv("OBYS_APP_INSTALL_URL", "").strip()
+    body = (f"오비서 설치 안내\n{url}\n안드로이드: 크롬 메뉴 → 홈 화면에 추가\n"
+            "아이폰: 사파리 공유 → 홈 화면에 추가")
+    tenant = str(ws.upload_svc._tenant(user))
+    results = []
+    conn = await ws.upload_svc._connect()
+    try:
+        async with conn.transaction():
+            await ws.upload_svc._require_business(conn, ws.upload_svc._tenant(user), business_id)
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"app_install.invite:{tenant}:{business_id}:{employee_id}")
+            for channel in channels:
+                result = {"channel": channel, "status": "skipped", "target_masked": masked[channel], "reason": ""}
+                last = await conn.fetchval(
+                    """SELECT MAX(created_at) FROM yeoljeong_audit_logs
+                       WHERE business_id=$1 AND resource_type='app_install' AND resource_id=$2
+                         AND action='app_install.invite' AND details->>'channel'=$3
+                         AND details->>'status'='sent' AND details->>'tenant_id'=$4""",
+                    business_id, employee_id, channel, tenant)
+                remaining = max(0, math.ceil(600 - (datetime.now(timezone.utc) - last).total_seconds())) if last else 0
+                if not url:
+                    result["reason"] = "install_url_unset"
+                elif remaining:
+                    result.update(reason="cooldown", retry_after_seconds=remaining)
+                elif channel == "email" and not obys_mailer.is_available():
+                    result["reason"] = "smtp_unset"
+                elif channel == "sms" and (not aligo_client.is_available() or not os.getenv("ALIGO_SENDER", "").strip()):
+                    result["reason"] = "aligo_unavailable"
+                elif not targets[channel]:
+                    result["reason"] = "no_email" if channel == "email" else "no_phone"
+                else:
+                    try:
+                        if channel == "email":
+                            await run_in_threadpool(obys_mailer.send_mail, email, "오비서 설치 안내", body)
+                        else:
+                            response = await aligo_client.send_sms(phone, body, sender=os.environ["ALIGO_SENDER"], title="오비서 설치 안내")
+                            if str(response.get("result_code")) != "1":
+                                raise RuntimeError("provider_rejected")
+                        result.update(status="sent", reason="sent")
+                    except Exception:
+                        result.update(status="failed", reason="delivery_failed")
+                await _insert_audit_log_conn(
+                    conn, business_id=business_id, actor=str(user.get("user_id") or "admin"),
+                    action="app_install.invite", resource_type="app_install", resource_id=employee_id,
+                    details={**result, "tenant_id": tenant})
+                results.append(result)
+    finally:
+        await conn.close()
+    return {"employee_id": employee_id, "results": results}
