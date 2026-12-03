@@ -85,6 +85,93 @@ def normalize_provider(provider: str) -> str:
     return _PROVIDER_ALIASES.get((provider or "").strip().lower(), (provider or "").strip().lower())
 
 
+_LISTING_NON_CHAT_PROVIDERS = frozenset({"self", "searxng", "naver", "kling"})
+_LISTING_NON_CHAT_TOKENS = (
+    "embed", "image", "imagen", "video", "kling", "tts", "voxtral", "ocr",
+    "guard", "search", "searxng", "naver", "genspark", "bge-", "audio",
+    "dall-e", "whisper", "transcribe", "moderation", "rerank", "realtime",
+    "flux", "diffusion", "veo", "suno", "udio", "musicgen", "eleven",
+)
+_LISTING_SNAPSHOT_SUFFIX = re.compile(r"-(?:\d{4}-\d{2}-\d{2}|\d{2}(?:0[1-9]|1[0-2]))$")
+_LISTING_VERSION = re.compile(r"v?\d+(?:[.-]\d+)*")
+
+
+def _listing_name(provider: str, model_id: str) -> str:
+    name = (model_id or "").strip().lower()
+    if provider.strip().lower() == "antigravity":
+        name = re.sub(r"-(?:low|medium|high|xhigh)$", "", name)
+    return name
+
+
+def classify_model_listing(provider: str, model_id: str) -> dict[str, Any]:
+    """Name-only presentation classification; snapshot siblings are resolved by annotate_latest."""
+    name = _listing_name(provider, model_id)
+    base = _LISTING_SNAPSHOT_SUFFIX.sub("", name)
+    match = _LISTING_VERSION.search(base)
+    version: tuple[int, ...] = ()
+    family = base
+    if match:
+        raw = match.group().removeprefix("v")
+        # Claude's compact legacy ID (46) means 4.6, not major version 46.
+        parts = list(raw) if base.startswith("claude-") and len(raw) == 2 and raw.isdigit() else re.split(r"[.-]", raw)
+        version = tuple(int(part) for part in parts)
+        while len(version) > 1 and version[-1] == 0:
+            version = version[:-1]
+        family = re.sub(r"-+", "-", base[:match.start()] + "-" + base[match.end():]).strip("-")
+
+    if (provider.strip().lower() in _LISTING_NON_CHAT_PROVIDERS
+            or any(token in name for token in _LISTING_NON_CHAT_TOKENS)
+            or (provider.strip().lower() == "runway" and name.startswith("gen-"))
+            or (provider.strip().lower() == "pika" and name.startswith("pika-"))):
+        listing_class = "non_chat"
+    elif name.endswith("-healthcare") or name in {"mixture", "auto"}:
+        listing_class = "special"
+    elif name.endswith("-latest") or not version:
+        listing_class = "alias"
+    elif base != name:
+        # A two-argument classifier identifies the date shape. Only the caller
+        # with the full provider listing can confirm an undated sibling exists.
+        listing_class = "snapshot"
+    else:
+        listing_class = "chat"
+    return {"family": family, "version_key": version, "listing_class": listing_class}
+
+
+def annotate_latest(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Return copies with listing fields; never mutate registry/cache or execution flags."""
+    models = [dict(row) for row in rows]
+    names = {
+        (str(row.get("provider") or "").strip().lower(),
+         _listing_name(str(row.get("provider") or ""), str(row.get("model_id") or "")))
+        for row in models
+    }
+    classified = []
+    latest: dict[tuple[str, str], tuple[int, ...]] = {}
+    has_openai_gpt6 = False
+    for row in models:
+        provider = str(row.get("provider") or "").strip().lower()
+        name = _listing_name(provider, str(row.get("model_id") or ""))
+        listing = classify_model_listing(provider, name)
+        if (listing["listing_class"] == "snapshot"
+                and (provider, _LISTING_SNAPSHOT_SUFFIX.sub("", name)) not in names):
+            listing["listing_class"] = "chat"
+        classified.append((provider, name, listing))
+        if listing["listing_class"] == "chat":
+            key = (provider, listing["family"])
+            latest[key] = max(latest.get(key, ()), listing["version_key"])
+            if provider == "openai" and name.startswith("gpt-") and listing["version_key"] >= (6,):
+                has_openai_gpt6 = True
+
+    for row, (provider, name, listing) in zip(models, classified):
+        row.update(family=listing["family"], listing_class=listing["listing_class"])
+        row["is_latest"] = bool(
+            listing["listing_class"] == "chat"
+            and listing["version_key"] == latest[(provider, listing["family"])]
+            and not (provider == "openai" and has_openai_gpt6 and re.match(r"o3(?:-|$)", name))
+        )
+    return models
+
+
 def invalidate_registry_cache() -> None:
     _cache.clear()
     invalidate_claude_execution_cache()

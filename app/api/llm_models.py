@@ -14,6 +14,7 @@ from app.core.db_pool import get_pool
 from app.services import cli_model_autoreg
 from app.services.model_registry import (
     DEFAULT_HIDDEN_PROVIDERS,
+    annotate_latest,
     detected_unavailable_fields,
     build_chat_preference_key,
     classify_stored_discovery_run,
@@ -425,6 +426,7 @@ async def _fetch_last_registry_sync() -> dict[str, Any] | None:
 # alias_of 와 model_source 두 키만 본다.
 _SELECTOR_FIELDS = (
     "provider", "model_id", "display_name", "input_cost", "output_cost",
+    "family", "is_latest", "listing_class",
     "is_active", "is_selectable", "is_executable",
     "status", "unavailable_reason", "next_retry_at",
     "release_date", "release_date_source", "release_date_verified_at",
@@ -467,7 +469,9 @@ async def list_llm_models(
     with_unavailable = include_unavailable is True
     rows = await list_registered_models(provider=provider, active_only=False)
     models = []
-    for row in rows:
+    # Classify the whole catalog so visibility options cannot relabel an older
+    # model as latest or turn a dated snapshot into an undated model.
+    for row in annotate_latest(rows):
         blocked = detected_unavailable_fields(row)
         if active_only and not row.get("is_active") and not (blocked and with_unavailable):
             continue
