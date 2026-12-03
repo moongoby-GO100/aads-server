@@ -268,7 +268,7 @@ def test_nested_file_edit_extends_retention(worktrees):
 def test_summary_is_last_line_and_parseable(worktrees):
     result = _run(worktrees)
     assert re.fullmatch(
-        r"\[reclaim-wt\] reclaimed=\d+ freed=\d+MB archived=\d+ skipped_active=\d+ skipped_recent=\d+ skipped_unknown=\d+ skipped_unknown_repo=\d+ skipped_archive_failed=\d+ reclaimed_over_cap=\d+ status_source=(?:db|file|none)",
+        r"\[reclaim-wt\] reclaimed=\d+ freed=\d+MB archived=\d+ skipped_active=\d+ skipped_recent=\d+ skipped_unknown=\d+ skipped_unknown_repo=\d+ skipped_archive_failed=\d+ reclaimed_over_cap=\d+ status_source=(?:db|file|none) skipped_cached=\d+",
         result.stdout.splitlines()[-1],
     )
 

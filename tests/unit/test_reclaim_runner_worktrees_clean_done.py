@@ -138,7 +138,7 @@ def test_proc_inspection_failure_is_busy(tmp_path):
     import subprocess
     import sys
     from tests.unit.test_reclaim_runner_worktrees_status_file import SCRIPT
-    source = SCRIPT.read_text().split("<<'PROC' || return 0\n", 1)[1].split('\nPROC\n', 1)[0]
+    source = SCRIPT.read_text().split("<<'PROC' || true\n", 1)[1].split('\nPROC\n', 1)[0]
     source = source.replace("os.read(3, 65536).rstrip(b'\\n')", "b'/tmp/test-candidate'")
     source = source.replace("Path('/proc')", f'Path({str(tmp_path / "absent-proc")!r})')
     assert subprocess.run([sys.executable, '-c', source], check=False).returncode == 1

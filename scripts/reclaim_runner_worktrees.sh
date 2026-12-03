@@ -22,6 +22,46 @@
 #   전체 모드 done 은 DB done + phase done + 완료 3600초 경과 + origin/main 포함 + clean + 미사용을 모두 확인할 때만 회수한다.
 set -euo pipefail
 
+# Explicit timer budget overrides the environment; the runner still supplies 80s.
+while (( $# )); do
+    case "$1" in
+        --budget-sec)
+            [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]] || exit 2
+            export RUNNER_WT_TOTAL_BUDGET="$2"; shift 2 ;;
+        *) echo "[reclaim-wt] unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+verdict_ttl="${RECLAIM_VERDICT_TTL_MIN:-360}"
+dirty_grace="${RECLAIM_DIRTY_GRACE_HOURS:-72}"
+[[ "$verdict_ttl" =~ ^[0-9]+$ && "$dirty_grace" =~ ^[0-9]+$ ]] || exit 2
+verdict_dir="${RECLAIM_STATE_DIR:-/var/lib/aads-runner}/reclaim-verdicts"
+skipped_cached=0
+# Cache entries only suppress inspection. Failure never authorizes removal.
+_verdict_key() {
+    command -v sha256sum >/dev/null 2>&1 && command -v cut >/dev/null 2>&1 || return 1
+    printf '%s' "$1" | sha256sum | cut -d ' ' -f1
+}
+_verdict_cached() {
+    local key stamp verdict
+    key="$(_verdict_key "$1")" || return 1
+    [[ "$key" =~ ^[a-f0-9]{64}$ ]] || return 1
+    read -r stamp verdict 2>/dev/null < "$verdict_dir/$key" || return 1
+    [[ "$stamp" =~ ^[0-9]{1,11}$ && "$verdict" =~ ^(unclean|unknown_repo|archive_failed)$ ]] || return 1
+    (( now >= 10#$stamp && now - 10#$stamp < verdict_ttl * 60 ))
+}
+_verdict_save() {
+    [[ "${DRY_RUN:-0}" != 1 && -z "$only_job" ]] || return 0
+    local key tmp
+    key="$(_verdict_key "$1")" || return 0
+    [[ "$key" =~ ^[a-f0-9]{64}$ ]] || return 0
+    mkdir -p -- "$verdict_dir" 2>/dev/null || return 0
+    tmp="$(mktemp "$verdict_dir/.verdict.XXXXXX" 2>/dev/null)" || return 0
+    if printf '%s %s\n' "$now" "$2" > "$tmp"; then
+        mv -f -- "$tmp" "$verdict_dir/$key" 2>/dev/null || true
+    fi
+    rm -f -- "$tmp"
+}
+
 repo="${RUNNER_WT_REPO:-/root/aads/aads-server}"
 retention="${RUNNER_WT_RETENTION_HOURS:-24}"
 reclaimed=0 freed=0 archived=0 skipped_active=0 skipped_recent=0 skipped_unknown=0 skipped_unknown_repo=0 skipped_archive_failed=0
@@ -459,6 +499,82 @@ _du_measure() {
     return 0
 }
 
+# Probe before creating patches/bundles. Every incomplete probe preserves work.
+_archive_preflight() {
+    local path="$1" needs_bundle="$2" merge_base="$3" probe commits=0 ok=1
+    if (( needs_bundle )); then
+        if [[ -z "$merge_base" ]]; then
+            echo "[reclaim-wt] archive preflight failed: missing merge base: $path" >&2
+            return 1
+        fi
+        _wt_git commits -C "$path" rev-list --count "$merge_base..HEAD" || {
+            echo "[reclaim-wt] archive preflight failed (commit count): $path $(_wt_git_fail_desc)" >&2
+            return 1
+        }
+        [[ "$commits" =~ ^[0-9]+$ ]] || {
+            echo "[reclaim-wt] archive preflight failed (invalid commit count): $path" >&2
+            return 1
+        }
+    fi
+    probe="$(mktemp -d)" || return 1
+    _wt_git ">$probe/worktree" -C "$path" diff --name-only -z HEAD || ok=0
+    _wt_git ">$probe/staged" -C "$path" diff --cached --name-only -z HEAD || ok=0
+    _wt_git ">$probe/untracked" -C "$path" ls-files -o --exclude-standard -z || ok=0
+    if (( ok )) && _budget_cap 10; then
+        timeout -k "$_kill_grace" "$_cap_secs" df -Pk "$archive_dir" > "$probe/df" || ok=0
+    else
+        ok=0
+    fi
+    if (( ok )) && _budget_cap 15; then
+        timeout -k "$_kill_grace" "$_cap_secs" python3 -I - "$path" "$probe" "$commits" \
+            "${RECLAIM_ARCHIVE_MAX_MB:-200}" "${RECLAIM_ARCHIVE_MIN_FREE_MB:-5120}" <<'SPACE' || ok=0
+import os
+from pathlib import Path
+import re
+import sys
+
+try:
+    root, probe, commits, maximum, minimum = sys.argv[1:]
+    if any(not re.fullmatch(r'[0-9]{1,12}', v) for v in (commits, maximum, minimum)):
+        raise ValueError('invalid archive space limit or commit count')
+    names = set()
+    for kind in ('worktree', 'staged', 'untracked'):
+        data = (Path(probe) / kind).read_bytes()
+        if data and not data.endswith(b'\0'):
+            raise ValueError('incomplete dirty file list')
+        names.update(data.split(b'\0'))
+    dirty_bytes = 0
+    for name in names - {b''}:
+        try:
+            dirty_bytes += os.lstat(os.path.join(os.fsencode(root), name)).st_size
+        except FileNotFoundError:
+            pass  # Deleted paths have no worktree content to archive.
+    rows = (Path(probe) / 'df').read_text().splitlines()
+    fields = rows[1].split(maxsplit=5) if len(rows) == 2 else []
+    if len(fields) != 6 or any(not v.isdigit() for v in fields[1:4]):
+        raise ValueError('invalid df available-space output')
+    free = int(fields[3]) * 1024
+    # Allow for multiple text/binary patches and estimate 1 MiB per unmerged commit.
+    estimated = dirty_bytes * 4 + int(commits) * 1024 * 1024 + 64 * 1024
+    if estimated > int(maximum) * 1024 * 1024:
+        raise ValueError(f'estimated archive {estimated} bytes exceeds maximum {maximum} MiB')
+    if free - estimated < int(minimum) * 1024 * 1024:
+        raise ValueError(f'free after archive {free - estimated} bytes below minimum {minimum} MiB')
+    print(f'[reclaim-wt] archive preflight dirty_bytes={dirty_bytes} commits={commits} estimated_bytes={estimated} free_bytes={free}')
+except (OSError, ValueError) as exc:
+    print(f'[reclaim-wt] archive preflight failed: {exc}', file=sys.stderr)
+    sys.exit(1)
+SPACE
+    else
+        ok=0
+    fi
+    rm -rf -- "$probe"
+    if (( ! ok )); then
+        echo "[reclaim-wt] archive preflight failed (space/size probe): $path" >&2
+        return 1
+    fi
+}
+
 _reclaim_path() {
     local path="$1" job_id="$2" common_real="$3" cap_pass="$4" clean_only="${5:-0}"
     local dirty head_sha needs_bundle merge_base size archive_ok staging item ignored_noncache ignored_count full_idx full_kb budget_total remove_limit
@@ -509,6 +625,7 @@ _reclaim_path() {
 
     if [[ "$clean_only" == 1 && "$allow_dirty_archive" != 1 ]] && { [[ -n "$dirty" ]] || (( needs_bundle )); }; then
         preserved_unclean=$((preserved_unclean + 1))
+        _verdict_save "$path" unclean
         echo "[reclaim-wt] preserved (not clean) path=$path dirty=$([[ -n "$dirty" ]] && echo 1 || echo 0) unmerged=$needs_bundle"
         return 1
     fi
@@ -545,6 +662,13 @@ _reclaim_path() {
     if (( needs_bundle )) || [[ -n "$dirty" ]]; then
         archive_ok=1
         mkdir -p -- "$archive_dir" || archive_ok=0
+        if (( archive_ok && needs_bundle )) && [[ -z "${merge_base:-}" ]]; then
+            archive_ok=0
+            echo "[reclaim-wt] archive failed (missing merge base): $path" >&2
+        fi
+        if (( archive_ok )) && [[ "${long_archive:-0}" == 1 ]]; then
+            _archive_preflight "$path" "$needs_bundle" "${merge_base:-}" || archive_ok=0
+        fi
         if (( archive_ok )); then
             staging="$(mktemp -d "$archive_dir/.${job_id}.XXXXXX")" || archive_ok=0
         fi
@@ -625,6 +749,7 @@ _reclaim_path() {
         fi
         if (( ! archive_ok )); then
             skipped_archive_failed=$((skipped_archive_failed + 1))
+            _verdict_save "$path" archive_failed
             echo "[reclaim-wt] archive failed: $path" >&2
             return 1
         fi
@@ -643,6 +768,7 @@ _reclaim_path() {
         if [[ -e "$retry_dir/$job_id" ]]; then
             _marker_op remove "$job_id" >/dev/null 2>&1 || true
         fi
+        _wt_git - --git-dir="$common_real" worktree prune || echo "[reclaim-wt] prune failed: $common_real" >&2
         echo "[reclaim-wt] removed=$path size=${size}MB"
         return 0
     fi
@@ -666,7 +792,12 @@ _validate_runner_worktree() {
     path_real="$(cd "$path" && pwd -P)" || { skipped_unknown_repo=$((skipped_unknown_repo + 1)); return 1; }
     [[ "$path_real" == /tmp/* ]] || return 1
     [[ "$path_real" != /root/aads/aads-server && "$path_real" != /root/aads/aads-dashboard && "$path_real" != "$repo_real" && "$path_real" != "$compose_real" && "$path_real" != "$deploy_real" ]] || { skipped_active=$((skipped_active + 1)); return 1; }
-    _wt_git common_dir -C "$path" rev-parse --git-common-dir || { skipped_unknown_repo=$((skipped_unknown_repo + 1)); echo "[reclaim-wt] cannot inspect repo (rev-parse --git-common-dir): $path $(_wt_git_fail_desc)" >&2; return 1; }
+    _wt_git common_dir -C "$path" rev-parse --git-common-dir || {
+        skipped_unknown_repo=$((skipped_unknown_repo + 1))
+        echo "[reclaim-wt] cannot inspect repo (rev-parse --git-common-dir): $path $(_wt_git_fail_desc)" >&2
+        if [[ "$_wt_reason" == git_error ]]; then _reclaim_orphan "$path" || true; fi
+        return 1
+    }
     if [[ "$common_dir" != /* ]]; then common_dir="$path/$common_dir"; fi
     common_real="$(cd "$common_dir" 2>/dev/null && pwd -P)" || { skipped_unknown_repo=$((skipped_unknown_repo + 1)); return 1; }
     _wt_git top_real -C "$path" rev-parse --show-toplevel || { skipped_unknown_repo=$((skipped_unknown_repo + 1)); echo "[reclaim-wt] cannot inspect repo (rev-parse --show-toplevel): $path $(_wt_git_fail_desc)" >&2; return 1; }
@@ -675,6 +806,72 @@ _validate_runner_worktree() {
         skipped_unknown_repo=$((skipped_unknown_repo + 1)); return 1
     fi
     return 0
+}
+
+# Long-lived cleanup requires trusted terminal DB metadata and both retention
+# clocks. A failed/incomplete timestamp traversal always preserves the folder.
+_long_terminal_eligible() {
+    local path="$1" id="${1##*/aads-wt-}" recent
+    [[ "$status_source" == db && -z "${job_rework[$id]:-}" ]] || return 1
+    case "${job_status[$id]:-}" in done|error|cancelled|rejected_done) ;; *) return 1 ;; esac
+    _failed_retention_ok "$id" || return 1
+    if [[ "${job_status[$id]}" == done ]]; then _clean_done_eligible "$id" || return 1; fi
+    _budget_cap 15 || return 1
+    recent="$(timeout -k "$_kill_grace" "$_cap_secs" find "$path" -xdev -newermt "@$((now - (retention + dirty_grace) * 3600))" -print -quit 2>/dev/null)" || return 1
+    [[ -z "$recent" ]]
+}
+_reclaim_orphan() {
+    local path="$1" link target inventory orphan_common
+    # Only a broken runner worktree gitdir link qualifies, never arbitrary git errors.
+    [[ -f "$path/.git" && ! -L "$path/.git" ]] || return 1
+    IFS= read -r link < "$path/.git" || return 1
+    [[ "$link" == 'gitdir: '* ]] || return 1
+    target="${link#gitdir: }"
+    [[ "$target" == /* ]] || target="$path/$target"
+    [[ ! -e "$target" && ! -L "$target" ]] || return 1
+    _long_terminal_eligible "$path" || return 1
+    _path_busy "$path" && return 1
+    _budget_cap 15 || return 1
+    inventory="$(timeout -k "$_kill_grace" "$_cap_secs" python3 -I - "$path" <<'INVENTORY'
+import os
+import stat
+import sys
+
+root = sys.argv[1]
+device = os.stat(root).st_dev
+count = total = 0
+
+def fail(exc):
+    raise exc
+
+for base, dirs, files in os.walk(root, onerror=fail, followlinks=False):
+    dirs[:] = [d for d in dirs if os.lstat(os.path.join(base, d)).st_dev == device]
+    for name in files:
+        path = os.path.join(base, name)
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_dev != device:
+            continue
+        count += 1
+        total += info.st_size
+        if count <= 200:
+            safe_name = os.path.relpath(path, root).encode('unicode_escape').decode('ascii')
+            print(f'{safe_name} {info.st_size} bytes')
+print(f'[reclaim-wt] orphan inventory total_files={count} total_bytes={total}')
+INVENTORY
+)" || return 1
+    printf '%s\n' "$inventory"
+    [[ "${DRY_RUN:-0}" != 1 ]] || return 1
+    [[ ! -L "$path" && ! -e "$path/.preserve" ]] || return 1
+    _budget_cap 30 || return 1
+    timeout -k "$_kill_grace" "$_cap_secs" rm -rf --one-file-system -- "$path" || return 1
+    reclaimed=$((reclaimed + 1))
+    orphan_common="${target%/worktrees/*}"
+    if [[ "$orphan_common" != "$target" && -d "$orphan_common" ]]; then
+        _wt_git - --git-dir="$orphan_common" worktree prune || echo "[reclaim-wt] orphan prune failed" >&2
+    else
+        _wt_git - -C "$repo" worktree prune || echo "[reclaim-wt] orphan prune failed" >&2
+    fi
+    echo "[reclaim-wt] removed orphan=$path"
 }
 
 # Shared allowlist for successful completion; unknown/held phases fail closed.
@@ -1122,14 +1319,31 @@ for path in "${wt_paths[@]}"; do
     # 예산이 만료되면 남은 후보는 손대지 않고 다음 회차로 넘긴다(정상 종료).
     if _budget_exhausted; then break; fi
     [[ -d "$path" ]] || continue
-    _validate_runner_worktree "$path" || continue
+    if _verdict_cached "$path"; then
+        skipped_cached=$((skipped_cached + 1)); continue
+    fi
+    unknown_before=$skipped_unknown_repo
+    _validate_runner_worktree "$path" || {
+        if [[ -d "$path" ]] && (( skipped_unknown_repo > unknown_before && ! budget_expired )) &&
+            [[ "$_wt_reason" != timeout && "$_wt_reason" != killed && "$_wt_reason" != budget ]]; then
+            _verdict_save "$path" unknown_repo
+        fi
+        continue
+    }
     if (( budget_expired )); then break; fi
 
     job_id="${path##*/aads-wt-}"
     [[ -z "${retry_excluded[$job_id]:-}" ]] || continue
     if [[ "${job_status[$job_id]:-}" == done ]]; then
         if _clean_done_eligible "$job_id"; then
-            _reclaim_path "$path" "$job_id" "$common_real" 0 1 || true
+            if _long_terminal_eligible "$path"; then
+                # Reuse archive guards including ignored non-cache protection.
+                allow_dirty_archive=1 long_archive=1
+                _reclaim_path "$path" "$job_id" "$common_real" 0 1 || true
+                allow_dirty_archive=0 long_archive=0
+            else
+                _reclaim_path "$path" "$job_id" "$common_real" 0 1 || true
+            fi
         else
             skipped_recent=$((skipped_recent + 1))
         fi
@@ -1210,7 +1424,18 @@ for path in "${wt_paths[@]}"; do
         *) skipped_active=$((skipped_active + 1)); continue ;;
     esac
 
-    _reclaim_path "$path" "$job_id" "$common_real" 0 || true
+    case "$status" in
+        error|cancelled|rejected_done)
+            if _long_terminal_eligible "$path"; then
+                allow_dirty_archive=1 long_archive=1
+                _reclaim_path "$path" "$job_id" "$common_real" 0 1 || true
+                allow_dirty_archive=0 long_archive=0
+            else
+                # Preserve the existing ordinary terminal-retention path.
+                _reclaim_path "$path" "$job_id" "$common_real" 0 || true
+            fi ;;
+        *) _reclaim_path "$path" "$job_id" "$common_real" 0 || true ;;
+    esac
 done
 
 # Second pass: among age-skipped worktrees, keep only the newest max_keep
@@ -1263,7 +1488,7 @@ fi
 if _budget_exhausted; then
     echo "[reclaim-wt] time budget exhausted (RUNNER_WT_TOTAL_BUDGET=${RUNNER_WT_TOTAL_BUDGET:-270}s): in-progress and remaining candidates preserved for the next run"
 fi
-echo "[reclaim-wt] reclaimed=${reclaimed} freed=${freed}MB archived=${archived} skipped_active=${skipped_active} skipped_recent=${skipped_recent} skipped_unknown=${skipped_unknown} skipped_unknown_repo=${skipped_unknown_repo} skipped_archive_failed=${skipped_archive_failed} reclaimed_over_cap=${reclaimed_over_cap} status_source=${status_source}"
+echo "[reclaim-wt] reclaimed=${reclaimed} freed=${freed}MB archived=${archived} skipped_active=${skipped_active} skipped_recent=${skipped_recent} skipped_unknown=${skipped_unknown} skipped_unknown_repo=${skipped_unknown_repo} skipped_archive_failed=${skipped_archive_failed} reclaimed_over_cap=${reclaimed_over_cap} status_source=${status_source} skipped_cached=${skipped_cached}"
 
 # Opt-in scratch sweep is isolated from the registered-worktree result above.
 # Python handles byte-safe /proc reads; all filesystem scans have bounded runtimes.
