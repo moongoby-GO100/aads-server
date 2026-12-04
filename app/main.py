@@ -1351,6 +1351,9 @@ async def lifespan(app: FastAPI):
                           id="expired_approval_todos", max_instances=1, coalesce=True)
         from app.services.todo_nudge import run_todo_nudge_cycle
         scheduler.add_job(run_todo_nudge_cycle, "interval", minutes=30, id="todo_nudge", max_instances=1, coalesce=True)
+        from app.services.stuck_work_patrol import run_stuck_work_patrol_cycle
+        scheduler.add_job(run_stuck_work_patrol_cycle, "interval", minutes=15,
+                          id="stuck_work_patrol", max_instances=1, coalesce=True)
         # 2분마다 규칙 평가
         scheduler.add_job(_run_alert_evaluation, "interval", minutes=2, id="alert_eval")
         # 30초마다 자율복구 사이클

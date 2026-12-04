@@ -1,0 +1,480 @@
+"""멈춘 업무의 근거를 조회하고 담당 세션에 내부 턴을 요청한다."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import structlog
+
+from app.core.db_pool import get_pool
+from app.core.feature_flags import get_flag
+from app.services import todo_nudge
+from app.services.chat_todo_service import todo_priority
+from app.services.runner_todo_sync import title_of
+
+logger = structlog.get_logger(__name__)
+
+_FLAG = "stuck_work_patrol"
+_QUERY_SECONDS = 5
+_CYCLE_SECONDS = 30
+_DAILY_LIMIT = 3
+_MAX_PER_CYCLE = 10
+_RETRY_AFTER = timedelta(minutes=60)
+_KST = ZoneInfo("Asia/Seoul")
+_send_tasks: dict[str, asyncio.Task] = {}
+
+# requested_by 는 next_step 의 세션 키다. 다른 종류의 카드는 메시지나 브라우저
+# 업무에도 출처가 남는다. 같은 테넌트에서 확인된 세션만 실행 근거에 사용한다.
+_APPROVALS = r"""
+WITH cards AS (
+    SELECT a.*,
+           COALESCE(s.id, m.session_id, bs.id) AS origin_session,
+           left(a.id::text, 8) AS short_id
+      FROM agent_permission_requests a
+      LEFT JOIN chat_sessions s ON s.tenant_id = a.tenant_id AND s.id = CASE
+           WHEN a.requested_by ~* '^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
+           THEN a.requested_by::uuid END
+      LEFT JOIN chat_messages m ON m.id = a.source_message_id AND m.tenant_id = a.tenant_id
+      LEFT JOIN browser_tasks b ON b.id = a.task_id AND b.tenant_id = a.tenant_id
+      LEFT JOIN chat_sessions bs ON bs.id = b.session_id AND bs.tenant_id = a.tenant_id
+     WHERE a.decision = 'approved' AND a.decided_at <= $1::timestamptz
+       AND a.expires_at > $1::timestamptz
+       AND (a.action_type = 'next_step' OR a.expires_at <= $1::timestamptz + interval '2 hours')
+)
+SELECT a.id::text AS item_id, a.tenant_id, a.origin_session::text AS session_id,
+       a.approval_scope->>'project' AS project, a.action_summary AS title,
+       a.decided_at AS stalled_at, a.expires_at, a.action_type,
+       (EXISTS (
+           SELECT 1 FROM pipeline_jobs j
+            WHERE j.tenant_id = a.tenant_id AND j.chat_session_id = a.origin_session::text
+              AND GREATEST(j.created_at, j.started_at) > a.decided_at
+              AND concat_ws(' ', j.job_id, j.instruction) ~* ('\m' || a.short_id || '\M')
+       ) OR EXISTS (
+           SELECT 1 FROM directive_drafts d
+            WHERE d.tenant_id = a.tenant_id AND d.session_id = a.origin_session
+              AND d.status IN ('draft', 'approved', 'sent')
+              AND d.updated_at > a.decided_at
+              AND concat_ws(' ', d.title, d.content) ~* ('\m' || a.short_id || '\M')
+       ) OR EXISTS (
+           SELECT 1 FROM project_document_revisions r
+            WHERE r.tenant_id = a.tenant_id AND r.source_session_id = a.origin_session
+              AND r.created_at > a.decided_at
+              AND concat_ws(' ', r.source_task_id, r.source_path, r.change_summary, r.content)
+                  ~* ('\m' || a.short_id || '\M')
+       ) OR EXISTS (
+           SELECT 1 FROM deploy_runs d
+           LEFT JOIN pipeline_jobs j ON j.job_id = d.runner_job_id AND j.project = d.project
+            WHERE COALESCE(d.chat_session_id::text, j.chat_session_id) = a.origin_session::text
+              AND (j.tenant_id IS NULL OR j.tenant_id = a.tenant_id)
+              AND GREATEST(d.created_at, d.phase_started_at) > a.decided_at
+              AND concat_ws(' ', d.runner_job_id, d.release_title, d.release_summary, d.request_payload)
+                  ~* ('\m' || a.short_id || '\M')
+       )) AS executed
+  FROM cards a
+"""
+
+_DOCUMENTS = """
+SELECT 'document' AS kind, r.id::text AS item_id, h.tenant_id,
+       COALESCE(r.source_session_id, g.owner_session_id)::text AS session_id,
+       h.project_key AS project, h.document_key AS title,
+       COALESCE(state.created_at, r.created_at) AS stalled_at, g.priority,
+       review.id AS review_id, review.verdict, r.doc_tier, COALESCE(state.action, 'draft') AS state
+  FROM project_document_heads h
+  JOIN project_document_revisions r ON r.id = h.latest_revision_id
+       AND r.head_id = h.id AND r.tenant_id = h.tenant_id AND r.project_key = h.project_key
+  LEFT JOIN goals g ON g.id = r.goal_id AND g.tenant_id = h.tenant_id AND g.project = h.project_key
+  LEFT JOIN LATERAL (
+       SELECT e.action, e.created_at FROM project_document_events e
+        WHERE e.head_id = h.id AND e.revision_id = r.id AND e.tenant_id = h.tenant_id
+          AND e.project_key = h.project_key AND e.action IN ('review', 'approved', 'archived')
+        ORDER BY e.id DESC LIMIT 1
+  ) state ON true
+  LEFT JOIN LATERAL (
+       SELECT v.id, v.verdict FROM project_document_reviews v
+        WHERE v.head_id = h.id AND v.revision_id = r.id AND v.tenant_id = h.tenant_id
+          AND v.project_key = h.project_key AND (v.role = 'cross' OR v.cross_company)
+        ORDER BY v.id DESC LIMIT 1
+  ) review ON true
+ WHERE h.approved_revision_id IS DISTINCT FROM r.id
+   AND r.created_at < $1::timestamptz - interval '30 minutes'
+   AND r.created_at >= $1::timestamptz - interval '7 days'
+"""
+
+_RUNNER_JOBS = r"""
+SELECT 'runner_job' AS kind, j.job_id AS item_id, j.tenant_id,
+       COALESCE(NULLIF(j.chat_session_id, ''), m.owner_session_id::text, g.owner_session_id::text)
+           AS session_id,
+       j.project, j.instruction, j.completed_at AS stalled_at, g.priority,
+       EXISTS (
+           SELECT 1 FROM pipeline_jobs followup
+            WHERE followup.tenant_id = j.tenant_id AND followup.job_id <> j.job_id
+              AND followup.created_at > j.created_at
+              AND position(j.job_id IN followup.instruction) > 0
+              AND EXISTS (
+                  SELECT 1 FROM regexp_matches(followup.instruction,
+                       '^[ \t]*(?:REWORK_OF|RETRY_OF_LINK):[ \t]*([^[:space:]]+)', 'gn') AS link(parts)
+                   WHERE link.parts[1] = j.job_id
+              )
+       ) AS has_followup
+  FROM pipeline_jobs j
+  LEFT JOIN milestones m ON m.id = j.milestone_id AND m.tenant_id = j.tenant_id
+  LEFT JOIN goals g ON g.id = COALESCE(m.goal_id, j.goal_id)
+       AND g.tenant_id = j.tenant_id AND g.project = j.project
+ WHERE j.status = 'error' AND j.completed_at BETWEEN $1::timestamptz - interval '6 hours' AND $1::timestamptz
+ ORDER BY j.completed_at, j.job_id
+ LIMIT 500
+"""
+
+_TODOS = r"""
+SELECT 'todo' AS kind, t.id::text AS item_id, s.tenant_id, s.id::text AS session_id,
+       w.project_key AS project, t.title, t.metadata, t.updated_at AS stalled_at,
+       t.metadata->>'nudge_last_at' AS nudge_last_at
+  FROM chat_todo_items t
+  JOIN chat_sessions s ON s.id = t.session_id
+  JOIN chat_workspaces w ON w.id = s.workspace_id AND w.tenant_id = s.tenant_id
+ WHERE t.status IN ('pending', 'in_progress')
+   AND t.updated_at <= $1::timestamptz - interval '120 minutes'
+   AND (t.metadata->>'priority' IN ('P0', 'P1') OR t.title ~ '\[P[01](/(XS|S|M|L|XL))?\]')
+   AND NOT EXISTS (
+       SELECT 1 FROM chat_messages m
+        WHERE m.session_id = s.id AND m.role = 'user' AND m.intent IN ('system_trigger', 'auto_reaction')
+          AND m.created_at > $1::timestamptz - interval '120 minutes'
+          AND m.content ~ '\n순찰 키 [0-9a-f]{64}(\n|$)'
+   )
+   AND NOT EXISTS (
+       SELECT 1 FROM chat_deferred_reactions q
+        WHERE q.session_id = s.id AND q.system_message LIKE '[멈춘 일] %'
+          AND (q.created_at > $1::timestamptz - interval '120 minutes' OR q.status IN ('pending', 'claimed'))
+   )
+ ORDER BY CASE WHEN upper(btrim(t.metadata->>'priority')) IN ('P0', 'P1', 'P2', 'P3')
+               THEN upper(btrim(t.metadata->>'priority'))
+               ELSE substring(t.title FROM '\[(P[0-3])(?:/(?:XS|S|M|L|XL))?\]') END,
+          t.updated_at, t.id
+ LIMIT 500
+"""
+
+_DEPLOYS = """
+SELECT 'deploy' AS kind, d.id::text AS item_id,
+       COALESCE(s.tenant_id, j.tenant_id, public.aads_internal_tenant_id()) AS tenant_id,
+       COALESCE(d.chat_session_id::text, NULLIF(j.chat_session_id, ''),
+                m.owner_session_id::text, g.owner_session_id::text) AS session_id,
+       d.project, d.phase AS title, COALESCE(d.phase_started_at, d.updated_at) AS stalled_at,
+       g.priority, COALESCE(d.release_title, j.instruction) AS release_title, d.status
+  FROM deploy_runs d
+  LEFT JOIN chat_sessions s ON s.id = d.chat_session_id
+  LEFT JOIN pipeline_jobs j ON j.job_id = d.runner_job_id AND j.project = d.project
+       AND (s.tenant_id IS NULL OR s.tenant_id = j.tenant_id)
+  LEFT JOIN milestones m ON m.id = j.milestone_id AND m.tenant_id = j.tenant_id
+  LEFT JOIN goals g ON g.id = COALESCE(m.goal_id, j.goal_id)
+       AND g.tenant_id = j.tenant_id AND g.project = d.project
+ WHERE (d.status = 'blocked'
+        AND GREATEST(d.phase_started_at, d.updated_at)
+            BETWEEN $1::timestamptz - interval '24 hours' AND $1::timestamptz
+        AND NOT EXISTS (
+            SELECT 1 FROM deploy_runs followup
+             WHERE followup.project = d.project AND followup.id <> d.id
+               AND followup.created_at > d.created_at AND followup.created_at <= $1::timestamptz
+        ))
+    OR (d.status = 'running' AND d.phase_started_at < $1::timestamptz)
+"""
+
+_SCANS = {
+    "approvals": _APPROVALS,
+    "documents": _DOCUMENTS,
+    "runner_jobs": _RUNNER_JOBS,
+    "deploys": _DEPLOYS,
+    "todos": _TODOS,
+}
+
+_ORDER = {
+    "expiring_approval": 0, "approval": 0, "document": 1,
+    "deploy": 2, "runner_job": 3, "todo": 4,
+}
+
+_MESSAGES = {
+    "expiring_approval": ("만료 임박 승인 카드", "만료 전에 승인 범위와 실행 근거를 확인하세요."),
+    "approval": ("승인 뒤 실행 근거가 없는 카드", "승인 범위와 실행이 멈춘 지점을 확인하세요."),
+    "document": ("검토·승인 대기 정본 문서", "최신 판본의 교차검토 결과와 남은 승인 단계를 확인하세요."),
+    "deploy": ("멈춘 배포 단계", "배포 단계의 차단 사유와 최근 상태 기록을 확인하세요."),
+    "runner_job": ("후속 작업이 없는 러너 오류", "실패 로그를 확인하고 재작업 필요 여부를 판단하세요."),
+    "todo": ("진행이 멈춘 TODO", "현재 진행 상황과 막힌 이유를 확인하세요."),
+}
+
+_LOCK = "SELECT pg_try_advisory_xact_lock(hashtext($1))"
+
+_HISTORY = r"""
+SELECT tenant_id, idempotency_key, created_at FROM chat_messages
+ WHERE idempotency_key = ANY($1::text[])
+   AND (intent = 'stuck_work_patrol' OR (role = 'user' AND intent = 'system_trigger'))
+UNION ALL
+SELECT s.tenant_id, k.idempotency_key,
+       CASE WHEN q.status IN ('pending', 'claimed') THEN $2::timestamptz
+            ELSE COALESCE(q.completed_at, q.created_at) END
+  FROM chat_deferred_reactions q
+  JOIN chat_sessions s ON s.id = q.session_id
+ CROSS JOIN LATERAL (
+     SELECT substring(q.system_message FROM '\n순찰 키 ([0-9a-f]{64})$') AS idempotency_key
+ ) k
+ WHERE q.created_at >= $2::timestamptz - interval '2 days'
+   AND q.system_message LIKE '[멈춘 일] %' AND k.idempotency_key = ANY($1::text[])
+"""
+
+# 우회 라우팅까지 끝낸 실제 수신 세션으로 주기당 상한을 적용한다.
+_RECIPIENTS = """
+SELECT n.position, COALESCE(direct.id, owner.id)::text AS session_id
+  FROM jsonb_to_recordset($1::jsonb) AS n(
+       tenant_id uuid, session_id text, project text, position int)
+  LEFT JOIN chat_sessions direct ON direct.tenant_id = n.tenant_id AND direct.id = CASE
+       WHEN n.session_id ~* '^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
+       THEN n.session_id::uuid END
+  LEFT JOIN LATERAL (
+       SELECT s.id FROM tenant_memberships tm
+       JOIN chat_sessions s ON s.tenant_id = tm.tenant_id AND s.user_id = tm.user_id
+       JOIN chat_workspaces w ON w.id = s.workspace_id AND w.tenant_id = s.tenant_id
+        WHERE direct.id IS NULL AND tm.tenant_id = n.tenant_id AND tm.role = 'owner'
+          AND tm.status = 'active' AND tm.deleted_at IS NULL
+        ORDER BY COALESCE(w.project_key = n.project, false) DESC, s.updated_at DESC, s.id
+        LIMIT 1
+  ) owner ON true
+ WHERE COALESCE(direct.id, owner.id) IS NOT NULL
+"""
+
+_RECENT_NUDGES = """
+SELECT DISTINCT session_id::text AS session_id FROM chat_todo_items
+ WHERE (metadata->>'nudge_last_at')::timestamptz >= $1
+"""
+
+
+def _priority(row):
+    return todo_priority(
+        row.get("release_title") or row["title"], row.get("metadata", {"priority": row.get("priority")}),
+    )
+
+
+def _sort_key(row):
+    return _priority(row) != "P0", _ORDER[row["kind"]], row["stalled_at"], row["item_id"]
+
+
+def _message(row, now):
+    label, action = _MESSAGES[row["kind"]]
+    minutes = int((now - row["stalled_at"]).total_seconds() // 60)
+    title = " ".join((row["title"] or "").split())[:120]
+    location = row["project"] or ("담당 세션" if row["session_id"] else "출처 세션 미지정")
+    evidence = row["item_id"]
+    if row.get("review_id"):
+        evidence += f", 검토 {row['review_id']} ({row['verdict']})"
+    expiry = ""
+    if row["kind"] == "expiring_approval":
+        remaining = int((row["expires_at"] - now).total_seconds() // 60)
+        expiry = f", 만료까지 {remaining}분"
+    return (f"[멈춘 일] {location} · {label} · {title} · {minutes}분 경과{expiry}\n"
+            f"근거 {evidence}\n{action}")
+
+
+def _message_keys(row, day):
+    # 두 승인 분류가 같은 카드에 겹치면 만료 임박 알림 한 건만 보낸다.
+    kind = "approval" if row["kind"] == "expiring_approval" else row["kind"]
+    item = f"{_FLAG}:{row['tenant_id']}:{kind}:{row['item_id']}"
+    return [
+        hashlib.sha256(f"{item}:{day}:{slot}".encode()).hexdigest()
+        for slot in range(_DAILY_LIMIT)
+    ]
+
+
+def _available_key(today, yesterday, history, now):
+    if any(history[key] > now - _RETRY_AFTER for key in today + yesterday if key in history):
+        return None
+    return next((key for key in today if key not in history), None)
+
+
+def _approval_kind(row, now):
+    if row["executed"] or row["expires_at"] <= now:
+        return None
+    if now < row["expires_at"] <= now + timedelta(hours=2):
+        return "expiring_approval"
+    if row["action_type"] == "next_step" and row["stalled_at"] <= now - timedelta(minutes=30):
+        return "approval"
+    return None
+
+
+def _matches(row, now):
+    match row["kind"]:
+        case "document":
+            if row["state"] not in ("draft", "review") or row["stalled_at"] >= now - timedelta(minutes=30):
+                return False
+            return (
+                row["verdict"] in ("attempt_failed", "blocked")
+                or row["state"] == "review"
+                or (row["verdict"] == "pass" and row["doc_tier"] in ("D2", "D3"))
+            )
+        case "runner_job":
+            return not row["has_followup"]
+        case "todo":
+            last_nudge = None
+            if row["nudge_last_at"]:
+                try:
+                    last_nudge = datetime.fromisoformat(row["nudge_last_at"]).astimezone(UTC)
+                except ValueError:
+                    logger.warning("stuck_work_patrol_invalid_nudge_timestamp", todo_id=row["item_id"])
+            return (
+                _priority(row) in ("P0", "P1")
+                and (last_nudge is None or last_nudge <= now - _RETRY_AFTER)
+            )
+        case "deploy":
+            return row["status"] == "blocked" or row["stalled_at"] < now - timedelta(minutes=60)
+        case _:
+            return True
+
+
+async def _scan(conn, now, todo_settings):
+    enabled, sessions = todo_settings
+    nudge_active = enabled and sessions != set()
+    if nudge_active:
+        await conn.execute("SELECT pg_advisory_xact_lock(hashtext('todo_nudge'))")
+        todo_locked = True
+    else:
+        todo_locked = await conn.fetchval(_LOCK, "todo_nudge")
+
+    nudge_sessions = set()
+    if nudge_active:
+        try:
+            other = await todo_nudge.fetch_candidates(conn, now=now, sessions=sessions)
+            nudge_sessions = {str(row["session_id"]) for row in todo_nudge.choose_targets(
+                other, limit=todo_nudge._MAX_PER_CYCLE,
+            )}
+            # 이미 커밋한 주기의 전송 태스크가 세마포어를 기다리는 경우도 제외한다.
+            recent = await conn.fetch(_RECENT_NUDGES, now - timedelta(seconds=todo_nudge._SEND_TIMEOUT))
+            nudge_sessions.update(row["session_id"] for row in recent
+                                  if sessions is None or row["session_id"] in sessions)
+        except Exception:
+            logger.exception("stuck_work_patrol_todo_nudge_lookup_failed")
+            return [], set()
+
+    candidates = []
+    for name, query in _SCANS.items():
+        if name == "todos" and not todo_locked:
+            continue
+        try:
+            async with conn.transaction():
+                rows = await conn.fetch(query, now)
+                for record in rows:
+                    row = dict(record)
+                    if row["session_id"] in nudge_sessions:
+                        continue
+                    if name == "approvals":
+                        row["kind"] = _approval_kind(row, now)
+                        if row["kind"] is None:
+                            continue
+                    if name == "runner_jobs":
+                        row["title"] = title_of(row["instruction"], limit=120)
+                    if _matches(row, now):
+                        candidates.append(row)
+        except Exception:
+            logger.exception("stuck_work_patrol_scan_failed", scan=name)
+    return sorted(candidates, key=_sort_key), nudge_sessions
+
+
+def _cycle_limit():
+    try:
+        return max(0, int(os.getenv("STUCK_WORK_PATROL_MAX_PER_CYCLE", str(_MAX_PER_CYCLE))))
+    except ValueError:
+        logger.warning("stuck_work_patrol_invalid_cycle_limit")
+        return _MAX_PER_CYCLE
+
+
+async def _prepare(conn, rows, now, *, limit, nudge_sessions):
+    if not rows or not limit:
+        return []
+    sources = [{
+        "tenant_id": str(row["tenant_id"]) if row["tenant_id"] is not None else None,
+        "session_id": row["session_id"], "project": row["project"], "position": position,
+    } for position, row in enumerate(rows)]
+    recipients = {row["position"]: row["session_id"] for row in await conn.fetch(
+        _RECIPIENTS, json.dumps(sources),
+    )}
+    excluded = nudge_sessions | _send_tasks.keys()
+    eligible = [(row, sid) for position, row in enumerate(rows)
+                if (sid := recipients.get(position)) is not None and sid not in excluded]
+    if not eligible:
+        return []
+
+    day = now.astimezone(_KST).date()
+    yesterday = day - timedelta(days=1)
+    keys = [(_message_keys(row, day), _message_keys(row, yesterday)) for row, _ in eligible]
+    history = {}
+    key_list = [key for pair in keys for day_keys in pair for key in day_keys]
+    for record in await conn.fetch(_HISTORY, key_list, now):
+        key = record["idempotency_key"]
+        seen = history.setdefault(record["tenant_id"], {})
+        seen[key] = max(seen.get(key, record["created_at"]), record["created_at"])
+
+    notices = []
+    used_sessions = set()
+    for (row, session_id), (today_keys, yesterday_keys) in zip(eligible, keys):
+        if session_id in used_sessions:
+            continue
+        seen = history.setdefault(row["tenant_id"], {})
+        key = _available_key(today_keys, yesterday_keys, seen, now)
+        if key is None:
+            continue
+        used_sessions.add(session_id)
+        seen[key] = now
+        notices.append((session_id, _message(row, now), key))
+        if len(notices) == limit:
+            break
+    return notices
+
+
+async def _send(session_id, message, key):
+    # 스탠바이 핸드오프와 진행 중인 지시 보호 경로는 큐에 원문만 보존한다.
+    content = (f"{message}\n근거와 다음에 필요한 조치만 보고하세요. "
+               f"승인 카드, 배포, 러너 작업은 생성하거나 실행하지 마세요.\n순찰 키 {key}")
+
+    async def consume():
+        async with todo_nudge._send_semaphore():
+            from app.services import chat_service as cs
+
+            if await cs.handoff_internal_turn_if_standby(session_id, content, source=_FLAG):
+                return
+            async for _chunk in cs.send_message_stream(
+                session_id=session_id, content=content, intent_override="system_trigger",
+                response_mode="quality", idempotency_key=key,
+            ):
+                pass
+
+    try:
+        await asyncio.wait_for(consume(), todo_nudge._SEND_TIMEOUT)
+    except Exception as exc:
+        logger.warning("stuck_work_patrol_send_failed", session=session_id, error=str(exc))
+
+
+async def run_stuck_work_patrol_cycle() -> int:
+    try:
+        async with asyncio.timeout(_CYCLE_SECONDS):
+            async with asyncio.timeout(_QUERY_SECONDS):
+                if not await get_flag(_FLAG, default=False):
+                    return 0
+            async with asyncio.timeout(_QUERY_SECONDS):
+                todo_settings = await todo_nudge.resolve_settings()
+
+            async with get_pool().acquire() as conn, conn.transaction():
+                await conn.execute("SET LOCAL statement_timeout = '5s'")
+                if not await conn.fetchval(_LOCK, _FLAG):
+                    return 0
+                now = datetime.now(UTC)
+                rows, nudge_sessions = await _scan(conn, now, todo_settings)
+                notices = await _prepare(conn, rows, now, limit=_cycle_limit(), nudge_sessions=nudge_sessions)
+        for session_id, message, key in notices:
+            task = asyncio.create_task(_send(session_id, message, key))
+            _send_tasks[session_id] = task
+            task.add_done_callback(lambda _, sid=session_id: _send_tasks.pop(sid, None))
+        sent = len(notices)
+        logger.info("stuck_work_patrol_cycle", detected=len(rows), scheduled=sent)
+        return sent
+    except Exception:
+        logger.exception("stuck_work_patrol_cycle_failed")
+        return 0
