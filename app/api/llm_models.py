@@ -430,6 +430,7 @@ _SELECTOR_FIELDS = (
     "is_active", "is_selectable", "is_executable",
     "status", "unavailable_reason", "next_retry_at",
     "release_date", "release_date_source", "release_date_verified_at",
+    "first_seen_at", "last_verified_at",
 )
 # 채팅 페이지가 별칭 모델을 걸러낼 때 읽는 키들. canonical_model 이 빠지면
 # alias 판정이 조용히 어긋난다(page.tsx:2012, 2027).
@@ -445,6 +446,9 @@ def _slim_for_selector(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for row in models:
         item = {key: row.get(key) for key in _SELECTOR_FIELDS if key in row}
+        for key in ("first_seen_at", "last_verified_at"):
+            value = row.get(key)
+            item[key] = value.isoformat() if hasattr(value, "isoformat") else value
         meta = row.get("metadata")
         if isinstance(meta, str):
             meta = _coerce_json_object(meta)
