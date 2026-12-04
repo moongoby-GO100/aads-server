@@ -46,14 +46,16 @@ from __future__ import annotations
 
 import hashlib
 import json
-import unicodedata
+import os
 import re
-from app.services import live_trading_guard
+import unicodedata
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional
 
 import structlog
 
-from app.services.session_auto_approve_policy import OPT_IN_TOOLS
+from app.services import live_trading_guard
+from app.services.session_auto_approve_policy import OPT_IN_TOOLS, READ_ACTIONS
 
 logger = structlog.get_logger()
 
@@ -251,6 +253,40 @@ def approval_class(step: Dict[str, Any]) -> tuple[str, str]:
 
 def _requires_explicit_card(step: Dict[str, str]) -> bool:
     return approval_class(step)[0] != "auto"
+
+
+def _approval_min_enabled() -> bool:
+    return os.getenv("APPROVAL_MIN_NEXTSTEP_AUTO", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def approval_min_class(step: Dict[str, Any]) -> tuple[str, str, str | None]:
+    """Promote eligible runner submissions and label existing read-only auto steps."""
+    category, reason = approval_class(step)
+    tool = str(step.get("tool") or "").strip().lower()
+    if category == "auto" and tool in READ_ACTIONS:
+        return category, reason, "read_only"
+    if (category, reason) != ("approve", "tool=pipeline_runner_submit"):
+        return category, reason, None
+
+    inp = step.get("tool_input")
+    policy = _runner_policy_metadata(inp)
+    project = policy["project"]
+    if not (policy["push_only"] is True and policy["deploy_policy"] == "push_only"
+            and policy["mentions_migration"] is False and isinstance(project, str) and project.strip()):
+        return category, reason, None
+    try:
+        cost = Decimal(str(step.get("estimated_cost_usd", 0)))
+    except (InvalidOperation, ValueError):
+        return category, reason, None
+    if not (cost.is_finite() and 0 <= cost <= 5):
+        return category, reason, None
+    # Apply the existing text rules to the full executable instruction too.
+    instruction_class, _ = approval_class({
+        "detail": inp["instruction"], "tool": tool, "tool_input": inp,
+    })
+    if instruction_class != "approve":
+        return category, reason, None
+    return "auto", "approval_min:runner_push_only", "runner_push_only"
 
 
 def _work_key(session_id: str, title: str) -> str:
@@ -482,7 +518,13 @@ def _normalize(step: Any, index: int, *, preserve_detail: bool = False) -> Optio
     risk = str(step.get("risk") or "low").lower()
     if risk not in _RISK_LEVELS:
         risk = "high"
-    category, reason = approval_class(step)
+    audit = {}
+    if _approval_min_enabled():
+        category, reason, label = approval_min_class(step)
+        if label:
+            audit["approval_min_category"] = label
+    else:
+        category, reason = approval_class(step)
     if category in ("ceo", "release") and risk != "critical":
         risk = "high"
     return {
@@ -502,6 +544,7 @@ def _normalize(step: Any, index: int, *, preserve_detail: bool = False) -> Optio
         "explicit_card": "1" if category != "auto" else "0",
         "preserve_detail": "1" if preserve_detail else "0",
         **{key: step[key] for key in ("tool_input", "estimated_cost_usd") if key in step},
+        **audit,
     }
 
 
@@ -513,13 +556,35 @@ def _summary_of(step: Dict[str, str], context: str) -> str:
     if step["tool"]:
         lines.append(f"· 실행 도구: {step['tool']}")
     fallback = ("되돌리는 법 미기재 — 실행 전 확인 필요"
-                if (step.get("approval_class") in ("ceo", "release") or _requires_explicit_card(step))
+                if (step.get("approval_class") in ("ceo", "release") or _requires_explicit_card(step)
+                    or (_approval_min_enabled() and step.get("approval_min_category") == "runner_push_only"))
                 else "되돌릴 필요 없음(읽기/조사)")
     lines.append(f"· 되돌리는 법: {step['rollback'] or fallback}")
     if context:
         lines.append(f"· 배경: {context[:200]}")
     summary = "\n".join(lines)
     return summary if step.get("preserve_detail") == "1" else summary[:1000]
+
+
+def _runner_policy_metadata(inp: Any) -> Dict[str, Any]:
+    inp = inp if isinstance(inp, dict) else {}
+    instruction = inp.get("instruction")
+    instruction = instruction if isinstance(instruction, str) else ""
+    push_only, deploy_policy = False, None
+    for line in instruction.splitlines():
+        name, separator, value = line.strip().partition(":")
+        if not separator:
+            continue
+        if name == "PUSH_ONLY" and value.strip() == "true":
+            push_only = True
+        if name == "DEPLOY_POLICY" and deploy_policy is None:
+            deploy_policy = value.strip()
+    return {
+        "push_only": push_only,
+        "deploy_policy": deploy_policy,
+        "mentions_migration": "migrations/" in instruction,
+        "project": inp.get("project"),
+    }
 
 
 def _card_policy_metadata(step: Dict[str, Any]) -> Dict[str, Any]:
@@ -530,24 +595,7 @@ def _card_policy_metadata(step: Dict[str, Any]) -> Dict[str, Any]:
     }
     inp = step.get("tool_input")
     if tool == "pipeline_runner_submit":
-        inp = inp if isinstance(inp, dict) else {}
-        instruction = inp.get("instruction")
-        instruction = instruction if isinstance(instruction, str) else ""
-        push_only, deploy_policy = False, None
-        for line in instruction.splitlines():
-            name, separator, value = line.strip().partition(":")
-            if not separator:
-                continue
-            if name == "PUSH_ONLY" and value.strip() == "true":
-                push_only = True
-            if name == "DEPLOY_POLICY" and deploy_policy is None:
-                deploy_policy = value.strip()
-        metadata["runner_policy"] = {
-            "push_only": push_only,
-            "deploy_policy": deploy_policy,
-            "mentions_migration": "migrations/" in instruction,
-            "project": inp.get("project"),
-        }
+        metadata["runner_policy"] = _runner_policy_metadata(inp)
     elif tool == "canonical_document_register":
         from app.services.tool_registry import _TOOLS
 
@@ -788,25 +836,41 @@ async def propose(
                             auto.append({**step, "reason": "release_already_approved"})
                             continue
                 if category == "auto" and not require_card:
-                    count = await conn.fetchval(
+                    count_sql = (
                         "SELECT count(*) FROM agent_permission_requests WHERE requested_by = $1 "
-                        "AND tier = 'notify' AND created_at > now() - interval '24 hours'",
-                        session_id,
+                        "AND tier = 'notify' AND created_at > now() - interval '24 hours'"
                     )
+                    count_args = (session_id,)
+                    scope_column, scope_value, scope_args = "", "", ()
+                    if _approval_min_enabled():
+                        label = step.get("approval_min_category")
+                        # Promotions have their own cap so they cannot turn legacy auto steps into cards.
+                        count_sql += (
+                            " AND COALESCE(approval_scope->>'approval_min_category' = 'runner_push_only', false) = $2"
+                        )
+                        count_args += (label == "runner_push_only",)
+                        if label:
+                            scope_column, scope_value = ", approval_scope", ", $6::jsonb"
+                            scope_args = (json.dumps({"approval_min_category": label}),)
+                    count = await conn.fetchval(count_sql, *count_args)
                     if int(count or 0) < 30:
                         await conn.fetchval(
                             "INSERT INTO agent_permission_requests "
                             "(tenant_id, work_key, origin, action_type, action_summary, risk_level, "
-                            "decision, requested_by, expires_at, created_at, gate_source, tier) "
+                            f"decision, requested_by, expires_at, created_at, gate_source, tier{scope_column}) "
                             "VALUES ($1::uuid, $2, 'chat_session', 'next_step', $3, $4, "
-                            "'notified', $5, now() + interval '24 hours', now(), 'next_step', 'notify') "
+                            f"'notified', $5, now() + interval '24 hours', now(), 'next_step', 'notify'{scope_value}) "
                             "RETURNING id::text",
                             tid, _work_key(session_id, step["title"]), _summary_of(step, context),
-                            step["risk"], session_id,
+                            step["risk"], session_id, *scope_args,
                         )
-                        auto.append({**step, "reason": "auto_class"})
+                        auto.append({**step, "reason": reason})
                         continue
                     reason = "auto_daily_cap"
+                if _approval_min_enabled() and step.get("approval_min_category") == "runner_push_only":
+                    step.pop("approval_min_category")
+                    reason = "tool=pipeline_runner_submit"
+                    step.update(approval_class="approve", reason=reason, explicit_card="1")
                 card = await _create_or_reuse_card(
                     conn, tid, session_id, step, context, bubble_id, project,
                     "require_card" if require_card else reason,
@@ -839,6 +903,11 @@ async def propose(
                         "\n\n승인된 도구와 입력을 그대로 사용하세요.\n"
                         + json.dumps({"tool": item["original_tool"].strip().lower(), "tool_input": tool_input})
                     )
+            if _approval_min_enabled() and item.get("approval_min_category") == "runner_push_only":
+                prompt += (
+                    "\n\n분류된 도구와 입력을 그대로 사용하세요.\n"
+                    + json.dumps({"tool": "pipeline_runner_submit", "tool_input": tool_input})
+                )
             prompt += "\n" + NEXT_STEP_METADATA_PREFIX + json.dumps({
                 "risk": item["original_risk"], "tool": item["original_tool"],
             }, ensure_ascii=False) + "\n"
