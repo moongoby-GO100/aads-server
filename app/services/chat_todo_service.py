@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import uuid
 from datetime import datetime, timezone
@@ -25,6 +26,7 @@ TODO_TERMINAL_STATUSES = (
 )
 TODO_VALID_STATUSES = set(TODO_ACTIVE_STATUSES) | set(TODO_TERMINAL_STATUSES)
 DEFAULT_STALE_IN_PROGRESS_MINUTES = 120
+_MAX_STALE_PROMOTIONS = 3
 
 _ACTION_HINTS = (
     "확인", "점검", "검증", "분석", "조사", "수정", "추가", "삭제", "생성", "작성",
@@ -143,8 +145,7 @@ def _append_audit(
 ) -> dict[str, Any]:
     payload = _normalize_metadata(metadata)
     audit = payload.get("audit")
-    if not isinstance(audit, list):
-        audit = []
+    audit = audit[-19:] if isinstance(audit, list) else []
     entry = {
         "action": action,
         "source": source,
@@ -153,7 +154,7 @@ def _append_audit(
     if detail:
         entry.update(detail)
     audit.append(entry)
-    payload["audit"] = audit[-20:]
+    payload["audit"] = audit
     return payload
 
 
@@ -372,8 +373,14 @@ def build_todo_prompt_block(todo_items: Iterable[dict[str, Any]], *, session_id:
     items = list(todo_items)
     if not items:
         return ""
-    # 안정 정렬: 우선순위가 같은 항목은 기존 순서를 유지한다.
-    items = sorted(items, key=priority_rank)
+    from app.services.session_mission import enabled, scoped_todos
+
+    extra = 0
+    if enabled('MEMORY_RESPONSIBILITY_LEDGER', session_id):
+        items, extra = scoped_todos(items, by_priority=bool(session_id))
+    else:
+        # 장부 범위가 꺼져 있으면 같은 우선순위의 기존 순서를 유지한다.
+        items.sort(key=priority_rank)
     lines = [
         "",
         "[세션 TODO 운영 규칙]",
@@ -384,10 +391,6 @@ def build_todo_prompt_block(todo_items: Iterable[dict[str, Any]], *, session_id:
         "- 최종 응답 전 TODO 누락 여부를 다시 점검하라.",
         "- 우선순위(P0→P1→P2→P3, 표시 없음은 마지막) 순서로 진행하라.",
     ]
-    from app.services.session_mission import enabled, scoped_todos
-    extra = 0
-    if enabled('MEMORY_RESPONSIBILITY_LEDGER', session_id):
-        items, extra = scoped_todos(items)
     for index, item in enumerate(items[:8], start=1):
         title = item.get("title", "")
         priority = todo_priority(title, item.get("metadata"))
@@ -398,7 +401,11 @@ def build_todo_prompt_block(todo_items: Iterable[dict[str, Any]], *, session_id:
             f"(todo_id={item.get('id', '')})"
         )
     if extra:
-        lines.append(f"외 {extra}건")
+        if isinstance(extra, int):
+            lines.append(f"외 {extra}건")
+        else:
+            from app.services.session_mission import format_todo_overflow
+            lines.append(format_todo_overflow(extra))
     return "\n".join(lines)
 
 
@@ -746,6 +753,49 @@ async def list_todo_items(
         return await _list(active_conn)
 
 
+async def _age_pending_todos(pool: Any) -> int:
+    from app.core.feature_flags import get_flag
+
+    default = os.getenv('TODO_AGING_ENABLED', '1').strip().lower() in ('1', 'true', 'yes', 'on')
+    if not await get_flag('todo_aging', default=default):
+        return 0
+
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            rows = await conn.fetch(
+                """
+                SELECT id, title, metadata FROM chat_todo_items
+                WHERE source = 'assistant_tool' AND status = 'pending'
+                  AND updated_at < NOW() - interval '24 hours'
+                  AND upper(regexp_replace(COALESCE(metadata->>'priority', ''),
+                      '^[[:space:]]+|[[:space:]]+$', '', 'g')) <> ALL($1::text[])
+                  AND title !~ $2
+                ORDER BY updated_at, id
+                LIMIT 500 FOR UPDATE SKIP LOCKED
+                """,
+                list(_PRIORITY_RANK), _PRIORITY_TAG.pattern,
+            )
+            updates = []
+            for row in rows:
+                # 기존 제목 태그와 metadata 우선순위 판정으로 쓰기 대상을 다시 확인한다.
+                if todo_priority(row['title'], row['metadata']) is not None:
+                    continue
+                metadata = _normalize_metadata(row['metadata'])
+                metadata['reason'] = '24시간 진행 없음 — 자동 정리(aging)'
+                metadata = _append_audit(
+                    metadata, action='status_change', source='todo_aging',
+                    detail={'from': TODO_STATUS_PENDING, 'to': TODO_STATUS_SKIPPED,
+                            'reason': metadata['reason']},
+                )
+                updates.append((row['id'], json.dumps(metadata, ensure_ascii=False)))
+            if updates:
+                await conn.executemany(
+                    "UPDATE chat_todo_items SET status='skipped', completed_at=NOW(), "
+                    "updated_at=NOW(), metadata=$2::jsonb WHERE id=$1", updates,
+                )
+    return len(updates)
+
+
 async def cleanup_stale_in_progress_todos_all_sessions(
     *,
     stale_after_minutes: int = DEFAULT_STALE_IN_PROGRESS_MINUTES,
@@ -761,28 +811,28 @@ async def cleanup_stale_in_progress_todos_all_sessions(
     조회에서 떼어내 능동 슬롯 워커로 옮긴다. 조회 횟수와 무관하게 돌고,
     보지 않는 세션도 정리된다.
 
-    반환값은 되돌린 행 수다.
+    반환값은 상태를 바꾼 행 수다.
     """
-    from app.core.db_pool import get_pool
-
     stale_after_minutes = max(5, int(stale_after_minutes or DEFAULT_STALE_IN_PROGRESS_MINUTES))
     # execute() 가 'UPDATE <n>' 상태 문자열을 준다. fetchval 은 RETURNING 없는
     # UPDATE 에서 None 을 돌려주므로 건수를 셀 수 없다.
     from app.services.session_mission import is_mission_flag_on
-    sessions = await get_pool().fetch(
+    pool = get_pool()
+    aged = await _age_pending_todos(pool)
+    sessions = await pool.fetch(
         "SELECT DISTINCT session_id FROM chat_todo_items WHERE status IN ('pending','in_progress')")
     guarded_sessions = [row['session_id'] for row in sessions
                         if await is_mission_flag_on('memory_responsibility_ledger', str(row['session_id']))]
     expired = 0
     if guarded_sessions:
-        expired_result = await get_pool().execute(
+        expired_result = await pool.execute(
             "UPDATE chat_todo_items SET status='skipped',completed_at=NOW(),updated_at=NOW(), "
             "metadata=COALESCE(metadata,'{}'::jsonb) || "
             "'{\"stale_reset_reason\":\"기한 경과 자동 정리\"}'::jsonb "
             "WHERE session_id=ANY($1::uuid[]) AND status IN ('pending','in_progress') "
             "AND created_at < NOW()-interval '7 days'", guarded_sessions)
         expired = int(str(expired_result).split()[-1])
-    reset = await get_pool().execute(
+    reset = await pool.execute(
         """
         WITH stale AS (
             SELECT id FROM chat_todo_items
@@ -790,6 +840,7 @@ async def cleanup_stale_in_progress_todos_all_sessions(
               AND updated_at < NOW() - make_interval(mins => $3::int)
             ORDER BY updated_at ASC
             LIMIT $4
+            FOR UPDATE SKIP LOCKED
         )
         UPDATE chat_todo_items t
         SET status = $2,
@@ -817,7 +868,44 @@ async def cleanup_stale_in_progress_todos_all_sessions(
         logger.info(
             "chat_todo_stale_reset_all count=%s minutes=%s", count, stale_after_minutes
         )
-    return count + expired
+    return count + expired + aged
+
+
+async def _promote_after_stale_cleanup(conn: Any, rows, stale_after_minutes: int) -> list[dict[str, Any]]:
+    changed = []
+    for row in rows:
+        raw_metadata = row['metadata']
+        metadata = _normalize_metadata(raw_metadata)
+        if metadata.get('stale_promote_blocked') is True:
+            continue
+        count = metadata.get('stale_promote_count', 0)
+        if not isinstance(count, int) or count < 0:
+            count = 0
+        blocked = count >= _MAX_STALE_PROMOTIONS
+        status = TODO_STATUS_PENDING if blocked else TODO_STATUS_IN_PROGRESS
+        if blocked:
+            metadata['stale_promote_blocked'] = True
+        else:
+            metadata.update(stale_promote_count=count + 1, stale_cleanup_promoted=True,
+                            stale_after_minutes=stale_after_minutes)
+        metadata = _append_audit(metadata, action='update', source='stale_cleanup', detail={'status': status})
+        updated = await conn.fetchrow(
+            """
+            UPDATE chat_todo_items
+            SET status = $2, metadata = $3::jsonb, completed_at = NULL,
+                updated_at = CASE WHEN $2::varchar = 'in_progress' THEN NOW() ELSE updated_at END
+            WHERE id = $1 AND status = 'pending' AND updated_at = $4
+              AND metadata IS NOT DISTINCT FROM $5::jsonb
+            RETURNING *
+            """,
+            row['id'], status, json.dumps(metadata, ensure_ascii=False), row['updated_at'],
+            raw_metadata if isinstance(raw_metadata, str) else json.dumps(raw_metadata, ensure_ascii=False),
+        )
+        if updated:
+            changed.append(_normalize_todo_row(updated))
+        if not updated or not blocked:
+            break
+    return changed
 
 
 async def cleanup_stale_in_progress_todos(
@@ -889,19 +977,8 @@ async def cleanup_stale_in_progress_todos(
         )
         has_in_progress = any(row["status"] == TODO_STATUS_IN_PROGRESS for row in active_rows)
         promotable_rows = [row for row in active_rows if str(row["id"]) not in reset_ids]
-        if not has_in_progress and promotable_rows:
-            promoted = await update_todo_item(
-                todo_id=str(promotable_rows[0]["id"]),
-                status=TODO_STATUS_IN_PROGRESS,
-                metadata={
-                    "stale_cleanup_promoted": True,
-                    "stale_after_minutes": stale_after_minutes,
-                },
-                source="stale_cleanup",
-                conn=active_conn,
-            )
-            if promoted:
-                reset_rows.append(promoted)
+        if not has_in_progress:
+            reset_rows.extend(await _promote_after_stale_cleanup(active_conn, promotable_rows, stale_after_minutes))
         return [_normalize_todo_row(row) for row in expired] + reset_rows
 
     if conn is not None:

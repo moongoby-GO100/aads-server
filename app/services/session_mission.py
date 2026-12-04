@@ -1,5 +1,6 @@
 """Append-only mission charters and independently budgeted responsibility context."""
 import json
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 
@@ -73,20 +74,45 @@ async def ensure_mission(conn, session_id, assignment=''):
         raise
 
 
-def scoped_todos(items, session_id=None, now=None):
+def scoped_todos(items, session_id=None, now=None, *, by_priority=False):
+    """최대 다섯 건과 누락 건수를 반환한다. 우선순위별 집계에서 None은 표시 없음이다."""
+    from app.services.chat_todo_service import priority_rank, todo_priority
+
     cutoff = (now or datetime.now(timezone.utc)) - timedelta(hours=48)
-    recent = []
+    eligible = []
+    omitted = Counter()
     for item in items:
+        if item.get('status') not in ('pending', 'in_progress'):
+            continue
+        if session_id is not None and str(item.get('session_id')) != str(session_id):
+            continue
+        priority = todo_priority(item.get('title'), item.get('metadata'))
         at = item.get('created_at')
         if isinstance(at, str):
             at = datetime.fromisoformat(at.replace('Z', '+00:00'))
         if at and at.tzinfo is None:
             at = at.replace(tzinfo=timezone.utc)
-        if (at and at >= cutoff and item.get('status') in ('pending', 'in_progress')
-                and (session_id is None or str(item.get('session_id')) == str(session_id))):
-            recent.append(item)
-    recent.sort(key=lambda i: str(i.get('created_at')), reverse=True)
-    return recent[:5], max(0, len(items) - min(5, len(recent)))
+        if priority in ('P0', 'P1') or (at and at >= cutoff):
+            eligible.append((at or datetime.min.replace(tzinfo=timezone.utc), priority, item))
+        else:
+            omitted[priority] += 1
+    eligible.sort(key=lambda entry: entry[0], reverse=True)
+    eligible.sort(key=lambda entry: priority_rank(entry[2]))
+    selected = [item for _, _, item in eligible[:5]]
+    if not by_priority:
+        # Preserve the aggregate return value for existing callers.
+        return selected, len(items) - len(selected)
+    omitted.update(priority for _, priority, _ in eligible[5:])
+    return selected, dict(omitted)
+
+
+def format_todo_overflow(extra):
+    if not extra:
+        return ''
+    if isinstance(extra, int):
+        return f'외 {extra}건'
+    return '외 ' + '·'.join(f'{priority or "표시 없음"} {extra[priority]}건'
+                          for priority in ('P0', 'P1', 'P2', 'P3', None) if extra.get(priority))
 
 
 def render_sections(mission=None, ledger=(), materials=(), todos=(), extra=0):
@@ -100,8 +126,11 @@ def render_sections(mission=None, ledger=(), materials=(), todos=(), extra=0):
     if materials:
         sections.append(('responsibility_materials', '\n'.join(materials), 300))
     if todos or extra:
-        sections.append(('responsibility_todos', '\n'.join(
-            f"[{t['status']}] {t['title'][:20]}" for t in todos)[:155] + (f'\n외 {extra}건' if extra else ''), 180))
+        overflow = format_todo_overflow(extra)
+        lines = '\n'.join(f"[{t['status']}] {t['title'][:20]}" for t in todos)
+        if overflow:
+            lines = '\n'.join(filter(None, (lines[:179 - len(overflow)], overflow)))
+        sections.append(('responsibility_todos', lines, 180))
     blocks = []
     provenance = {}
     for name, content, budget in sections:
@@ -152,7 +181,7 @@ async def build_responsibility_context(conn, session_id):
             '인수 조건: ' + '; '.join(acceptance)[:85],
         ]
         items = await conn.fetch('SELECT * FROM chat_todo_items WHERE session_id=$1::uuid AND status IN (\'pending\',\'in_progress\') ORDER BY created_at DESC', str(session_id))
-        todos, extra = scoped_todos(items, session_id)
+        todos, extra = scoped_todos(items, session_id, by_priority=True)
     return render_sections(mission, ledger, materials, todos, extra)
 
 

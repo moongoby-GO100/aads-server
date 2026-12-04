@@ -15,6 +15,7 @@ ACTIVE = ('queued', 'running', 'awaiting_approval', 'claude_code_work', 'ai_revi
 LINK = re.compile(r'^\s*(?:RETRY_OF_LINK|REWORK_OF|AUTO_REWORK_OF)\s*:\s*(runner-[0-9a-f]{8})\b', re.M)
 RUNNER_ID = re.compile(r'\brunner-[0-9a-f]{8}\b')
 GOAL = re.compile(r'^\s*GOAL_ID:\s*([0-9a-fA-F-]{36})\s*$', re.M)
+TASK_ID = re.compile(r'^[ \t]*TASK_ID[ \t]*:[ \t]*([^\s]+)[ \t]*\r?$', re.M)
 
 
 def goal_id_of(text):
@@ -40,9 +41,19 @@ def title_of(text, *, limit=None):
     return title[:limit] if limit else title
 
 
-def state_of(job, jobs, now):
-    status, phase = job['status'], job.get('phase')
-    state = phase if phase in ('push_only_by_directive', 'rejected_done', 'cancelled') else status
+def _base_task_id(text):
+    match = TASK_ID.search(text or '')
+    return re.sub(r'-R[0-9]+$', '', match.group(1)) if match else None
+
+
+def _job_state(job):
+    phase = job.get('phase')
+    return phase if phase in ('push_only_by_directive', 'rejected_done', 'cancelled') else job['status']
+
+
+def state_of(job, jobs, now, *, completed_successor=None):
+    phase = job.get('phase')
+    state = _job_state(job)
     reason = ''
     if state in ('done', 'push_only_by_directive'):
         return 'completed', '완료', reason
@@ -55,6 +66,8 @@ def state_of(job, jobs, now):
         if successor:
             reason = f"재작업 {successor['job_id']} 로 이어짐"
             return 'skipped', '검수 실패·결정 필요', reason
+        if completed_successor and completed_successor['created_at'] > job['created_at']:
+            return 'completed', '완료', f"후속 완료: {completed_successor['job_id']}"
         return ('failed' if now - job['updated_at'] >= timedelta(hours=24) else 'pending',
                 '검수 실패·결정 필요', '24시간 결정 없음' if now - job['updated_at'] >= timedelta(hours=24) else '')
     if state == 'queued':
@@ -100,22 +113,29 @@ async def _save(conn, *, session_id, key, value, title, status, source, metadata
             old['id'], title, status, json.dumps(merged, ensure_ascii=False))
 
 
-async def _card_successor(conn, session_id, ids, decided_at, *, existing):
+async def _card_successor(conn, session_id, ids, decided_at, *, existing, card_id=None):
+    card_ref = None
     if not ids:
-        return None
+        prefix = str(card_id or '')[:8]
+        if not re.fullmatch(r'[0-9a-f]{8}', prefix, re.I):
+            return None
+        card_ref = re.compile(rf'\b{prefix}\b', re.I)
+    before_decision = bool(ids) and existing
     rows = await conn.fetch(
         "SELECT job_id,instruction,status,phase,created_at FROM pipeline_jobs WHERE chat_session_id=$1 "
-        "AND created_at " + ('<=' if existing else '>') + " $2 ORDER BY created_at,job_id",
+        "AND created_at " + ('<=' if before_decision else '>') + " $2 ORDER BY created_at,job_id",
         str(session_id), decided_at)
     for row in rows:
         if row['job_id'] in ids:
             continue
-        state = row['phase'] if row.get('phase') in ('push_only_by_directive', 'rejected_done', 'cancelled') else row['status']
+        state = _job_state(row)
         if state in ('rejected_done', 'cancelled'):
             continue
-        if existing and state not in (*ACTIVE, 'done', 'push_only_by_directive'):
+        if before_decision and state not in (*ACTIVE, 'done', 'push_only_by_directive'):
             continue
-        if ids.intersection(LINK.findall(row['instruction'] or '')):
+        instruction = row['instruction'] or ''
+        linked = card_ref.search(instruction) if card_ref else ids.intersection(LINK.findall(instruction))
+        if linked:
             return row['job_id']
     return None
 
@@ -134,7 +154,7 @@ async def ensure_approved_card_todos(conn, session_id, rows):
             text = str(row['action_summary'])
             decided_at = row.get('decided_at') or now
             ids = set(RUNNER_ID.findall(text))
-            successor = await _card_successor(conn, session_id, ids, decided_at, existing=True)
+            successor = await _card_successor(conn, session_id, ids, decided_at, existing=True, card_id=row['id'])
             if successor:
                 row['already_submitted_job_id'] = successor
             # Preserve a model-completed card on repeated approval callbacks.
@@ -150,9 +170,12 @@ async def ensure_approved_card_todos(conn, session_id, rows):
             priority = todo_priority(text)
             if priority:
                 card_meta['priority'] = priority
+            status = 'pending'
+            if successor:
+                status = 'skipped' if ids else 'completed'
             await _save(conn, session_id=session_id, key='card_id', value=str(row['id']),
                         title=f'[승인됨·미제출] {title_of(text, limit=60)}',
-                        status='skipped' if successor else 'pending', source='approved_card', now=now,
+                        status=status, source='approved_card', now=now,
                         metadata=card_meta)
 
 
@@ -165,7 +188,7 @@ def is_failed(job):
 
 
 async def _link_index(conn, jobs):
-    """실패 job 의 후속(재작업) job 색인 {(세션 id, 부모 job_id): [후속 행 …]} — 사이클당 최대 1회 조회.
+    """명시적 재작업 링크와 세션·TASK_ID별 최신 완료 job을 한 번에 조회한다.
 
     실패 job 이 없으면 조회하지 않는다. lookback 제한을 두지 않는다: 후속 job 이 lookback 밖이어도
     찾아야 한다(이 결과로 TODO 를 만들지는 않는다). SQL 의 정규식은 후보를 줄이는 거친 필터일 뿐이고,
@@ -173,17 +196,25 @@ async def _link_index(conn, jobs):
     """
     sessions = sorted({str(j['chat_session_id']) for j in jobs if is_failed(j)})
     if not sessions:
-        return {}
+        return {}, {}
     index = {}
+    completed = {}
     for row in await conn.fetch(
-            "SELECT job_id,chat_session_id,instruction FROM pipeline_jobs "
+            "SELECT job_id,chat_session_id,instruction,status,phase,created_at FROM pipeline_jobs "
             "WHERE chat_session_id = ANY($1::text[]) "
-            r"AND instruction ~ '(RETRY_OF_LINK|REWORK_OF|AUTO_REWORK_OF)\s*:' "
+            r"AND (instruction ~ '(RETRY_OF_LINK|REWORK_OF|AUTO_REWORK_OF)\s*:' "
+            "OR ((status='done' OR phase='push_only_by_directive') AND instruction LIKE '%TASK_ID%')) "
             "ORDER BY created_at,job_id", sessions):
         row = dict(row)
-        for parent in set(LINK.findall(row.get('instruction') or '')):
-            index.setdefault((str(row['chat_session_id']), parent), []).append(row)
-    return index
+        session = str(row['chat_session_id'])
+        instruction = row.get('instruction') or ''
+        for parent in set(LINK.findall(instruction)):
+            index.setdefault((session, parent), []).append(row)
+        if _job_state(row) in ('done', 'push_only_by_directive'):
+            task_id = _base_task_id(instruction)
+            if task_id:
+                completed[session, task_id] = row
+    return index, completed
 
 
 async def sync_runner_todos(*, lookback_hours=48) -> dict:
@@ -205,10 +236,14 @@ async def sync_runner_todos(*, lookback_hours=48) -> dict:
                     "SELECT id::text AS id, priority FROM goals WHERE id = ANY($1::uuid[])", sorted(goal_ids))}
             # Successors may be outside the lookback; do not create TODOs for them.
             # job 마다 조회하지 않는다 — 실패 job 의 세션 전체를 사이클당 1회(없으면 0회) 조회해 색인한다.
-            link_index = await _link_index(conn, jobs)
+            link_index, completed_tasks = await _link_index(conn, jobs)
             for job in jobs:
-                linked = link_index.get((str(job['chat_session_id']), job['job_id']), []) if is_failed(job) else []
-                status, label, reason = state_of(job, linked, now)
+                session = str(job['chat_session_id'])
+                linked, successor = [], None
+                if is_failed(job):
+                    linked = link_index.get((session, job['job_id']), [])
+                    successor = completed_tasks.get((session, _base_task_id(job.get('instruction'))))
+                status, label, reason = state_of(job, linked, now, completed_successor=successor)
                 job_meta = {'runner_job_id': job['job_id'], 'runner_phase': job.get('phase'),
                             'runner_status': job['status'], 'kind': 'runner_job', 'reason': reason}
                 # 값이 없으면 키를 넣지 않는다 — 기존 행의 metadata 가 바뀌어 매번 UPDATE 되는 것을 막는다.
@@ -224,7 +259,8 @@ async def sync_runner_todos(*, lookback_hours=48) -> dict:
             for card in cards:
                 meta = _normalize_metadata(card['metadata'])
                 decided_at = datetime.fromisoformat(meta['decided_at'])
-                successor = await _card_successor(conn, card['session_id'], set(meta['runner_ids']), decided_at, existing=False)
+                successor = await _card_successor(conn, card['session_id'], set(meta.get('runner_ids') or ()),
+                                                  decided_at, existing=False, card_id=meta['card_id'])
                 label = '승인됨·미제출 2h+' if now - decided_at >= timedelta(hours=2) else '승인됨·미제출'
                 if successor:
                     meta['reason'] = f'제출됨: {successor}'

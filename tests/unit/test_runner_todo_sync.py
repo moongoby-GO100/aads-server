@@ -87,13 +87,15 @@ class Connection:
             return [copy.deepcopy(j) for j in self.jobs if j['chat_session_id'] is not None
                     and (j['status'] in statuses or j['updated_at'] >= cutoff)]
         if 'instruction ~' in sql:
-            # 후속 job 일괄 조회: args[0] = 세션 id 목록. '\s*:' 접두 필터는 흉내 내지 않는다 —
-            # 최종 판정은 LINK(^ 앵커)가 한다. 정렬은 SQL 의 ORDER BY created_at,job_id.
             self.link_queries += 1
             self.link_args.append(args[0])
             assert isinstance(args[0], list) and all(isinstance(s, str) for s in args[0])
+            assert "status='done' OR phase='push_only_by_directive'" in sql
             rows = [j for j in self.jobs if j['chat_session_id'] is not None
-                    and str(j['chat_session_id']) in args[0]]
+                    and str(j['chat_session_id']) in args[0]
+                    and (any(link in j['instruction'] for link in ('RETRY_OF_LINK', 'REWORK_OF', 'AUTO_REWORK_OF'))
+                         or ('TASK_ID' in j['instruction']
+                             and (j['status'] == 'done' or j['phase'] == 'push_only_by_directive')))]
             return [copy.deepcopy(j) for j in sorted(rows, key=lambda j: (j['created_at'], j['job_id']))]
         sid, cutoff = args
         return [copy.deepcopy(j) for j in self.jobs if str(j['chat_session_id']) == sid
@@ -289,6 +291,37 @@ async def test_card_submitted_after_decision(db):
     assert db.todos[0]['metadata']['reason'] == '제출됨: runner-abcdef12'
     await sync.ensure_approved_card_todos(db, SID, rows)
     assert db.todos[0]['status'] == 'completed'
+
+
+@pytest.mark.parametrize('instruction,phase,session,offset,expected', [
+    ('승인 카드 84da7417', 'done', SID, 1, 'completed'),
+    ('승인 카드 (84DA7417)', 'done', SID, 1, 'completed'),
+    ('승인 카드 언급 없음', 'done', SID, 1, 'pending'),
+    ('승인 카드 84da7417f', 'done', SID, 1, 'pending'),
+    ('승인 카드 84da7417', 'rejected_done', SID, 1, 'pending'),
+    ('승인 카드 84da7417', 'cancelled', SID, 1, 'pending'),
+    ('승인 카드 84da7417', 'done', SID2, 1, 'pending'),
+    ('승인 카드 84da7417', 'done', SID, 0, 'pending'),
+])
+@run_async
+async def test_card_without_runner_ids_matches_prefix_after_decision(db, instruction, phase, session, offset, expected):
+    row = card()
+    row.update(id='84da7417-1234-4321-8234-123456789abc', action_summary='TITLE: 신규 승인')
+    db.jobs = []
+    await sync.ensure_approved_card_todos(db, SID, [row])
+    assert db.todos[0]['metadata']['runner_ids'] == []
+    successor = job('done')
+    successor.update(job_id='runner-2733ed87', chat_session_id=session, phase=phase,
+                     instruction=instruction, created_at=NOW+timedelta(seconds=offset))
+    db.jobs.append(successor)
+
+    await sync.sync_runner_todos()
+
+    assert db.todos[0]['status'] == expected
+    if expected == 'completed':
+        assert db.todos[0]['metadata']['reason'] == '제출됨: runner-2733ed87'
+        await sync.ensure_approved_card_todos(db, SID, [row])
+        assert row['already_submitted_job_id'] == 'runner-2733ed87'
 
 
 @run_async
@@ -632,3 +665,30 @@ async def test_link_must_start_a_line(db, instruction, expected):
     await sync.sync_runner_todos()
     assert db.link_queries == 1
     assert runner_todos(db)[parent['job_id']]['status'] == expected
+
+
+@pytest.mark.parametrize('status,phase,session,offset,task_id,expected', [
+    ('done', 'done', SID, 1, 'AADS-TODO-12-R2', 'completed'),
+    ('running', 'push_only_by_directive', SID, 1, 'AADS-TODO-12-R2', 'completed'),
+    ('review_failed', 'review_failed', SID, 1, 'AADS-TODO-12-R2', 'pending'),
+    ('done', 'rejected_done', SID, 1, 'AADS-TODO-12-R2', 'pending'),
+    ('done', 'done', SID2, 1, 'AADS-TODO-12-R2', 'pending'),
+    ('done', 'done', SID, 0, 'AADS-TODO-12-R2', 'pending'),
+    ('done', 'done', SID, 1, 'AADS-TODO-12-R2-OTHER', 'pending'),
+])
+@run_async
+async def test_failed_job_falls_back_to_completed_task_id(db, status, phase, session, offset, task_id, expected):
+    parent = failed_job('runner-7ed18a26', status='error')
+    parent['instruction'] += '\nTASK_ID: AADS-TODO-12-R1'
+    successor = job(status)
+    successor.update(job_id='runner-dd73a129', chat_session_id=session, phase=phase,
+                     instruction=f'TASK_ID: {task_id}',
+                     created_at=parent['created_at'] + timedelta(seconds=offset))
+    db.jobs = [parent, successor]
+
+    await sync.sync_runner_todos()
+
+    assert db.link_queries == 1
+    todo = runner_todos(db)[parent['job_id']]
+    assert todo['status'] == expected
+    assert todo['metadata']['reason'] == ('후속 완료: runner-dd73a129' if expected == 'completed' else '')

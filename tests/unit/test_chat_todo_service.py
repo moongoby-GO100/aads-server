@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import json
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
+from app.core import feature_flags
 from app.models.chat import ChatTodoItemOut
 from app.services import chat_todo_service as svc
 
@@ -87,6 +89,16 @@ class _TodoConn:
                 "updated_at": _utcnow(),
                 "completed_at": completed_at,
             })
+            return row
+        if normalized.startswith("UPDATE chat_todo_items SET status = $2, metadata = $3::jsonb"):
+            todo_id, status, metadata_json, updated_at, old_metadata_json = args
+            row = self.items[str(todo_id)]
+            if (row["status"] != svc.TODO_STATUS_PENDING or row["updated_at"] != updated_at
+                    or row["metadata"] != json.loads(old_metadata_json)):
+                return None
+            row.update(status=status, metadata=json.loads(metadata_json), completed_at=None)
+            if status == svc.TODO_STATUS_IN_PROGRESS:
+                row["updated_at"] = _utcnow()
             return row
         if normalized.startswith("DELETE FROM chat_todo_items WHERE id = $1 AND session_id = $2"):
             todo_id, session_id = args
@@ -327,6 +339,143 @@ async def test_cleanup_stale_in_progress_resets_and_promotes_next_item():
     assert listed[1]["title"] == "다음 항목"
     assert listed[1]["status"] == svc.TODO_STATUS_IN_PROGRESS
     assert listed[1]["metadata"]["stale_cleanup_promoted"] is True
+
+
+@pytest.mark.asyncio
+async def test_fourth_stale_promotion_blocks_and_leaves_todo_pending(monkeypatch):
+    conn = _TodoConn()
+    session_id = str(uuid.uuid4())
+    monkeypatch.setenv('MEMORY_RESPONSIBILITY_LEDGER', '0')
+    created = await svc.create_todo_items(session_id=session_id, titles=['반복 항목', '다음 항목'], conn=conn)
+    repeated, following = (conn.items[str(item['id'])] for item in created)
+    await svc.mark_complete(str(following['id']), conn=conn)
+
+    for count in range(1, 4):
+        repeated['updated_at'] = _utcnow() - timedelta(hours=3)
+        await svc.cleanup_stale_in_progress_todos(session_id=session_id, conn=conn)
+        assert repeated['status'] == 'pending'
+        await svc.cleanup_stale_in_progress_todos(session_id=session_id, conn=conn)
+        assert repeated['status'] == 'in_progress'
+        assert repeated['metadata']['stale_promote_count'] == count
+
+    repeated['updated_at'] = _utcnow() - timedelta(hours=3)
+    await svc.cleanup_stale_in_progress_todos(session_id=session_id, conn=conn)
+    await svc.update_todo_item(todo_id=str(following['id']), status='pending', conn=conn)
+    await svc.cleanup_stale_in_progress_todos(session_id=session_id, conn=conn)
+    assert repeated['status'] == 'pending'
+    assert repeated['metadata']['stale_promote_count'] == 3
+    assert repeated['metadata']['stale_promote_blocked'] is True
+    assert following['status'] == 'in_progress'
+
+    await svc.mark_complete(str(following['id']), conn=conn)
+    assert await svc.cleanup_stale_in_progress_todos(session_id=session_id, conn=conn) == []
+    assert repeated['status'] == 'pending'
+    await svc.update_todo_item(todo_id=str(repeated['id']), status='in_progress', conn=conn)
+    assert repeated['status'] == 'in_progress'
+
+
+class _AgingPool:
+    def __init__(self, flag):
+        self.flag = flag
+        self.now = _utcnow()
+        self.items = {}
+        self.candidate_queries = 0
+        self.in_transaction = False
+
+    def add(self, source='assistant_tool', hours=25, status='pending', title='하위 작업', **metadata):
+        todo_id = uuid.uuid4()
+        row = dict(id=todo_id, title=title, source=source, status=status, metadata=metadata,
+                   updated_at=self.now - timedelta(hours=hours), completed_at=None)
+        self.items[todo_id] = row
+        return row
+
+    @asynccontextmanager
+    async def acquire(self):
+        yield self
+
+    @asynccontextmanager
+    async def transaction(self):
+        self.in_transaction = True
+        try:
+            yield
+        finally:
+            self.in_transaction = False
+
+    async def fetchval(self, sql, flag_key):
+        assert 'FROM feature_flags' in sql and flag_key == 'todo_aging'
+        return self.flag
+
+    async def fetch(self, sql, *args):
+        if sql.startswith('SELECT DISTINCT session_id'):
+            return []
+        assert self.in_transaction
+        assert "source = 'assistant_tool' AND status = 'pending'" in sql
+        assert "updated_at < NOW() - interval '24 hours'" in sql
+        assert 'ALL($1::text[])' in sql and 'title !~ $2' in sql
+        assert args == (['P0', 'P1', 'P2', 'P3'], svc._PRIORITY_TAG.pattern)
+        assert 'LIMIT 500 FOR UPDATE SKIP LOCKED' in sql
+        self.candidate_queries += 1
+        rows = [row for row in self.items.values() if row['source'] == 'assistant_tool'
+                and row['status'] == 'pending' and row['updated_at'] < self.now - timedelta(hours=24)
+                and svc.todo_priority(row['title'], row['metadata']) is None]
+        return sorted(rows, key=lambda row: (row['updated_at'], row['id']))[:500]
+
+    async def executemany(self, sql, updates):
+        assert self.in_transaction
+        assert "status='skipped', completed_at=NOW()" in sql
+        for todo_id, metadata in updates:
+            self.items[todo_id].update(status='skipped', completed_at=self.now, updated_at=self.now,
+                                       metadata=json.loads(metadata))
+
+    async def execute(self, sql, *args):
+        assert 'WITH stale AS' in sql
+        return 'UPDATE 0'
+
+
+@pytest.mark.parametrize('flag,env,enabled', [(True, '0', True), (False, '1', False),
+                                             (None, None, True), (None, '0', False)])
+@pytest.mark.asyncio
+async def test_scheduled_aging_respects_flag_idle_time_priority_and_source(monkeypatch, flag, env, enabled):
+    pool = _AgingPool(flag)
+    monkeypatch.setattr(svc, 'get_pool', lambda: pool)
+    monkeypatch.setattr(feature_flags, 'get_pool', lambda: pool)
+    monkeypatch.setattr(feature_flags, '_FLAG_CACHE', {})
+    if env is None:
+        monkeypatch.delenv('TODO_AGING_ENABLED', raising=False)
+    else:
+        monkeypatch.setenv('TODO_AGING_ENABLED', env)
+    aged = pool.add()
+    protected = [pool.add(source=source) for source in (
+        'runner_job', 'approved_card', 'policy_broadcast', 'expired_approval', 'user_turn')]
+    protected += [pool.add(hours=24), pool.add(title='[P0/M] 긴급'), pool.add(priority=' p1 '),
+                  pool.add(priority='P2'), pool.add(title='[P3] 사후 검토')]
+    completed = pool.add(status='completed')
+
+    assert await svc.cleanup_stale_in_progress_todos_all_sessions() == int(enabled)
+
+    assert pool.candidate_queries == int(enabled)
+    assert all(row['status'] == 'pending' for row in protected)
+    assert completed['status'] == 'completed'
+    if enabled:
+        assert aged['status'] == 'skipped' and aged['completed_at'] == pool.now
+        assert aged['metadata']['reason'] == '24시간 진행 없음 — 자동 정리(aging)'
+        assert aged['metadata']['audit'][-1]['source'] == 'todo_aging'
+    else:
+        assert aged['status'] == 'pending'
+
+
+@pytest.mark.asyncio
+async def test_scheduled_aging_caps_each_cycle_at_500(monkeypatch):
+    pool = _AgingPool(True)
+    monkeypatch.setattr(svc, 'get_pool', lambda: pool)
+    monkeypatch.setattr(feature_flags, 'get_pool', lambda: pool)
+    monkeypatch.setattr(feature_flags, '_FLAG_CACHE', {})
+    for _ in range(501):
+        pool.add()
+
+    assert await svc.cleanup_stale_in_progress_todos_all_sessions() == 500
+    assert sum(row['status'] == 'pending' for row in pool.items.values()) == 1
+    assert await svc.cleanup_stale_in_progress_todos_all_sessions() == 1
 
 
 @pytest.mark.asyncio
