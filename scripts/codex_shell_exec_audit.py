@@ -56,9 +56,48 @@ def mask_secrets(text):
     """Mask from the first suspect token on each LF-delimited line."""
     lines = text.split("\n")
     masked_line_count = 0
+    mask_next = False
+    chained = 0
     for index, line in enumerate(lines):
+        following = mask_next
+        if following:
+            start = len(line) - len(line.lstrip())
+            if start < len(line) and not line[start:].startswith(_MARKER):
+                carriage_returns = line.count("\r", start)
+                lines[index] = line[:start] + _MARKER + "\r" * carriage_returns
+                masked_line_count += 1
+            chained += 1
+        else:
+            chained = 0
+
         match = _SUSPECT.search(line)
         suspect_at = match.start() if match else len(line)
+        # Only the last keyword can have a suffix containing delimiters alone:
+        # any later keyword would itself be a value for an earlier one.
+        last_match = None
+        for last_match in _SUSPECT.finditer(line):
+            pass
+        key_end = last_match.end() if last_match else 0
+        while key_end < len(line) and (line[key_end].isascii() and
+                                       (line[key_end].isalnum() or line[key_end] in "_-")):
+            key_end += 1
+        mask_next = bool(last_match and chained < 3 and
+                         not line[key_end:].strip(" \t\r\v\f\"':=,{["))
+
+        tokens = list(re.finditer(r"\S+", line))
+        has_redis = "redis-cli" in line.lower()
+        for position, token in enumerate(tokens):
+            value = token.group().lower().strip("\"'")
+            if ((value.startswith("-p") and len(value) > 2)
+                    or value.startswith(("--pass", "--auth", "--askpass"))
+                    or (value.startswith("--user=") and ":" in value[7:])):
+                suspect_at = min(suspect_at, token.start())
+            elif (value in ("-u", "--user") or (has_redis and value == "-a")) and position + 1 < len(tokens):
+                next_token = tokens[position + 1]
+                if not next_token.group().startswith(_MARKER) and (
+                    value == "-a" or ":" in next_token.group()
+                ):
+                    suspect_at = min(suspect_at, next_token.start())
 
         # Only scan earlier URL candidates. Skip the entire token once it
         # has been checked, even if it contains thousands of :// markers.
@@ -72,7 +111,7 @@ def mask_secrets(text):
                 break
             url_at = line.find("://", token_end, suspect_at)
 
-        if suspect_at < len(line):
+        if suspect_at < len(line) and not following:
             while suspect_at > 0 and not line[suspect_at - 1].isspace():
                 suspect_at -= 1
             carriage_returns = line.count("\r", suspect_at)

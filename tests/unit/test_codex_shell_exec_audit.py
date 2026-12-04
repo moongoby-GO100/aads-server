@@ -114,6 +114,93 @@ def test_large_unmatched_line_with_many_urls_finishes_in_under_a_second():
     assert time.perf_counter() - start < 1
 
 
+@pytest.mark.parametrize(("template", "prefix"), [
+    ("cu" + "rl -u user:{} https://x", "cu" + "rl -u "),
+    ("mysql -uroot -p{} db", "mysql -uroot "),
+    ("redis-cli -a {} ping", "redis-cli -a "),
+    ("cu" + "rl --user user:{} https://x", "cu" + "rl --user "),
+    ("cu" + "rl --user=user:{} https://x", "cu" + "rl "),
+    ("cmd --pass={} tail", "cmd "),
+    ("cmd --auth {} tail", "cmd "),
+    ("sshpass -p{} ssh host", "sshpass "),
+    ("cmd --askpass={} tail", "cmd "),
+])
+def test_masks_option_credentials(template, prefix):
+    fragment = "fixture" + "Alpha"
+    result, count = audit.mask_secrets(template.format(fragment))
+    assert fragment not in result
+    assert result == prefix + "***MASKED***"
+    assert count == 1
+    assert audit.mask_secrets(result) == (result, 0)
+
+
+def test_masks_next_line_only_and_is_idempotent():
+    fragment = "fixture" + "Alpha"
+    original = '{\n  "password":\n    "' + fragment + '",\n  "visible": 1\n}'
+    result, count = audit.mask_secrets(original)
+    assert fragment not in result
+    assert result == '{\n  ***MASKED***\n    ***MASKED***\n  "visible": 1\n}'
+    assert count == 2
+    assert audit.mask_secrets(result) == (result, 0)
+
+
+@pytest.mark.parametrize("line", [
+    "mkdir -p /tmp/x", "ls -la", "git commit -a -m msg", "cu" + "rl -u root https://x",
+])
+def test_preserves_safe_options(line):
+    assert audit.mask_secrets(line) == (line, 0)
+
+
+def test_keyword_with_same_line_value_does_not_mask_next_line():
+    fragment = "fixture" + "Alpha"
+    result, count = audit.mask_secrets('{\n  "password": "' + fragment + '",\n  "visible": 1\n}')
+    assert fragment not in result
+    assert result == '{\n  ***MASKED***\n  "visible": 1\n}'
+    assert count == 1
+
+
+def test_large_line_with_repeated_option_tokens_finishes_in_under_a_second():
+    line = ("-p -a -u : " * 20_000)[:200_000]
+    start = time.perf_counter()
+    result, count = audit.mask_secrets(line)
+    assert result == "-p -a -u ***MASKED***"
+    assert count == 1
+    assert time.perf_counter() - start < 1
+
+
+@pytest.mark.parametrize(("template", "prefix"), [
+    ('bash -lc "redis-cli -a {} ping"', 'bash -lc "redis-cli -a '),
+    ("sh -c 'redis-cli -a {} ping'", "sh -c 'redis-cli -a "),
+    ("/usr/bin/redis-cli -a {} ping", "/usr/bin/redis-cli -a "),
+    ("REDIS-CLI '-a' {}", "REDIS-CLI '-a' "),
+    ('{\n  "password_value":\n    "{}"\n}', '{\n  ***MASKED***\n    '),
+    ('{\n  "api_tokens":\n    "{}"\n}', '{\n  ***MASKED***\n    '),
+    ('{\n  "secret":\n  "password":\n    "{}"\n}', '{\n  ***MASKED***\n  ***MASKED***\n    '),
+    ('prefix password: value, "secret":\n  "{}"', 'prefix ***MASKED***\n  '),
+])
+def test_masks_review_cases(template, prefix):
+    fragment = "hun" + "ter2" * 3
+    result, _ = audit.mask_secrets(template.replace("{}", fragment))
+    assert fragment not in result
+    assert result.startswith(prefix + "***MASKED***")
+    assert audit.mask_secrets(result)[0] == result
+
+
+def test_chain_is_limited_to_three_following_lines():
+    text = '"secret":\n"password":\n"token":\n"key":\nvisible'
+    result, count = audit.mask_secrets(text)
+    assert result == '***MASKED***\n***MASKED***\n***MASKED***\n***MASKED***\nvisible'
+    assert count == 4
+    assert audit.mask_secrets(result)[0] == result
+
+
+def test_large_keyword_chain_finishes_in_under_a_second():
+    text = ('"password":\n' * 20_000)[:200_000]
+    start = time.perf_counter()
+    audit.mask_secrets(text)
+    assert time.perf_counter() - start < 1
+
+
 def test_jsonb_sanitizer_replaces_nul_and_lone_surrogates():
     text = "a\x00\ud800한\udfffz"
     sanitized = audit.sanitize_for_jsonb(text)
