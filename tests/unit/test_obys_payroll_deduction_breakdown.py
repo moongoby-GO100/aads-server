@@ -60,15 +60,15 @@ Object.assign(raw,{tax_withholding:null,insurance_deduction:null,other_deduction
 renderPeopleV41(configs.payroll);
 assert(detail().includes(detailTotal('-')));
 assert.equal(page.innerHTML.split(deductionCell('-')).length-1,2);
-assert(summary().includes('<small>공제 합계</small><strong>300,000원</strong><span>미집계 1건</span>'));
-assert(payrollSummaryHtmlV41([configs.payroll.data[0]],'2026-11').includes('<small>공제 합계</small><strong>-</strong><span>미집계 1건</span>'));
-console.log("PASS (e) 세 공제 필드 null → '-' · 상단 합계 미집계 1건");
+assert(summary().includes('<small>공제 합계</small><strong>300,000원</strong><span>공제 정보 없음 1건</span>'));
+assert(payrollSummaryHtmlV41([configs.payroll.data[0]],'2026-11').includes('<small>공제 합계</small><strong>-</strong><span>공제 정보 없음 1건</span>'));
+console.log("PASS (e) 세 공제 필드 null → '-' · 상단 합계 공제 정보 없음 1건");
 
 Object.assign(raw,{tax_withholding:110000,insurance_deduction:null,other_deduction:0});
 renderPeopleV41(configs.payroll);
 assert(detail().includes(detailTotal('-')));
 assert.equal(page.innerHTML.split(deductionCell('-')).length-1,2);
-assert(summary().includes('<small>공제 합계</small><strong>300,000원</strong><span>미집계 1건</span>'));
+assert(summary().includes('<small>공제 합계</small><strong>300,000원</strong><span>공제 정보 없음 1건</span>'));
 for(const invalid of ['', '  ', false, [], '잘못된 금액']){
   const fields={...raw,insurance_deduction:invalid};
   assert.equal(payrollDeductionTotalV41(fields),null);
@@ -80,7 +80,7 @@ raw.total_deductions=0;
 renderPeopleV41(configs.payroll);
 assert(detail().includes(detailTotal('0원')));
 assert(page.innerHTML.includes(deductionCell('0원')));
-assert(!summary().includes('미집계'));
+assert(!summary().includes('공제 정보 없음'));
 console.log("PASS (g) 명시 total_deductions=0 → '0원'");
 '''
 
