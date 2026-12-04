@@ -53,6 +53,8 @@ from typing import Any, Dict, List, Optional
 
 import structlog
 
+from app.services.session_auto_approve_policy import OPT_IN_TOOLS
+
 logger = structlog.get_logger()
 
 GATE_SOURCE = "next_step"
@@ -186,10 +188,11 @@ def approval_class(step: Dict[str, Any]) -> tuple[str, str]:
         str(step.get(k) or "") for k in ("title", "detail"))).lower()
     tool = str(step.get("tool") or "").strip().lower()
     risk = str(step.get("risk") or "low").strip().lower()
+    structured_opt_in = tool in OPT_IN_TOOLS and "tool_input" in step
     if risk == "critical":
         return "ceo", "risk=critical"
     paths = re.findall(r"(?<![a-z0-9])/[^\s`'\";,()]+", raw)
-    cleanup = ("git worktree remove" in raw and bool(paths)
+    cleanup = (not structured_opt_in and "git worktree remove" in raw and bool(paths)
                and all(re.fullmatch(r"/tmp/aads-wt-runner-[0-9a-f]{8}", p) for p in paths)
                and not re.search(r"/(?:root|home|var|opt|etc|srv)/", raw))
     if tool in (*ALWAYS_CARD_TOOLS, "write_remote_file", "patch_remote_file",
@@ -241,6 +244,8 @@ def approval_class(step: Dict[str, Any]) -> tuple[str, str]:
     if tool == "deploy_safe" or any(_normalize_text(w) in compact for w in (
             *ALWAYS_CARD_KEYWORDS["deploy_restart"], "bluegreen", "릴리스")):
         return "release", "deploy_restart"
+    if structured_opt_in:
+        return "approve", f"tool={tool}"
     return "auto", "auto_class"
 
 
@@ -467,7 +472,7 @@ async def _current_bubble_id(conn, session_id: str) -> Optional[str]:
     return row or None
 
 
-def _normalize(step: Any, index: int, *, preserve_detail: bool = False) -> Optional[Dict[str, str]]:
+def _normalize(step: Any, index: int, *, preserve_detail: bool = False) -> Optional[Dict[str, Any]]:
     """제안 하나를 정리한다. 제목이 없으면 버린다."""
     if not isinstance(step, dict):
         return None
@@ -477,11 +482,8 @@ def _normalize(step: Any, index: int, *, preserve_detail: bool = False) -> Optio
     risk = str(step.get("risk") or "low").lower()
     if risk not in _RISK_LEVELS:
         risk = "high"
-    explicit_card = _requires_explicit_card({
-        "title": title, "detail": str(step.get("detail") or ""),
-        "tool": str(step.get("tool") or ""), "risk": risk,
-    })
-    if explicit_card and risk != "critical":
+    category, reason = approval_class(step)
+    if category in ("ceo", "release") and risk != "critical":
         risk = "high"
     return {
         "title": title[:200],
@@ -494,11 +496,12 @@ def _normalize(step: Any, index: int, *, preserve_detail: bool = False) -> Optio
         "risk": risk,
         "original_risk": str(step.get("risk") or "low"),
         "original_tool": str(step.get("tool") or ""),
-        "reason": approval_class(step)[1],
-        "approval_class": approval_class(step)[0],
+        "reason": reason,
+        "approval_class": category,
         "index": str(index + 1),
-        "explicit_card": "1" if explicit_card else "0",
+        "explicit_card": "1" if category != "auto" else "0",
         "preserve_detail": "1" if preserve_detail else "0",
+        **{key: step[key] for key in ("tool_input", "estimated_cost_usd") if key in step},
     }
 
 
@@ -519,8 +522,53 @@ def _summary_of(step: Dict[str, str], context: str) -> str:
     return summary if step.get("preserve_detail") == "1" else summary[:1000]
 
 
+def _card_policy_metadata(step: Dict[str, Any]) -> Dict[str, Any]:
+    tool = str(step.get("original_tool", step["tool"])).strip().lower()
+    metadata: Dict[str, Any] = {
+        "policy_tool_raw": tool,
+        "policy_class_reason": step.get("reason") or approval_class(step)[1],
+    }
+    inp = step.get("tool_input")
+    if tool == "pipeline_runner_submit":
+        inp = inp if isinstance(inp, dict) else {}
+        instruction = inp.get("instruction")
+        instruction = instruction if isinstance(instruction, str) else ""
+        push_only, deploy_policy = False, None
+        for line in instruction.splitlines():
+            name, separator, value = line.strip().partition(":")
+            if not separator:
+                continue
+            if name == "PUSH_ONLY" and value.strip() == "true":
+                push_only = True
+            if name == "DEPLOY_POLICY" and deploy_policy is None:
+                deploy_policy = value.strip()
+        metadata["runner_policy"] = {
+            "push_only": push_only,
+            "deploy_policy": deploy_policy,
+            "mentions_migration": "migrations/" in instruction,
+            "project": inp.get("project"),
+        }
+    elif tool == "canonical_document_register":
+        from app.services.tool_registry import _TOOLS
+
+        # Registration always creates a draft. An undeclared argument may
+        # express a request to review or approve it, so keep it manual.
+        schema = _TOOLS[tool]["input_schema"]["properties"]
+        extra_fields = inp.keys() - schema.keys() if isinstance(inp, dict) else set()
+        metadata["doc_policy"] = {
+            "draft": isinstance(inp, dict) and not extra_fields,
+            "approval_requested": any(
+                part in str(field).lower() for field in extra_fields
+                for part in ("approval", "approve", "review")
+            ),
+        }
+    if tool in OPT_IN_TOOLS and step.get("estimated_cost_usd") is not None:
+        metadata["estimated_cost_usd"] = str(step["estimated_cost_usd"])
+    return metadata
+
+
 async def _create_or_reuse_card(
-    conn, tid: str, session_id: str, step: Dict[str, str], context: str,
+    conn, tid: str, session_id: str, step: Dict[str, Any], context: str,
     bubble_id: str, project: str, reason: str = "",
 ) -> Dict[str, str]:
     """승인 카드를 만들거나, 같은 제안의 대기 카드를 재사용한다."""
@@ -560,16 +608,16 @@ async def _create_or_reuse_card(
                 -- 프로젝트를 같이 남긴다. 승인 화면이 "이 프로젝트
                 -- 전체" 를 눌러도 여기가 비어 있으면 다음 카드가
                 -- 그 승인을 찾지 못한다(2026-09-17).
-                jsonb_build_object('scope', 'single_call',
-                                   'project', $9::text, 'policy_tool', $10::text,
-                                   'target', $11::jsonb),
+                $9::jsonb || jsonb_build_object('scope', 'single_call',
+                                               'project', $10::text, 'policy_tool', $11::text,
+                                               'target', $12::jsonb),
                 1, now() + interval '24 hours', now(), $7, 'approve',
                 NULLIF($8, '')::uuid)
         RETURNING id::text
         """,
         tid, work_key, ACTION_TYPE, _summary_of(step, context),
         step["risk"], session_id, GATE_SOURCE, bubble_id or "",
-        project, policy_tool_for_step(step), json.dumps(target),
+        json.dumps(_card_policy_metadata(step)), project, policy_tool_for_step(step), json.dumps(target),
     )
     if not new_id:
         raise RuntimeError("card insert returned no id")
@@ -700,7 +748,7 @@ async def propose(
 
     pool = get_pool()
     cards: List[Dict[str, str]] = []
-    auto: List[Dict[str, str]] = []
+    auto: List[Dict[str, Any]] = []
     duplicates: List[Dict[str, str]] = []
 
     async with pool.acquire() as conn:
@@ -776,6 +824,7 @@ async def propose(
     auto_enqueue_failed = 0
     if auto:
         for item in auto:
+            tool_input = item.pop("tool_input", None)
             prompt = (
                 "[시스템] 사전 승인 범위에 포함된 다음 단계입니다. 지금 수행하세요.\n\n"
                 f"{_summary_of(item, context)}\n\n"
@@ -785,6 +834,11 @@ async def propose(
             )
             if item.get("approval_request_id"):
                 prompt = "[session_policy_approval] " + item["approval_request_id"] + "\n" + prompt
+                if item["approval_class"] == "approve":
+                    prompt += (
+                        "\n\n승인된 도구와 입력을 그대로 사용하세요.\n"
+                        + json.dumps({"tool": item["original_tool"].strip().lower(), "tool_input": tool_input})
+                    )
             prompt += "\n" + NEXT_STEP_METADATA_PREFIX + json.dumps({
                 "risk": item["original_risk"], "tool": item["original_tool"],
             }, ensure_ascii=False) + "\n"

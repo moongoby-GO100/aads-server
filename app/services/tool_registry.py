@@ -4061,6 +4061,17 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
                                     "미션·골 승인이 덮는지 확인해 중복 질문을 건너뜁니다."
                                 ),
                             },
+                            "tool_input": {
+                                "type": "object",
+                                "description": (
+                                    "이 단계에서 사용할 도구의 입력. 러너 제출은 project와 instruction, "
+                                    "정본 초안 등록은 canonical_document_register의 입력을 넣습니다."
+                                ),
+                            },
+                            "estimated_cost_usd": {
+                                "type": "number", "minimum": 0,
+                                "description": "이 단계의 예상 비용(USD).",
+                            },
                             "rollback": {
                                 "type": "string",
                                 "description": "되돌리는 방법. 읽기·조사면 비워 두십시오.",

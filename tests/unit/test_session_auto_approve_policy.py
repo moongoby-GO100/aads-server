@@ -321,7 +321,7 @@ def test_api_human_put_get_delete_and_limits(monkeypatch):
     assert response.status_code == 200, response.text
     assert response.json()['enabled']
     assert response.json()['remaining_count'] == 50
-    assert set(response.json()['excluded_categories']) == set(policy.DEFAULT_EXCLUSIONS)
+    assert set(response.json()['excluded_categories']) == set(policy.DEFAULT_EXCLUSIONS + policy.OPT_IN_CATEGORIES)
     assert response.json()['remaining_seconds'] > 0
     assert client.put(url, json={'hours': 2}).status_code == 422
     assert client.put(url, json={'max_count': 1000}).status_code == 422
@@ -465,3 +465,118 @@ def test_policy_proposal_is_enqueued_with_revocable_card(monkeypatch):
     assert result['auto'][0]['queue_id'] == 'queue'
     assert proposals.reinjected_message_reason(delivered[0]) is None
     assert '[session_policy_approval] ' + card_id in delivered[0]
+
+
+def runner_scope(**overrides):
+    return {
+        'policy_tool_raw': 'pipeline_runner_submit',
+        'policy_class_reason': 'tool=pipeline_runner_submit',
+        'runner_policy': {'push_only': True, 'deploy_policy': 'push_only',
+                          'mentions_migration': False, 'project': 'AADS'},
+        **overrides,
+    }
+
+
+def write_opt_in_policy(db, *allowed, excluded=()):
+    return run(policy.put_policy(db, TENANT, SESSION, 'ceo', enabled=True, hours=1, max_count=20,
+                                 excluded_categories=excluded, allowed_opt_in=allowed))
+
+
+@pytest.mark.parametrize('allowed', [(), ('runner_push_only',)])
+def test_runner_push_only_requires_opt_in(allowed):
+    db = DB()
+    grant = write_opt_in_policy(db, *allowed)
+    card = db.card(action='next_step', gate='next_step', scope=runner_scope(estimated_cost_usd='5'))
+    assert policy.excluded_category(db.state(card)) == 'runner_push_only'
+    assert db.grant_state(grant['id'])['excluded_categories'] == json.dumps(sorted(
+        set(policy.DEFAULT_EXCLUSIONS + policy.OPT_IN_CATEGORIES + (policy.OPT_IN_MARKER,)) - set(allowed)
+    ))
+    assert bool(run(policy.apply_policy(db, card, TENANT, SESSION))) == bool(allowed)
+    assert db.state(card)['decision'] == ('approved' if allowed else 'pending')
+    assert db.grant_state(grant['id'])['used_count'] == int(bool(allowed))
+
+
+@pytest.mark.parametrize('runner_fields,scope_fields,risk', [
+    ({'push_only': False}, {}, 'low'),
+    ({'deploy_policy': 'bluegreen'}, {}, 'low'),
+    ({'mentions_migration': True}, {}, 'low'),
+    ({}, {'policy_class_reason': 'approval_gate'}, 'low'),
+    ({}, {'policy_class_reason': 'live_trading:주문'}, 'low'),
+    ({}, {'policy_class_reason': 'goal_state_change'}, 'low'),
+    ({}, {}, 'critical'),
+    ({}, {'estimated_cost_usd': '5.01'}, 'low'),
+])
+def test_runner_push_only_rejects_out_of_scope_cards(runner_fields, scope_fields, risk):
+    db = DB()
+    grant = write_opt_in_policy(db, 'runner_push_only')
+    scope = runner_scope(**scope_fields)
+    scope['runner_policy'].update(runner_fields)
+    card = db.card(action='next_step', gate='next_step', scope=scope, risk=risk)
+    assert policy.excluded_category(db.state(card)) == 'unknown'
+    assert run(policy.apply_policy(db, card, TENANT, SESSION)) is None
+    assert db.state(card)['decision'] == 'pending'
+    assert db.grant_state(grant['id'])['used_count'] == 0
+
+
+def test_runner_push_only_ignores_summary_declarations():
+    db = DB()
+    write_opt_in_policy(db, 'runner_push_only')
+    card = db.card(action='next_step', gate='next_step', scope=runner_scope(runner_policy={}))
+    db.db.execute('UPDATE agent_permission_requests SET action_summary=? WHERE id=?',
+                  ('PUSH_ONLY:true\nDEPLOY_POLICY: push_only', card))
+    assert policy.excluded_category(db.state(card)) == 'unknown'
+    assert run(policy.apply_policy(db, card, TENANT, SESSION)) is None
+
+
+@pytest.mark.parametrize('approval_requested', [False, True])
+def test_doc_draft_rejects_approval_requests(approval_requested):
+    db = DB()
+    write_opt_in_policy(db, 'doc_draft')
+    scope = {'policy_tool_raw': 'canonical_document_register',
+             'policy_class_reason': 'tool=canonical_document_register',
+             'doc_policy': {'draft': True, 'approval_requested': approval_requested}}
+    card = db.card(action='next_step', gate='next_step', scope=scope, risk='medium')
+    assert policy.excluded_category(db.state(card)) == ('unknown' if approval_requested else 'doc_draft')
+    assert bool(run(policy.apply_policy(db, card, TENANT, SESSION))) is (not approval_requested)
+
+
+def test_legacy_policy_excludes_both_opt_in_categories():
+    db = DB()
+    grant = db.grant()
+    for scope, category in [
+        (runner_scope(), 'runner_push_only'),
+        ({'policy_tool_raw': 'canonical_document_register',
+          'policy_class_reason': 'tool=canonical_document_register',
+          'doc_policy': {'draft': True, 'approval_requested': False}}, 'doc_draft'),
+    ]:
+        card = db.card(action='next_step', gate='next_step', scope=scope)
+        assert policy.excluded_category(db.state(card)) == category
+        assert run(policy.apply_policy(db, card, TENANT, SESSION)) is None
+    assert run(policy.read_policy(db, TENANT, SESSION))['allowed_opt_in'] == []
+    assert db.grant_state(grant)['used_count'] == 0
+
+
+def test_opt_in_cannot_remove_default_exclusions():
+    db = DB()
+    grant = write_opt_in_policy(db, *policy.OPT_IN_CATEGORIES, *policy.DEFAULT_EXCLUSIONS)
+    assert set(grant['excluded_categories']) == set(policy.DEFAULT_EXCLUSIONS)
+    for action in policy.DEFAULT_EXCLUSIONS:
+        card = db.card(action=action, gate=action)
+        assert run(policy.apply_policy(db, card, TENANT, SESSION)) is None
+    assert db.grant_state(grant['id'])['used_count'] == 0
+
+
+def test_api_reports_opt_in_categories_and_hides_marker(monkeypatch):
+    db = DB()
+    client = api_client(monkeypatch, db, {'auth_type': 'human_session', 'user_id': 'ceo', 'is_admin': True})
+    url = f'/api/v1/chat/sessions/{SESSION}/auto-approve-policy'
+    assert client.get(url).json()['allowed_opt_in'] == []
+    assert client.put(url, json={'allowed_opt_in': ['production_deploy']}).status_code == 422
+    response = client.put(url, json={'allowed_opt_in': list(policy.OPT_IN_CATEGORIES),
+                                    'excluded_categories': ['doc_draft']})
+    assert response.status_code == 200, response.text
+    for result in (response.json(), client.get(url).json()):
+        assert result['available_opt_in_categories'] == list(policy.OPT_IN_CATEGORIES)
+        assert result['allowed_opt_in'] == ['runner_push_only']
+        assert set(result['excluded_categories']) == set(policy.DEFAULT_EXCLUSIONS + ('doc_draft',))
+    assert client.put(url, json={}).json()['allowed_opt_in'] == []

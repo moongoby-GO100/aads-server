@@ -7,6 +7,9 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
 DEFAULT_EXCLUSIONS = ("production_deploy", "db_write", "live_trading", "cost_over_5", "external_send")
+OPT_IN_CATEGORIES = ("runner_push_only", "doc_draft")
+OPT_IN_MARKER = "opt_in:v1"
+OPT_IN_TOOLS = ("pipeline_runner_submit", "canonical_document_register")
 # These names denote tools whose implementation cannot deploy, write DB rows,
 # place orders or send messages. Generic shell/browser/proposal text is unknown.
 READ_ACTIONS = frozenset({
@@ -64,31 +67,52 @@ def excluded_category(card):
         return CATEGORY_ACTIONS[action]
     if gate in DEFAULT_EXCLUSIONS:
         return gate
+    next_step = gate == "next_step" and action == "next_step"
+    raw_tool = scope.get("policy_tool_raw")
+    opt_in_card = next_step and raw_tool in OPT_IN_TOOLS
     if scope.get("estimated_cost_usd") is not None:
         try:
             cost = Decimal(str(scope["estimated_cost_usd"]))
             if not cost.is_finite() or cost < 0:
                 return "unknown"
             if cost > 5:
-                return "cost_over_5"
+                return "unknown" if opt_in_card else "cost_over_5"
         except (InvalidOperation, ValueError):
             return "unknown"
     if card.get("tier") != "approve" or card.get("risk_level") not in {"low", "medium"}:
         return "unknown"
     # next_step is an envelope, never a safe action by itself. Its tool is
     # persisted by the server producer, not inferred from action_summary.
-    if gate == "next_step" and action == "next_step":
+    if next_step:
         action = scope.get("policy_tool")
     elif gate != "general":
         return "unknown"
     if action in CATEGORY_ACTIONS:
         return CATEGORY_ACTIONS[action]
-    return "read_only" if action in READ_ACTIONS else "unknown"
+    if action in READ_ACTIONS:
+        return "read_only"
+    if not opt_in_card or scope.get("policy_class_reason") != f"tool={raw_tool}":
+        return "unknown"
+    if raw_tool == "pipeline_runner_submit":
+        runner = scope.get("runner_policy")
+        if (isinstance(runner, dict) and runner.get("push_only") is True
+                and runner.get("deploy_policy") == "push_only"
+                and runner.get("mentions_migration") is False):
+            return "runner_push_only"
+    else:
+        doc = scope.get("doc_policy")
+        if (isinstance(doc, dict) and doc.get("draft") is True
+                and doc.get("approval_requested") is False):
+            return "doc_draft"
+    return "unknown"
 
 
 def is_excluded(card, exclusions):
     category = excluded_category(card)
-    return category == "unknown" or category in set(DEFAULT_EXCLUSIONS) | set(exclusions)
+    exclusions = set(exclusions)
+    if OPT_IN_MARKER not in exclusions:
+        exclusions.update(OPT_IN_CATEGORIES)
+    return category == "unknown" or category in DEFAULT_EXCLUSIONS or category in exclusions
 
 
 async def disable_spent(conn, tenant_id, session_id):
@@ -166,20 +190,26 @@ async def read_policy(conn, tenant_id, session_id):
            ORDER BY decided_at DESC, id DESC LIMIT 10""", tenant_id, str(session_id),
     )
     result = dict(row) if row else {}
+    exclusions = result.get("excluded_categories", DEFAULT_EXCLUSIONS)
     seconds = max(0, int((result["expires_at"] - datetime.now(timezone.utc)).total_seconds())) if row else 0
     remaining = max(0, result["max_count"] - result["used_count"]) if row else 0
     result.update(
         enabled=bool(result.get("enabled") and seconds > 0 and remaining > 0),
         remaining_count=remaining, remaining_seconds=seconds,
-        excluded_categories=list(result.get("excluded_categories", DEFAULT_EXCLUSIONS)),
+        excluded_categories=[category for category in exclusions if category != OPT_IN_MARKER],
+        available_opt_in_categories=list(OPT_IN_CATEGORIES),
+        allowed_opt_in=[category for category in OPT_IN_CATEGORIES
+                        if OPT_IN_MARKER in exclusions and category not in exclusions],
         recent_auto_approvals=[dict(item) for item in recent],
     )
     return result
 
 
-async def put_policy(conn, tenant_id, session_id, user_id, *, enabled, hours, max_count, excluded_categories):
+async def put_policy(conn, tenant_id, session_id, user_id, *, enabled, hours, max_count,
+                     excluded_categories, allowed_opt_in=()):
     # The unique session row serializes renewal against count reservations.
-    exclusions = sorted(set(DEFAULT_EXCLUSIONS) | set(excluded_categories))
+    exclusions = sorted(set(DEFAULT_EXCLUSIONS) | set(excluded_categories)
+                        | (set(OPT_IN_CATEGORIES) - set(allowed_opt_in)) | {OPT_IN_MARKER})
     async with conn.transaction():
         await conn.execute(
             """INSERT INTO session_auto_approve_policies

@@ -1,5 +1,6 @@
 """승인 3단계와 카드 생성 전 중복 차단 계약."""
 import asyncio
+import json
 import re
 from unittest.mock import AsyncMock
 
@@ -106,6 +107,68 @@ def setup(monkeypatch, **kwargs):
 
 def propose(step, **kwargs):
     return asyncio.run(nsp.propose('session', [step], tenant_id='tenant', **kwargs))
+
+
+@pytest.mark.parametrize('instruction,push_only,deploy_policy,mentions_migration', [
+    ('  PUSH_ONLY: true  \n\tDEPLOY_POLICY: push_only\nDEPLOY_POLICY: bluegreen', True, 'push_only', False),
+    ('메모 PUSH_ONLY: true\nPUSH_ONLY: true # 주석\nDEPLOY_POLICY: push_only', False, 'push_only', False),
+    ('PUSH_ONLY:true\nDEPLOY_POLICY: bluegreen\nDEPLOY_POLICY: push_only\nmigrations/a.sql', True, 'bluegreen', True),
+])
+def test_runner_card_persists_structured_policy(monkeypatch, instruction, push_only, deploy_policy, mentions_migration):
+    conn = setup(monkeypatch)
+    result = propose(dict(title='러너 작업', detail='PUSH_ONLY:true', tool=' Pipeline_Runner_Submit ',
+                          risk='medium', tool_input={'project': 'GO100', 'instruction': instruction},
+                          estimated_cost_usd=5.01))
+    assert result['auto'] == []
+    assert result['cards'] == [{'id': 'new-id', 'title': '러너 작업', 'reason': 'tool=pipeline_runner_submit'}]
+    sql, args = conn.inserts[0]
+    assert '$9::jsonb || jsonb_build_object' in sql
+    assert args[4] == 'medium'
+    assert args[-2] == ''
+    assert json.loads(args[8]) == {
+        'policy_tool_raw': 'pipeline_runner_submit',
+        'policy_class_reason': 'tool=pipeline_runner_submit',
+        'runner_policy': {'push_only': push_only, 'deploy_policy': deploy_policy,
+                          'mentions_migration': mentions_migration, 'project': 'GO100'},
+        'estimated_cost_usd': '5.01',
+    }
+
+
+@pytest.mark.parametrize('extras,approval_requested', [({}, False), ({'request_approval': True}, True)])
+def test_document_card_persists_draft_policy(monkeypatch, extras, approval_requested):
+    conn = setup(monkeypatch)
+    result = propose(dict(title='운영 안내서 초안 등록', tool='canonical_document_register', tool_input={
+        'project': 'AADS', 'document_key': 'operations-guide', 'title': '운영 안내서', 'kind': 'reference',
+        'change_summary': '운영 안내서의 초안을 등록합니다', 'content': '안내서', **extras,
+    }))
+    assert len(result['cards']) == 1
+    metadata = json.loads(conn.inserts[0][1][8])
+    assert metadata == {
+        'policy_tool_raw': 'canonical_document_register',
+        'policy_class_reason': 'tool=canonical_document_register',
+        'doc_policy': {'draft': not approval_requested, 'approval_requested': approval_requested},
+    }
+
+
+def test_approved_structured_proposal_passes_input_to_reaction(monkeypatch):
+    from app.services import chat_service, session_auto_approve_policy
+
+    setup(monkeypatch)
+    monkeypatch.setattr(session_auto_approve_policy, 'try_apply_policy', AsyncMock(
+        return_value={'decided_by': 'policy:grant'}))
+    tool_input = {'project': 'AADS', 'instruction': 'PUSH_ONLY:true\nDEPLOY_POLICY: push_only'}
+    result = propose(dict(title='러너 작업', tool='pipeline_runner_submit', tool_input=tool_input))
+    assert result['auto_fired'] == 1
+    message = chat_service.enqueue_next_step_reaction.await_args.args[1]
+    assert '[session_policy_approval] new-id' in message
+    assert json.dumps({'tool': 'pipeline_runner_submit', 'tool_input': tool_input}) in message
+    assert nsp.reinjected_message_reason(message) is None
+
+
+def test_structured_runner_cannot_use_worktree_cleanup_bypass():
+    step = {'title': 'git worktree remove /tmp/aads-wt-runner-b390662e',
+            'tool': 'pipeline_runner_submit', 'tool_input': {'instruction': '러너 제출'}}
+    assert nsp.approval_class(step) == ('ceo', 'destructive_delete')
 
 
 @pytest.mark.parametrize('require_card', [False, True])

@@ -1169,7 +1169,9 @@ class SessionAutoApprovePolicyIn(BaseModel):
     max_count: Literal[20, 50, 100] = 20
     excluded_categories: List[Literal[
         "production_deploy", "db_write", "live_trading", "cost_over_5", "external_send", "read_only",
+        "runner_push_only", "doc_draft",
     ]] = Field(default_factory=list)
+    allowed_opt_in: List[Literal["runner_push_only", "doc_draft"]] = Field(default_factory=list)
 
 
 async def _auto_approve_session(session_id, context):
