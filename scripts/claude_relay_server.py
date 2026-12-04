@@ -47,6 +47,14 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 from scripts import account_login  # noqa: E402
+try:
+    import scripts.codex_shell_exec_audit as codex_shell_exec_audit
+except ModuleNotFoundError as exc:
+    if exc.name != "scripts.codex_shell_exec_audit":
+        raise
+    # A host relay can receive individual files ahead of a full checkout.
+    codex_shell_exec_audit = None
+    logger.warning("codex_shell_audit_module_unavailable")
 from scripts.claude_model_contract import (  # noqa: E402
     CONTRACT_VERSION, EXACT_MODEL_IDS, ModelObservation, resolve_relay_model as resolve_model, session_key,
 )
@@ -1426,7 +1434,7 @@ async def _iter_ndjson_lines(stream, timeout_sec, chunk_size=16384, max_line_siz
         yield tail
 
 
-def _parse_codex_tool_event(event, session_id=""):
+def _parse_codex_tool_event(event, session_id="", *, shell_starts=None):
     """Codex --json 이벤트 → 표준 tool_use/tool_result 변환.
 
     Codex 실제 스키마 (2026-04-17 실측):
@@ -1507,6 +1515,9 @@ def _parse_codex_tool_event(event, session_id=""):
     # frontend/tool loop would surface unknown_tool:bash errors.
     if evt_type == "item.started" and item_type == "command_execution":
         command = item.get("input", "") or item.get("command", "")
+        item_id = item.get("id")
+        if shell_starts is not None and isinstance(item_id, str) and item_id:
+            shell_starts[item_id] = (command, datetime.now(timezone.utc))
         return {
             "type": "thinking",
             "thinking": "[명령 실행 시작] %s" % str(command)[:240],
@@ -1515,6 +1526,19 @@ def _parse_codex_tool_event(event, session_id=""):
     if evt_type == "item.completed" and item_type == "command_execution":
         output = item.get("aggregated_output", "") or ""
         exit_code = item.get("exit_code", 0)
+        if shell_starts is not None and codex_shell_exec_audit is not None:
+            try:
+                item_id = item.get("id")
+                command, started_at = None, None
+                if isinstance(item_id, str) and item_id:
+                    command, started_at = shell_starts.pop(item_id, (None, None))
+                command = command or item.get("input") or item.get("command") or ""
+                codex_shell_exec_audit.record_command_execution(
+                    session_id, str(command), item.get("exit_code"), str(output),
+                    started_at=started_at, finished_at=datetime.now(timezone.utc), item_id=item_id,
+                )
+            except Exception:
+                logger.warning("codex_shell_audit_event_failed")
         status = "실패" if exit_code else "완료"
         return {
             "type": "thinking",
@@ -2653,6 +2677,7 @@ async def handle_codex_stream(request):
             # Genspark 프록시 리다이렉트 차단 — ChatGPT Plus OAuth(auth.json) 직접 사용
             proc_env.pop("OPENAI_BASE_URL", None)
             proc_env.pop("OPENAI_API_KEY", None)
+            proc_env.pop("CODEX_SHELL_AUDIT_HMAC_KEY", None)
             proc_env["AADS_SESSION_ID"] = session_id or "default"
             if plan_mode:
                 proc_env["AADS_RESPONSE_MODE"] = "plan"
@@ -2675,6 +2700,7 @@ async def handle_codex_stream(request):
             full_text = ""
             input_tokens = output_tokens = 0
             result_sent = False
+            shell_starts = {} if codex_shell_exec_audit is not None else None
             await _write_effort_ack(response, codex_effort)
             try:
                 proc.stdin.write(prompt.encode("utf-8"))
@@ -2686,7 +2712,7 @@ async def handle_codex_stream(request):
                     except json.JSONDecodeError:
                         continue
                     evt_type = event.get("type", "")
-                    tool_evt = _parse_codex_tool_event(event, session_id=session_id)
+                    tool_evt = _parse_codex_tool_event(event, session_id=session_id, shell_starts=shell_starts)
                     if tool_evt:
                         await _stream_write(response, json.dumps(tool_evt).encode() + b"\n")
                         continue
