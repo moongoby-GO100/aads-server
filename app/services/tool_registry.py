@@ -4112,7 +4112,7 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
                 },
                 "status": {
                     "type": "string",
-                    "description": "update 전용 상태.",
+                    "description": "update 또는 create 상태. completed는 reason에 완료 근거가 필요합니다.",
                     "enum": ["pending", "in_progress", "completed", "failed", "skipped"],
                 },
                 "current": {
@@ -4122,7 +4122,7 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
                 },
                 "reason": {
                     "type": "string",
-                    "description": "실패/건너뜀/상태변경 사유.",
+                    "description": "완료 시 커밋 SHA·runner id·DB 조회·명령 결과 등 근거를 공백 제외 10자 이상 입력. 실패/건너뜀 사유는 길이 제한 없음.",
                 },
                 "session_id": {
                     "type": "string",
@@ -4133,7 +4133,7 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
         },
         "input_examples": [
             {"action": "start", "todo_id": "00000000-0000-0000-0000-000000000000"},
-            {"action": "complete", "current": True},
+            {"action": "complete", "current": True, "reason": "커밋 abc1234 및 테스트 통과"},
             {"action": "create", "titles": ["배포 상태 확인", "헬스체크 보고"]},
         ],
     },

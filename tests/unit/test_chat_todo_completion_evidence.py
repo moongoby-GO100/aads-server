@@ -1,4 +1,5 @@
 """Response completion evidence and runner ownership regressions."""
+import json
 import uuid
 from unittest.mock import AsyncMock
 
@@ -133,3 +134,69 @@ def test_ordinary_failure_behavior_unchanged():
         result = evaluate("현황 조사", metadata, "실패했습니다", tools=[{"type": "tool_use", "tool_name": "read"}])
         assert result["completed_ids"] == []
         assert result["has_failure_signal"] is True
+
+
+class _CompletionConn:
+    def __init__(self, item):
+        self.item = item
+        self.writes = 0
+
+    async def fetchrow(self, query, *args):
+        if query.lstrip().startswith("SELECT"):
+            return self.item
+        assert query.lstrip().startswith("UPDATE")
+        self.writes += 1
+        self.item = {**self.item, "title": args[1], "status": args[2],
+                     "metadata": json.loads(args[3]), "completed_at": args[4]}
+        return self.item
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing_reason", ["", "기존 근거"])
+async def test_completion_gate_records_evidence_and_preserves_reason(monkeypatch, existing_reason):
+    session_id = uuid.uuid4()
+    item = {"id": str(uuid.uuid4()), "title": "기능 구현", "source": "user_turn",
+            "status": "in_progress", "metadata": {"reason": existing_reason}}
+    conn = _CompletionConn(item)
+    monkeypatch.setattr(svc, "list_todo_items", AsyncMock(return_value=[item]))
+    token = chat_service._current_todo_context.set({"session_id": str(session_id), "execution_id": str(uuid.uuid4())})
+    try:
+        await chat_service._apply_todo_completion_gate(
+            session_id=session_id, content="기능 구현 완료\n커밋 abc1234 테스트 통과", conn=conn,
+        )
+    finally:
+        chat_service._current_todo_context.reset(token)
+    metadata = conn.item["metadata"]
+    assert conn.item["status"] == "completed"
+    assert metadata["auto_judged"] is True
+    assert metadata["completion_evidence"] == "커밋 abc1234 테스트 통과"
+    assert metadata["reason"] == (existing_reason or "자동 판정: 커밋 abc1234 테스트 통과")
+
+
+@pytest.mark.asyncio
+async def test_completion_gate_records_tool_names(monkeypatch):
+    session_id = uuid.uuid4()
+    item = {"id": str(uuid.uuid4()), "title": "현황 조사", "source": "user_turn",
+            "status": "in_progress", "metadata": {"requires_tool": True}}
+    conn = _CompletionConn(item)
+    monkeypatch.setattr(svc, "list_todo_items", AsyncMock(return_value=[item]))
+    token = chat_service._current_todo_context.set({"session_id": str(session_id), "execution_id": str(uuid.uuid4())})
+    try:
+        await chat_service._apply_todo_completion_gate(
+            session_id=session_id, content="처리했습니다", conn=conn,
+            tools_called=[{"type": "tool_use", "tool_name": "query_database"}],
+        )
+    finally:
+        chat_service._current_todo_context.reset(token)
+    assert conn.item["metadata"]["completion_evidence"] == ["query_database"]
+    assert conn.item["metadata"]["reason"] == "자동 판정: query_database"
+
+
+@pytest.mark.asyncio
+async def test_system_update_completes_without_reason():
+    item = {"id": str(uuid.uuid4()), "title": "작업", "source": "runner_job",
+            "status": "in_progress", "metadata": {}}
+    conn = _CompletionConn(item)
+    result = await svc.update_todo_item(todo_id=item["id"], status="completed", conn=conn)
+    assert result["status"] == "completed"
+    assert conn.writes == 1

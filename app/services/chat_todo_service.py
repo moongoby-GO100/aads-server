@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import uuid
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any, Iterable, Optional
 
@@ -27,6 +28,11 @@ TODO_TERMINAL_STATUSES = (
 TODO_VALID_STATUSES = set(TODO_ACTIVE_STATUSES) | set(TODO_TERMINAL_STATUSES)
 DEFAULT_STALE_IN_PROGRESS_MINUTES = 120
 _MAX_STALE_PROMOTIONS = 3
+# The gate evaluates and completes items in the same async task. Keep its
+# evidence task-local because the gate's existing interface passes only IDs.
+_completion_evidence: ContextVar[dict[str, str | list[str]]] = ContextVar(
+    "todo_completion_evidence", default={}
+)
 
 _ACTION_HINTS = (
     "확인", "점검", "검증", "분석", "조사", "수정", "추가", "삭제", "생성", "작성",
@@ -481,6 +487,7 @@ def evaluate_todo_completion(
     generic_success = bool(normalized_response) and not response_indicates_failure(normalized_response)
     completed_ids: list[str] = []
     missing_items: list[dict[str, Any]] = []
+    completion_evidence: dict[str, str | list[str]] = {}
 
     for item in items:
         evidence_policy = is_evidence_required_todo(item)
@@ -495,13 +502,30 @@ def evaluate_todo_completion(
             matched = matched and response_has_completion_evidence(response_text)
         if evidence_policy == "ordinary" and not matched and metadata.get("is_generic") and generic_success:
             matched = True
-        if evidence_policy == "ordinary" and not matched and metadata.get("requires_tool") and tool_names and generic_success:
+        matched_by_tool = evidence_policy == "ordinary" and not matched and metadata.get("requires_tool") and tool_names and generic_success
+        if matched_by_tool:
             matched = True
         if matched:
-            completed_ids.append(str(item.get("id")))
+            todo_id = str(item.get("id"))
+            completed_ids.append(todo_id)
+            if matched_by_tool:
+                completion_evidence[todo_id] = sorted(tool_names)
+            else:
+                lines = [line.strip() for line in response_text.splitlines() if line.strip()]
+                if evidence_policy == "evidence_required":
+                    line = next((line for line in lines if response_has_completion_evidence(line)), response_text)
+                    anchor = re.search(r"커밋|\b(?:commit|sha|runner-|deploy)\b|배포", line)
+                    start = max(0, anchor.start() - 50) if anchor else 0
+                else:
+                    terms = [str(item.get("title") or ""), *(str(term) for term in match_terms)]
+                    line = next((line for line in lines if any(term and _normalize_text(term) in _normalize_text(line) for term in terms)), response_text)
+                    term = next((term for term in terms if term and term.lower() in line.lower()), "")
+                    start = max(0, line.lower().find(term.lower()) - 50) if term else 0
+                completion_evidence[todo_id] = line[start:start + 200]
         else:
             missing_items.append(dict(item))
 
+    _completion_evidence.set(completion_evidence)
     return {
         "completed_ids": completed_ids,
         "missing_items": missing_items,
@@ -1013,7 +1037,10 @@ async def update_todo_item(
             return None
         current_dict = dict(current)
         merged_metadata = _normalize_metadata(current_dict.get("metadata"))
-        merged_metadata.update(_normalize_metadata(metadata))
+        incoming_metadata = _normalize_metadata(metadata)
+        if incoming_metadata.get("auto_judged") and str(merged_metadata.get("reason") or "").strip():
+            incoming_metadata.pop("reason", None)
+        merged_metadata.update(incoming_metadata)
         merged_metadata = _append_audit(
             merged_metadata,
             action="update",
@@ -1233,10 +1260,19 @@ async def mark_complete(
     source: str = "completion_gate",
     conn: Any | None = None,
 ) -> Optional[dict[str, Any]]:
+    merged = _normalize_metadata(metadata)
+    evidence = _completion_evidence.get().get(str(todo_id))
+    if merged.get("completion_gate") == "matched_response" and evidence:
+        summary = ", ".join(evidence) if isinstance(evidence, list) else evidence
+        merged.update({
+            "auto_judged": True,
+            "completion_evidence": evidence,
+            "reason": f"자동 판정: {summary}",
+        })
     return await update_todo_item(
         todo_id=todo_id,
         status=TODO_STATUS_COMPLETED,
-        metadata=metadata,
+        metadata=merged,
         source=source,
         conn=conn,
     )

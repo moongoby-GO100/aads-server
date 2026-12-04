@@ -1432,6 +1432,13 @@ class ToolExecutor:
         if action not in {"list", "create", "start", "complete", "fail", "skip", "update"}:
             return {"error": "invalid_action", "allowed": ["list", "create", "start", "complete", "fail", "skip", "update"]}
 
+        reason = str(inp.get("reason") or "")[:500]
+        if (action == "complete" or (action in {"update", "create"} and str(inp.get("status") or "").strip() == TODO_STATUS_COMPLETED)) and len(re.sub(r"\s+", "", reason)) < 10:
+            return {
+                "error": "evidence_required",
+                "message": "완료 근거(커밋 SHA·runner id·DB 조회·명령 결과)를 reason 에 적어 다시 호출하라",
+            }
+
         async def _promote_next_if_needed() -> Optional[Dict[str, Any]]:
             active = await list_todo_items(
                 session_id=session_id,
@@ -1501,7 +1508,7 @@ class ToolExecutor:
                 source="assistant_tool",
                 metadata={
                     "created_from": "todo_write",
-                    "reason": str(inp.get("reason") or "")[:500],
+                    "reason": reason,
                 },
             )
             requested_status = str(inp.get("status") or "").strip()
@@ -1545,7 +1552,7 @@ class ToolExecutor:
             title=next_title,
             metadata={
                 "updated_from": "todo_write",
-                "reason": str(inp.get("reason") or "")[:500],
+                "reason": reason,
                 "action": action,
             },
             source="assistant_tool",

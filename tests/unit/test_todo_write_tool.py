@@ -67,7 +67,7 @@ async def test_todo_write_completes_current_item_and_promotes_next():
             patch("app.services.chat_todo_service.list_todo_items", list_items),
             patch("app.services.chat_todo_service.update_session_todo_item", update_item),
         ):
-            result = await ToolExecutor()._todo_write({"action": "complete", "current": True})
+            result = await ToolExecutor()._todo_write({"action": "complete", "current": True, "reason": "커밋 abc1234 테스트 통과"})
     finally:
         current_chat_session_id.reset(token)
 
@@ -75,3 +75,50 @@ async def test_todo_write_completes_current_item_and_promotes_next():
     assert result["promoted_next"]["id"] == second_id
     assert update_item.await_args_list[0].kwargs["todo_id"] == str(first_id)
     assert update_item.await_args_list[1].kwargs["todo_id"] == str(second_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [
+    {"action": "complete"},
+    {"action": "complete", "reason": "123456789"},
+    {"action": "complete", "reason": "12345 6789"},
+    {"action": "update", "status": "completed"},
+    {"action": "create", "status": "completed", "title": "작업"},
+])
+async def test_todo_write_rejects_missing_completion_evidence(payload):
+    from app.services.tool_executor import ToolExecutor, current_chat_session_id
+
+    update = AsyncMock()
+    create = AsyncMock()
+    token = current_chat_session_id.set(str(uuid.uuid4()))
+    try:
+        with (patch("app.services.chat_todo_service.update_session_todo_item", update),
+              patch("app.services.chat_todo_service.create_todo_items", create)):
+            result = await ToolExecutor()._todo_write(payload)
+    finally:
+        current_chat_session_id.reset(token)
+    assert result == {"error": "evidence_required", "message": "완료 근거(커밋 SHA·runner id·DB 조회·명령 결과)를 reason 에 적어 다시 호출하라"}
+    update.assert_not_awaited()
+    create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload,status", [
+    ({"action": "complete", "reason": "1234567890"}, "completed"),
+    ({"action": "update", "status": "completed", "reason": "1234567890"}, "completed"),
+    ({"action": "skip", "reason": "사유"}, "skipped"),
+])
+async def test_todo_write_allows_valid_evidence_and_short_skip_reason(payload, status):
+    from app.services.tool_executor import ToolExecutor, current_chat_session_id
+
+    item = {"id": str(uuid.uuid4()), "title": "작업", "status": "in_progress"}
+    update = AsyncMock(return_value={**item, "status": status})
+    token = current_chat_session_id.set(str(uuid.uuid4()))
+    try:
+        with (patch("app.services.chat_todo_service.list_todo_items", AsyncMock(side_effect=[[item], []])),
+              patch("app.services.chat_todo_service.update_session_todo_item", update)):
+            result = await ToolExecutor()._todo_write(payload)
+    finally:
+        current_chat_session_id.reset(token)
+    assert result["item"]["status"] == status
+    assert update.await_args.kwargs["metadata"]["reason"] == payload["reason"]
