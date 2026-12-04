@@ -1840,7 +1840,14 @@ async def approvals_decide(
     """
     from app.core.db_pool import get_pool
 
-    decided_by = str(_tenant_id(context) or "CEO")
+    user = context.get("user") or {}
+    membership = context.get("membership") or {}
+    # 로그인 사용자 식별자가 없는 기존 시스템 호출은 기존 폴백을 유지한다.
+    decided_by = next(
+        (value for item in (user.get("user_id"), user.get("id"), membership.get("user_id"))
+         if (value := str(item or "").strip())),
+        str(_tenant_id(context) or "CEO"),
+    )
     # 이번 건만이면 1회, 그 밖의 범위는 요청한 횟수 상한을 준다.
     grant_executions = max_executions if scope != "single" else 1
 
