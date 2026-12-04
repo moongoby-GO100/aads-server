@@ -578,6 +578,112 @@ async def _get_conn():
     return await asyncpg.connect(DATABASE_URL, timeout=10)
 
 
+@router.get("/ops/session-overview")
+async def session_overview(
+    hours: int = Query(24, ge=1, le=168),
+    limit: int = Query(50, ge=1, le=100),
+    current_user: dict = Depends(require_internal_admin),
+):
+    """현재 테넌트의 최근 세션과 업무 상태를 읽기 전용으로 집계한다."""
+    tenant_id = current_user.get("tenant_id")
+    if not tenant_id:
+        raise HTTPException(status_code=403, detail="Current tenant required")
+    conn = await _get_conn()
+    try:
+        rows = await conn.fetch(
+            r"""
+            WITH sessions AS (
+                SELECT s.id, s.title, s.role_key, s.updated_at
+                  FROM chat_sessions s
+                 WHERE s.tenant_id = $1::uuid
+                   AND s.updated_at > now() - $2::int * interval '1 hour'
+                   AND s.title <> 'ping'
+            ), ranked_milestones AS (
+                SELECT m.owner_session_id::text AS session_id, m.id, m.title, m.status,
+                       row_number() OVER (
+                           PARTITION BY m.owner_session_id::text, m.status
+                           ORDER BY m.sequence_order, m.id
+                       ) AS position
+                  FROM milestones m
+                  JOIN sessions s ON m.owner_session_id::text = s.id::text
+                 WHERE m.tenant_id = $1::uuid AND m.status IN ('in_progress', 'blocked')
+            ), milestone_counts AS (
+                SELECT session_id,
+                       count(*) FILTER (WHERE status = 'in_progress') AS in_progress_count,
+                       count(*) FILTER (WHERE status = 'blocked') AS blocked_count,
+                       json_agg(json_build_object('id', id::text, 'title', title) ORDER BY position)
+                           FILTER (WHERE status = 'in_progress' AND position <= 5) AS in_progress_items,
+                       json_agg(json_build_object('id', id::text, 'title', title) ORDER BY position)
+                           FILTER (WHERE status = 'blocked' AND position <= 5) AS blocked_items
+                  FROM ranked_milestones GROUP BY session_id
+            ), runner_counts AS (
+                SELECT j.chat_session_id::text AS session_id,
+                       count(*) FILTER (WHERE j.status IN ('queued', 'claimed', 'running')) AS running,
+                       count(*) FILTER (WHERE j.status = 'awaiting_approval') AS awaiting_approval,
+                       count(*) FILTER (WHERE j.status = 'error'
+                           AND j.updated_at > now() - interval '12 hours') AS error_12h
+                  FROM pipeline_jobs j
+                  JOIN sessions s ON j.chat_session_id::text = s.id::text
+                 WHERE j.tenant_id = $1::uuid
+                 GROUP BY j.chat_session_id::text
+            ), latest_jobs AS (
+                SELECT DISTINCT ON (j.chat_session_id::text)
+                       j.chat_session_id::text AS session_id, j.job_id, j.status,
+                       j.instruction, j.updated_at
+                  FROM pipeline_jobs j
+                  JOIN sessions s ON j.chat_session_id::text = s.id::text
+                 WHERE j.tenant_id = $1::uuid
+                 ORDER BY j.chat_session_id::text, j.updated_at DESC NULLS LAST, j.job_id DESC
+            ), latest_missions AS (
+                SELECT DISTINCT ON (sm.session_id) sm.session_id, left(sm.mission_text, 200) AS mission
+                  FROM session_missions sm
+                  JOIN sessions s ON sm.session_id = s.id
+                 WHERE sm.tenant_id = $1::uuid
+                 ORDER BY sm.session_id, sm.version DESC
+            )
+            SELECT s.id::text AS session_id, s.title, s.role_key, s.updated_at AS last_activity,
+                   lm.mission, coalesce(mc.in_progress_count, 0) AS in_progress_count,
+                   coalesce(mc.blocked_count, 0) AS blocked_count,
+                   mc.in_progress_items, mc.blocked_items,
+                   coalesce(rc.running, 0) AS running,
+                   coalesce(rc.awaiting_approval, 0) AS awaiting_approval,
+                   coalesce(rc.error_12h, 0) AS error_12h,
+                   lj.job_id, lj.status AS job_status, lj.instruction, lj.updated_at AS job_updated_at
+              FROM sessions s
+              LEFT JOIN milestone_counts mc ON mc.session_id = s.id::text
+              LEFT JOIN runner_counts rc ON rc.session_id = s.id::text
+              LEFT JOIN latest_jobs lj ON lj.session_id = s.id::text
+              LEFT JOIN latest_missions lm ON lm.session_id = s.id
+             ORDER BY coalesce(mc.blocked_count, 0) DESC, coalesce(rc.error_12h, 0) DESC,
+                      s.updated_at DESC, s.id
+             LIMIT $3::int
+            """,
+            tenant_id, hours, limit,
+        )
+    finally:
+        await conn.close()
+
+    items = []
+    for row in rows:
+        title_match = re.search(r"^[ \t]*TITLE[ \t]*:[ \t]*([^\r\n]+)", row["instruction"] or "", re.MULTILINE)
+        latest = None
+        if row["job_id"] is not None:
+            latest = {
+                "job_id": row["job_id"], "status": row["job_status"],
+                "title": title_match.group(1).strip() if title_match else None,
+                "updated_at": _iso_or_none(row["job_updated_at"]),
+            }
+        items.append({
+            "session_id": row["session_id"], "title": row["title"], "role_key": row["role_key"],
+            "last_activity": _iso_or_none(row["last_activity"]), "mission": row["mission"],
+            "milestones_in_progress": {"items": _coerce_json(row["in_progress_items"]) or [], "count": row["in_progress_count"]},
+            "milestones_blocked": {"items": _coerce_json(row["blocked_items"]) or [], "count": row["blocked_count"]},
+            "runners": {"running": row["running"], "awaiting_approval": row["awaiting_approval"], "error_12h": row["error_12h"]},
+            "latest_runner": latest,
+        })
+    return {"sessions": items}
+
+
 class DeployQueueRequest(BaseModel):
     project: str = "AADS"
     release_sha: Optional[str] = None
