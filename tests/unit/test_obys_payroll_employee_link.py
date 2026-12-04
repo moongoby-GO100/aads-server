@@ -211,14 +211,14 @@ console.log(JSON.stringify({before,after:d.submit.disabled,picked,posts}))""")
     assert out["posts"][0]["employee_request_id"] == "e2" and out["posts"][0]["employee_email"] == "b@shop.test"
 
 
-def test_no_selection_passed_opens_first_employee_by_default():
+def test_no_selection_leaves_employee_unselected():
     out = run_dom(
         """
 const employees=[person('e1','a@shop.test'),person('e2','b@shop.test')];
 const d=makeHost(),{api}=makeApi(employees);
 await P.mount(d.host,{api,businessId:'b1',month:'2026-11',canManage:true});
 console.log(JSON.stringify({value:d.picker.value,saveDisabled:d.submit.disabled,optionIsId:/value="e1"/.test(d.picker.innerHTML)&&!/value="a@/.test(d.picker.innerHTML)}))""")
-    assert out == {"value": "e1", "saveDisabled": False, "optionIsId": True}
+    assert out == {"value": "", "saveDisabled": True, "optionIsId": True}
 
 
 def test_t5_save_payload_uses_the_selected_approved_id_even_when_emails_are_equal():
@@ -396,6 +396,7 @@ const state={payrollEmployeeId:'e1',payrollRequireSelection:true,payrollLinkStat
 const els={};const document={cookie:'',getElementById:id=>els[id]||(els[id]={innerHTML:'',value:'T2'})};
 const store={};const localStorage={setItem:(k,v)=>{store[k]=v},removeItem:k=>{delete store[k]}};let reloads=0;const location={reload(){reloads++}};
 const escapeHtml=s=>String(s);const showToast=()=>{};
+const persistSwitchedTokenV41=token=>localStorage.setItem('aads_token',token);
 const organizationApi=async path=>path==='/tenants'?{tenants:[{tenant_id:'T1',name:'가'},{tenant_id:'T2',name:'나'}],current_tenant_id:'T1'}:{token:'tok'};
 """ + fns + """
 (async()=>{await loadOrganizations();await els.organizationSelect.onchange();
@@ -406,18 +407,18 @@ const organizationApi=async path=>path==='/tenants'?{tenants:[{tenant_id:'T1',na
     assert json.loads(out.stdout) == {"id": "", "req": False, "linking": False, "cache": None, "reloads": 1}
 
 
-def test_month_change_keeps_the_selected_employee_in_source():
+def test_month_change_clears_the_detail_selection():
     src = HTML.read_text(encoding="utf-8")
     m = re.search(r'document\.getElementById\("peopleMonth"\)\.onchange=e=>\{.*', src)
-    assert m and "payrollSetEmployeeV41" not in m.group(0) and "payrollResetSelectionV41" not in m.group(0)
+    assert m and "payrollResetSelectionV41()" in m.group(0)
 
 
 def test_render_wiring_in_source():
     src = HTML.read_text(encoding="utf-8")
     assert "selectedEmployeeId:sel.selectedEmployeeId,requireSelection:sel.requireSelection,linkStatus:sel.linkStatus,onSelect:id=>payrollSetEmployeeV41(id,!id)" in src
     assert "selectedEmail" not in src
-    assert "if(sel.linking)document.getElementById(\"payrollEditor\").innerHTML=" in src
+    assert "if(editorEl&&sel.linking)editorEl.innerHTML=" in src
     assert 'payrollRowNoteV41(row):""' in src
-    assert "payrollSelectRowV41(inMonth.find(r=>identity(r)===b.dataset.person))" in src
+    assert "payrollSelectOwnedRowV41(item.row,id):payrollSelectRowV41(item.row)" in src
     js = MODULE.read_text(encoding="utf-8")
     assert "selectedEmail" not in js and "employee_email:selected" not in js

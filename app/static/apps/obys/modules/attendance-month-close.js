@@ -8,14 +8,34 @@
   const allowed = (s, month, today) => s.can_confirm === true && s.status !== 'confirmed' && month < today.slice(0,7) && !s.blockers.pending_requests && !s.blockers.open_records;
   const failure = e => `${e.message || '연결 실패'} · ${Number(e.status)===409?'최신 상태로 새로 고침하세요. 확정된 달이면 관리자에게 확정 해제를 요청하세요.':Number(e.status)===403?'계정·사업자 권한을 확인한 후 새로 고침하세요.':'연결을 확인하고 새로 고침하여 처리 결과를 확인하세요.'}`;
   async function mount(host, o) {
-    const {api,businessId,month,role,today,records,schedules,email,onSaved,current,allRecords=records,onNavigate,selectedDay}=o;
-    const admin=['owner','admin'].includes(role), base=`/${encodeURIComponent(businessId)}/attendance`;
+    const {api,businessId,month,role,today,records,schedules,email,onSaved,current,allRecords=records,onNavigate,selectedDay,readOnly=false}=o;
+    const admin=!readOnly&&['owner','admin'].includes(role), base=`/${encodeURIComponent(businessId)}/attendance`;
     const active=()=>host.isConnected && current();
     const bar=document.createElement('section'), panel=document.createElement('section');
     bar.className=panel.className='section';panel.style.overflowWrap='anywhere';
+    if(readOnly){
+      const first=new Date(month+'-01T00:00:00Z'), days=new Date(Date.UTC(first.getUTCFullYear(),first.getUTCMonth()+1,0)).getUTCDate();
+      const dateOf=row=>String(row.work_date||'').slice(0,10);
+      const statusOf=row=>String(row.status||'').trim().toLowerCase();
+      const absent=new Set(records.filter(row=>statusOf(row)==='rejected'&&row.memo==='결근(대표 확인)').map(dateOf));
+      const worked=records.filter(row=>statusOf(row)==='approved'&&!absent.has(dateOf(row))&&Number(row.worked_minutes)>0);
+      const minutes=worked.reduce((sum,row)=>sum+Number(row.worked_minutes),0);
+      const approvedDays=new Set(worked.map(dateOf)).size;
+      const week=['일','월','화','수','목','금','토'];
+      host.innerHTML=`<p class="payroll-calendar-summary">승인 근태 <strong>${approvedDays}일 · ${minutes.toLocaleString('ko-KR')}분</strong>${o.statementWork&&o.statementWork!=='-'?` · 명세 근무시간 <strong>${esc(o.statementWork)}</strong>`:''}</p>
+        <div class="calendar-grid" aria-label="${esc(month)} 근태 달력">${week.map(day=>`<span>${day}</span>`).join('')}
+        ${'<span></span>'.repeat(first.getUTCDay())}${Array.from({length:days},(_,i)=>{
+          const day=month+'-'+String(i+1).padStart(2,'0');
+          const schedule=schedules.find(r=>dateOf(r)===day);
+          const record=records.find(r=>dateOf(r)===day);
+          const label=absent.has(day)?'결근':schedule?.judgment?.status||({approved:'승인',pending:'확인 대기',rejected:'반려'}[record?.status])||(record?'기록 있음':schedule?'근무 예정':'');
+          return `<button type="button" class="btn" data-day="${day}" aria-label="${day} ${esc(label)}"><b>${i+1}</b>${label?`<small>${esc(label)}</small>`:''}</button>`;
+        }).join('')}</div>`;
+    }
     const calendar=host.querySelector('.calendar-grid'); if(!calendar)return;
-    calendar.parentNode.insertBefore(bar,calendar);calendar.parentNode.append(panel);
-    let status=null, items=[], anomalies=[], anomalyFailed=false, busy=false;
+    if(!readOnly)calendar.parentNode.insertBefore(bar,calendar);
+    calendar.parentNode.append(panel);
+    let status=readOnly?{}:null, items=[], anomalies=[], anomalyFailed=false, busy=false;
     const names={order_reversed:'순서역전',overlong:'비정상 장시간',duplicate:'중복 기록'};
     const dayAnomalies=day=>anomalies.filter(r=>String(r.work_date).slice(0,10)===day&&(!email||r.employee_email.toLowerCase()===email.toLowerCase()));
     const warnings=rows=>rows.map(r=>`<p>${esc(names[r.kind]||r.kind)} · ${esc(r.detail)}</p>`).join('');
@@ -32,6 +52,7 @@
       if(!active()||!status)return;
       const closed=status.status==='confirmed', pending=items.filter(r=>dates(r).includes(day)&&(!email||r.employee_email===email)), rows=records.filter(r=>String(r.work_date).slice(0,10)===day);
       panel.innerHTML=`<h3>${esc(day)} · 기록·근무표·신청</h3>${closed?'<p>확정됨 · 수정하려면 관리자에게 확정 해제를 요청하세요.</p>':''}`+schedules.filter(s=>String(s.work_date).slice(0,10)===day).map(s=>`<p>근무표 ${esc(s.start_time)}–${esc(s.end_time)} · ${esc(s.judgment?.status)}</p>`).join('')+rows.map(r=>`<p>기록 ${esc(r.start_at||r.check_in_at)} → ${esc(r.end_at||r.check_out_at||'퇴근 누락')} · ${esc(r.status)}</p>`).join('');
+      if(readOnly&&!rows.length&&!schedules.some(s=>String(s.work_date).slice(0,10)===day))panel.innerHTML+='<p>근태 기록과 근무표가 없습니다.</p>';
       panel.innerHTML+=warnings(dayAnomalies(day));
       if(admin&&!closed&&day<=today){
         const existing=oldActions.find(b=>b.dataset.absenceDay===day);if(existing){const b=existing.cloneNode(true);b.hidden=false;b.disabled=false;b.onclick=()=>existing.click();panel.append(b);}
@@ -62,6 +83,10 @@
         lock(!admin||s.status==='confirmed');
         host.querySelectorAll('[data-day]').forEach(b=>{const pending=items.filter(r=>dates(r).includes(b.dataset.day)&&(!email||r.employee_email===email));const text=badge(pending);if(b.obysRequestBadge)b.obysRequestBadge.remove();if(text){const span=document.createElement('span');span.textContent=text;b.append(span);b.obysRequestBadge=span;}if(b.obysAnomalyBadge)b.obysAnomalyBadge.remove();const n=dayAnomalies(b.dataset.day).length;if(n){const span=document.createElement('span');span.textContent=`이상 ${n}`;b.append(span);b.obysAnomalyBadge=span;}b.onclick=()=>open(b.dataset.day);});bar.append(retry);retry.disabled=false;if(selectedDay?.startsWith(month))open(selectedDay);fit();
       }catch(e){if(active()){message.textContent=failure(e);retry.disabled=false;}}
+    }
+    if(readOnly){
+      host.querySelectorAll('[data-day]').forEach(button=>button.onclick=()=>open(button.dataset.day));
+      return;
     }
     const retry=document.createElement('button');retry.textContent='새로 고침';retry.onclick=refresh;message.after(retry);
     await refresh();if(active())bar.append(retry);

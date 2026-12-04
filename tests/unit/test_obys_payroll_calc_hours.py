@@ -51,7 +51,7 @@ def test_editor_shows_minute_450_as_7_5_hours():
 row.pay_items=[{code:'base',label:'기본급',amount:93750,calc_note:'',calc:{rate:12500,qty:450,unit:'minute'}},
   {code:'other',label:'기타',amount:10417,calc_note:'',calc:{rate:12500,qty:50,unit:'minute'}}];
 (async()=>{
-  await window.ObysPayrollAdmin.mount(host,{api,businessId:'b1',month:'2026-11',canManage:true});
+  await window.ObysPayrollAdmin.mount(host,{api,businessId:'b1',month:'2026-11',canManage:true,selectedEmployeeId:'e1'});
   await settle();
   const html=itemsHost.innerHTML;
   assert.ok(html.includes('value="7.5"'),'qty 7.5');

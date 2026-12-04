@@ -46,7 +46,11 @@
   // "own": 이 직원의 명세 / "ambiguous": 같은 이메일 승인 직원이 여럿이라 소속을 알 수 없음 / "other": 다른 직원 또는 판단 불가.
   function statementOwnership(statement, employee, allEmployees) {
     if (!employee) return "other";
-    const stated = String(statement?.employee_request_id || statement?.statement_payload?.employee_request_id || "");
+    let payload = statement?.statement_payload;
+    if (typeof payload === "string") {
+      try {payload = JSON.parse(payload);} catch (_error) {payload = null;}
+    }
+    const stated = String(statement?.employee_request_id || payload?.employee_request_id || "");
     if (stated) return stated === idOf(employee) ? "own" : "other";
     const address = email(statement);
     if (!address || address !== email(employee)) return "other";
@@ -142,7 +146,8 @@
     const wantedId = idOf({id: options.selectedEmployeeId});
     const mustChoose = options.requireSelection === true || (wantedId !== "" && !allEmployees.some(row => idOf(row) === wantedId));
     const initialNotice = options.linkStatus === "ambiguous" ? AMBIGUOUS_LINK_TEXT : BLOCKED_TEXT;
-    let selected = mustChoose ? "" : wantedId || idOf(employees[0]);
+    let selected = mustChoose ? "" : wantedId;
+    let creating = options.manualEntry === true, createPlan = null;
     let active = null, busy = false, generation = 0;
     let pay = [], ded = [], work = {}, optOut = [], planTaxType = "", familyCount = "", workMinutesBase = "";
     let reportStatus = "reported", unreportedReason = "", heldItems = [], heldRelease = "";
@@ -154,27 +159,30 @@
     const employee = () => employees.find(row => idOf(row) === selected);
     const statementOwner = row => sessionOwner.has(row.id) ? (sessionOwner.get(row.id) === selected ? "own" : "other") : statementOwnership(row, employee(), allEmployees);
     const ownStatements = () => statements.filter(row => row.payroll_month === month && statementOwner(row) === "own");
-    const blockNotice = () => employee() ? "" : selected ? OUT_OF_BRANCH_TEXT : initialNotice;
+    const blockNotice = () => employee() ? "" : selected ? OUT_OF_BRANCH_TEXT : mustChoose && (wantedId || options.linkStatus) ? initialNotice : "";
     const pickerOptions = () => (employee() ? "" : '<option value="">직원을 선택하세요</option>')
       + employees.map(row => `<option value="${esc(idOf(row))}">${esc(row.name || row.employee_name || "이름 미등록")} · ${esc(row.branch || "지점 미등록")} · ${esc(email(row).replace(/^(.).*@/, "$1***@"))}</option>`).join("");
-    host.innerHTML = `<h2>급여 초안 · 명세 관리</h2><p>직원과 월을 선택하고 계약·승인 근태 기준으로 작성합니다. 확정된 명세를 수정하면 기존 명세를 보존한 새 버전으로 저장합니다.</p>
-      <div class="toolbar"><label>점포 선택<select class="field" data-payroll-branch><option value="">전체 점포</option>${[...new Set(allEmployees.map(row => row.branch || ""))].filter(Boolean).map(branch => `<option value="${esc(branch)}">${esc(branch)}</option>`).join("")}</select></label><label>직원 선택<select class="field" data-payroll-employee>${pickerOptions()}</select></label>
-      <label>명세 선택<select class="field" data-payroll-statement></select></label></div>
+    host.innerHTML = `<h2 class="payroll-editor-title">급여명세 <span class="badge" data-payroll-badge hidden></span></h2>
+      <div class="toolbar" data-payroll-pickers><label data-payroll-branch-field>점포 선택<select class="field" data-payroll-branch><option value="">전체 점포</option>${[...new Set(allEmployees.map(row => row.branch || ""))].filter(Boolean).map(branch => `<option value="${esc(branch)}">${esc(branch)}</option>`).join("")}</select></label><label data-payroll-employee-field>직원 선택<select class="field" data-payroll-employee>${pickerOptions()}</select></label>
+      <label data-payroll-statement-field>명세 선택<select class="field" data-payroll-statement></select></label></div>
       <p data-payroll-blocked role="alert"></p><p data-payroll-link-notice role="status"></p><p data-payroll-state role="status"></p><p data-payroll-basis></p><p data-payroll-labor-risk role="status"></p>
-      <form data-payroll-form class="toolbar">${amounts.map(([name, label]) => `<label data-wrap="${name}">${label}<input class="field" name="${name}" type="number" min="0" step="1" required></label>`).join("")}
-      <label>임금지급일<input class="field" data-payroll-pay-date maxlength="40" placeholder="예: 2026-11-10 또는 매월 10일"></label>
-      <button class="btn primary" type="submit">초안 저장</button></form>
-      <div data-payroll-items></div>
-      <p data-payroll-totals aria-live="polite"></p><div class="toolbar">
-      <button type="button" class="btn" data-payroll-action="defaults">계약 기준값 불러오기</button>
+      <div class="payroll-primary-actions" data-payroll-primary></div>
+      <details class="payroll-more" data-payroll-more><summary>더 보기</summary><div class="toolbar" data-payroll-secondary>
+      <button type="button" class="btn" data-payroll-action="defaults">계약 기준으로 작성</button>
       <button type="button" class="btn" data-payroll-action="draft">승인 근태로 초안 만들기</button>
       <button type="button" class="btn" data-payroll-action="settlement">프리랜서 용역 정산 초안</button>
       <button type="button" class="btn" data-payroll-action="confirm">명세 확정</button>
       <button type="button" class="btn" data-payroll-action="pdf">PDF 보기</button>
       <button type="button" class="btn" data-payroll-action="versions">변경 이력</button>
       <button type="button" class="btn" data-payroll-action="pay">지급 완료로 기록</button>
-      <button type="button" class="btn" data-payroll-action="deliver">명세서 발송</button></div>
-      <p role="status" data-payroll-message></p><div data-payroll-versions></div>`;
+      <button type="button" class="btn" data-payroll-action="deliver">명세서 발송</button></div></details>
+      <button type="button" class="btn" data-payroll-plan-retry hidden>계약 기준 다시 조회</button>
+      <p role="status" data-payroll-message></p><div data-payroll-versions></div>
+      <form data-payroll-form class="toolbar">${amounts.map(([name, label]) => `<label data-wrap="${name}">${label}<input class="field" name="${name}" type="number" min="0" step="1" required></label>`).join("")}
+      <label>임금지급일<input class="field" data-payroll-pay-date maxlength="40" placeholder="예: 2026-11-10 또는 매월 10일"></label>
+      <button class="btn primary" type="submit">초안 저장</button></form>
+      <div data-payroll-items></div>
+      <p data-payroll-totals aria-live="polite"></p>`;
     host.querySelectorAll("button,select,input").forEach(control => {control.style.minHeight = "44px";});
     const form = host.querySelector("form"), picker = host.querySelector("[data-payroll-employee]");
     const statementPicker = host.querySelector("[data-payroll-statement]");
@@ -543,6 +551,62 @@
         ? `공제 합계 ${money(Number(values.tax_withholding) + Number(values.insurance_deduction) + Number(values.other_deduction))}${held ? ` · 보류 금액(지급 예정, 공제 아님) ${money(held)}` : ""} · 예상 실수령 ${money(Number(values.gross_pay) - Number(values.tax_withholding) - Number(values.insurance_deduction) - Number(values.other_deduction) - held)} · 저장 후 서버 계산값을 확인하세요.${reportStatus === "unreported" ? " · " + UNREPORTED_WARNING : ""}`
         : "미입력 금액을 확인하세요. 확인되지 않은 금액은 0원으로 채우지 않습니다.";
     };
+    const actionButtons = Object.fromEntries([...host.querySelectorAll("[data-payroll-action]")]
+      .map(button => [button.dataset.payrollAction, button]));
+    const orderActions = () => {
+      const status = active?.status;
+      const main = status === "paid" ? ["pdf"] : status === "confirmed" ? ["pay", "deliver"]
+        : ["draft", "needs_review"].includes(status) ? ["confirm"]
+        : !employee() || !createPlan?.source_contract_id || createPlan.period_note ? []
+        : createPlan.contract_type === "freelancer" ? ["settlement"]
+        : ["hourly", "daily"].includes(createPlan.wage_type) ? ["draft"] : ["defaults"];
+      const more = !active ? [] : ["versions", "pdf", "deliver", "defaults", "draft", "settlement"].filter(action =>
+        !main.includes(action) && (action !== "deliver" || status === "paid")
+        && (action !== "settlement" || isFreelancer())
+        && (action !== "draft" || !isFreelancer()));
+      const primary = host.querySelector("[data-payroll-primary]");
+      const secondary = host.querySelector("[data-payroll-secondary]");
+      main.forEach(action => {if(actionButtons[action])primary.append?.(actionButtons[action]);});
+      for (const action of [...more, ...Object.keys(actionButtons).filter(action => !main.includes(action) && !more.includes(action))]) {
+        if(actionButtons[action])secondary.append?.(actionButtons[action]);
+      }
+      for (const [action, button] of Object.entries(actionButtons)) {
+        button.hidden = !main.includes(action) && !more.includes(action);
+        button.classList?.toggle("primary", main[0] === action);
+      }
+      host.querySelector("[data-payroll-more]").hidden = !more.length;
+      const badge = host.querySelector("[data-payroll-badge]");
+      badge.hidden = !active;
+      badge.textContent = active ? statusName(status) : "";
+      badge.classList?.toggle("warn", ["draft", "needs_review"].includes(status));
+      const formHidden = !employee() || (!active && !creating);
+      form.hidden = itemsHost.hidden = host.querySelector("[data-payroll-totals]").hidden = formHidden;
+      const hidePickers = options.rowBound && Boolean(employee());
+      host.querySelector("[data-payroll-branch-field]").hidden = hidePickers;
+      host.querySelector("[data-payroll-employee-field]").hidden = hidePickers;
+      const hideStatement = !active || (hidePickers && ownStatements().length === 1);
+      host.querySelector("[data-payroll-statement-field]").hidden = hideStatement;
+      host.querySelector("[data-payroll-pickers]").hidden = hidePickers && hideStatement;
+    };
+    const defaultsPath = () => `/payroll/defaults?${new URLSearchParams({employee_email:email(employee()),employee_request_id:employee().id||"",payroll_month:month})}`;
+    const loadCreatePlan = async () => {
+      const requestGeneration = generation, retry = host.querySelector("[data-payroll-plan-retry]");
+      retry.hidden = true;
+      const basis = host.querySelector("[data-payroll-basis]");
+      basis.textContent = "이 달의 계약 기준을 확인하는 중입니다.";
+      try {
+        const plan = await api(defaultsPath());
+        if (!current() || generation !== requestGeneration) return;
+        createPlan = plan;
+        basis.textContent = plan.period_note || plan.reason || "";
+        orderActions();
+      } catch (error) {
+        if (!current() || generation !== requestGeneration) return;
+        basis.textContent = "계약 기준을 확인하지 못했습니다.";
+        retry.hidden = false;
+      }
+    };
+    host.querySelector("[data-payroll-plan-retry]").onclick = loadCreatePlan;
     const buttons = () => host.querySelectorAll("button,select,input");
     const restoreButtons = () => {
       const blocked = !employee(), branchPicker = host.querySelector("[data-payroll-branch]");
@@ -571,15 +635,15 @@
       if (active?.id) runPreview({formulaOnly:true});
       host.querySelector("[data-payroll-state]").textContent = active
         ? `${month} · ${statusName(active.status)} · 버전 ${active.version || 1}${["confirmed", "paid"].includes(active.status) ? " · 수정 저장 시 새 초안 생성" : ""}`
-        : `${month} · 새 초안`;
+        : creating ? `${month} · 새 초안` : "이번 달 명세 없음";
       host.querySelector("[data-payroll-basis]").textContent = active?.settlement_basis
         ? `${{monthly:"월정액 · 계약 금액",lump:"건별 · 확인한 지급액"}[active.settlement_basis.fee_basis] || "확인한 지급액"} ${money(active.settlement_basis.confirmed_amount)} · 용역기간 ${active.settlement_basis.period_start} ~ ${active.settlement_basis.period_end} · ${active.settlement_basis.scope || "업무범위는 계약 확인"}`
         : active?.attendance_basis
         ? `승인 근태 ${active.attendance_basis.approved_days}일 · ${active.attendance_basis.approved_minutes}분 기준`
           + (Number(active.attendance_basis.default_present_days) > 0 ? ` · 출근(기본) ${active.attendance_basis.default_present_days}일(${(active.attendance_basis.default_present_dates || []).join(", ")})` : "")
-        : active?.source_contract_id ? "서명 계약서 기준값 적용" : "계약·근태 기준값을 조회하거나 금액을 확인해 입력하세요.";
+        : active?.source_contract_id ? "서명 계약서 기준값 적용" : "";
       showLaborRisk();
-      totals();restoreButtons();
+      totals();restoreButtons();orderActions();
     };
     const showNotices = () => {
       const blocked = blockNotice();
@@ -590,6 +654,9 @@
     const selectEmployee = () => {
       generation++;
       planTaxType = "";
+      createPlan = null;
+      creating = options.manualEntry === true;
+      host.querySelector("[data-payroll-plan-retry]").hidden = true;
       picker.innerHTML = pickerOptions();
       picker.value = employee() ? selected : "";
       showNotices();
@@ -605,7 +672,7 @@
         host.querySelector("[data-payroll-state]").textContent = "직원을 선택하기 전에는 저장·확정·지급·발송할 수 없습니다.";
         host.querySelector("[data-payroll-basis]").textContent = "";
         showLaborRisk();
-        totals(); restoreButtons();
+        totals(); restoreButtons();orderActions();
         return;
       }
       const rows = ownStatements();
@@ -615,6 +682,7 @@
       message.textContent = "";
       host.querySelector("[data-payroll-versions]").textContent = "";
       fill(initial);
+      if (!initial) void loadCreatePlan();
     };
     host.querySelector("[data-payroll-branch]").onchange = event => {
       remember();
@@ -622,7 +690,13 @@
       selectEmployee();
     };
     picker.onchange = () => {remember();selected = picker.value;options.onSelect?.(selected);selectEmployee();};
-    statementPicker.onchange = () => {remember();generation++;fill(ownStatements().find(row => row.id === statementPicker.value));};
+    statementPicker.onchange = () => {
+      remember();generation++;
+      creating = !statementPicker.value;
+      host.querySelector("[data-payroll-plan-retry]").hidden = true;
+      fill(ownStatements().find(row => row.id === statementPicker.value));
+      if (!active) void loadCreatePlan();
+    };
     form.oninput = event => {syncDerived();remember();totals();restoreButtons();if (event?.target && ["gross_pay", "taxable_pay", "non_tax_meal_allowance"].includes(event.target.name)) schedulePreview();};
     const execute = async operation => {
       if (busy || !employee()) return;
@@ -630,7 +704,7 @@
       const requestGeneration = generation;
       try {
         if (previewTimer || previewInflight || previewFailed) await settlePreview();  // 대기 중인 계산이 없으면 지연 없이 진행
-        await operation();
+        if (current() && requestGeneration === generation) await operation();
       } catch (error) {
         if (current() && requestGeneration === generation) message.textContent = error.message;
       } finally {
@@ -643,8 +717,9 @@
       // Re-read authoritative server totals before discarding any local edits.
       const result = await api(`/payroll?${new URLSearchParams({payroll_month:month})}`);
       const persisted = (result?.statements || []).find(row => row.id === statement.id
-        && String(row.business_id || "") === String(businessId) && email(row) === email(employee())
+        && String(row.business_id || "") === String(businessId) && ownsStatement(row, employee(), allEmployees)
         && row.payroll_month === month);
+      if (!current()) return;
       if (!persisted) throw new Error("저장 결과를 재조회하지 못했습니다. 입력값을 보존했습니다.");
       statement = persisted;
       sessionOwner.set(statement.id, selected);
@@ -673,7 +748,7 @@
     host.querySelectorAll("[data-payroll-action]").forEach(button => {button.onclick = () => execute(async () => {
       const action = button.dataset.payrollAction;
       if (action === "defaults") {
-        const result = await api(`/payroll/defaults?${new URLSearchParams({employee_email:email(employee()),employee_request_id:employee().id||"",payroll_month:month})}`);
+        const result = createPlan || await api(defaultsPath());
         if (!current()) return;
         for (const [name] of amounts) if (result.defaults?.[name] !== undefined) form.elements[name].value = result.defaults[name] ?? "";
         planTaxType = result.defaults?.employment_tax_type || "";
@@ -686,10 +761,12 @@
             for (const item of rows) if (!optOut.includes(item.settlement_of_root_id) && !list.some(row => row.settlement_of_root_id === item.settlement_of_root_id)) list.push({...item});}}
         renderItems();syncDerived();
         host.querySelector("[data-payroll-basis]").textContent = [result.basis,result.reason,result.period_note].filter(Boolean).join(" · ");
-        remember();totals();return;
+        creating = true;
+        remember();totals();restoreButtons();orderActions();return;
       }
       if (action === "settlement") {
-        const plan = await api(`/payroll/defaults?${new URLSearchParams({employee_email:email(employee()),employee_request_id:employee().id||"",payroll_month:month})}`);
+        const plan = createPlan || await api(defaultsPath());
+        if (!current()) return;
         if (plan.contract_type !== "freelancer") throw new Error("서명 완료된 프리랜서 용역계약서가 필요합니다.");
         planTaxType = "freelancer_33";
         const feeBasis = plan.fee_basis || "lump";
@@ -705,6 +782,7 @@
           const result = await api("/payroll/draft-from-contract",{method:"POST",headers:draftHeaders,body:JSON.stringify(draftBase)});
           await saved(result.statement);return;
         }
+        creating = true; orderActions();
         const gross = form.elements.gross_pay.value;
         if (!gross || !Number.isSafeInteger(Number(gross)) || Number(gross) <= 0) {
           host.querySelector("[data-payroll-basis]").textContent = `계약 용역비 ${money(plan.contract_terms?.wage)} · 용역기간 ${plan.contract_terms?.start_date || "확인 필요"} ~ ${plan.contract_terms?.end_date || "별도 합의"}. 총지급액 칸에 이번 지급의 확정금액을 입력한 후 다시 누르세요. 총계약금을 매월 자동 지급하지 않습니다.`;
@@ -735,11 +813,14 @@
         if (asked === undefined) return;  // 대화상자에서 취소
         payBody = asked;
       }
-      if (!label || (!payBody && !confirm(`${month} ${employee().name || employee().employee_name} · ${label}하시겠습니까?`))) return;
+      const totalsText = action === "confirm" ? `
+총지급 ${money(active.gross_pay)} · 공제 ${money(active.totals?.total_deductions ?? active.total_deductions)} · 실수령 ${money(active.net_pay)}` : "";
+      if (!current() || !label || (!payBody && !confirm(`${month} ${employee().name || employee().employee_name} · ${label}하시겠습니까?${totalsText}`))) return;
       const result = await api(path+"/"+action,payBody ? {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payBody)} : {method:"POST"});
       if(result.statement)await saved(result.statement);else message.textContent="요청을 처리했습니다.";
     });});
     selectEmployee();
+    return active?.id;
   }
   window.ObysPayrollAdmin = {mount, payoutDialogHtml, parsePayoutInput, settlementRowHtml, resolvePayrollEmployee, UNREPORTED_WARNING, isHeldLine, heldRowHtml, statementOwnership, ownsStatement, employeeKeyFor, sha256Hex};
   if (typeof module !== "undefined" && module.exports) module.exports = window.ObysPayrollAdmin;

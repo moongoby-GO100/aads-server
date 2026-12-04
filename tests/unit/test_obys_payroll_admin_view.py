@@ -42,7 +42,7 @@ def test_no_records_returns_empty_so_caller_uses_current_month():
 def test_user_selected_month_not_overridden_in_source():
     src = HTML.read_text(encoding="utf-8")
     assert "payrollLatestMonthV41(c.data)||kstDateV41().slice(0,7)" in src
-    assert 'if(state.route==="payroll"){state.payrollMonth=e.target.value;state.payrollMonthSelected=true}else{state.peopleMonth=e.target.value;state.peopleMonthSelected=true}' in src
+    assert 'if(state.route==="payroll"){state.payrollMonth=e.target.value;state.payrollMonthSelected=true;payrollResetSelectionV41()}else{state.peopleMonth=e.target.value;state.peopleMonthSelected=true}' in src
 
 
 def test_count_is_selected_month_only():
@@ -138,4 +138,4 @@ def test_scenario5_count_follows_selected_month_and_store_filter_in_source():
 def test_scenario6_no_auto_expand_detail_in_source():
     src = HTML.read_text(encoding="utf-8")
     assert "if(selected){const row=inMonth.find" not in src
-    assert "payrollDetailRowV41(inMonth,state.payrollDetailKey,identity)" in src
+    assert "listItems.find(i=>i.key===state.payrollDetailKey)" in src

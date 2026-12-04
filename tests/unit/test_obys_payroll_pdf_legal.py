@@ -411,7 +411,7 @@ const settle=()=>new Promise(resolve=>setImmediate(resolve));
 const itemsHost=element('[data-payroll-items]');
 const press=async dataset=>{itemsHost.onclick({target:{closest:()=>({dataset})}});await settle()};
 (async()=>{
-  await window.ObysPayrollAdmin.mount(host,{api,businessId:'b1',month:'2026-11',canManage:true});
+  await window.ObysPayrollAdmin.mount(host,{api,businessId:'b1',month:'2026-11',canManage:true,selectedEmployeeId:'e1'});
   BODY
 })().catch(e=>{console.error(e);process.exitCode=1});
 """

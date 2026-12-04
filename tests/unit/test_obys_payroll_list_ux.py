@@ -1,9 +1,5 @@
-"""오비서 급여 현황 개편 1단계(B안) — 월 이동·상태 탭·명세 없음 행·용어 정리 검증.
+"""오비서 급여 현황의 목록, 상세 패널과 필터 동작을 Node 대역으로 검증한다."""
 
-오른쪽 상세 패널은 CEO 결정(2026-11-11, B안)으로 이번 범위에서 뺐다. 상세는 기존처럼 목록 아래, 편집기는 화면 아래에 둔다.
-
-admin.html 의 실제 renderPeopleV41(급여 분기)·payrollListHtmlV41 등을 node 로 실행한다(의존 객체만 대역).
-"""
 from __future__ import annotations
 
 import re
@@ -32,14 +28,21 @@ PREFIXES = (
     "function payrollWorkTextV41(", "function payrollActionV41(", "function payrollListHtmlV41(",
     "function payrollFocusActionV41(", "function payrollSetEmployeeV41(", "async function payrollSelectRowV41(",
     "function payrollLinksV41(", "async function payrollResolveV41(", "function payrollApprovedV41(",
-    "function payrollEditorSelectionV41(",
+    "function payrollEditorSelectionV41(", "function payrollResetSelectionV41(",
 )
+
+
+DETAIL_PREFIXES = ("async function payrollAttendanceV41(", "async function payrollSelectOwnedRowV41(", "function scheduleMonthRangeV41(")
 
 
 def _lines(prefixes):
     out = []
     for prefix in prefixes:
-        out.append(next(line.strip() for line in SRC.splitlines() if line.strip().startswith(prefix)))
+        line = next(line for line in SRC.splitlines() if line.strip().startswith(prefix))
+        if line.endswith("{"):
+            start = SRC.index(line)
+            line = SRC[start:SRC.index("\n    }", start) + len("\n    }")]
+        out.append(line)
     return "\n".join(out)
 
 
@@ -77,7 +80,7 @@ def _run(body: str, tmp_path: Path):
         pytest.skip("node 미설치")
     renderer = "function renderPeopleV41(c){" + SRC.split("function renderPeopleV41(c){", 1)[1].split("function renderPageV41(){", 1)[0]
     script = tmp_path / "payroll-list-ux.cjs"
-    script.write_text(PRELUDE + _lines(PREFIXES) + "\n" + renderer + TAIL + "(async()=>{\n" + body + "\n})().catch(e=>{console.error(e);process.exit(1)});\n", encoding="utf-8")
+    script.write_text(PRELUDE + _lines(PREFIXES + DETAIL_PREFIXES) + "\n" + renderer + TAIL + "(async()=>{\n" + body + "\n})().catch(e=>{console.error(e);process.exit(1)});\n", encoding="utf-8")
     done = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=30)
     assert done.returncode == 0, done.stderr
 
@@ -128,7 +131,7 @@ const h=page.innerHTML;
 assert(h.includes('명세없는직원')&&h.includes('data-status-badge="none"')&&h.includes('명세 없음</span>'));
 assert(h.includes('data-action="draft">명세 만들기</button>'));
 // 명세가 있는 직원은 '명세 없음'에 중복되지 않는다.
-configs.payroll.data.push(mk('p9',{gross_pay:1,net_pay:1,status:'draft'},'명세없는직원',{employee_key:'employee:b1:none@x.test'}));
+configs.payroll.data.push(mk('p9',{gross_pay:1,net_pay:1,status:'draft',employee_request_id:'e9'},'명세없는직원',{employee_key:'payroll-hash-e9'}));
 renderPeopleV41(configs.payroll);assert(!page.innerHTML.includes('data-status-badge="none"'));
 // 직원 목록 조회 실패 안내
 configs.payroll.data.pop();state.peopleEmployees={};state.peopleEmployeesFailed='b1';renderPeopleV41(configs.payroll);
@@ -144,7 +147,7 @@ for(const t of ['<th>직원</th>','근무시간','총지급','<th class="c-net n
 // 디자인 정렬: 금액·시간은 오른쪽(num), 상태·버튼은 가운데(center), 이름은 왼쪽
 for(const t of ['<td class="c-work num">','<td class="c-gross num">','<td class="c-net num">','<td class="c-state center">','<td class="c-act center">','<td class="c-name">'])assert(h.includes(t),t);
 assert(h.includes('160시간 30분'));   // 9630분
-assert(h.includes('data-action="confirm">검토·확정</button>'));
+assert(h.includes('data-action="confirm">확정</button>'));
 assert(h.includes('data-action="pay">지급 처리</button>'));
 assert(h.split('data-action="view">명세서 보기</button>').length===2);
 assert.equal(payrollWorkTextV41({__live:{raw:{}}}),'-');
@@ -162,31 +165,25 @@ for(const l of ['총지급 합계','공제 합계','실수령 합계','확정 �
 """, tmp_path)
 
 
-def test_row_click_shows_detail_below_list_and_editor_stays_at_bottom(tmp_path):
+def test_row_click_opens_editor_and_detail_tabs_in_side_panel(tmp_path):
     _run(r"""
 renderPeopleV41(configs.payroll);
-assert(!page.innerHTML.includes('id="payrollPanel"')&&!page.innerHTML.includes('급여명세 상세'));
-assert(page.innerHTML.includes('id="payrollEditor"'),'관리자 편집기는 항상 화면 아래에 있다');
+assert(!page.innerHTML.includes('id="payrollEditor"'));
 buttons.find(x=>x.dataset.person==='record:p2'&&!x.dataset.action).onclick();
 assert.equal(state.payrollDetailKey,'record:p2');
-let h=page.innerHTML;
-assert(h.indexOf('id="payrollTabs"')<h.indexOf('급여명세 상세'),'상세는 목록 아래');
-assert(h.indexOf('급여명세 상세')<h.indexOf('id="payrollEditor"'),'편집기는 상세 아래');
-assert(!h.includes('id="payrollPanel"')&&!String(page.className).includes('panel-open'));
+const html=page.innerHTML;
+assert(html.indexOf('id="payrollTabs"')<html.indexOf('id="payrollDetail"'));
+assert(html.indexOf('id="payrollDetail"')<html.indexOf('id="payrollEditor"'));
+assert(html.includes('data-payroll-pane="statement"')&&html.includes('data-payroll-pane="calendar"'));
 assert.equal(mounts.at(-1).month,'2026-11');
-// 이름을 다시 누르면 상세를 접는다.
-buttons.find(x=>x.dataset.person==='record:p2'&&!x.dataset.action).onclick();
+document.getElementById("payrollBack").onclick();
 assert.equal(state.payrollDetailKey,'');assert(!page.innerHTML.includes('급여명세 상세'));
-// 다음 할 일 버튼은 같은 직원이어도 접지 않고 해당 동작을 가리킨다.
+renderPeopleV41(configs.payroll);
 buttons.find(x=>x.dataset.person==='record:p2'&&x.dataset.action==='pay').onclick();
 assert.equal(state.payrollDetailKey,'record:p2');assert.equal(state.payrollPanelAction,'pay');
-buttons.find(x=>x.dataset.person==='record:p2'&&x.dataset.action==='pay').onclick();
-assert.equal(state.payrollDetailKey,'record:p2');
-// 명세 없음 행: 승인된 직원 id 로 아래 편집기를 선택한다. '명세 없음' 상세 칸은 만들지 않는다.
 state.payrollTab='none';renderPeopleV41(configs.payroll);
 buttons.find(x=>x.dataset.action==='draft').onclick();
 assert.equal(state.payrollEmployeeId,'e9');assert.equal(state.payrollRequireSelection,false);
-assert(page.innerHTML.includes('id="payrollEditor"')&&!page.innerHTML.includes('명세 없음 ·'));
 assert.equal(mounts.at(-1).selectedEmployeeId,'e9');
 """, tmp_path)
 
@@ -217,12 +214,11 @@ assert(page.innerHTML.includes('등록 원장'));
 """, tmp_path)
 
 
-def test_b_scope_has_no_right_panel_or_panel_only_handlers():
-    """B안: 오른쪽 패널·패널 닫기·Esc 처리·렌더 중 상세 자동 정리를 넣지 않는다(반려 5회의 원인 영역)."""
-    for token in ("payroll-panel", "panel-open", "payrollPanelClose", "payrollScrim", "visibleKeys", 'id="payrollPanel"'):
-        assert token not in SRC, token
-    assert not any(l.strip().startswith('document.addEventListener("keydown"') and "payrollDetailKey" in l for l in SRC.splitlines())
-    assert "payrollDetailRowV41(inMonth,state.payrollDetailKey,identity)" in SRC
+def test_detail_pane_and_mobile_sheet_have_responsive_rules():
+    css = HTML.with_name("modules").joinpath("payroll-workspace.css").read_text()
+    assert ".payroll-workspace.has-detail .payroll-list-pane" in css
+    assert ".payroll-attendance-sheet" in css and "position: fixed" in css
+    assert 'id="payrollBack"' in SRC
 
 
 def test_duplicate_payroll_month_input_removed_from_filters_but_attendance_unchanged():
@@ -242,11 +238,9 @@ def test_review_rework_guards_present():
     html = SRC
     assert "const haveKeys=new Set(payrollMonthRowsV41(all,month).map(identity))" in html
     assert "noneEmpOk" in html
-    assert "page.insertAdjacentHTML(\"beforeend\",'<section class=\"section\" id=\"payrollEditor\"></section>')" in html
-    assert "const editorEl=document.getElementById(\"payrollEditor\")" in html
-    assert "if(!editorEl);else if(sel.linking)editorEl.innerHTML=" in html
+    assert "if(editorEl&&sel.linking)editorEl.innerHTML=" in html
     assert "window.ObysPayrollAdmin?window.ObysPayrollAdmin.mount(editorEl" in html
-    assert ".catch(error=>{const el=document.getElementById(\"payrollEditor\");if(el)el.textContent=" in html
+    assert "if(editorEl.isConnected)editorEl.textContent=" in html
     assert "state.payrollNoneAll" in html
 
 
@@ -335,7 +329,7 @@ assert.equal(hosts.length,1);assert(hosts.every(h=>h!==null));
 
 def test_scenario_mount_rejection_is_caught_and_shown_in_editor(tmp_path):
     _run(SCEN + r"""
-const el={textContent:''};const real=document.getElementById;
+const el={textContent:'',isConnected:true};const real=document.getElementById;
 document.getElementById=id=>id==='payrollEditor'?el:real(id);
 window.ObysPayrollAdmin={mount(){return Promise.reject(new Error('실패사유'))}};
 process.on('unhandledRejection',e=>{console.error('unhandled',e);process.exit(1)});

@@ -47,7 +47,7 @@ def test_payroll_handlers_save_readback_failure_permissions_and_confirmation():
     (async()=>{
       await window.ObysPayrollAdmin.mount(host,{api,businessId:'b1',month:'2026-11'});
       assert.match(host.innerHTML,/권한/);assert.equal(calls.length,0);
-      await window.ObysPayrollAdmin.mount(host,{api,businessId:'b1',month:'2026-11',canManage:true,onSaved:()=>afterSave++,downloadPdf:()=>pdfs++});
+      await window.ObysPayrollAdmin.mount(host,{api,businessId:'b1',month:'2026-11',canManage:true,selectedEmployeeId:'e1',onSaved:()=>afterSave++,downloadPdf:()=>pdfs++});
       assert.equal(form.elements.other_deduction.value,'0');
       assert.ok(!element('[data-payroll-statement]').innerHTML.includes('foreign'));
       form.elements.gross_pay.value='1500';form.oninput();fail=true;

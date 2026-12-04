@@ -144,7 +144,7 @@ const api=async(path,options={})=>{
 const settle=()=>new Promise(r=>setImmediate(r));
 const type=(k,value)=>{host.querySelector('[data-payroll-items]').oninput({target:{dataset:{item:'pay',i:'0',k},value}})};
 (async()=>{
-  await window.ObysPayrollAdmin.mount(host,{api,businessId:'b1',month:'2026-11',canManage:true});
+  await window.ObysPayrollAdmin.mount(host,{api,businessId:'b1',month:'2026-11',canManage:true,selectedEmployeeId:'e1'});
   const html=element('[data-payroll-items]').innerHTML;
   // 지적 3: 계산 입력칸과 모바일 접힘 규칙이 실제 렌더에 들어간다
   for(const k of ['calc_rate','calc_qty','calc_unit'])assert.ok(html.includes(`data-k="${k}"`),k);
@@ -301,7 +301,7 @@ const api=async(path)=>{
   throw Error('unexpected API '+path);
 };
 (async()=>{
-  await window.ObysPayrollAdmin.mount(host,{api,businessId:'b1',month:'2026-11',canManage:true});
+  await window.ObysPayrollAdmin.mount(host,{api,businessId:'b1',month:'2026-11',canManage:true,selectedEmployeeId:'e1'});
   host.querySelector('[data-payroll-items]').oninput({target:{dataset:{item:'pay',i:'0',k:'calc_qty'},value:'8'}});
   assert.equal(element('[data-item="pay"][data-i="0"][data-k="calc_note"]').value,expected);
   console.log('OK');

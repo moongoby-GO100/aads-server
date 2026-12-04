@@ -47,7 +47,7 @@ const type=(item,i,k,value,extra={})=>itemsHost.oninput({target:{dataset:{item,i
 '''
 SCRIPT = PREFIX + r'''
 (async()=>{
-  await window.ObysPayrollAdmin.mount(host,{api,businessId:'b1',month:'2026-11',canManage:true});
+  await window.ObysPayrollAdmin.mount(host,{api,businessId:'b1',month:'2026-11',canManage:true,selectedEmployeeId:'e1'});
   await settle();
   // 로드 직후 계산식 입력값만 받아 오고 금액은 바꾸지 않는다.
   assert.equal(form.elements.insurance_deduction.value,'187000');
@@ -130,7 +130,7 @@ const baseApi = api;
     }
     return baseApi(path, options);
   };
-  await window.ObysPayrollAdmin.mount(host,{api:wrapped,businessId:'b1',month:'2026-11',canManage:true});
+  await window.ObysPayrollAdmin.mount(host,{api:wrapped,businessId:'b1',month:'2026-11',canManage:true,selectedEmployeeId:'e1'});
   await settle();
   const confirm = element('[data-payroll-action="confirm"]');
   assert.equal(confirm.disabled,false);
@@ -210,7 +210,7 @@ def test_edit_revision_dirty_and_family_scenarios():
 
 DELETE_SCRIPT = r'''
 (async()=>{
-  await window.ObysPayrollAdmin.mount(host,{api,businessId:'b1',month:'2026-11',canManage:true});
+  await window.ObysPayrollAdmin.mount(host,{api,businessId:'b1',month:'2026-11',canManage:true,selectedEmployeeId:'e1'});
   await settle();
   // 수동 공제 행(기타)을 추가해 둔다. 응답 대기 중 이 행을 삭제하면 옛 응답이 되살리면 안 된다.
   itemsHost.onclick({target:{dataset:{itemAdd:'ded'}}});
@@ -249,7 +249,7 @@ SETTLE_ALIGN_SCRIPT = r'''
   row.deduction_items=[...row.deduction_items,settle1];
   row.pay_items=[...row.pay_items,{code:'prior_month_topup',label:'전월 차액 추가 정산',amount:7000,settlement_of_root_id:'r2',calc_note:'지급메모'},
     {code:'held_release',label:'보류금',amount:3000,calc_note:'보류메모'}];
-  await window.ObysPayrollAdmin.mount(host,{api,businessId:'b1',month:'2026-11',canManage:true});
+  await window.ObysPayrollAdmin.mount(host,{api,businessId:'b1',month:'2026-11',canManage:true,selectedEmployeeId:'e1'});
   await settle();
   const html=[host.innerHTML,...[...controls.values()].map(c=>c.innerHTML)].join('\n');
   const tables=html.match(/<table class="payroll-item-table">.*?<\/table>/gs);

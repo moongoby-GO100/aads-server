@@ -1,0 +1,65 @@
+.payroll-screen [hidden] { display: none !important; }
+.payroll-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+.payroll-list-pane, .payroll-detail { min-width: 0; }
+.payroll-detail {
+  background: var(--white);
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  padding: 12px;
+  margin-top: 14px;
+}
+.payroll-detail-header {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: center;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 10px;
+}
+.payroll-detail-header p { margin: 4px 0 0; color: var(--muted); }
+.payroll-detail .work-tab, .payroll-more summary { min-height: 44px; }
+.payroll-editor-title, .payroll-primary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.payroll-editor-title { margin: 0 0 12px; }
+.payroll-primary-actions { margin: 10px 0; }
+.payroll-primary-actions:empty, #payrollEditor p:empty { display: none; }
+.payroll-more summary { cursor: pointer; padding: 12px 0; color: var(--ink); }
+.payroll-list td.c-act .btn { margin: 2px; }
+.payroll-screen #payrollEditor { padding: 12px; }
+.payroll-screen #payrollEditor [data-payroll-form] { margin-top: 12px; }
+.payroll-calendar-summary { padding: 12px; background: var(--blue2); color: var(--ink); border-radius: 8px; }
+#payrollCalendar .calendar-grid { padding: 0; gap: 4px; grid-template-columns: repeat(7, minmax(0, 1fr)); }
+#payrollCalendar .calendar-grid .btn { min-width: 0; padding: 4px 1px; display: grid; align-content: center; }
+#payrollCalendar .calendar-grid small { overflow-wrap: anywhere; }
+#payrollCalendar .section:empty { display: none; }
+
+@media (max-width: 1050px) {
+  .payroll-workspace { grid-template-columns: minmax(0, 1fr); }
+  .payroll-workspace:not(.has-detail) .payroll-detail,
+  .payroll-workspace.has-detail .payroll-list-pane { display: none; }
+  .payroll-attendance-sheet {
+    position: fixed;
+    inset: auto 0 0;
+    z-index: 24;
+    max-height: 88vh;
+    max-height: 88dvh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    border-radius: 16px 16px 0 0;
+    box-shadow: 0 -8px 28px rgb(23 32 51 / 20%);
+    padding-bottom: max(12px, env(safe-area-inset-bottom));
+  }
+}
+@media (max-width: 600px) {
+  .payroll-list td.c-act { display: flex; flex-wrap: wrap; gap: 6px; }
+  .payroll-list td.c-act .btn { width: auto; margin: 0; }
+}
