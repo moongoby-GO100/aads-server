@@ -1166,7 +1166,7 @@ async def get_session(
 class SessionAutoApprovePolicyIn(BaseModel):
     enabled: bool = True
     hours: Literal[1, 8, 24] = 1
-    max_count: Literal[20, 50, 100] = 20
+    max_count: Optional[Literal[20, 50, 100]] = 20
     excluded_categories: List[Literal[
         "production_deploy", "db_write", "live_trading", "cost_over_5", "external_send", "read_only",
         "runner_push_only", "doc_draft",

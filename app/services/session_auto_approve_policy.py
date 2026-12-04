@@ -156,7 +156,7 @@ async def disable_spent(conn, tenant_id, session_id):
            SET enabled=false, disabled_at=now(),
                disabled_reason=CASE WHEN expires_at <= now() THEN 'expired' ELSE 'count_exhausted' END
            WHERE tenant_id=$1::uuid AND session_id=$2::uuid AND enabled
-             AND (expires_at <= now() OR used_count >= max_count)""",
+             AND (expires_at <= now() OR (max_count IS NOT NULL AND used_count >= max_count))""",
         tenant_id, session_id,
     )
 
@@ -166,7 +166,7 @@ async def consume_policy(conn, tenant_id, policy_id):
     return await conn.fetchrow(
         """UPDATE session_auto_approve_policies SET used_count=used_count+1
            WHERE tenant_id=$1::uuid AND id=$2::uuid AND enabled AND expires_at > now()
-             AND used_count < max_count
+             AND (max_count IS NULL OR used_count < max_count)
            RETURNING *""", tenant_id, policy_id,
     )
 
@@ -190,7 +190,7 @@ async def apply_policy(conn, request_id, tenant_id, session_id):
         policy = await conn.fetchrow(
             """SELECT * FROM session_auto_approve_policies
                WHERE tenant_id=$1::uuid AND session_id=$2::uuid AND enabled
-                 AND expires_at > now() AND used_count < max_count""",
+                 AND expires_at > now() AND (max_count IS NULL OR used_count < max_count)""",
             tenant_id, session_id,
         )
         if not policy:
@@ -233,9 +233,13 @@ async def read_policy(conn, tenant_id, session_id):
     effective_exclusions = _effective_exclusions(exclusions)
     allowed = [category for category in SELECTABLE_CATEGORIES if category not in effective_exclusions]
     seconds = max(0, int((result["expires_at"] - datetime.now(timezone.utc)).total_seconds())) if row else 0
-    remaining = max(0, result["max_count"] - result["used_count"]) if row else 0
+    unlimited = row is not None and result["max_count"] is None
+    remaining = 0
+    if row:
+        remaining = None if unlimited else max(0, result["max_count"] - result["used_count"])
     result.update(
-        enabled=bool(result.get("enabled") and seconds > 0 and remaining > 0),
+        enabled=bool(result.get("enabled") and seconds > 0 and (remaining is None or remaining > 0)),
+        unlimited=unlimited,
         remaining_count=remaining, remaining_seconds=seconds,
         excluded_categories=[category for category in exclusions
                              if category not in (OPT_IN_MARKER, OPT_IN_V2_MARKER)],

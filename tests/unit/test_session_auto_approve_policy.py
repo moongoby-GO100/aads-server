@@ -16,7 +16,7 @@ import re
 import sqlite3
 import sys
 from types import ModuleType, SimpleNamespace
-from typing import List, Literal
+from typing import List, Literal, Optional
 from uuid import UUID, uuid4
 
 from fastapi import Depends, FastAPI, HTTPException
@@ -109,12 +109,13 @@ class DB:
     async def acquire(self):
         yield self
 
-    def grant(self, tenant=TENANT, session=SESSION, used=0, expires=NOW+3600, excluded=None):
+    def grant(self, tenant=TENANT, session=SESSION, used=0, expires=NOW+3600, excluded=None, max_count=20):
         id = str(uuid4())
         self.db.execute('''INSERT INTO session_auto_approve_policies
             (id,tenant_id,session_id,enabled,expires_at,max_count,used_count,excluded_categories,created_by)
-            VALUES(?,?,?,true,?,20,?,?,?)''',
-            (id, tenant, session, expires, used, json.dumps(excluded or list(policy.DEFAULT_EXCLUSIONS)), 'ceo'))
+            VALUES(?,?,?,true,?,?,?,?,?)''',
+            (id, tenant, session, expires, max_count, used,
+             json.dumps(excluded or list(policy.DEFAULT_EXCLUSIONS)), 'ceo'))
         return id
 
     def card(self, tenant=TENANT, session=SESSION, action='read_file', gate='general', risk='low', scope=None):
@@ -186,6 +187,34 @@ def test_d_spent_policy_is_disabled(used, expires, reason):
     assert db.grant_state(grant)['disabled_reason'] == reason
 
 
+def test_unlimited_policy_approves_more_than_100_cards():
+    db = DB()
+    grant = db.grant(max_count=None)
+    for _ in range(101):
+        card = db.card()
+        assert run(policy.apply_policy(db, card, TENANT, SESSION))['decision'] == 'approved'
+
+    assert db.grant_state(grant)['disabled_reason'] is None
+    result = run(policy.read_policy(db, TENANT, SESSION))
+    assert result['enabled'] is True
+    assert result['used_count'] == 101
+    assert result['unlimited'] is True
+    assert result['remaining_count'] is None
+
+
+def test_unlimited_policy_expires():
+    db = DB()
+    grant = db.grant(max_count=None, used=101, expires=NOW-1)
+    card = db.card()
+    assert run(policy.apply_policy(db, card, TENANT, SESSION)) is None
+    assert db.state(card)['decision'] == 'pending'
+    assert db.grant_state(grant)['disabled_reason'] == 'expired'
+    result = run(policy.read_policy(db, TENANT, SESSION))
+    assert result['enabled'] is False
+    assert result['unlimited'] is True
+    assert result['remaining_count'] is None
+
+
 def test_e_two_requests_one_remaining():
     db = DB()
     grant = db.grant(used=19)
@@ -247,7 +276,7 @@ def load_chat_handlers():
     nodes = [node for node in tree.body if isinstance(node, (ast.ClassDef, ast.AsyncFunctionDef)) and node.name in names]
     for node in nodes:
         node.decorator_list = []
-    ns = dict(BaseModel=BaseModel, Field=Field, Literal=Literal, List=List,
+    ns = dict(BaseModel=BaseModel, Field=Field, Literal=Literal, List=List, Optional=Optional,
               Depends=Depends, UUID=UUID, TenantContext=dict,
               require_tenant_admin=lambda: None, require_tenant_viewer=lambda: None,
               require_tenant_member=lambda: None,
@@ -324,11 +353,68 @@ def test_api_human_put_get_delete_and_limits(monkeypatch):
     assert set(response.json()['excluded_categories']) == set(policy.DEFAULT_EXCLUSIONS + policy.OPT_IN_CATEGORIES)
     assert response.json()['remaining_seconds'] > 0
     assert client.put(url, json={'hours': 2}).status_code == 422
+    assert client.put(url, json={'max_count': 30}).status_code == 422
     assert client.put(url, json={'max_count': 1000}).status_code == 422
     assert client.get(url).json()['remaining_count'] == 50
     assert not client.delete(url).json()['enabled']
     assert db.db.execute('SELECT disabled_reason FROM session_auto_approve_policies').fetchone()[0] == 'manual'
     assert client.get(url.replace(SESSION, OTHER_SESSION)).status_code == 404
+
+
+def test_api_unlimited_policy_preserves_creation_record(monkeypatch):
+    db = DB()
+    client = api_client(monkeypatch, db, {'auth_type': 'human_session', 'user_id': 'ceo', 'is_admin': True})
+    url = f'/api/v1/chat/sessions/{SESSION}/auto-approve-policy'
+    assert client.get(url).json()['unlimited'] is False
+    response = client.put(url, json={'max_count': None, 'hours': 24})
+    assert response.status_code == 200, response.text
+    for result in (response.json(), client.get(url).json()):
+        assert result['enabled'] is True
+        assert result['unlimited'] is True
+        assert result['max_count'] is None
+        assert result['remaining_count'] is None
+
+    grant = db.grant_state(response.json()['id'])
+    assert grant['max_count'] is None
+    assert grant['created_by'] == 'ceo'
+    assert grant['created_at'] == NOW
+    assert grant['expires_at'] == NOW + 24 * 3600
+    assert client.put(url, json={'max_count': None, 'hours': 25}).status_code == 422
+    assert client.delete(url).json()['enabled'] is False
+
+
+@pytest.mark.parametrize(('payload', 'limit'), [
+    ({}, 20),
+    ({'max_count': 20}, 20),
+    ({'max_count': 50}, 50),
+    ({'max_count': 100}, 100),
+])
+def test_api_finite_policy_still_stops_at_limit(monkeypatch, payload, limit):
+    db = DB()
+    client = api_client(monkeypatch, db, {'auth_type': 'human_session', 'user_id': 'ceo', 'is_admin': True})
+    url = f'/api/v1/chat/sessions/{SESSION}/auto-approve-policy'
+    response = client.put(url, json=payload)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result['max_count'] == result['remaining_count'] == limit
+    assert result['unlimited'] is False
+
+    db.db.execute('UPDATE session_auto_approve_policies SET used_count=? WHERE id=?',
+                  (limit - 1, result['id']))
+    assert run(policy.apply_policy(db, db.card(), TENANT, SESSION))['decision'] == 'approved'
+    assert run(policy.apply_policy(db, db.card(), TENANT, SESSION)) is None
+    result = client.get(url).json()
+    assert result['used_count'] == limit
+    assert result['remaining_count'] == 0
+    assert result['enabled'] is False
+    assert result['disabled_reason'] == 'count_exhausted'
+
+
+def test_unlimited_count_migration_checks():
+    migration = Path('migrations/20261205_session_auto_approve_unlimited_count.sql').read_text()
+    assert 'ALTER COLUMN max_count DROP NOT NULL' in migration
+    assert 'CHECK (max_count IS NULL OR max_count IN (20, 50, 100))' in migration
+    assert 'CHECK (used_count >= 0 AND (max_count IS NULL OR used_count <= max_count))' in migration
 
 
 def test_approval_failure_rolls_back_count():
