@@ -7130,7 +7130,7 @@ async def execute_tool(name: str, params: Dict[str, Any], dsn: str, chat_session
         except HTTPException as exc:
             return json.dumps({"status_code": exc.status_code, **exc.detail}, ensure_ascii=False)
     elif name == "pipeline_runner_submit":
-        from app.services.tool_executor import current_chat_session_id
+        from app.services.runner_repeat_guard import submission_headers
         from app.services.pipeline_runner_client import (
             INTERNAL_PIPELINE_HEADERS,
             get_pipeline_runner_api_url,
@@ -7146,7 +7146,7 @@ async def execute_tool(name: str, params: Dict[str, Any], dsn: str, chat_session
         async with httpx.AsyncClient() as client:
             resp = await client.post(
                 get_pipeline_runner_api_url("jobs"),
-                headers=INTERNAL_PIPELINE_HEADERS,
+                headers=submission_headers(INTERNAL_PIPELINE_HEADERS, [params.get("instruction", "")]),
                 json={
                     "project": params.get("project", "AADS"),
                     "instruction": params.get("instruction", ""),

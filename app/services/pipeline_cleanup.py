@@ -30,6 +30,7 @@ async def cleanup_stale_jobs() -> dict:
     큐 테이블을 작게 유지하려는 원래 목적은 그대로 두고, 행만 아카이브로 옮긴다.
     """
     from app.core.db_pool import get_pool
+    from app.services.runner_repeat_guard import SELF_VERIFY_COMMAND_PATTERN, repeat_guard_enabled
     pool = get_pool()
 
     async with pool.acquire() as conn:
@@ -68,7 +69,9 @@ async def cleanup_stale_jobs() -> dict:
                            )
                        ELSE
                            to_jsonb(moved) - 'git_diff' - 'logs' - 'result_output'
-                   END
+                   END || CASE WHEN $2::boolean AND moved.error_detail = 'self_verify_failed'
+                           THEN jsonb_build_object('self_verify_command_key', md5(substring(moved.result_output from $3)))
+                           ELSE '{}'::jsonb END
             FROM moved
             ON CONFLICT (job_id) DO UPDATE SET
                 project     = EXCLUDED.project,
@@ -79,7 +82,7 @@ async def cleanup_stale_jobs() -> dict:
                 row_data    = EXCLUDED.row_data,
                 archived_at = NOW()
             """,
-            list(_TERMINAL_STATUSES),
+            list(_TERMINAL_STATUSES), repeat_guard_enabled(), SELF_VERIFY_COMMAND_PATTERN,
         )
 
     # DO NOTHING 이 아니라 DO UPDATE 다 (2026-09-21 수정).

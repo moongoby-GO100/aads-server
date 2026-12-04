@@ -6244,12 +6244,15 @@ class ToolExecutor:
 
     async def _pipeline_runner_submit_db_fallback(self, payload: Dict[str, Any], reason: str) -> Any:
         """Fallback when the internal Pipeline Runner HTTP API is unavailable."""
+        from contextlib import nullcontext
         import hashlib
         import uuid
 
         from app.core.db_pool import get_pool
 
         from app.api.pipeline_runner import _validate_reasoning_effort
+        from app.services import runner_repeat_guard
+        from app.services.runner_title_dedup import acquire_title_locks
         _validate_reasoning_effort(payload.get("reasoning_effort"))
         project = payload.get("project", "AADS")
         instruction = payload.get("instruction", "")
@@ -6264,7 +6267,8 @@ class ToolExecutor:
         job_id = f"runner-{uuid.uuid4().hex[:8]}"
         instruction_hash = hashlib.sha256(f"{project}:{instruction}".encode()).hexdigest()[:16]
         pool = get_pool()
-        async with pool.acquire() as conn:
+        repeat_enabled = runner_repeat_guard.repeat_guard_enabled()
+        async with pool.acquire() as conn, (conn.transaction() if repeat_enabled else nullcontext()):
             tenant_id = await conn.fetchval(
                 "SELECT tenant_id::text FROM chat_sessions WHERE id = $1::uuid",
                 session_id,
@@ -6293,6 +6297,13 @@ class ToolExecutor:
                 )
             except HTTPException as exc:
                 return {"status_code": exc.status_code, "detail": exc.detail}
+            if repeat_enabled:
+                await acquire_title_locks(conn, project=project, tenant_id=tenant_id, instructions=[instruction])
+                if outcome := await runner_repeat_guard.check_submission(
+                    conn, tenant_id=tenant_id, project=project, instruction=instruction, session_id=session_id,
+                    context={"source_execution_id": runner_repeat_guard.source_execution_id()},
+                ):
+                    return {**outcome, "fallback_reason": reason}
             from app.services.goal_failure_retry import check_resubmit_cap, record_resubmit_override
             try:
                 _, override_reason = await check_resubmit_cap(conn, tenant_id, instruction)
@@ -6379,6 +6390,8 @@ class ToolExecutor:
         }
 
     async def _pipeline_runner_submit_batch_db_fallback(self, payload: Dict[str, Any], reason: str) -> Any:
+        from app.services import runner_repeat_guard
+
         project = payload.get("project", "AADS")
         session_id = payload.get("session_id", "")
         parallel_group = payload.get("parallel_group", "")
@@ -6391,7 +6404,23 @@ class ToolExecutor:
         if denial:
             return denial
 
-        for item in payload.get("jobs", []) or []:
+        jobs = payload.get("jobs", []) or []
+        repeat_enabled = runner_repeat_guard.repeat_guard_enabled()
+        blocked_keys = set()
+        if repeat_enabled:
+            from app.api.pipeline_runner import BatchJobItem, _repeat_guard_batch_order, _validate_batch_dependency_graph
+
+            items = [BatchJobItem.model_validate(item) for item in jobs]
+            _validate_batch_dependency_graph(items)
+            by_key = {item["key"]: item for item in jobs}
+            jobs = [by_key[item.key] for item in _repeat_guard_batch_order(items)]
+
+        for item in jobs:
+            key = item.get("key", "")
+            if item.get("depends_on_key") in blocked_keys:
+                blocked_keys.add(key)
+                results.append({"key": key, "status": "blocked_dependency", "blocked": True})
+                continue
             depends_on = key_to_job_id.get(item.get("depends_on_key", ""))
             result = await self._pipeline_runner_submit_db_fallback(
                 {
@@ -6410,11 +6439,15 @@ class ToolExecutor:
                 },
                 reason,
             )
-            key = item.get("key", "")
-            if key and result.get("job_id"):
+            if result.get("blocked"):
+                blocked_keys.add(key)
+            elif key and result.get("job_id"):
                 key_to_job_id[key] = result["job_id"]
             results.append({"key": key, **result})
 
+        if repeat_enabled:
+            request_order = {item["key"]: idx for idx, item in enumerate(payload["jobs"])}
+            results.sort(key=lambda result: request_order[result["key"]])
         return {
             "status": "queued",
             "message": "Pipeline Runner API 인증 실패로 DB fallback batch enqueue를 수행했습니다.",
@@ -6436,6 +6469,7 @@ class ToolExecutor:
             INTERNAL_PIPELINE_HEADERS,
             get_pipeline_runner_api_url,
         )
+        from app.services.runner_repeat_guard import submission_headers
         payload = {
             "project": inp.get("project", "AADS"),
             "instruction": inp.get("instruction", ""),
@@ -6452,7 +6486,7 @@ class ToolExecutor:
         async with httpx.AsyncClient() as client:
             resp = await client.post(
                 get_pipeline_runner_api_url("jobs"),
-                headers=INTERNAL_PIPELINE_HEADERS,
+                headers=submission_headers(INTERNAL_PIPELINE_HEADERS, [payload["instruction"]]),
                 json=payload,
                 timeout=10,
             )
@@ -6473,6 +6507,7 @@ class ToolExecutor:
             INTERNAL_PIPELINE_HEADERS,
             get_pipeline_runner_api_url,
         )
+        from app.services.runner_repeat_guard import submission_headers
         payload = {
             "project": inp.get("project", "AADS"),
             "session_id": _session_id,
@@ -6483,7 +6518,7 @@ class ToolExecutor:
         async with httpx.AsyncClient() as client:
             resp = await client.post(
                 get_pipeline_runner_api_url("jobs/batch"),
-                headers=INTERNAL_PIPELINE_HEADERS,
+                headers=submission_headers(INTERNAL_PIPELINE_HEADERS, [item.get("instruction", "") for item in payload["jobs"] or ()]),
                 json=payload,
                 timeout=15,
             )

@@ -24,6 +24,7 @@ from app.core.project_config import PROJECT_MAP
 from app.services.document_refs import with_rdoc_block
 from app.services.design_agent.handoff import DesignHandoffRejected, apply_design_gate
 from app.services.goal_binding import parse_goal_binding
+from app.services import runner_repeat_guard
 from app.services.runner_approval_precheck import (
     AWAITING_APPROVAL,
     evaluate_approval_gates,
@@ -103,6 +104,8 @@ def require_pipeline_tenant_role(minimum: TenantRole):
         x_monitor_key: Optional[str] = Header(None, alias="x-monitor-key"),
     ) -> TenantContext:
         context = await _internal_pipeline_context(request, x_monitor_key)
+        if context is not None and runner_repeat_guard.repeat_guard_enabled():
+            context["source_execution_id"] = request.headers.get(runner_repeat_guard.EXECUTION_HEADER, "")
         if context is None:
             current_user = await get_current_user(
                 request,
@@ -1421,9 +1424,13 @@ def _work_item_binding_needs_warning(binding: Optional[dict]) -> bool:
 
 
 class JobSubmitResponse(BaseModel):
-    job_id: str
+    job_id: Optional[str] = None
     status: str
     message: str
+    reused: Optional[bool] = None
+    blocked: Optional[bool] = None
+    reason: Optional[str] = None
+    evidence_job_ids: Optional[list[str]] = None
     canonical_gate: Optional[dict] = Field(None, description="정본 미등록 경고(그림자 모드, 선택)")
     work_item_binding: Optional[dict] = Field(
         None, description="목표에 연결된 제출의 업무 카드 연결 결과(bound/source/reason/candidates)")
@@ -1432,7 +1439,7 @@ class JobSubmitResponse(BaseModel):
     def _omit_empty_canonical_gate(self, handler):
         # 데코레이터를 건드리지 않고 기존 응답 shape 를 유지한다: 경고가 없으면 키 자체를 뺀다.
         data = handler(self)
-        for key in ("canonical_gate", "work_item_binding"):
+        for key in ("job_id", "canonical_gate", "work_item_binding", "reused", "blocked", "reason", "evidence_job_ids"):
             if data.get(key) is None:
                 data.pop(key, None)
         return data
@@ -1442,6 +1449,10 @@ def _validate_reasoning_effort(value):
     if value is not None and value not in ("low", "medium", "high", "xhigh", "max"):
         raise HTTPException(status_code=400, detail="reasoning_effort: low|medium|high|xhigh|max")
     return value
+
+
+def _retain_repeat_attempt(instruction: str) -> bool:
+    return runner_repeat_guard.repeat_guard_enabled() and runner_repeat_guard.has_repeat_identity(instruction)
 
 
 async def _resolve_runner_effort(conn, explicit, session_id, instruction, tenant_id):
@@ -2626,6 +2637,11 @@ async def submit_job(
                 await acquire_title_locks(
                     conn, project=req.project, tenant_id=tenant_id, instructions=[req.instruction],
                 )
+                if outcome := await runner_repeat_guard.check_submission(
+                    conn, tenant_id=tenant_id, project=req.project, instruction=req.instruction,
+                    session_id=session_id, context=context,
+                ):
+                    return JobSubmitResponse(**outcome)
                 from app.services.goal_failure_retry import check_resubmit_cap, record_resubmit_override
                 _, override_reason = await check_resubmit_cap(conn, tenant_id, req.instruction)
                 try:
@@ -2668,7 +2684,9 @@ async def submit_job(
                     instruction=req.instruction,
                     active_statuses=_ACTIVE_PIPELINE_STATUSES,
                 )
-                if title_conflict:
+                if title_conflict and not (
+                    runner_repeat_guard.repeat_guard_enabled() and runner_repeat_guard.rework_parent(req.instruction)
+                ):
                     detail = await _record_dedup_blocked(
                         conn,
                         job_id=job_id,
@@ -2681,7 +2699,8 @@ async def submit_job(
                     await _store_runner_effort(conn, job_id, req.reasoning_effort, session_id, req.instruction, tenant_id)
                     return JobSubmitResponse(job_id=job_id, status="dedup_blocked", message=detail)
                 # Step 2: 동일 hash + error + 2시간 내 → 기존 작업 queued로 리셋하여 재시도
-                failed = await conn.fetchrow(
+                # Keep each keyed attempt's result available to the repeat guard.
+                failed = None if _retain_repeat_attempt(req.instruction) else await conn.fetchrow(
                     """
                     SELECT job_id FROM pipeline_jobs
                     WHERE instruction_hash = $1
@@ -5046,6 +5065,20 @@ def _validate_batch_dependency_graph(jobs: list[BatchJobItem]) -> None:
             current = parents[current]
 
 
+def _repeat_guard_batch_order(jobs: list[BatchJobItem]) -> list[BatchJobItem]:
+    parents = {item.key: item.depends_on_key for item in jobs}
+
+    def depth(item: BatchJobItem) -> int:
+        count = 0
+        parent = parents[item.key]
+        while parent:
+            count += 1
+            parent = parents[parent]
+        return count
+
+    return sorted(jobs, key=depth)
+
+
 @router.post("/pipeline/jobs/batch", tags=["pipeline-runner"])
 async def submit_batch(
     req: BatchSubmitRequest,
@@ -5095,6 +5128,8 @@ async def submit_batch(
     )
 
     results = []
+    repeat_enabled = runner_repeat_guard.repeat_guard_enabled()
+    blocked_keys: set[str] = set()
     gate_targets: list[tuple[str, str]] = []
     pending_links: list[tuple[BatchJobItem, dict]] = []
     batch_file_owner: dict[str, str] = {}
@@ -5118,8 +5153,9 @@ async def submit_batch(
                 )
                 from app.services.goal_failure_retry import check_resubmit_cap, record_resubmit_override
                 override_reasons = {}
-                for item in req.jobs:
-                    _, override_reasons[item.key] = await check_resubmit_cap(conn, tenant_id, item.instruction)
+                if not repeat_enabled:
+                    for item in req.jobs:
+                        _, override_reasons[item.key] = await check_resubmit_cap(conn, tenant_id, item.instruction)
                 gated_instructions = {}
                 for item in req.jobs:
                     try:
@@ -5138,9 +5174,27 @@ async def submit_batch(
                     )
                     for item in req.jobs
                 }
-                for item in req.jobs:
+                for item in (_repeat_guard_batch_order(req.jobs) if repeat_enabled else req.jobs):
                     job_id = key_to_job_id[item.key]
                     depends_on = key_to_job_id.get(item.depends_on_key) if item.depends_on_key else None
+                    if repeat_enabled:
+                        if item.depends_on_key in blocked_keys:
+                            blocked_keys.add(item.key)
+                            results.append({"key": item.key, "status": "blocked_dependency", "skipped": True, "blocked": True,
+                                            "reason": f"선행 작업 {item.depends_on_key} 재제출 차단"})
+                            continue
+                        outcome = await runner_repeat_guard.check_submission(
+                            conn, tenant_id=tenant_id, project=req.project, instruction=item.instruction,
+                            session_id=req.session_id, context=context,
+                        )
+                        if outcome:
+                            if outcome.get("reused"):
+                                key_to_job_id[item.key] = outcome["job_id"]
+                            else:
+                                blocked_keys.add(item.key)
+                            results.append({"key": item.key, "depends_on": depends_on, "skipped": True, **outcome})
+                            continue
+                        _, override_reasons[item.key] = await check_resubmit_cap(conn, tenant_id, item.instruction)
                     item_scope = _parse_write_scope(item.instruction)
                     item_target_files = set(item_scope.write)
                     _log_write_scope(item_scope, job_id=job_id, project=req.project)
@@ -5246,7 +5300,7 @@ async def submit_batch(
                         instruction=item.instruction,
                         active_statuses=_ACTIVE_PIPELINE_STATUSES,
                     )
-                    if title_conflict:
+                    if title_conflict and not (repeat_enabled and runner_repeat_guard.rework_parent(item.instruction)):
                         detail = await _record_dedup_blocked(
                             conn,
                             job_id=job_id,
@@ -5277,7 +5331,7 @@ async def submit_batch(
                         continue
 
                     # Step 2: 동일 hash + error + 2시간 내 → queued 리셋 후 재시도
-                    failed = await conn.fetchrow(
+                    failed = None if _retain_repeat_attempt(item.instruction) else await conn.fetchrow(
                         """
                         SELECT job_id FROM pipeline_jobs
                         WHERE instruction_hash = $1
@@ -5416,6 +5470,9 @@ async def submit_batch(
 
     logger.info("pipeline_runner.batch_submitted",
                  project=req.project, count=len(results), parallel_group=pg)
+    if repeat_enabled:
+        request_order = {item.key: idx for idx, item in enumerate(req.jobs)}
+        results.sort(key=lambda result: request_order[result["key"]])
 
     # 목표 연결(I-3)은 **커밋 뒤에** 한다. 연결 함수는 별도 DB 연결로 작업 행을 잠그므로,
     # 열린 트랜잭션 안에서 부르면 행이 보이지 않아 조용히 미연결이 됐다(배치 제출 전부).
@@ -5450,7 +5507,7 @@ async def submit_batch(
         import asyncio
 
         from app.services.canonical_gate import check_runner_submit
-        by_job = {r["job_id"]: r for r in results}
+        by_job = {r["job_id"]: r for r in results if r.get("job_id") and not r.get("skipped")}
         # 동시에 돌려 배치 전체 추가 지연을 잡 수와 무관하게 게이트 상한(300ms) 안에 둔다.
         gates = await asyncio.gather(*(
             check_runner_submit(
@@ -5478,10 +5535,11 @@ async def submit_batch(
         if combined:
             result["canonical_gate"] = combined
 
+    submitted_count = sum(not result.get("skipped") for result in results) if repeat_enabled else len(results)
     return {
         "parallel_group": pg,
         "jobs": results,
-        "message": f"{len(results)}개 작업이 제출되었습니다. 의존성에 따라 순차/병렬 실행됩니다.",
+        "message": f"{submitted_count}개 작업이 제출되었습니다. 의존성에 따라 순차/병렬 실행됩니다.",
     }
 
 

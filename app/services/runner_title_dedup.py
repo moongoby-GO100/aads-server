@@ -57,6 +57,8 @@ _OFF_VALUES = frozenset({"0", "false", "off", "no"})
 # `\s*` 대신 `[ \t]*` 를 쓰는 이유: `TITLE:` 뒤 빈 값이 다음 줄을 제목으로 삼키지 않게 한다.
 _TITLE_PATTERN = r"^[ \t]*TITLE:[ \t]*([^\n]+)"
 _TITLE_RE = re.compile(_TITLE_PATTERN, re.MULTILINE)
+TASK_ID_PATTERN = r"^[ \t]*TASK_ID:[ \t]*([^\n]+)"
+_TASK_ID_RE = re.compile(TASK_ID_PATTERN, re.MULTILINE)
 _TAKEOVER_RE = re.compile(r"^[ \t]*TAKEOVER_OF:[ \t]*([^\n]+)", re.MULTILINE)
 _JOB_ID_TOKEN_RE = re.compile(r"runner-[0-9A-Za-z_-]+")
 _SPACES_RE = re.compile(r"\s+")
@@ -115,6 +117,15 @@ def enabled() -> bool:
     return os.getenv(SWITCH_ENV, "").strip().lower() not in _OFF_VALUES
 
 
+def repeat_guard_enabled() -> bool:
+    return os.getenv("APPROVAL_MIN_REPEAT_GUARD", "").strip().lower() in {"1", "true", "on", "yes"}
+
+
+def task_id(instruction: str) -> str:
+    match = _TASK_ID_RE.search(instruction)
+    return match.group(1).strip().lower() if match else ""
+
+
 def extract_title(instruction: Optional[str]) -> str:
     """지시서의 첫 `TITLE:` 줄 값. 없으면 빈 문자열."""
     match = _TITLE_RE.search(instruction or "")
@@ -157,10 +168,14 @@ def title_lock_ids(tenant_id: str, project: str, instructions: Iterable[str]) ->
     같은 id 로 모이는 서로 다른 제목(해시 충돌)도 한 번만 잡는다 — 정렬 기준이 실제 잠금 자원이다.
     """
     ids: set[int] = set()
+    titles_enabled = enabled()
+    repeat_enabled = repeat_guard_enabled()
     for instruction in instructions:
         normalized = normalize_title(extract_title(instruction))
-        if normalized:
+        if normalized and (titles_enabled or repeat_enabled):
             ids.add(title_lock_id(tenant_id, project, normalized))
+        if repeat_enabled and (identifier := task_id(instruction)):
+            ids.add(title_lock_id(tenant_id, project, f"task_id:{identifier}"))
     return sorted(ids)
 
 
@@ -183,7 +198,7 @@ async def acquire_title_locks(
     올린다. 통과시키면 중복 검사를 건너뛴 채 삽입·커밋된다. 스위치가 꺼져 있으면 아무것도 하지 않는다.
     `asyncio.CancelledError` 는 `Exception` 이 아니라서 그대로 전파된다.
     """
-    if not enabled():
+    if not (enabled() or repeat_guard_enabled()):
         return []
     ids = title_lock_ids(tenant_id, project, instructions)
     for index, lock_id in enumerate(ids):

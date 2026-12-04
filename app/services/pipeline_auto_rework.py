@@ -305,6 +305,14 @@ async def maybe_submit_auto_rework(conn, job_id: str) -> dict | None:
         return {"skipped": "cap_reached", "parent": job_id, "rounds_max": rounds_max}
 
     async with conn.transaction():
+        from app.services import runner_repeat_guard
+
+        if runner_repeat_guard.repeat_guard_enabled():
+            from app.services.runner_title_dedup import acquire_title_locks
+
+            await acquire_title_locks(
+                conn, project=row["project"], tenant_id=row["tenant_id"], instructions=[instruction],
+            )
         await conn.execute(
             "SELECT pg_advisory_xact_lock(hashtext($1)::bigint)", f"pipeline_auto_rework:{job_id}"
         )
@@ -314,6 +322,12 @@ async def maybe_submit_auto_rework(conn, job_id: str) -> dict | None:
         )
         if existing:
             return {"skipped": "already_submitted", "parent": job_id, "job_id": existing}
+        if outcome := await runner_repeat_guard.check_submission(
+            conn, tenant_id=row["tenant_id"], project=row["project"], instruction=instruction,
+            session_id=row["chat_session_id"], automatic_rework=True,
+        ):
+            return {"skipped": runner_repeat_guard.REUSED if outcome.get("reused") else outcome["status"],
+                    "parent": job_id, **outcome}
         feedback = await conn.fetchval(
             "SELECT feedback FROM code_reviews WHERE job_id = $1 ORDER BY created_at DESC LIMIT 1",
             job_id,

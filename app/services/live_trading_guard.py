@@ -1521,6 +1521,10 @@ async def check(tool_name: str, tool_input: Dict[str, Any]) -> Optional[str]:
     통과면 None. 호출자는 None 일 때만 도구를 실행한다.
     """
     tier, risk_level, reason = await classify_execution_tier(tool_name, tool_input)
+    if tier in (TIER_PASS, TIER_NOTIFY):
+        from app.services.runner_repeat_guard import record_automatic_tier
+
+        await record_automatic_tier(tool_name, tool_input, tier or "pass")
     if tier == TIER_PASS:
         return None
 

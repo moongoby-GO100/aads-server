@@ -294,19 +294,25 @@ async def _scheduled_guard_reason(
     job_id: str, action_config: dict[str, Any], session_id: str, *, notify: bool = False,
 ):
     from app.services import live_trading_guard as guard
+    from app.services.runner_repeat_guard import record_automatic_tier
 
     tool_input = {
         "project": action_config.get("project", "GO100"),
         "command": action_config.get("command", ""),
     }
+    audit_input = {**tool_input, "session_id": session_id, "tenant_id": action_config.get("tenant_id")}
     readonly, readonly_reason = is_readonly_remote_command(tool_input["command"])
     if readonly:
+        if notify:
+            await record_automatic_tier("run_remote_command", audit_input, "pass", schedule_id=job_id)
         logger.info(
             "scheduled_guard_passed: job=%s phase=%s reason=%s",
             job_id, "execution" if notify else "registration", readonly_reason,
         )
         return "", ""
     tier, risk, reason = await guard.classify_execution_tier("run_remote_command", tool_input)
+    if notify and tier in (guard.TIER_PASS, guard.TIER_NOTIFY):
+        await record_automatic_tier("run_remote_command", audit_input, tier or "pass", schedule_id=job_id)
     if tier == guard.TIER_NOTIFY and notify:
         await guard.notify_only(
             "run_remote_command", tool_input, reason, session_id=session_id,

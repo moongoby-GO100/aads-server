@@ -117,7 +117,8 @@ def parse_retry_link(instruction: str | None) -> str | None:
 
 
 
-_RESUBMIT_PARENT = re.compile(r"^[ \t]*(?:RESUBMIT_OF|AUTO_REWORK_OF|REWORK_OF|RETRY_OF_LINK):[ \t]*(runner-[0-9a-f]{8})\b", re.M | re.I)
+RESUBMIT_PARENT_PATTERN = r"^[ \t]*(?:RESUBMIT_OF|AUTO_REWORK_OF|REWORK_OF|RETRY_OF_LINK):[ \t]*(runner-[0-9a-f]{8})"
+_RESUBMIT_PARENT = re.compile(RESUBMIT_PARENT_PATTERN + r"\b", re.M | re.I)
 _OVERRIDE = re.compile(r"^[ \t]*RESUBMIT_CAP_OVERRIDE:[ \t]*(.*)$", re.M | re.I)
 ADJUDICATION_GUIDANCE = "재제출 상한에 도달했습니다. 자동 재작업을 중단하고 사람의 판정이 필요합니다."
 
@@ -126,14 +127,18 @@ def resubmit_max_depth() -> int:
     return 2
 
 
+def resubmit_parent(instruction: str) -> str:
+    match = _RESUBMIT_PARENT.search(instruction or "")
+    return match.group(1) if match else ""
+
+
 async def resubmit_depth(conn, tenant_id: str, instruction: str, *, job_id: str = "") -> int:
     """Follow tenant-scoped parent links; broken or cyclic chains fail closed."""
     depth, seen = 0, {job_id} if job_id else set()
     while True:
-        match = _RESUBMIT_PARENT.search(instruction or "")
-        if not match:
+        parent = resubmit_parent(instruction)
+        if not parent:
             return depth
-        parent = match.group(1)
         if parent in seen:
             return resubmit_max_depth() + 1
         seen.add(parent)
@@ -142,6 +147,15 @@ async def resubmit_depth(conn, tenant_id: str, instruction: str, *, job_id: str 
             "SELECT instruction FROM pipeline_jobs WHERE job_id = $1 AND tenant_id = $2::uuid",
             parent, tenant_id,
         )
+        if not row:
+            from app.services.runner_title_dedup import repeat_guard_enabled
+
+            if repeat_guard_enabled():
+                row = await conn.fetchrow(
+                    "SELECT row_data->>'instruction' AS instruction FROM pipeline_jobs_archive "
+                    "WHERE job_id = $1 AND row_data->>'tenant_id' = $2::uuid::text",
+                    parent, tenant_id,
+                )
         if not row:
             return max(depth, resubmit_max_depth() + 1)
         instruction = row["instruction"] or ""

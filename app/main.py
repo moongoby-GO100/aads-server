@@ -1401,6 +1401,9 @@ async def lifespan(app: FastAPI):
         )
         # 매일 09:00 KST (= UTC 00:00)
         scheduler.add_job(_run_daily_summary, CronTrigger(hour=0, minute=0, timezone="UTC"), id="daily_summary")
+        from app.services.runner_repeat_guard import send_daily_report
+        scheduler.add_job(send_daily_report, CronTrigger(hour=9, minute=0, timezone="Asia/Seoul"),
+                          id="runner_repeat_guard_daily_report", max_instances=1, coalesce=True)
         # 매주 월요일 09:00 KST (= UTC 00:00, day_of_week=mon) — AADS-186D
         scheduler.add_job(
             _run_weekly_briefing,

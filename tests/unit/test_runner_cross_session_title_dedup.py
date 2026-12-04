@@ -874,3 +874,58 @@ def test_record_dedup_blocked_default_wording_is_unchanged_and_reason_is_optiona
     assert default_args[9] == default and custom_args[9] == "사유 문구"
     assert custom_args[10] == "[Runner Guard] 사유 문구; auto_retryable=false"
     assert default_args[:9] == custom_args[:9] and default_args[11:] == custom_args[11:]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_repeat_guard_single_returns_existing_id_without_creating_a_job(env, monkeypatch, enabled):
+    from app.services import runner_repeat_guard as guard
+
+    monkeypatch.setenv("APPROVAL_MIN_REPEAT_GUARD", "on" if enabled else "off")
+    existing = _job("runner-11111111", session=_SESSION_B, status="awaiting_approval")
+    env.pool = HandlerPool([existing])
+    base_fetch = env.pool.conn.fetch
+
+    async def fetch(sql, *args):
+        return [existing] if sql == guard._ACTIVE_SQL else await base_fetch(sql, *args)
+
+    monkeypatch.setattr(env.pool.conn, "fetch", fetch)
+    response = _submit(env, _instruction(extra="지시서 상세 변경\n")).model_dump()
+    if enabled:
+        assert response["job_id"] == existing["job_id"]
+        assert response["reused"] is True
+        assert env.pool.inserts() == []
+    else:
+        assert response["status"] == "queued"
+        assert "reused" not in response
+        assert len(env.pool.inserts()) == 1
+
+
+def test_repeat_guard_batch_links_to_reused_parent_in_forward_reference(env, monkeypatch):
+    from app.services import runner_repeat_guard as guard
+
+    monkeypatch.setenv("APPROVAL_MIN_REPEAT_GUARD", "on")
+    existing = _job("runner-11111111", status="running")
+    env.pool = HandlerPool([existing])
+    base_fetch = env.pool.conn.fetch
+
+    async def fetch(sql, *args):
+        if sql == guard._ACTIVE_SQL:
+            return [existing] if args[2] == "t-1" else []
+        if sql == guard._HISTORY_SQL:
+            return []
+        return await base_fetch(sql, *args)
+
+    monkeypatch.setattr(env.pool.conn, "fetch", fetch)
+    req = env.pr.BatchSubmitRequest(
+        project="AADS", session_id=_SESSION_B,
+        jobs=[
+            env.pr.BatchJobItem(key="child", instruction="TASK_ID: T-2\nTITLE: 후속 작업", depends_on_key="parent"),
+            env.pr.BatchJobItem(key="parent", instruction=_instruction()),
+        ],
+    )
+    response = asyncio.run(env.pr.submit_batch(req, context=_CTX))
+    child, parent = response["jobs"]
+    assert child["key"] == "child"
+    assert child["depends_on"] == parent["job_id"] == existing["job_id"]
+    assert parent["reused"] is True
+    assert len(env.pool.inserts()) == 1
