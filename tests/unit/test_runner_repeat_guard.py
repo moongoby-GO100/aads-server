@@ -1,6 +1,9 @@
+import asyncio
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID
 
 import pytest
@@ -173,6 +176,82 @@ async def test_switch_off_skips_guard_and_report_io(monkeypatch):
     await guard.send_daily_report()
     assert conn.queries == []
     conn.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_tier_without_identity_does_not_acquire_pool(enabled, monkeypatch):
+    from app.core import db_pool
+    from app.services.tool_executor import current_chat_session_id
+
+    get_pool = Mock()
+    monkeypatch.setattr(db_pool, "get_pool", get_pool)
+    token = current_chat_session_id.set("")
+    try:
+        await guard.record_automatic_tier("read", {}, "pass")
+    finally:
+        current_chat_session_id.reset(token)
+    get_pool.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_tier_uses_context_session_to_record(enabled, monkeypatch):
+    from app.core import db_pool
+    from app.services.tool_executor import current_chat_session_id
+
+    conn = Connection(manual=TENANT)
+
+    @asynccontextmanager
+    async def acquire(*, timeout):
+        assert timeout == 1
+        yield conn
+
+    monkeypatch.setattr(db_pool, "get_pool", lambda: SimpleNamespace(acquire=acquire))
+    token = current_chat_session_id.set(SESSION)
+    try:
+        await guard.record_automatic_tier("read", {}, "pass")
+    finally:
+        current_chat_session_id.reset(token)
+    assert conn.fetchval.await_args.args[1] == SESSION
+    assert conn.execute.await_count == 1
+    assert conn.execute.await_args.args[1:5] == (f"approval:{SESSION}", TENANT, "AADS", guard.AUTO_HANDLED)
+
+
+@pytest.mark.asyncio
+async def test_check_switch_off_creates_no_task_or_pool(monkeypatch):
+    from app.core import db_pool
+    from app.services import live_trading_guard
+
+    monkeypatch.delenv("APPROVAL_MIN_REPEAT_GUARD", raising=False)
+    get_pool = Mock()
+    create_task = Mock()
+    monkeypatch.setattr(db_pool, "get_pool", get_pool)
+    monkeypatch.setattr(guard.asyncio, "create_task", create_task)
+    monkeypatch.setattr(live_trading_guard, "classify_execution_tier", AsyncMock(return_value=("", "", "")))
+    assert await live_trading_guard.check("read", {}) is None
+    create_task.assert_not_called()
+    get_pool.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_check_does_not_wait_for_tier_record(enabled, monkeypatch):
+    from app.services import live_trading_guard
+
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed_record(*args):
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(guard, "record_automatic_tier", delayed_record)
+    monkeypatch.setattr(live_trading_guard, "classify_execution_tier", AsyncMock(return_value=("", "", "")))
+    assert await asyncio.wait_for(live_trading_guard.check("read", {}), timeout=0.5) is None
+    await asyncio.wait_for(started.wait(), timeout=0.5)
+    tasks = set(guard._tier_record_tasks)
+    assert len(tasks) == 1
+    release.set()
+    await asyncio.gather(*tasks)
+    await asyncio.sleep(0)
+    assert not guard._tier_record_tasks
 
 
 @pytest.mark.asyncio

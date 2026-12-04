@@ -1,6 +1,7 @@
 """Reuse runner submissions and stop consecutive failures for the same work."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -49,6 +50,8 @@ _BEFORE_MODEL = {
     "invalid_project", "invalid_aads_target", "acct_repo_not_configured", "mockup_approval_required",
     "worktree_disk_low", "worktree_required", "workdir_missing",
 }
+
+_tier_record_tasks: set[asyncio.Task] = set()
 
 
 def rework_parent(instruction: str) -> str:
@@ -288,11 +291,18 @@ async def check_submission(
 async def record_automatic_tier(tool_name: str, tool_input: dict, tier: str, *, schedule_id: str = "") -> None:
     if not repeat_guard_enabled():
         return
-    from app.core.db_pool import get_pool
 
     session_id = str(tool_input.get("session_id") or "")
     tenant_id = str(tool_input.get("tenant_id") or "")
     try:
+        if not session_id:
+            from app.services.tool_executor import current_chat_session_id
+
+            session_id = str(current_chat_session_id.get() or "")
+        if not session_id and not tenant_id:
+            return
+        from app.core.db_pool import get_pool
+
         async with get_pool().acquire(timeout=1) as conn:
             if not tenant_id and session_id:
                 tenant_id = await conn.fetchval(
@@ -307,6 +317,21 @@ async def record_automatic_tier(tool_name: str, tool_input: dict, tier: str, *, 
             )
     except Exception as exc:
         logger.warning("repeat_guard_tier_event_failed", error_type=type(exc).__name__)
+
+
+def schedule_automatic_tier(tool_name: str, tool_input: dict, tier: str) -> None:
+    if not repeat_guard_enabled():
+        return
+
+    async def record() -> None:
+        try:
+            await record_automatic_tier(tool_name, tool_input, tier)
+        except Exception as exc:
+            logger.warning("repeat_guard_tier_event_failed", error_type=type(exc).__name__)
+
+    task = asyncio.create_task(record())
+    _tier_record_tasks.add(task)
+    task.add_done_callback(_tier_record_tasks.discard)
 
 
 def report_window(now: datetime) -> tuple[datetime, datetime]:
