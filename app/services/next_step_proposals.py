@@ -55,7 +55,7 @@ from typing import Any, Dict, List, Optional
 import structlog
 
 from app.services import live_trading_guard
-from app.services.session_auto_approve_policy import OPT_IN_TOOLS, READ_ACTIONS
+from app.services.session_auto_approve_policy import OPT_IN_TOOLS, REACTION_MARKER, READ_ACTIONS
 
 logger = structlog.get_logger()
 
@@ -200,8 +200,8 @@ def approval_class(step: Dict[str, Any]) -> tuple[str, str]:
     cleanup = (not structured_opt_in and "git worktree remove" in raw and bool(paths)
                and all(re.fullmatch(r"/tmp/aads-wt-runner-[0-9a-f]{8}", p) for p in paths)
                and not re.search(r"/(?:root|home|var|opt|etc|srv)/", raw))
-    if tool in (*ALWAYS_CARD_TOOLS, "write_remote_file", "patch_remote_file",
-                "pc_execute", "device_command") or (tool == "run_remote_command" and not cleanup):
+    if tool in ("write_remote_file", "patch_remote_file", "pc_execute", "device_command") or (
+            tool == "run_remote_command" and not cleanup):
         return "ceo", f"tool={tool}"
     body = _normalize_text(raw)
     for word in ALWAYS_CARD_KEYWORDS["live_trading"]:
@@ -231,24 +231,46 @@ def approval_class(step: Dict[str, Any]) -> tuple[str, str]:
     active = "\n".join(clauses)
     if cleanup:
         return "auto", "auto_class"
-    if any(marker in active for marker in ("삭제", "지우", "제거", "remove", "rm ")):
+    if (any(marker in active for marker in ("삭제", "지우", "제거", "remove", "rm "))
+            or re.search(r"\b(?:delete|drop|truncate)\b", active)):
         return "ceo", "destructive_delete"
     compact = _normalize_text(active)
-    for category in ("db_write", "process_stop"):
-        if any(_normalize_text(w) in compact for w in ALWAYS_CARD_KEYWORDS[category]):
-            return "ceo", category
-        if any(rx.search(active) for cat, rx in _ALWAYS_CARD_PATTERNS_COMPILED if cat == category):
-            return "ceo", category
-    if re.search(r"마이그레이션\s*적용|alter\s+table|force\s+push|--force", active):
+    if (any(_normalize_text(w) in compact for w in ALWAYS_CARD_KEYWORDS["process_stop"])
+            or any(rx.search(active) for cat, rx in _ALWAYS_CARD_PATTERNS_COMPILED if cat == "process_stop")):
+        return "ceo", "process_stop"
+    if any(w in raw for w in ("자격증명", "비밀번호", "vault", "credential")):
+        return "ceo", "credentials"
+    if re.search(r"force\s+push|--force", active):
+        return "ceo", "force_push"
+    if tool in ALWAYS_CARD_TOOLS:
+        inp = step.get("tool_input")
+        sql = inp.get("sql") if isinstance(inp, dict) else None
+        if isinstance(sql, str) and sql.strip():
+            from app.services.db_write_sql_guard import SqlGuardError, validate_single_write
+
+            try:
+                if validate_single_write(sql).keyword == "delete":
+                    return "ceo", "destructive_delete"
+            except SqlGuardError:
+                return "ceo", "invalid_db_write"
+        return "ceo", f"tool={tool}"
+    if (any(_normalize_text(w) in compact for w in ALWAYS_CARD_KEYWORDS["db_write"])
+            or any(rx.search(active) for cat, rx in _ALWAYS_CARD_PATTERNS_COMPILED if cat == "db_write")):
+        return "ceo", "db_write"
+    if re.search(r"마이그레이션\s*적용|alter\s+table", active):
         return "ceo", "destructive_or_db_write"
     if any(float(m) > 5 for m in re.findall(r"\$\s*(\d+(?:\.\d+)?)", raw)) or any(
             w in raw for w in ("결제", "환불", "과금", "payment", "refund")):
         return "ceo", "cost_payment"
-    if any(w in raw for w in ("자격증명", "비밀번호", "vault", "credential")):
-        return "ceo", "credentials"
+    if tool == "pipeline_runner_approve":
+        inp = step.get("tool_input")
+        if isinstance(inp, dict) and inp.get("action", "approve") != "approve":
+            return "ceo", "runner_non_approval"
     if tool == "deploy_safe" or any(_normalize_text(w) in compact for w in (
             *ALWAYS_CARD_KEYWORDS["deploy_restart"], "bluegreen", "릴리스")):
         return "release", "deploy_restart"
+    if tool == "pipeline_runner_approve":
+        return "ceo", "tool=pipeline_runner_approve"
     if structured_opt_in:
         return "approve", f"tool={tool}"
     return "auto", "auto_class"
@@ -590,11 +612,16 @@ def _runner_policy_metadata(inp: Any) -> Dict[str, Any]:
     }
 
 
+def _policy_class_reason(reason: str) -> str:
+    # Preserve the legacy display reason for migrations. Force-push has its own reason.
+    return "db_write" if reason == "destructive_or_db_write" else reason
+
+
 def _card_policy_metadata(step: Dict[str, Any]) -> Dict[str, Any]:
     tool = str(step.get("original_tool", step["tool"])).strip().lower()
     metadata: Dict[str, Any] = {
         "policy_tool_raw": tool,
-        "policy_class_reason": step.get("reason") or approval_class(step)[1],
+        "policy_class_reason": _policy_class_reason(step.get("reason") or approval_class(step)[1]),
     }
     inp = step.get("tool_input")
     if tool == "pipeline_runner_submit":
@@ -618,9 +645,30 @@ def _card_policy_metadata(step: Dict[str, Any]) -> Dict[str, Any]:
     return metadata
 
 
+async def _runner_approval_is_push_only(conn, tenant_id: str, job_id: Any) -> bool:
+    if not isinstance(job_id, str) or not re.fullmatch(r"runner-[0-9a-zA-Z_-]+", job_id):
+        return False
+    from app.services.e2e_verify import instruction_is_push_only
+
+    try:
+        instruction = await conn.fetchval(
+            "SELECT instruction FROM pipeline_jobs WHERE job_id=$1 AND tenant_id=$2::uuid",
+            job_id, tenant_id,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("next_step_runner_policy_lookup_failed", job_id=job_id, error=str(exc)[:160])
+        return False
+    if not isinstance(instruction, str):
+        return False
+    declared = _runner_policy_metadata({"instruction": instruction})
+    # Match the runner's deploy gate and require an explicit push-only declaration.
+    return ((declared["push_only"] or declared["deploy_policy"] == "push_only")
+            and instruction_is_push_only(instruction))
+
+
 async def _create_or_reuse_card(
     conn, tid: str, session_id: str, step: Dict[str, Any], context: str,
-    bubble_id: str, project: str, reason: str = "",
+    bubble_id: str, project: str, reason: str = "", *, apply_session_policy: bool = True,
 ) -> Dict[str, str]:
     """승인 카드를 만들거나, 같은 제안의 대기 카드를 재사용한다."""
     from app.services.approval_card_withdraw import extract_target
@@ -647,6 +695,13 @@ async def _create_or_reuse_card(
         if reason:
             card["reason"] = reason
         return card
+    metadata = _card_policy_metadata(step)
+    if (metadata["policy_tool_raw"] == "pipeline_runner_approve"
+            and metadata["policy_class_reason"] in {"deploy_restart", "tool=pipeline_runner_approve"}):
+        inp = step.get("tool_input")
+        job_id = inp.get("job_id") if isinstance(inp, dict) else None
+        if await _runner_approval_is_push_only(conn, tid, job_id):
+            metadata["runner_approval"] = {"job_id": job_id, "push_only": True}
     new_id = await conn.fetchval(
         """
         INSERT INTO agent_permission_requests
@@ -668,15 +723,16 @@ async def _create_or_reuse_card(
         """,
         tid, work_key, ACTION_TYPE, _summary_of(step, context),
         step["risk"], session_id, GATE_SOURCE, bubble_id or "",
-        json.dumps(_card_policy_metadata(step)), project, policy_tool_for_step(step), json.dumps(target),
+        json.dumps(metadata), project, policy_tool_for_step(step), json.dumps(target),
     )
     if not new_id:
         raise RuntimeError("card insert returned no id")
     card = {"id": str(new_id), "title": step["title"]}
-    approved = await try_apply_policy(conn, str(new_id), tid, session_id)
-    if approved:
-        card["decision"] = "approved"
-        card["decided_by"] = approved["decided_by"]
+    if apply_session_policy:
+        approved = await try_apply_policy(conn, str(new_id), tid, session_id)
+        if approved:
+            card["decision"] = "approved"
+            card["decided_by"] = approved["decided_by"]
     if reason:
         card["reason"] = reason
     return card
@@ -716,7 +772,7 @@ async def return_to_card(
             bubble_id = await _current_bubble_id(conn, session_id)
             project = await _session_project(conn, session_id)
             return await _create_or_reuse_card(
-                conn, tid, session_id, step, "", bubble_id, project, reason,
+                conn, tid, session_id, step, "", bubble_id, project, reason, apply_session_policy=False,
             )
     except Exception as exc:  # noqa: BLE001
         logger.warning(
@@ -900,8 +956,9 @@ async def propose(
                 "**같은 항목을 propose_next_steps 로 다시 올리지 마세요** — 중복 실행이 됩니다."
             )
             if item.get("approval_request_id"):
-                prompt = "[session_policy_approval] " + item["approval_request_id"] + "\n" + prompt
-                if item["approval_class"] == "approve":
+                prompt = REACTION_MARKER + item["approval_request_id"] + "\n" + prompt
+                if (item["approval_class"] == "approve"
+                        or (item["approval_class"] in {"ceo", "release"} and isinstance(tool_input, dict))):
                     prompt += (
                         "\n\n승인된 도구와 입력을 그대로 사용하세요.\n"
                         + json.dumps({"tool": item["original_tool"].strip().lower(), "tool_input": tool_input})
@@ -979,4 +1036,4 @@ def reinjected_message_reason(message: str) -> Optional[str]:
     body = message[start:] if start >= 0 else message
     body = body.split("\n\n이 항목을 실제로", 1)[0]
     category, reason = approval_class({"title": body, "tool": metadata["tool"], "risk": metadata["risk"]})
-    return reason if category != "auto" else None
+    return _policy_class_reason(reason) if category != "auto" else None

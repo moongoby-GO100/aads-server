@@ -10,6 +10,7 @@ DEFAULT_EXCLUSIONS = ("production_deploy", "db_write", "live_trading", "cost_ove
 OPT_IN_CATEGORIES = ("runner_push_only", "doc_draft")
 OPT_IN_MARKER = "opt_in:v1"
 OPT_IN_V2_MARKER = "opt_in:v2"
+REACTION_MARKER = "[session_policy_approval] "
 SELECTABLE_CATEGORIES = {
     "production_deploy": ("운영 배포", "high"),
     "db_write": ("데이터베이스 쓰기", "high"),
@@ -34,6 +35,13 @@ CATEGORY_ACTIONS = {
     "send_telegram": "external_send", "send_email": "external_send",
     "external_send": "external_send", "paid_action": "cost_over_5",
 }
+_NEXT_STEP_ELEVATED_CATEGORIES = frozenset({
+    "production_deploy", "db_write", "runner_push_only", "cost_over_5",
+})
+_NEXT_STEP_BLOCKED_TOOLS = frozenset({
+    "write_remote_file", "patch_remote_file", "run_remote_command", "pc_execute", "device_command",
+})
+_DB_WRITE_TOOLS = frozenset(tool for tool, category in CATEGORY_ACTIONS.items() if category == "db_write")
 
 
 async def try_apply_policy(conn, request_id, tenant_id, session_id):
@@ -65,38 +73,76 @@ def excluded_category(card):
     return _card_categories(card)[0]
 
 
-def _card_categories(card):
-    if card.get("tier") != "approve" or card.get("risk_level") not in {"low", "medium"}:
-        return ("unknown",)
-    action, gate = card.get("action_type"), card.get("gate_source")
+def _approval_scope(card):
     scope = card.get("approval_scope") or {}
     if isinstance(scope, str):
         try:
             scope = json.loads(scope)
         except (ValueError, TypeError):
-            return ("unknown",)
-    if not isinstance(scope, dict):
+            return None
+    return scope if isinstance(scope, dict) else None
+
+
+def _next_step_category(scope):
+    tool, reason = scope.get("policy_tool_raw"), scope.get("policy_class_reason")
+    if not isinstance(tool, str) or not isinstance(reason, str) or tool in _NEXT_STEP_BLOCKED_TOOLS:
+        return None
+    if tool == "pipeline_runner_approve":
+        if reason not in {"deploy_restart", "tool=pipeline_runner_approve"}:
+            return None
+        runner = scope.get("runner_approval")
+        if (isinstance(runner, dict) and isinstance(runner.get("job_id"), str)
+                and runner["job_id"] and runner.get("push_only") is True):
+            return "runner_push_only"
+        return "production_deploy"
+    if reason in {"deploy_restart", "tool=deploy_safe"}:
+        return "production_deploy"
+    if reason == "db_write" or (tool in _DB_WRITE_TOOLS and reason in {f"tool={tool}", "destructive_or_db_write"}):
+        return "db_write"
+    if reason == "cost_payment":
+        return "cost_over_5"
+    if reason == "auto_class" and tool in READ_ACTIONS:
+        return "read_only"
+    return None
+
+
+def _card_categories(card):
+    risk = card.get("risk_level")
+    if card.get("tier") != "approve" or risk not in {"low", "medium", "high"}:
+        return ("unknown",)
+    action, gate = card.get("action_type"), card.get("gate_source")
+    scope = _approval_scope(card)
+    if scope is None:
         return ("unknown",)
 
     next_step = gate == "next_step" and action == "next_step"
-    raw_tool = scope.get("policy_tool_raw")
-    opt_in_card = next_step and raw_tool in OPT_IN_TOOLS
-    if gate == "live_trading":
+    opt_in_card = False
+    if next_step:
+        raw_tool = scope.get("policy_tool_raw")
+        opt_in_card = raw_tool in OPT_IN_TOOLS and scope.get("policy_class_reason") == f"tool={raw_tool}"
+        category = _next_step_category(scope)
+        if risk == "high" and category not in _NEXT_STEP_ELEVATED_CATEGORIES:
+            return ("unknown",)
+        # Older read-only cards predate the raw tool/reason fields.
+        legacy_tool = scope.get("policy_tool")
+        if ("policy_tool_raw" not in scope and "policy_class_reason" not in scope
+                and isinstance(legacy_tool, str) and legacy_tool in READ_ACTIONS):
+            category = "read_only"
+    elif risk == "high":
+        return ("unknown",)
+    elif gate == "live_trading":
         category = gate
     elif action in CATEGORY_ACTIONS:
         category = CATEGORY_ACTIONS[action]
     elif gate in DEFAULT_EXCLUSIONS:
         category = gate
-    else:
-        # A next-step envelope is classified by its server-persisted tool.
-        if next_step:
-            action = scope.get("policy_tool")
-        elif gate != "general":
-            return ("unknown",)
+    elif gate == "general":
         category = "read_only" if action in READ_ACTIONS else CATEGORY_ACTIONS.get(action)
+    else:
+        return ("unknown",)
 
     estimate = scope.get("estimated_cost_usd")
-    if estimate is not None or category == "cost_over_5":
+    if estimate is not None or (category == "cost_over_5" and not next_step):
         try:
             cost = Decimal(str(estimate))
         except (InvalidOperation, ValueError):
@@ -114,7 +160,7 @@ def _card_categories(card):
                 return (category, "cost_over_5")
     if category:
         return (category,)
-    if not opt_in_card or scope.get("policy_class_reason") != f"tool={raw_tool}":
+    if not opt_in_card:
         return ("unknown",)
     if raw_tool == "pipeline_runner_submit":
         runner = scope.get("runner_policy")
@@ -141,6 +187,8 @@ def _effective_exclusions(exclusions):
 
 def _allowed_category(card, exclusions):
     categories = _card_categories(card)
+    if card.get("risk_level") == "high" and OPT_IN_V2_MARKER not in exclusions:
+        return None
     if categories[0] == "unknown" or _effective_exclusions(exclusions).intersection(categories):
         return None
     return categories[0]
@@ -291,12 +339,11 @@ async def delete_policy(conn, tenant_id, session_id):
     return await read_policy(conn, tenant_id, session_id)
 
 
-async def reaction_reason(conn, session_id, message):
+async def reaction_reason(conn, session_id, message, *, next_step_reason=None):
     """Respect the existing card revoke path before delivering a queued action."""
-    marker = "[session_policy_approval] "
-    ids = [line[len(marker):] for line in message.splitlines() if line.startswith(marker)]
+    ids = [line[len(REACTION_MARKER):] for line in message.splitlines() if line.startswith(REACTION_MARKER)]
     if not ids:
-        return None
+        return next_step_reason
     from uuid import UUID
 
     try:
@@ -305,11 +352,30 @@ async def reaction_reason(conn, session_id, message):
         request_id = None
     if request_id is None:
         return "invalid_policy_approval"
-    valid = await conn.fetchval(
-        """SELECT r.id FROM agent_permission_requests r
+    card = await conn.fetchrow(
+        """SELECT r.tenant_id::text AS tenant_id, r.action_type, r.gate_source,
+                  r.risk_level, r.tier, r.approval_scope
+           FROM agent_permission_requests r
            JOIN chat_sessions s ON s.tenant_id=r.tenant_id AND s.id=$2::uuid
            WHERE r.id=$1::uuid AND r.tenant_id=s.tenant_id AND r.requested_by=$3
              AND r.decision='approved' AND r.expires_at > now() AND r.decided_by LIKE 'policy:%'""",
         request_id, session_id, str(session_id),
     )
-    return None if valid else "policy_approval_revoked"
+    if not card:
+        return "policy_approval_revoked"
+    if not next_step_reason:
+        return None
+    if card["gate_source"] != "next_step" or card["action_type"] != "next_step":
+        return next_step_reason
+    category = excluded_category(card)
+    scope = _approval_scope(card)
+    if category not in _NEXT_STEP_ELEVATED_CATEGORIES or _next_step_category({
+        **scope, "policy_class_reason": next_step_reason,
+    }) != category:
+        return next_step_reason
+    if category == "runner_push_only":
+        from app.services.next_step_proposals import _runner_approval_is_push_only
+
+        if not await _runner_approval_is_push_only(conn, card["tenant_id"], scope["runner_approval"]["job_id"]):
+            return "runner_approval_policy_changed"
+    return None

@@ -55,6 +55,7 @@ class DB:
             approval_scope TEXT, action_summary TEXT DEFAULT 'ordinary', reason TEXT DEFAULT '',
             expires_at REAL, decided_by TEXT, decided_at REAL, updated_at REAL);
         CREATE TABLE chat_sessions (id TEXT, tenant_id TEXT);
+        CREATE TABLE pipeline_jobs (job_id TEXT, tenant_id TEXT, instruction TEXT);
         ''')
         self.db.execute('INSERT INTO chat_sessions VALUES (?,?)', (SESSION, TENANT))
         self.lock = asyncio.Lock()
@@ -774,3 +775,196 @@ def test_cost_opt_in_rejects_invalid_estimates(estimate):
     assert run(policy.apply_policy(db, card, TENANT, SESSION)) is None
     assert db.state(card)['decision'] == 'pending'
     assert db.grant_state(grant['id'])['used_count'] == 0
+
+
+@pytest.mark.parametrize('tool,reason,category', [
+    ('pipeline_runner_approve', 'deploy_restart', 'production_deploy'),
+    ('db_safe_write', 'tool=db_safe_write', 'db_write'),
+    ('deploy_safe', 'tool=deploy_safe', 'production_deploy'),
+    ('', 'db_write', 'db_write'),
+    ('db_write', 'destructive_or_db_write', 'db_write'),
+    ('', 'cost_payment', 'cost_over_5'),
+])
+@pytest.mark.parametrize('mode', ['all', 'selective', 'default', 'legacy'])
+def test_high_next_step_requires_explicit_category(tool, reason, category, mode):
+    db = DB()
+    if mode == 'legacy':
+        grant_id = db.grant()
+    else:
+        grant = run(policy.put_policy(
+            db, TENANT, SESSION, 'ceo', enabled=True, hours=1, max_count=50,
+            excluded_categories=['read_only'], allowed_opt_in=[category] if mode == 'selective' else [],
+            allow_all=mode == 'all',
+        ))
+        grant_id = grant['id']
+    scope = {'policy_tool': '', 'policy_tool_raw': tool, 'policy_class_reason': reason}
+    card = db.card(action='next_step', gate='next_step', risk='high', scope=scope)
+    assert policy.excluded_category(db.state(card)) == category
+    result = run(policy.apply_policy(db, card, TENANT, SESSION))
+    approved = mode in {'all', 'selective'}
+    if approved:
+        assert result['reason'] == f' 자동승인(정책:{category})'
+    assert db.state(card)['decision'] == ('approved' if approved else 'pending')
+    assert db.grant_state(grant_id)['used_count'] == int(approved)
+
+
+@pytest.mark.parametrize('tool,reason,risk', [
+    ('pipeline_runner_approve', 'live_trading:주문', 'high'),
+    ('deploy_safe', 'approval_gate', 'high'),
+    ('db_safe_write', 'destructive_delete', 'high'),
+    ('deploy_safe', 'deploy_restart', 'critical'),
+    ('db_safe_write', 'credentials', 'high'),
+    ('deploy_safe', 'goal_state_change', 'high'),
+    ('deploy_safe', 'process_stop', 'high'),
+    ('', 'destructive_or_db_write', 'high'),
+    ('pipeline_runner_approve', 'runner_non_approval', 'high'),
+    ('deploy_safe', None, 'high'),
+    ('db_safe_write', 'destructive_delete', 'low'),
+    *((tool, 'deploy_restart', 'high') for tool in (
+        'write_remote_file', 'patch_remote_file', 'run_remote_command', 'pc_execute', 'device_command',
+    )),
+])
+def test_high_next_step_unknown_stays_pending_with_allow_all(tool, reason, risk):
+    db = DB()
+    grant = run(policy.put_policy(db, TENANT, SESSION, 'ceo', enabled=True, hours=1, max_count=50,
+                                  excluded_categories=[], allow_all=True))
+    scope = {'policy_tool': 'deploy_safe', 'policy_tool_raw': tool}
+    if reason is not None:
+        scope['policy_class_reason'] = reason
+    card = db.card(action='next_step', gate='next_step', risk=risk, scope=scope)
+    db.db.execute('UPDATE agent_permission_requests SET action_summary=? WHERE id=?', ('운영 배포', card))
+    assert policy.excluded_category(db.state(card)) == 'unknown'
+    assert run(policy.apply_policy(db, card, TENANT, SESSION)) is None
+    assert db.state(card)['decision'] == 'pending'
+    assert db.grant_state(grant['id'])['used_count'] == 0
+
+
+@pytest.mark.parametrize('instruction,job_tenant,category', [
+    ('PUSH_ONLY:true\nDEPLOY_POLICY: push_only', TENANT, 'runner_push_only'),
+    ('DEPLOY_POLICY: push_only', TENANT, 'runner_push_only'),
+    ('DEPLOY_POLICY: bluegreen', TENANT, 'production_deploy'),
+    ('PUSH_ONLY:true\nDEPLOY_POLICY: push_only', OTHER_TENANT, 'production_deploy'),
+    (None, TENANT, 'production_deploy'),
+])
+def test_runner_approval_uses_tenant_job_policy(instruction, job_tenant, category):
+    from app.services import next_step_proposals as proposals
+
+    db = DB()
+    job_id = 'runner-12345678'
+    if instruction is not None:
+        db.db.execute('INSERT INTO pipeline_jobs VALUES (?, ?, ?)', (job_id, job_tenant, instruction))
+    grant = write_opt_in_policy(db, 'runner_push_only')
+
+    class CardConn:
+        async def fetchval(self, sql, *args):
+            if 'INSERT INTO agent_permission_requests' in sql:
+                return db.card(action=args[2], gate=args[6], risk=args[4], scope=json.loads(args[8]))
+            return await db.fetchval(sql, *args) if 'FROM pipeline_jobs' in sql else None
+
+        def __getattr__(self, name):
+            return getattr(db, name)
+
+    step = proposals._normalize({'title': '러너 승인', 'tool': 'pipeline_runner_approve', 'tool_input': {
+        'job_id': job_id, 'instruction': 'PUSH_ONLY:true\nDEPLOY_POLICY: push_only',
+    }}, 0)
+    card = run(proposals._create_or_reuse_card(CardConn(), TENANT, SESSION, step, '', '', 'AADS'))
+    assert step['risk'] == 'high'
+    assert policy.excluded_category(db.state(card['id'])) == category
+    approved = category == 'runner_push_only'
+    assert db.state(card['id'])['decision'] == ('approved' if approved else 'pending')
+    assert db.grant_state(grant['id'])['used_count'] == int(approved)
+    if approved:
+        message = policy.REACTION_MARKER + card['id']
+        assert run(policy.reaction_reason(db, SESSION, message, next_step_reason=step['reason'])) is None
+        db.db.execute('UPDATE pipeline_jobs SET instruction=? WHERE job_id=?', ('DEPLOY_POLICY: bluegreen', job_id))
+        assert run(policy.reaction_reason(db, SESSION, message, next_step_reason=step['reason'])) == (
+            'runner_approval_policy_changed'
+        )
+
+
+def test_queued_high_next_step_requires_a_matching_live_approval():
+    db = DB()
+    write_opt_in_policy(db, 'db_write')
+    scope = {'policy_tool_raw': 'db_safe_write', 'policy_class_reason': 'tool=db_safe_write'}
+    card = db.card(action='next_step', gate='next_step', risk='high', scope=scope)
+    assert run(policy.apply_policy(db, card, TENANT, SESSION))['decision'] == 'approved'
+    message = policy.REACTION_MARKER + card
+    assert run(policy.reaction_reason(db, SESSION, message, next_step_reason='tool=db_safe_write')) is None
+    assert run(policy.reaction_reason(db, SESSION, message, next_step_reason='credentials')) == 'credentials'
+    assert run(policy.reaction_reason(db, SESSION, message, next_step_reason='deploy_restart')) == 'deploy_restart'
+    db.db.execute('UPDATE agent_permission_requests SET decision=? WHERE id=?', ('revoked', card))
+    assert run(policy.reaction_reason(db, SESSION, message, next_step_reason='tool=db_safe_write')) == (
+        'policy_approval_revoked'
+    )
+
+
+@pytest.mark.parametrize('revoked', [False, True])
+def test_deferred_high_next_step_uses_policy_decision(monkeypatch, revoked):
+    from unittest.mock import AsyncMock
+
+    from app.services import next_step_proposals as proposals
+    from tests.unit.test_deferred_reaction_stale_jobs import _patch, _QueueFakes
+
+    db = DB()
+    write_opt_in_policy(db, 'production_deploy')
+    scope = {'policy_tool_raw': 'deploy_safe', 'policy_class_reason': 'deploy_restart'}
+    card = db.card(action='next_step', gate='next_step', risk='high', scope=scope)
+    assert run(policy.apply_policy(db, card, TENANT, SESSION))['decision'] == 'approved'
+    if revoked:
+        db.db.execute('UPDATE agent_permission_requests SET decision=? WHERE id=?', ('revoked', card))
+    message = policy.REACTION_MARKER + card + '\n[다음단계 1] 운영 배포\n\n이 항목을 실제로 실행하세요.'
+    message += '\n' + proposals.NEXT_STEP_METADATA_PREFIX + json.dumps({'risk': 'high', 'tool': 'deploy_safe'})
+    fakes = _QueueFakes(message, 'next_step:auto:session:proposal', [])
+    service, trigger = _patch(monkeypatch, fakes)
+    fake_pool = fakes.pool()
+
+    class Pool:
+        def acquire(self):
+            conn = fake_pool.acquire()
+            original_fetch = conn.fetch
+
+            async def fetch(sql, *args):
+                rows = await original_fetch(sql, *args)
+                for row in rows:
+                    row.update(session_id=SESSION, system_message=message)
+                return rows
+
+            conn.fetch = fetch
+            conn.fetchrow = db.fetchrow
+            return conn
+
+    monkeypatch.setattr(service, 'get_pool', Pool)
+    return_to_card = AsyncMock(return_value={'id': 'replacement'})
+    monkeypatch.setattr(proposals, 'return_to_card', return_to_card)
+    assert run(service._process_deferred_reactions_once()) == int(not revoked)
+    if revoked:
+        trigger.assert_not_awaited()
+        return_to_card.assert_awaited_once_with(SESSION, message, 'policy_approval_revoked')
+    else:
+        trigger.assert_awaited_once()
+        return_to_card.assert_not_awaited()
+
+
+@pytest.mark.parametrize('title,sql,reason', [
+    ('DB 정정', 'UPDATE widgets SET status = 1', 'tool=db_safe_write'),
+    ('DB 정정', '/* comment */ DELETE FROM widgets', 'destructive_delete'),
+    ('승인 게이트 설정 변경', 'UPDATE widgets SET status = 1', 'approval_gate'),
+    ('실매매 설정 변경', 'UPDATE widgets SET status = 1', 'live_trading:실매매'),
+    ('DB 자격증명 교체', 'UPDATE widgets SET status = 1', 'credentials'),
+])
+def test_db_write_tool_preserves_protected_reasons(title, sql, reason):
+    from app.services import next_step_proposals as proposals
+
+    step = proposals._normalize({'title': title, 'tool': 'db_safe_write', 'tool_input': {'sql': sql}}, 0)
+    assert step['reason'] == reason
+
+
+@pytest.mark.parametrize('title,policy_reason', [
+    ('마이그레이션 적용', 'db_write'),
+    ('git push --force', 'force_push'),
+])
+def test_policy_metadata_distinguishes_migrations_from_force_push(title, policy_reason):
+    from app.services import next_step_proposals as proposals
+
+    step = proposals._normalize({'title': title}, 0)
+    assert proposals._card_policy_metadata(step)['policy_class_reason'] == policy_reason
