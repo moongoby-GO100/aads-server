@@ -445,6 +445,7 @@ _THINKING_MODELS = {
     "claude-sonnet-5",
     "claude-fable-5",
     "claude-fable-5-1",
+    "claude-fable-5-2",
     "gemini-pro",
     "gemini-flash",
     "gemini-3-flash-preview",
@@ -485,6 +486,7 @@ _VISION_MODELS = {
     "claude-sonnet-5",
     "claude-fable-5",
     "claude-fable-5-1",
+    "claude-fable-5-2",
     "gpt-4o",
     "gpt-4o-mini",
     "gpt-6-astra",
@@ -513,6 +515,7 @@ _CODING_MODELS = {
     "claude-sonnet-5-5",
     "claude-fable-5",
     "claude-fable-5-1",
+    "claude-fable-5-2",
     "gpt-5",
     "gpt-5-mini",
     "gpt-5.4",
@@ -552,6 +555,7 @@ _DISPLAY_NAME_OVERRIDES = {
     "claude-sonnet-5-5": "Claude Sonnet 5.5",
     "claude-fable-5": "Claude Fable 5",
     "claude-fable-5-1": "Claude Fable 5.1",
+    "claude-fable-5-2": "Claude Fable 5.2",
     "gpt-6-astra": "GPT-6 Astra",
     "gpt-6-sol": "GPT-6 Sol",
     "gpt-6.1-sol": "GPT-6.1 Sol",
@@ -788,6 +792,7 @@ from scripts.claude_model_contract import AADS_MODEL_IDS  # noqa: E402
 
 _ANTHROPIC_RUNTIME_MODEL_IDS = dict(AADS_MODEL_IDS)
 _MODEL_ACCEPTED_ALIASES: dict[str, tuple[str, ...]] = {
+    "claude-fable-5-2": ("claude-fable-5.2",),
     "claude-sonnet-5-5": ("claude-sonnet-5-5",),
     "claude-fable-5-1": (
         "claude-fable-5.1",
@@ -2231,9 +2236,9 @@ _ACTIVATION_MAX_PER_PROVIDER = max(0, int(os.getenv("LLM_MODEL_AUTO_ACTIVATE_MAX
 _ACTIVATION_RETRY_AFTER = timedelta(hours=24)
 _ACTIVATION_TRANSIENT_RETRY_AFTER = timedelta(hours=1)
 _ACTIVATION_PROBE_TIMEOUT_SECONDS = 20.0
-# CLI 릴레이 프로브 상한. apply_activation_probes 바깥 wait_for(TIMEOUT*account_count+5=45s) 보다 반드시 짧아야
-# 프로브가 스스로 오류를 분류해 돌려준다(바깥에서 잘리면 retry_after 가 사라진다).
+# CLI 릴레이의 슬롯별 호출 상한과 최대 시도 횟수.
 _ACTIVATION_CLI_PROBE_TIMEOUT_SECONDS = _ACTIVATION_PROBE_TIMEOUT_SECONDS * 1.5
+_ACTIVATION_CLI_PROBE_MAX_SLOTS = 2
 _ACTIVATION_PROBE_MAX_TOKENS = 16
 _ACTIVATION_PROBE_PROMPT = "Reply with exactly: OK"
 _NON_DISCOVERY_SOURCES = frozenset({"", "template", "accepted_alias", "manual_seed"})
@@ -2246,6 +2251,7 @@ class ProbeOutcome(NamedTuple):
     transient: bool = False
     retry_after: float | None = None  # 서버가 준 Retry-After(초). 없으면 None.
     error_detail_class: str = "unknown"
+    slots_tried: tuple[str, ...] = ()
 
 
 _ACTIVATION_BACKOFF_BASE = timedelta(minutes=5)
@@ -2442,8 +2448,8 @@ async def _probe_antigravity_relay(model: str) -> ProbeOutcome:
     return ProbeOutcome(True)
 
 
-async def _probe_claude_cli_relay(model: str) -> ProbeOutcome:
-    """실제 실행 경로(Claude CLI 릴레이, slot1)로 1회 호출. 판정은 result 본문·modelUsage 로만 한다."""
+async def _probe_claude_cli_relay_slot(model: str, slot: str) -> ProbeOutcome:
+    """지정 슬롯에서 result 본문과 modelUsage를 검증한다."""
     from app.services import model_selector as ms
 
     try:
@@ -2454,7 +2460,7 @@ async def _probe_claude_cli_relay(model: str) -> ProbeOutcome:
 
     async def _run() -> ProbeOutcome | None:
         async for ev in ms._stream_cli_relay_once(
-            model, "", [{"role": "user", "content": _ACTIVATION_PROBE_PROMPT}], oauth_slot="1", activation_probe=True
+            model, "", [{"role": "user", "content": _ACTIVATION_PROBE_PROMPT}], oauth_slot=slot, activation_probe=True
         ):
             kind = ev.get("type")
             if kind == "error":
@@ -2482,6 +2488,66 @@ async def _probe_claude_cli_relay(model: str) -> ProbeOutcome:
     if expected not in (seen.get("model_usage_models") or []):
         return ProbeOutcome(False, "model_usage_mismatch", False)
     return ProbeOutcome(True)
+
+
+async def _list_probe_slots() -> list[str]:
+    from app.services import model_selector as ms, oauth_usage_tracker
+
+    records = await ms._get_claude_slot_records()
+    try:
+        weekly = await oauth_usage_tracker.get_exhausted_slots()
+    except Exception as exc:
+        logger.debug("probe weekly usage lookup failed: %s", type(exc).__name__)
+        weekly = {}
+    short_blocked: set[str] = set()
+    try:
+        async with get_pool().acquire() as conn:
+            rows = await conn.fetch("""
+                SELECT DISTINCT ON (account_slot) account_slot, five_hour_utilization, five_hour_resets_at
+                FROM claude_max_usage_snapshot WHERE account_slot <> ''
+                ORDER BY account_slot, fetched_at DESC
+            """)
+        now = datetime.now(timezone.utc)
+        short_blocked = {
+            str(row["account_slot"]) for row in rows
+            if row["five_hour_utilization"] is not None
+            and float(row["five_hour_utilization"]) >= 100
+            and row["five_hour_resets_at"] is not None
+            and row["five_hour_resets_at"] > now
+        }
+    except Exception as exc:
+        logger.debug("probe five-hour usage lookup failed: %s", type(exc).__name__)
+    return [slot for slot, record in sorted(records.items(), key=lambda item: ms._slot_sort_key(*item))
+            if slot not in ms._LAST_RESORT_SLOTS and slot not in weekly and slot not in short_blocked
+            and ms._is_slot_available(slot) and not ms._is_db_slot_rate_limited(record)]
+
+
+async def _probe_claude_cli_relay(model: str) -> ProbeOutcome:
+    slots = await _list_probe_slots()
+    if not slots:
+        return ProbeOutcome(False, "no_available_slot", True)
+    tried: list[str] = []
+    rate_limits: list[ProbeOutcome] = []
+    for slot in slots[:_ACTIVATION_CLI_PROBE_MAX_SLOTS]:
+        tried.append(slot)
+        outcome = await _probe_claude_cli_relay_slot(model, slot)
+        if outcome.ok:
+            return outcome._replace(slots_tried=tuple(tried))
+        if outcome.error == "http_429":
+            rate_limits.append(outcome)
+            continue
+        break
+    if rate_limits:
+        waits = [item.retry_after for item in rate_limits if item.retry_after is not None]
+        outcome = outcome._replace(transient=True, retry_after=min(waits) if waits else None)
+    return outcome._replace(slots_tried=tuple(tried))
+
+
+def _probe_wall_timeout(row: Mapping[str, Any]) -> float:
+    meta = _coerce_json_object(row.get("metadata"))
+    if row.get("provider") == "anthropic" and meta.get("execution_backend") == "claude_cli_relay":
+        return _ACTIVATION_CLI_PROBE_TIMEOUT_SECONDS * _ACTIVATION_CLI_PROBE_MAX_SLOTS + 5
+    return _ACTIVATION_PROBE_TIMEOUT_SECONDS * (2 if row.get("provider") == "anthropic" else 1) + 5
 
 
 def _aggregate_probe_failures(failures: Sequence[ProbeOutcome]) -> ProbeOutcome:
@@ -2748,10 +2814,7 @@ async def apply_activation_probes(
             try:
                 # OAuth may try two accounts. Its per-account wall timeout must
                 # finish and aggregate earlier Retry-After evidence before this guard.
-                account_count = 2 if provider == "anthropic" else 1
-                outcome = await asyncio.wait_for(
-                    prober(row), timeout=_ACTIVATION_PROBE_TIMEOUT_SECONDS * account_count + 5
-                )
+                outcome = await asyncio.wait_for(prober(row), timeout=_probe_wall_timeout(row))
             except asyncio.TimeoutError:
                 outcome = ProbeOutcome(False, "probe_timeout", True)
             except Exception as exc:
@@ -2765,6 +2828,9 @@ async def apply_activation_probes(
                 "error_detail_class": outcome.error_detail_class,
                 "max_tokens": _ACTIVATION_PROBE_MAX_TOKENS,
             }
+            if outcome.slots_tried:
+                probe_record["slot"] = outcome.slots_tried[-1]
+                probe_record["slots_tried"] = list(outcome.slots_tried)
             if not outcome.ok:
                 attempts, next_retry = _activation_next_retry(
                     _coerce_json_object(meta.get("activation_probe")), outcome, now

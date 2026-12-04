@@ -70,7 +70,8 @@ async def test_list_filters_full_and_selector_without_other_provider_regression(
         result = await llm_models.list_llm_models(provider=None, active_only=False, view=view)
         assert result['total'] == 1
         assert result['models'][0]['provider'] == 'mistral'
-    assert (await llm_models.list_llm_models(provider=None, active_only=False, view='full'))['models'] == [other]
+    full_row = (await llm_models.list_llm_models(provider=None, active_only=False, view='full'))['models'][0]
+    assert {key: full_row[key] for key in other} == other
 
 
 @pytest.mark.asyncio

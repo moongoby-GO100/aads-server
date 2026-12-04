@@ -1312,11 +1312,12 @@ def _patch_relay(monkeypatch, events):
     from app.services import model_selector
 
     async def fake_once(model, system_prompt, messages, **kwargs):
-        assert kwargs.get("oauth_slot") == "1"
+        assert kwargs.get("oauth_slot") in {"1", "2"}
         for ev in events:
             yield ev
 
     monkeypatch.setattr(model_selector, "_stream_cli_relay_once", fake_once)
+    monkeypatch.setattr(model_registry, "_list_probe_slots", AsyncMock(return_value=["1"]))
 
 
 def _done(text="OK", models=("claude-fable-5-2",), **extra):
@@ -1348,7 +1349,7 @@ async def test_cli_relay_version_required_is_permanent_with_visible_reason(monke
     msg = "There's an issue with the selected model. It does not support this model; version 2.1.290 or newer is required. /root/x"
     _patch_relay(monkeypatch, [{"type": "error", "content": msg}])
     out = await model_registry.probe_model_execution(_relay_row())
-    assert out == ProbeOutcome(False, "cli_version_required:2.1.290", False, None, "cli_version")
+    assert out == ProbeOutcome(False, "cli_version_required:2.1.290", False, None, "cli_version", ("1",))
     row = _discovered("anthropic", "claude-fable-5-2")
     row["metadata"]["execution_backend"] = "claude_cli_relay"
     await model_registry.apply_activation_probes([row], {}, now=NOW, prober=_prober_fixed(out))
@@ -1366,7 +1367,7 @@ def _prober_fixed(outcome):
 async def test_cli_429_with_future_reset_keeps_retry_after_in_next_retry(monkeypatch):
     _patch_relay(monkeypatch, [{"type": "error", "content": "API Error: 429 rate limit", "retry_after": 7200.0}])
     out = await model_registry.probe_model_execution(_relay_row())
-    assert out == ProbeOutcome(False, "http_429", True, 7200.0)
+    assert out == ProbeOutcome(False, "http_429", True, 7200.0, slots_tried=("1",))
     row = _discovered("anthropic", "claude-fable-5-2")
     await model_registry.apply_activation_probes([row], {}, now=NOW, prober=_prober_fixed(out))
     probe = row["metadata"]["activation_probe"]
@@ -1379,7 +1380,7 @@ async def test_cli_429_with_future_reset_keeps_retry_after_in_next_retry(monkeyp
 async def test_cli_5xx_is_transient(monkeypatch, status):
     _patch_relay(monkeypatch, [{"type": "error", "content": f"CLI Relay {status}: boom"}])
     out = await model_registry.probe_model_execution(_relay_row())
-    assert out == ProbeOutcome(False, f"http_{status}", True)
+    assert out == ProbeOutcome(False, f"http_{status}", True, slots_tried=("1",))
 
 
 @pytest.mark.asyncio
@@ -1523,3 +1524,89 @@ async def test_cli_relay_success_actually_activates_row_end_to_end(monkeypatch):
     assert summary["activated"] == ["anthropic:claude-fable-5-2"]
     assert row["is_active"] and row["is_executable"] and row["verification_status"] == "verified"
     assert row["metadata"]["activation_probe"]["status"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_probe_slot_selection_respects_quotas_and_reset(monkeypatch):
+    from app.services import model_selector, oauth_usage_tracker
+
+    monkeypatch.setattr(model_selector, "_get_claude_slot_records", AsyncMock(return_value={
+        "1": {"priority": 1}, "2": {"priority": 2}, "3": {"priority": 3}}))
+    monkeypatch.setattr(model_selector, "_LAST_RESORT_SLOTS", {"3"})
+    monkeypatch.setattr(model_selector, "_is_slot_available", lambda slot: True)
+    monkeypatch.setattr(model_selector, "_is_db_slot_rate_limited", lambda record: False)
+    weekly = AsyncMock(return_value={"1": "reset"})
+    monkeypatch.setattr(oauth_usage_tracker, "get_exhausted_slots", weekly)
+    rows = []
+    conn = AsyncMock()
+    conn.fetch = AsyncMock(side_effect=lambda *args: rows)
+    class Pool:
+        def acquire(self):
+            return self
+        async def __aenter__(self):
+            return conn
+        async def __aexit__(self, *args):
+            pass
+    monkeypatch.setattr(model_registry, "get_pool", lambda: Pool())
+    assert await model_registry._list_probe_slots() == ["2"]
+    weekly.return_value = {}
+    rows.append({"account_slot": "1", "five_hour_utilization": 100,
+                 "five_hour_resets_at": datetime.now(timezone.utc) + timedelta(hours=1)})
+    assert await model_registry._list_probe_slots() == ["2"]
+    rows[0]["five_hour_resets_at"] = datetime.now(timezone.utc) - timedelta(seconds=1)
+    assert await model_registry._list_probe_slots() == ["1", "2"]
+
+
+@pytest.mark.asyncio
+async def test_probe_slot_retries_and_preserves_rate_limit(monkeypatch):
+    monkeypatch.setattr(model_registry, "_list_probe_slots", AsyncMock(return_value=["1", "2", "3"]))
+    call = AsyncMock(side_effect=[ProbeOutcome(False, "http_429", True, 123),
+                                  ProbeOutcome(False, "http_404", False, error_detail_class="model_unsupported")])
+    monkeypatch.setattr(model_registry, "_probe_claude_cli_relay_slot", call)
+    outcome = await model_registry._probe_claude_cli_relay("model")
+    assert outcome == ProbeOutcome(False, "http_404", True, 123, "model_unsupported", ("1", "2"))
+    assert call.await_count == 2
+    row = _discovered("anthropic", "claude-fable-5-2")
+    await model_registry.apply_activation_probes([row], {}, now=NOW, prober=_prober_fixed(outcome))
+    record = row["metadata"]["activation_probe"]
+    assert record["slot"] == "2" and record["slots_tried"] == ["1", "2"]
+    call.reset_mock(side_effect=True)
+    call.return_value = ProbeOutcome(False, "http_404")
+    await model_registry._probe_claude_cli_relay("model")
+    assert call.await_count == 1
+    model_registry._list_probe_slots.return_value = []
+    call.reset_mock()
+    assert await model_registry._probe_claude_cli_relay("model") == ProbeOutcome(False, "no_available_slot", True)
+    call.assert_not_awaited()
+
+
+def test_fable_52_metadata_alias_and_wall_timeout():
+    from app.services.intent_router import get_model_for_override
+    model = "claude-fable-5-2"
+    assert all(model in group for group in (model_registry._THINKING_MODELS, model_registry._VISION_MODELS,
+                                             model_registry._CODING_MODELS))
+    assert model_registry._display_name_for(model) == "Claude Fable 5.2"
+    assert model_registry._canonical_model_id("claude-fable-5.2") == model
+    assert get_model_for_override("claude-fable-5.2") == model
+    assert get_model_for_override(model) == model
+    assert get_model_for_override("claude-fable-latest") == "claude-fable-5-1"
+    assert model not in model_registry._PROVIDER_MODELS.get("anthropic", ())
+    assert model_registry._probe_wall_timeout(_relay_row()) == 65
+
+
+@pytest.mark.asyncio
+async def test_probe_uses_selected_slot_and_retries_429(monkeypatch):
+    from app.services import model_selector
+    monkeypatch.setattr(model_registry, "_list_probe_slots", AsyncMock(return_value=["2", "1", "3"]))
+    seen = []
+    async def relay(model, system_prompt, messages, **kwargs):
+        slot = kwargs["oauth_slot"]
+        seen.append(slot)
+        assert kwargs["activation_probe"] is True
+        if slot == "2":
+            yield {"type": "error", "content": "429 rate limit", "retry_after": 30}
+        else:
+            yield _done()
+    monkeypatch.setattr(model_selector, "_stream_cli_relay_once", relay)
+    result = await model_registry._probe_claude_cli_relay("claude-fable-5-2")
+    assert result.ok and result.slots_tried == ("2", "1") and seen == ["2", "1"]

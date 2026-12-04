@@ -941,6 +941,8 @@ def get_model_for_override(model_override: str) -> str:
         "claude-opus-4-5":            "claude-opus",
         "claude-sonnet-4-5":          "claude-sonnet",
         "claude-fable-5":             "claude-fable-5",
+        "claude-fable-5-2":           "claude-fable-5-2",
+        "claude-fable-5.2":           "claude-fable-5-2",
         "claude-fable-5-1":           "claude-fable-5-1",
         "claude-fable-5.1":           "claude-fable-5-1",
         "claude-fable-latest":        "claude-fable-5-1",
