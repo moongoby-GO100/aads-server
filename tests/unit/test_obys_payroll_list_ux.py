@@ -14,6 +14,7 @@ SRC = HTML.read_text(encoding="utf-8")
 
 PREFIXES = (
     "function escapeHtml(", "function metricHtml(", "function payrollMoneyV41(", "function payrollDisplayV41(",
+    "function payrollPayBreakdownV41(", "function payrollPayItemsHtmlV41(",
     "function attendanceStatusV41(", "function attendanceReviewV41(", "function attendanceMinutesV41(",
     "function displayDateV41(", "function attendanceTimeV41(", "function attendanceDisplayV41(", "function liveRow(",
     "function filteredRows(c)", "function employmentMatchV41(", "function peopleWorkLinksV41(",
@@ -48,7 +49,7 @@ def _lines(prefixes):
 
 PRELUDE = r"""const assert=require('node:assert/strict');
 const state={route:'payroll',peopleMonth:'2026-11',payrollMonth:'2026-11',payrollMonthSelected:false,readRole:'owner',status:'전체 상태',selected:{},search:'',businessId:'b1',businessName:'가게'};
-const configs={payroll:{title:'급여 현황',columns:['직원','지점','총지급액','공제','실수령','상태'],hierarchy:[]},attendance:{title:'근태 현황',columns:['직원','일자','지점','근무시간','상태'],hierarchy:[]}};
+const configs={payroll:{title:'급여 현황',columns:['직원','지점','총지급액','기본급','수당','공제','실수령','상태'],hierarchy:[]},attendance:{title:'근태 현황',columns:['직원','일자','지점','근무시간','상태'],hierarchy:[]}};
 const elements={};const document={getElementById:id=>elements[id]||(elements[id]={addEventListener(){},dataset:{}}),querySelector:()=>null};
 let mounts=[];const window={ObysPayrollAdmin:{mount(host,opt){mounts.push(opt);return Promise.resolve()}}};
 let buttons=[];

@@ -109,11 +109,16 @@ if __name__ == '__main__':
         and node.targets[0].id in ('PRELUDE', 'PREFIXES', 'TAIL')
     }
     source = (Path(__file__).resolve().parents[2] / 'app/static/apps/obys/admin.html').read_text()
-    functions = '\n'.join(next(line.strip() for line in source.splitlines()
-                               if line.strip().startswith(prefix))
-                          for prefix in constants['PREFIXES'])
+    functions = []
+    for prefix in constants['PREFIXES']:
+        line = next(line for line in source.splitlines() if line.strip().startswith(prefix))
+        if line.endswith('{'):
+            start = source.index(line)
+            end = source.index('\n    }', start) + len('\n    }')
+            line = source[start:end]
+        functions.append(line)
     renderer = 'function renderPeopleV41(c){' + source.split('function renderPeopleV41(c){', 1)[1].split('function renderPageV41(){', 1)[0]
-    script = constants['PRELUDE'] + functions + '\n' + renderer + constants['TAIL'] + SCENARIO
+    script = constants['PRELUDE'] + '\n'.join(functions) + '\n' + renderer + constants['TAIL'] + SCENARIO
     with TemporaryDirectory() as temp:
         target = Path(temp) / 'payroll-deduction-breakdown.cjs'
         target.write_text(script)
