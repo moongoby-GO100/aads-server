@@ -1034,6 +1034,13 @@ async def list_payroll(
     return {"statements": await run_in_threadpool(svc.list_payroll, current_user, payroll_month, include_history)}
 
 
+@router.get("/payroll/list-people")
+async def payroll_list_people(
+    business_id: str, payroll_month: str, current_user: dict = Depends(get_current_user)
+) -> dict[str, Any]:
+    return await run_in_threadpool(svc.payroll_list_people, current_user, business_id, payroll_month)
+
+
 @router.get("/payroll/defaults")
 async def payroll_defaults(
     employee_email: str,

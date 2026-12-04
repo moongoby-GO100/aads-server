@@ -610,10 +610,11 @@
       }
       const rows = ownStatements();
       statementPicker.innerHTML = '<option value="">새 초안 작성</option>' + rows.map(row => `<option value="${esc(row.id)}">${esc(month)} · ${statusName(row.status)} · 버전 ${row.version || 1}</option>`).join("");
-      statementPicker.value = rows[0]?.id || "";
+      const initial = rows.find(row => row.id === options.selectedStatementId) || rows[0];
+      statementPicker.value = initial?.id || "";
       message.textContent = "";
       host.querySelector("[data-payroll-versions]").textContent = "";
-      fill(rows[0]);
+      fill(initial);
     };
     host.querySelector("[data-payroll-branch]").onchange = event => {
       remember();

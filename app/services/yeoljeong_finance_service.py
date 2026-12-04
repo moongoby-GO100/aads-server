@@ -10351,6 +10351,141 @@ def list_payroll(user: dict[str, Any], payroll_month: str = "", include_history:
     return sorted((_payroll_with_totals(row) for row in rows), key=lambda row: row.get("updated_at", ""), reverse=True)
 
 
+async def _db_payroll_list_attendance(business_id: str, month: str) -> list[dict[str, Any]]:
+    """목록 대상 합집합용 사업장·월 근태. 쓰기 경로의 개인별 조회는 유지한다."""
+    import asyncpg
+
+    first, last = _month_bounds(month)
+    conn = await asyncpg.connect(_db_url(), timeout=5)
+    try:
+        rows = await conn.fetch(
+            "SELECT employee_email, employee_name, branch, work_date, status, memo, worked_minutes, check_in_at, check_out_at "
+            "FROM yeoljeong_attendance_records WHERE business_id=$1 AND work_date >= $2 AND work_date <= $3 "
+            "AND deleted_at IS NULL", business_id, first, last,
+        )
+        return [dict(row) for row in rows]
+    finally:
+        await conn.close()
+
+
+def _payroll_without_absent_days(attendance):
+    absent_days = {str(row.get("work_date"))[:10] for row in attendance
+                   if str(row.get("status") or "").strip().lower() == "rejected"
+                   and row.get("memo") == "결근(대표 확인)"}
+    return [row for row in attendance if str(row.get("work_date"))[:10] not in absent_days]
+
+
+def _payroll_worked_rows(attendance, default_rows=()):
+    """초안과 목록이 공유하는 실근무 판정. 기본 출근 행은 기존 생성 규칙을 따른다."""
+    return [row for row in _payroll_without_absent_days(attendance)
+            if str(row.get("status") or "").strip().lower() == "approved"
+            and int(row.get("worked_minutes") or 0) > 0] + [
+                row for row in default_rows if int(row.get("worked_minutes") or 0) > 0]
+
+
+def _payroll_list_reasons(terms, attendance, month_confirmed, pending_count, default_rows=()):
+    attendance = _payroll_without_absent_days(attendance)
+    reasons = []
+    if not terms:
+        reasons.append("서명 계약 없음")
+    basis = freelancer_fee_basis(terms.get("contract_type"), terms.get("wage_type"), terms.get("fee_basis")) if terms else ""
+    if basis == "lump":
+        reasons.append("용역비 금액 확정 필요(건별 계약)")
+    # 월정액·건별 용역의 계약 기반 정산은 근태 월 확정과 무관하다.
+    attendance_based = not basis or basis in FREELANCER_ATTENDANCE_FEE_BASES
+    if attendance_based:
+        if not month_confirmed:
+            reasons.append("근태 월 확정 전")
+        unconfirmed = sum(str(r.get("status") or "").strip().lower() not in {"approved", "rejected"}
+                          or bool(r.get("check_in_at") and not r.get("check_out_at") and r.get("status") != "rejected")
+                          for r in attendance)
+        if unconfirmed:
+            reasons.append(f"미확정 근태 {unconfirmed}건")
+        if pending_count:
+            reasons.append(f"처리 안 된 근무·정정 신청 {pending_count}건")
+        if not _payroll_worked_rows(attendance, default_rows):
+            reasons.append("이번 달 근무 0일")
+    return reasons
+
+
+def _payroll_contract_order_warnings(contracts):
+    by_id = {str(r.get("id")): r for r in contracts}
+    warnings = []
+    for amendment in contracts:
+        original = by_id.get(str(amendment.get("amends_contract_id") or ""))
+        def contract_date(row):
+            source = row.get("signed_snapshot") if isinstance(row.get("signed_snapshot"), dict) else row
+            try:
+                return date.fromisoformat(str(_contract_payload_value(source, "contract_date", "contractDate") or "")[:10])
+            except ValueError:
+                return None
+        original_date = contract_date(original) if original else None
+        amendment_date = contract_date(amendment)
+        if original_date and amendment_date and original_date > amendment_date:
+            def describe(row):
+                amount = _employment_terms_from_contract(row).get("wage") or 0
+                return f"{str(row.get('id') or '')[:8]} · {amount:,}원"
+            warnings.append({"label": "계약 순서 확인 필요", "title": f"원계약 {describe(original)} / 변경계약 {describe(amendment)}"})
+    return warnings
+
+
+def payroll_list_people(user: dict[str, Any], business_id: str, payroll_month: str) -> dict[str, Any]:
+    """관리자 급여 목록의 월 유효 계약 ∪ 실제 근태 대상과 읽기 전용 안내."""
+    tenant = _tenant_id(user)
+    if not _is_admin(user):
+        raise HTTPException(403, "급여 목록 조회 권한이 없습니다")
+    business_id = _require_business_for_tenant(business_id, user)
+    month = _normalize_payroll_month({"payroll_month": payroll_month})
+    if not month:
+        raise HTTPException(400, "급여월이 필요합니다")
+    first, last = _month_bounds(month)
+    contracts = [r for r in _read_hr("contracts", user) if _row_in_business(r, business_id)
+                 and _contract_is_live_signed(r) and r.get("contract_type") in EMPLOYMENT_SOURCE_CONTRACT_TYPES]
+    employees = [r for r in _read_hr("employee_join_requests", user) if _row_in_business(r, business_id) and not r.get("deleted_at")]
+    attendance = _run_db(_db_payroll_list_attendance(business_id, month)) if _db_available() else None
+    if not isinstance(attendance, list):
+        raise HTTPException(503, "급여 목록 근태 저장소를 읽을 수 없습니다")
+    confirmed = _payroll_month_confirmed(tenant, business_id, month)
+    def email_of(row):
+        return str(row.get("employee_email") or row.get("email") or "").strip().lower()
+    grouped = {}
+    for contract in contracts:
+        email = email_of(contract)
+        if not email:
+            employee = next((e for e in employees if str(e.get("id")) == str(contract.get("employee_request_id"))), {})
+            email = email_of(employee)
+        if email:
+            grouped.setdefault(email, []).append({**contract, "employee_email": email})
+    target_emails = {email_of(r) for r in attendance if email_of(r)}
+    for email, sources in grouped.items():
+        periods = _contract_effective_periods(sources)
+        if any(periods[str(r.get("id") or "")]["applies_from"] <= last
+               and (periods[str(r.get("id") or "")]["applies_to"] is None or periods[str(r.get("id") or "")]["applies_to"] >= first)
+               and (_contract_end_day(r) is None or _contract_end_day(r) >= first) for r in sources):
+            target_emails.add(email)
+    people = []
+    for email in sorted(target_emails):
+        rows = [r for r in attendance if email_of(r) == email]
+        employee = next((e for e in employees if email_of(e) == email), {})
+        sources = grouped.get(email, [])
+        derived = _derive_current_employment(sources, employee_email=email, employee_request_id="", business_id=business_id, payroll_month=month)
+        terms = derived["employment"] if derived else None
+        pending = _payroll_pending_request_counts(business_id, email, month)
+        sample = employee or (rows[0] if rows else sources[-1])
+        rows = [r for r in rows if employee_work_date_allowed(employee, r.get("work_date", ""))]
+        # 근무표의 '출근(기본)'도 기존 급여 초안과 같은 읽기 규칙으로 근무일에 포함한다.
+        basis = freelancer_fee_basis(terms.get("contract_type"), terms.get("wage_type"), terms.get("fee_basis")) if terms else ""
+        default_rows = _payroll_default_present_rows(business_id, email, month, employee, rows) if not basis or basis in FREELANCER_ATTENDANCE_FEE_BASES else []
+        reasons = _payroll_list_reasons(terms, rows, confirmed, sum(int(pending.get(k, 0)) for k in ("new_entry", "correction")), default_rows)
+        people.append({"employee_email": email, "masked_email": _mask_email(email),
+                       "employee_request_id": employee.get("id") or "", "name": sample.get("name") or sample.get("employee_name") or "이름 미등록",
+                       "branch": sample.get("branch") or "", "reasons": reasons,
+                       "contract_warnings": _payroll_contract_order_warnings(sources)})
+    return {"people": people, "payroll_month": month, "business_id": business_id,
+            "contract_warnings": [{"employee_email": email, "warnings": _payroll_contract_order_warnings(sources)}
+                                  for email, sources in grouped.items()]}
+
+
 def _admin_payroll_row(statement_id: str, user: dict[str, Any], *, action_label: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     _tenant_id(user)
     if not _is_admin(user):
@@ -11965,21 +12100,17 @@ def payroll_draft_from_attendance(payload: dict[str, Any], user: dict[str, Any])
     attendance = [row for row in _payroll_attendance_rows(business_id, email, month)
                   if employee_work_date_allowed(employee, row.get("work_date", ""))]
     # 대표가 결근으로 지정한 날은 그날의 모든 기록을 급여에서 뺀다.
-    absent_days = {str(row.get("work_date"))[:10] for row in attendance
-                   if str(row.get("status") or "").strip().lower() == "rejected" and row.get("memo") == "결근(대표 확인)"}
     attendance_all = attendance
-    attendance = [row for row in attendance if str(row.get("work_date"))[:10] not in absent_days]
+    attendance = _payroll_without_absent_days(attendance)
     incomplete = [row for row in attendance if row.get("check_in_at") and not row.get("check_out_at")
                   and str(row.get("status") or "").strip().lower() != "rejected"]
     if incomplete:
         raise HTTPException(status_code=409, detail=f"퇴근 확인이 필요한 근태 {len(incomplete)}건이 남아 있어 급여 초안을 만들 수 없습니다")
-    approved = [row for row in attendance if str(row.get("status") or "").strip().lower() == "approved"]
     unconfirmed = [row for row in attendance if str(row.get("status") or "").strip().lower() not in {"approved", "rejected"}]
     if unconfirmed:
         raise HTTPException(status_code=409, detail=f"확정되지 않은 근태 {len(unconfirmed)}건이 남아 있어 급여 초안을 만들 수 없습니다")
     default_rows = _payroll_default_present_rows(business_id, email, month, employee, attendance_all)
-    worked = [row for row in approved if int(row.get("worked_minutes") or 0) > 0] + \
-        [row for row in default_rows if int(row.get("worked_minutes") or 0) > 0]
+    worked = _payroll_worked_rows(attendance, default_rows)
     if not worked:
         raise HTTPException(status_code=409, detail="확정된 근태가 없어 급여 초안을 만들 수 없습니다")
     real_worked = [row for row in worked if not row.get("default_present")]
