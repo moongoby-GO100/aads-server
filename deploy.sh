@@ -1739,6 +1739,7 @@ start_deploy_heartbeat() {
     phase_sql="$(sql_escape "$phase")"
     status_sql="$(sql_escape "$status")"
     (
+        trap - ERR             # Heartbeat failures must not record deployment failures.
         trap '' HUP INT        # RC2: prevent HUP/INT propagation killing heartbeat
         # sleep 을 foreground 로 두면 TERM 트랩이 sleep 이 끝난 뒤에야 실행된다.
         # 그래서 stop_deploy_heartbeat 의 wait 이 매 단계마다 최대 interval(15초)
@@ -1746,7 +1747,7 @@ start_deploy_heartbeat() {
         # 15개 단계 × 14초 ≈ 3분 30초가 순수 대기였다(2026-09-12 실측).
         # sleep 을 백그라운드로 돌리고 wait 하면 트랩이 즉시 실행된다 —
         # wait 은 시그널로 깨어나는 예외다(실측 14초 → 4ms).
-        trap 'kill "${_HB_SLEEP_PID:-0}" 2>/dev/null; exit 0' TERM
+        trap 'kill "${_HB_SLEEP_PID:-0}" 2>/dev/null || true; exit 0' TERM
         while true; do
             sleep "$interval" &
             _HB_SLEEP_PID=$!
