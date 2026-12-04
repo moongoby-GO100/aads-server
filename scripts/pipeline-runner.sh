@@ -9826,8 +9826,49 @@ aads_live_slot_snapshot() {
 
 # A remote ancestor is complete only if the routed API is serving a certified
 # release that contains it.  A successful push alone says nothing about deploy.
+dashboard_approved_sha_is_live() {
+    local repo="$1" approved_sha="$2" job_id="${3:-}"
+    local row sha failed route route_after container info running img tag live_sha release_sha rc
+    # The delimiter distinguishes an empty success set from a failed DB query.
+    row=$(db_exec "SELECT COALESCE((SELECT release_sha FROM deploy_runs WHERE project='AADS' AND component='dashboard' AND target_env='production' AND status='success' ORDER BY id DESC LIMIT 1), '') || '|' || CASE WHEN EXISTS (SELECT 1 FROM deploy_runs WHERE project='AADS' AND component='dashboard' AND target_env='production' AND status='failed') THEN 't' ELSE 'f' END;" 2>/dev/null) || return 2
+    IFS='|' read -r sha failed <<< "$row"
+    [[ "$failed" == t || "$failed" == f ]] || return 2
+    route=$(dashboard_live_route) || return 2
+    case "$route" in 3100) container=aads-dashboard ;; 3101) container=aads-dashboard-green ;; *) return 2 ;; esac
+    info=$(timeout 5 docker inspect --format '{{.State.Running}}|{{.Config.Image}}' "$container" 2>/dev/null) || return 2
+    IFS='|' read -r running img <<< "$info"
+    [[ "$running" == true && "$img" =~ ^aads-dashboard:([0-9a-f]{7,40})$ ]] || return 2
+    tag="${BASH_REMATCH[1]}"
+    live_sha=$(git -C "$repo" rev-parse --verify "${tag}^{commit}" 2>/dev/null) || return 2
+    route_after=$(dashboard_live_route) || return 2
+    [[ "$route" == "$route_after" ]] || return 2
+    if [[ -n "$sha" ]]; then
+        [[ "$sha" =~ ^[0-9a-f]{7,40}$ ]] || return 2
+        release_sha=$(git -C "$repo" rev-parse --verify "${sha}^{commit}" 2>/dev/null) || return 2
+        [[ "$release_sha" == "$live_sha" ]] || return 2
+    else
+        [[ "$failed" == t ]] || return 2
+        [[ -z "$job_id" ]] || record_runner_event "$job_id" "dashboard_live_evidence" "info" "deploying" "" "" "" "" "{\"source\":\"running_container_failed_runs_only\",\"container\":\"${container}\",\"live_sha\":\"${live_sha}\"}"
+    fi
+    git -C "$repo" rev-parse --verify "${approved_sha}^{commit}" >/dev/null 2>&1 || return 2
+    git -C "$repo" merge-base --is-ancestor "$approved_sha" "$live_sha" 2>/dev/null && return 0
+    rc=$?
+    [[ "$rc" == 1 ]] && return 1
+    return 2
+}
+
+dashboard_live_route() {
+    local config="${AADS_DASHBOARD_NGINX_UPSTREAM:-/etc/nginx/conf.d/aads-upstream.conf}"
+    [[ -r "$config" ]] || return 1
+    awk '/^[[:space:]]*upstream[[:space:]]+aads_dashboard[[:space:]]*\{/ { in_block=1; next } in_block && /^[[:space:]]*\}/ { in_block=0 } in_block && /^[[:space:]]*server[[:space:]]+127\.0\.0\.1:310[01][[:space:]]/ && $0 !~ /[[:space:]](backup|down)[[:space:];]/ { if (match($0, /127\.0\.0\.1:310[01]/)) { p=substr($0, RSTART+10, 4); n++ } } END { if (n == 1) print p; else exit 1 }' "$config"
+}
+
 approved_sha_is_live() {
     local repo="$1" approved_sha="$2" state_dir="$3"
+    if [[ "${state_dir%/}" == */aads-dashboard || "${repo%/}" == */aads-dashboard ]]; then
+        dashboard_approved_sha_is_live "$repo" "$approved_sha" "${4:-}"
+        return $?
+    fi
     local release_row="" release_sha="" release_digest="" release_port=""
     local resolved_sha="" active_port="" active_container="" active_digest="" live_slot="" active_id="" active_img=""
     release_row=$(db_exec "SELECT release_sha || '|' || image_digest || '|' || current_slot
@@ -9851,6 +9892,8 @@ already_present_decision() {
     local instruction="${1:-}" live="${2:-no}"
     if [[ "$live" == "yes" ]]; then
         echo done
+    elif [[ "$live" == "unknown" ]]; then
+        echo fail
     elif is_deploy_only_instruction "$instruction"; then
         echo proceed
     else
@@ -10617,13 +10660,16 @@ deploy_job() {
     if [[ "$project" == "AADS" && "$push_state" == "already_present" ]]; then
         already_present_remote_sha=$(git -C "$worktree_dir" ls-remote origin refs/heads/main 2>/dev/null | awk 'NR==1 {print $1}') || already_present_remote_sha=""
     fi
-    local _ap_diverged="false" _ap_decision="" _ap_live="no" _ap_instruction="" _ap_deploy_only_proceed="false"
+    local _ap_diverged="false" _ap_decision="" _ap_live="no" _ap_instruction="" _ap_deploy_only_proceed="false" _ap_live_rc=0
     if [[ "$project" == "AADS" && "$push_state" == "already_present" \
         && "$already_present_remote_sha" != "$expected_sha" \
         && "$already_present_remote_sha" =~ ^[0-9a-f]{40}$ ]]; then
         _ap_diverged="true"
         _ap_instruction=$(read_job_instruction_strict "$job_id") || _ap_instruction=""
-        approved_sha_is_live "$worktree_dir" "$expected_sha" "$main_workdir" && _ap_live="yes"
+        approved_sha_is_live "$worktree_dir" "$expected_sha" "$main_workdir" "$job_id" && _ap_live="yes" || _ap_live_rc=$?
+        if [[ "${main_workdir%/}" == */aads-dashboard && "$_ap_live_rc" -eq 2 ]]; then
+            _ap_live="unknown"
+        fi
         _ap_decision=$(already_present_decision "$_ap_instruction" "$_ap_live")
         if [[ "$_ap_decision" == "proceed" ]]; then
             # DEPLOY_ONLY 는 승인 SHA 가 정의상 origin 에 있다 — 미반영이면 실패가 아니라 배포 대상이다.
