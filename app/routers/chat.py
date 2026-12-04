@@ -1223,6 +1223,83 @@ async def delete_session_auto_approve_policy(
         return await delete_policy(conn, _tenant_id(context), session_id)
 
 
+class SessionWorkPatrolIn(BaseModel):
+    enabled: bool
+
+
+class SessionWorkPatrolOut(BaseModel):
+    enabled: bool
+    global_enabled: bool
+    updated_by: str | None
+    updated_at: datetime | None
+    last_patrol_at: datetime | None
+
+
+# The stream stores internal inputs as system_trigger, including deferred turns.
+# Match their patrol marker and key, since other internal turns use the same intent.
+_LAST_WORK_PATROL_AT = r"""(
+    SELECT MAX(created_at) FROM chat_messages
+     WHERE tenant_id = $1 AND session_id = $2
+       AND (intent = 'stuck_work_patrol' OR (
+           role = 'user' AND intent = 'system_trigger'
+           AND content ~ '(^|\n)\[멈춘 일\] '
+           AND content ~ '\n순찰 키 [0-9a-f]{64}(\n|$)'
+       ))
+) AS last_patrol_at"""
+
+
+@router.get("/chat/sessions/{session_id}/work-patrol", response_model=SessionWorkPatrolOut, tags=["chat-session"])
+async def get_session_work_patrol(
+    session_id: UUID, context: TenantContext = Depends(require_tenant_viewer),
+):
+    from app.core.db_pool import get_pool
+    from app.core.feature_flags import get_flag
+
+    await _auto_approve_session(session_id, context)
+    async with get_pool().acquire() as conn:
+        row = await conn.fetchrow(
+            f"""
+            SELECT COALESCE(p.enabled, TRUE) AS enabled, p.updated_by, p.updated_at,
+                   {_LAST_WORK_PATROL_AT}
+              FROM chat_sessions s
+              LEFT JOIN session_work_patrol_settings p ON p.tenant_id = s.tenant_id AND p.session_id = s.id
+             WHERE s.tenant_id = $1 AND s.id = $2
+            """,
+            UUID(_tenant_id(context)), session_id,
+        )
+    if row is None:
+        raise _NOT_FOUND("session")
+    return SessionWorkPatrolOut(**row, global_enabled=await get_flag("stuck_work_patrol", default=False))
+
+
+@router.put("/chat/sessions/{session_id}/work-patrol", response_model=SessionWorkPatrolOut, tags=["chat-session"])
+async def put_session_work_patrol(
+    session_id: UUID, req: SessionWorkPatrolIn, context: TenantContext = Depends(require_tenant_member),
+):
+    from app.core.db_pool import get_pool
+    from app.core.feature_flags import get_flag
+
+    await _auto_approve_session(session_id, context)
+    async with get_pool().acquire() as conn:
+        row = await conn.fetchrow(
+            f"""
+            WITH settings AS (
+                INSERT INTO session_work_patrol_settings (tenant_id, session_id, enabled, updated_by)
+                SELECT tenant_id, id, $3, $4 FROM chat_sessions
+                 WHERE tenant_id = $1 AND id = $2
+                ON CONFLICT (tenant_id, session_id) DO UPDATE
+                    SET enabled = EXCLUDED.enabled, updated_by = EXCLUDED.updated_by, updated_at = now()
+                RETURNING enabled, updated_by, updated_at
+            )
+            SELECT settings.*, {_LAST_WORK_PATROL_AT} FROM settings
+            """,
+            UUID(_tenant_id(context)), session_id, req.enabled, _user_id(context),
+        )
+    if row is None:
+        raise _NOT_FOUND("session")
+    return SessionWorkPatrolOut(**row, global_enabled=await get_flag("stuck_work_patrol", default=False))
+
+
 @router.get("/chat/sessions/{session_id}/execution", response_model=ExecutionOut, tags=["chat-session"])
 async def get_session_execution(
     session_id: UUID,

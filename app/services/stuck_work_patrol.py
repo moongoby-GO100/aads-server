@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import structlog
@@ -248,6 +249,13 @@ SELECT DISTINCT session_id::text AS session_id FROM chat_todo_items
  WHERE (metadata->>'nudge_last_at')::timestamptz >= $1
 """
 
+_DISABLED_RECIPIENTS = """
+SELECT p.tenant_id, p.session_id::text AS session_id
+  FROM unnest($1::uuid[], $2::uuid[]) AS r(tenant_id, session_id)
+  JOIN session_work_patrol_settings p USING (tenant_id, session_id)
+ WHERE NOT p.enabled
+"""
+
 
 def _priority(row):
     return todo_priority(
@@ -388,7 +396,7 @@ def _cycle_limit():
 
 async def _prepare(conn, rows, now, *, limit, nudge_sessions):
     if not rows or not limit:
-        return []
+        return [], 0
     sources = [{
         "tenant_id": str(row["tenant_id"]) if row["tenant_id"] is not None else None,
         "session_id": row["session_id"], "project": row["project"], "position": position,
@@ -400,11 +408,31 @@ async def _prepare(conn, rows, now, *, limit, nudge_sessions):
     eligible = [(row, sid) for position, row in enumerate(rows)
                 if (sid := recipients.get(position)) is not None and sid not in excluded]
     if not eligible:
-        return []
+        return [], 0
+
+    recipient_keys = {(row["tenant_id"], UUID(sid)) for row, sid in eligible}
+    tenant_ids, session_ids = zip(*recipient_keys)
+    try:
+        async with conn.transaction():
+            settings = await conn.fetch(_DISABLED_RECIPIENTS, tenant_ids, session_ids)
+    except Exception as exc:
+        # 설정을 확인할 수 없으면 꺼둔 세션을 깨우지 않도록 주기 전체를 건너뛴다.
+        logger.warning("stuck_work_patrol_settings_lookup_failed", error=str(exc))
+        return [], 0
+    disabled = {(setting["tenant_id"], setting["session_id"]) for setting in settings}
+    skipped_disabled = set()
+    enabled = []
+    for row, sid in eligible:
+        if (row["tenant_id"], sid) in disabled:
+            skipped_disabled.add(sid)
+        else:
+            enabled.append((row, sid))
+    if not enabled:
+        return [], len(skipped_disabled)
 
     day = now.astimezone(_KST).date()
     yesterday = day - timedelta(days=1)
-    keys = [(_message_keys(row, day), _message_keys(row, yesterday)) for row, _ in eligible]
+    keys = [(_message_keys(row, day), _message_keys(row, yesterday)) for row, _ in enabled]
     history = {}
     key_list = [key for pair in keys for day_keys in pair for key in day_keys]
     for record in await conn.fetch(_HISTORY, key_list, now):
@@ -414,7 +442,7 @@ async def _prepare(conn, rows, now, *, limit, nudge_sessions):
 
     notices = []
     used_sessions = set()
-    for (row, session_id), (today_keys, yesterday_keys) in zip(eligible, keys):
+    for (row, session_id), (today_keys, yesterday_keys) in zip(enabled, keys):
         if session_id in used_sessions:
             continue
         seen = history.setdefault(row["tenant_id"], {})
@@ -426,7 +454,7 @@ async def _prepare(conn, rows, now, *, limit, nudge_sessions):
         notices.append((session_id, _message(row, now), key))
         if len(notices) == limit:
             break
-    return notices
+    return notices, len(skipped_disabled)
 
 
 async def _send(session_id, message, key):
@@ -467,13 +495,15 @@ async def run_stuck_work_patrol_cycle() -> int:
                     return 0
                 now = datetime.now(UTC)
                 rows, nudge_sessions = await _scan(conn, now, todo_settings)
-                notices = await _prepare(conn, rows, now, limit=_cycle_limit(), nudge_sessions=nudge_sessions)
+                notices, skipped_disabled = await _prepare(
+                    conn, rows, now, limit=_cycle_limit(), nudge_sessions=nudge_sessions,
+                )
         for session_id, message, key in notices:
             task = asyncio.create_task(_send(session_id, message, key))
             _send_tasks[session_id] = task
             task.add_done_callback(lambda _, sid=session_id: _send_tasks.pop(sid, None))
         sent = len(notices)
-        logger.info("stuck_work_patrol_cycle", detected=len(rows), scheduled=sent)
+        logger.info("stuck_work_patrol_cycle", detected=len(rows), scheduled=sent, skipped_disabled=skipped_disabled)
         return sent
     except Exception:
         logger.exception("stuck_work_patrol_cycle_failed")

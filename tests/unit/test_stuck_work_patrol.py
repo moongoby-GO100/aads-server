@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
+from structlog.testing import capture_logs
 
 from app import services
 from app.services import stuck_work_patrol as patrol
@@ -50,6 +51,9 @@ class Connection:
         self.sql = []
         self.history = []
         self.messages = []
+        self.settings = {}
+        self.settings_error = None
+        self.settings_batches = []
         self.owner_session = SESSION
         self.acquired = False
         self.transaction_depth = 0
@@ -78,6 +82,14 @@ class Connection:
         if sql == patrol._RECIPIENTS:
             return [{"position": row["position"], "session_id": row["session_id"] or self.owner_session}
                     for row in json.loads(params[0]) if row["tenant_id"] == str(TENANT)]
+        if sql == patrol._DISABLED_RECIPIENTS:
+            keys = set(zip(*params, strict=True))
+            self.settings_batches.append(keys)
+            assert self.transaction_depth == 2
+            if self.settings_error:
+                raise self.settings_error
+            return [{"tenant_id": tenant, "session_id": str(sid)}
+                    for (tenant, sid), enabled in self.settings.items() if (tenant, sid) in keys and not enabled]
         rows = self.rows.get(sql, [])
         if isinstance(rows, Exception):
             raise rows
@@ -185,7 +197,8 @@ async def test_todo_selected_by_existing_nudge_is_skipped(conn, monkeypatch):
     rows, nudge_sessions = await patrol._scan(conn, NOW, (True, None))
     assert [r["item_id"] for r in rows] == ["other-owner"]
     assert nudge_sessions == {SESSION}
-    assert await patrol._prepare(conn, rows, NOW, limit=10, nudge_sessions=nudge_sessions) == []
+    async with conn.transaction():
+        assert await patrol._prepare(conn, rows, NOW, limit=10, nudge_sessions=nudge_sessions) == ([], 0)
     fetch.assert_awaited_once_with(conn, now=NOW, sessions=None)
     conn.rows.pop(patrol._APPROVALS)
     conn.locks["todo_nudge"] = False
@@ -197,7 +210,8 @@ async def test_daily_limit_cooldown_and_rollover(conn):
     row = item("todo")
     for minutes, expected in [(0, 1), (59, 0), (60, 1), (119, 0), (120, 1), (180, 0), (1440, 1)]:
         now = NOW + timedelta(minutes=minutes)
-        notices = await patrol._prepare(conn, [row], now, limit=10, nudge_sessions=set())
+        async with conn.transaction():
+            notices, _ = await patrol._prepare(conn, [row], now, limit=10, nudge_sessions=set())
         assert len(notices) == expected
         conn.history.extend({"idempotency_key": key, "tenant_id": TENANT, "created_at": now}
                             for _, _, key in notices)
@@ -216,13 +230,52 @@ def test_approval_uses_same_limit_when_it_enters_expiry_window():
 
 
 @pytest.mark.asyncio
-async def test_flag_is_off_by_default(conn, monkeypatch, delivery):
+async def test_global_flag_off_overrides_enabled_session(conn, monkeypatch, delivery):
+    conn.settings[TENANT, UUID(SESSION)] = True
+    conn.rows[patrol._DEPLOYS] = [item("deploy", status="blocked", stalled_at=datetime.now(UTC))]
     flag = AsyncMock(return_value=False)
     monkeypatch.setattr(patrol, "get_flag", flag)
     assert await patrol.run_stuck_work_patrol_cycle() == 0
     flag.assert_awaited_once_with("stuck_work_patrol", default=False)
     patrol.todo_nudge.resolve_settings.assert_not_called()
     assert conn.sql == []
+    assert not patrol._send_tasks and not conn.messages
+    delivery.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_disabled_resolved_recipient_is_skipped_and_missing_setting_defaults_on(conn, delivery):
+    now = datetime.now(UTC)
+    other_session = UUID(int=21)
+    conn.settings[TENANT, UUID(SESSION)] = False
+    conn.settings[UUID(int=11), other_session] = False
+    conn.rows[patrol._DEPLOYS] = [
+        item("deploy", item_id="direct", status="blocked", stalled_at=now),
+        item("deploy", item_id="fallback", session_id=None, status="blocked", stalled_at=now),
+        item("deploy", item_id="enabled", session_id=str(other_session), status="blocked", stalled_at=now),
+    ]
+
+    with capture_logs() as logs:
+        assert await patrol.run_stuck_work_patrol_cycle() == 1
+    await asyncio.gather(*patrol._send_tasks.values())
+
+    assert conn.settings_batches == [{(TENANT, UUID(SESSION)), (TENANT, other_session)}]
+    assert [message["session_id"] for message in conn.messages] == [str(other_session)]
+    assert logs == [{"event": "stuck_work_patrol_cycle", "log_level": "info",
+                     "detected": 3, "scheduled": 1, "skipped_disabled": 1}]
+
+
+@pytest.mark.asyncio
+async def test_settings_lookup_failure_skips_cycle_and_logs_warning(conn, delivery):
+    conn.rows[patrol._DEPLOYS] = [item("deploy", status="blocked", stalled_at=datetime.now(UTC))]
+    conn.settings_error = RuntimeError("settings unavailable")
+
+    with capture_logs() as logs:
+        assert await patrol.run_stuck_work_patrol_cycle() == 0
+
+    assert {"event": "stuck_work_patrol_settings_lookup_failed", "log_level": "warning",
+            "error": "settings unavailable"} in logs
+    assert patrol._HISTORY not in conn.sql
     assert not patrol._send_tasks and not conn.messages
     delivery.assert_not_awaited()
 
