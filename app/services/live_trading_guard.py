@@ -31,12 +31,16 @@ AGENTS.md 에 이렇게 적혀 있다 — "에이전트는 자기가 쓴 규칙�
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
 import re
 import shlex
-from typing import Any, Dict, Optional, Tuple
+from datetime import datetime, time
+from pathlib import Path
+from typing import Any, Dict, NamedTuple, Optional
+from zoneinfo import ZoneInfo
 
 import structlog
 
@@ -629,7 +633,337 @@ def _writes_live_rule_table(tool_name: str, tool_input: Dict[str, Any]) -> Optio
     return f"실매매 규칙 테이블 {t.group(0)} 쓰기 의심(키워드 {k.group(0)}{via})"
 
 
-def classify_tier(tool_name: str, tool_input: Dict[str, Any]) -> Tuple[str, str, str]:
+_NON_ORDER_UNITS = frozenset({
+    "go100-frontend", "go100-frontend-blue", "go100-frontend-green",
+})
+_SIMPLE_RESTART = re.compile(
+    r"(?:sudo[ \t]+)?systemctl[ \t]+restart[ \t]+([a-z0-9-]+)(?:\.service)?",
+)
+_MAINTENANCE = re.compile(
+    r"(?:^|[;&|\n])[ \t]*(?:sudo[ \t]+)?"
+    r"(?:(?:(?:bash|sh)[ \t]+)?(?:[\w./-]*/)?deploy[\w-]*\.sh\b|"
+    r"systemctl(?:[ \t]+--?[\w-]+(?:=[^ \t;&|\n]+)?)*[ \t]+"
+    r"(?:try-restart|reload-or-restart|restart)\b|"
+    r"(?:docker|supervisorctl|kubectl|pm2)[ \t]+restart\b|"
+    r"service[ \t]+[^ \t;&|\n]+[ \t]+restart\b|"
+    r"docker[ \t]+compose(?:[ \t]+(?:-f|-p|--file|--project-name|--env-file)"
+    r"(?:[ \t]+|=)[^ \t;&|\n]+)*[ \t]+up\b)",
+)
+_TRADING_TARGET = re.compile(
+    r"(?<![a-z0-9])(?:orders?|cancel(?:lations?)?|accounts?|positions?|risk|live[_-]settings)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_TRADING_SQL_WRITE = re.compile(
+    r"""(?:^|[;&|\n])[ \t]*psql\b[^;&|\n]*[ \t](?:-c|--command)[ \t=]+['"]?[ \t]*"""
+    r"(?:UPDATE|INSERT|DELETE|ALTER|DROP)\b", re.IGNORECASE,
+)
+_SED_SIDE_EFFECT = re.compile(
+    r"""(?:^|[;&|\n])[ \t]*sed[ \t]+(?:(?:-n[ \t]+)?|[^;\n]*?(?:-e[ \t]+|--expression=))"""
+    r"""['"](?:\d+(?:,\d+)?)?[ew](?=[ \t'"])""",
+)
+_TRADING_UNIT = re.compile(r"\b(?:go100|kis)[-_][\w@.-]+", re.IGNORECASE)
+_TIER_ORDER = {TIER_PASS: 0, TIER_NOTIFY: 1, TIER_APPROVE: 2}
+# R1에서 명시적으로 막은 변경만 레거시보다 강한 판정을 허용한다.
+# 조회 문법을 인식하지 못했다는 이유만으로는 등급을 올리지 않는다.
+_INTENDED_TIGHTENING = {
+    "trading_deploy": (TIER_APPROVE, "critical", "실매매 환경 배포 승인 필요"),
+    "trading_write": (TIER_APPROVE, "critical", "주문·계좌·포지션·리스크 변경 승인 필요"),
+    "maintenance": (TIER_APPROVE, "critical", "배포 또는 서비스 재시작 승인 필요"),
+    "scratch": (TIER_APPROVE, "high", "실행 호스트의 임시 출력 경로 확인 필요"),
+    "worktree": (TIER_APPROVE, "high", "실행 호스트의 격리 작업 사본 확인 필요"),
+    "shell_write": (TIER_APPROVE, "high", "실매매 경로의 셸 실행 또는 파일 출력 승인 필요"),
+}
+_LITERAL_PATH = re.compile(r"[A-Za-z0-9_./@%+,:-]+")
+_WORKTREE_FILE = re.compile(r"(/tmp/aads-wt-[A-Za-z0-9_-]+)/([A-Za-z0-9_./-]+)")
+# sed 는 주소 뒤 p 및 단순 리터럴 치환 한 개만 허용한다. 옵션/스크립트를
+# 추가할 수 없고 치환 플래그는 g 하나뿐이다.
+_SED_PRINT = re.compile(r"(?:[1-9][0-9]*(?:,[1-9][0-9]*)?)?p")
+_SED_SUBSTITUTE = re.compile(r"s/[A-Za-z0-9_ .-]+/[A-Za-z0-9_ .-]*/g?")
+_SHELL_SPLIT = re.compile(r"&&|[;|\n]")
+_READ_REDIRECT = re.compile(
+    r'''(?<![^ \t])[12]?>&[12](?=[ \t]|$)|'''
+    r'''(?<![^ \t])[12]?>>?[ \t]*("Q+"|'Q+'|/[A-Za-z0-9_./@%+,:=-]+)(?=[ \t]|$)'''
+)
+
+
+class _Classification(NamedTuple):
+    verdict: tuple[str, str, str]
+    scratch: frozenset[str] = frozenset()
+    worktree_file: str = ""
+    intended_tightening: bool = False
+
+
+def _require_approval(
+    rule: str, *, scratch: frozenset[str] = frozenset(), worktree_file: str = "",
+) -> _Classification:
+    return _Classification(_INTENDED_TIGHTENING[rule], scratch, worktree_file, intended_tightening=True)
+
+
+def approval_relax_enabled() -> bool:
+    return os.getenv("APPROVAL_MIN_LIVETRADING_RELAX", "").strip().lower() in {"1", "true", "on"}
+
+
+def _is_after_hours(now: datetime | None) -> bool:
+    try:
+        seoul = ZoneInfo("Asia/Seoul")
+        if now is None:
+            now = datetime.now(seoul)
+        elif now.utcoffset() is None:
+            return False
+        local = now.astimezone(seoul)
+        # go100-frontend 계열은 비주문 서비스라 시간외 단일가·NXT 거래 시간과 무관하다.
+        if local.weekday() >= 5 or not time(8, 30) <= local.time() < time(15, 30):
+            return True
+        # 러너 장중 게이트와 같은 KRX 휴장일 파일 형식. 파일을 확인할 수
+        # 없는 평일에는 장중으로 판정한다.
+        holiday_file = os.getenv("RUNNER_MARKET_HOLIDAY_FILE", "")
+        if not holiday_file or not Path(holiday_file).is_file():
+            return False
+        dates = Path(holiday_file).read_text(encoding="utf-8").splitlines()
+        today = {local.date().isoformat(), local.strftime("%Y%m%d")}
+        return any(
+            line.partition("#")[0].strip() in today
+            for line in dates
+        )
+    except (OSError, ValueError, OverflowError, KeyError):
+        return False
+
+
+def _literal_path(word: str) -> bool:
+    return bool(_LITERAL_PATH.fullmatch(word) and not word.startswith("-")
+                and ".." not in word.split("/"))
+
+
+def _literal_shell(cmd: str) -> str | None:
+    # shlex 는 bash 의 확장이나 실행 문법을 판정하지 않는다. 구조를
+    # 단순하게 고정한 뒤에만 인자 따옴표를 푸는 용도로 쓴다.
+    if re.search(r"[`\\\x00-\x08\x0b-\x1f\x7f]", cmd):
+        return None
+    expandable = re.sub(r"\"[^\"]*\"|'[^']*'", lambda m: m[0] if m[0][0] == '"' else "", cmd)
+    if "$" in expandable:
+        return None
+    masked = _mask_quoted(cmd)
+    if masked is None or re.search(r"[(){}*?\[\]~#]", masked):
+        return None
+    return masked
+
+
+def _relaxed_read_segment(raw: str, masked: str) -> tuple[str, set[str]] | None:
+    """한 조회 명령의 임시 출력 경로. 허용 구문 밖이면 None."""
+    targets = set()
+    chars = list(raw)
+    operators = list(masked)
+    for redirect in _READ_REDIRECT.finditer(masked):
+        start, end = redirect.span()
+        if redirect.group(1):
+            target, = shlex.split(raw[redirect.start(1):end])
+            if target != "/dev/null":
+                if (not _is_scratch_path(target) or not _literal_path(target)
+                        or target.startswith("/tmp/aads-wt-") or "/.git" in target):
+                    return None
+                targets.add(target)
+        chars[start:end] = operators[start:end] = " " * (end - start)
+    if re.search(r"[<>&]", "".join(operators)):
+        return None
+    words = shlex.split("".join(chars))
+    command_words = "".join(operators).split()
+    if not words or not command_words or words[0] != command_words[0]:
+        return None
+    head, *args = words
+    if head == "cd":
+        valid = len(args) == 1 and args[0].startswith("/") and _literal_path(args[0]) and not targets
+    elif head == "sed":
+        valid = (len(args) >= 3 and args[0] == "-n" and bool(_SED_PRINT.fullmatch(args[1]))
+                 and all(_literal_path(arg) for arg in args[2:]))
+    elif head == "systemctl":
+        valid = (bool(args) and args[0] in {"show", "status", "is-active", "is-enabled", "list-units"}
+                 and all(_literal_path(arg) or arg in {"-p", "--no-pager"} for arg in args[1:]))
+    elif head in _AWK_CMDS:
+        valid = (bool(args) and not args[0].startswith("-") and _awk_program_is_safe(args[0])
+                 and all(_literal_path(arg) for arg in args[1:]))
+    elif head == "git":
+        # 객체 읽기는 diff driver, pager, 원격 명령을 호출하지 않는다.
+        valid = (len(args) == 2 and args[0] == "show"
+                 and bool(re.fullmatch(r"[\w./-]+:[\w./-]+", args[1], re.ASCII))
+                 and not args[1].startswith("-"))
+        if args[:1] == ["grep"]:
+            valid = _git_segment_is_readonly(command_words)
+        if args[:1] == ["log"] and "--" in args:
+            divider = args.index("--")
+            valid = (all(re.fullmatch(r"(?:-[1-9][0-9]*|--oneline)", arg) for arg in args[1:divider])
+                     and all(_literal_path(arg) for arg in args[divider + 1:]))
+    else:
+        valid = head in _READONLY_CMDS and head != "date"
+    return (head, targets) if valid else None
+
+
+def _relaxed_read_targets(cmd: str) -> set[str] | None:
+    cmd = cmd.strip()
+    masked = _literal_shell(cmd)
+    if masked is None:
+        return None
+    targets = set()
+    emits = False
+    start = 0
+    ends = [(m.start(), m.end()) for m in _SHELL_SPLIT.finditer(masked)]
+    for end, next_start in [*ends, (len(cmd), len(cmd))]:
+        result = _relaxed_read_segment(cmd[start:end], masked[start:end])
+        if result is None:
+            return None
+        head, segment_targets = result
+        emits = emits or head in _EMITTER_CMDS
+        targets.update(segment_targets)
+        start = next_start
+    return None if emits and targets else targets
+
+
+def _worktree_edit_path(cmd: str) -> str:
+    edit = re.fullmatch(
+        r"(?:cd[ \t]+(/tmp/aads-wt-[\w-]+)[ \t]*&&[ \t]*)?"
+        r"sed[ \t]+-i[ \t]+(?:--[ \t]+)?'([^']+)'[ \t]+([\w./-]+)", cmd.strip(), re.ASCII,
+    )
+    if not edit or not _SED_SUBSTITUTE.fullmatch(edit[2]) or edit[3].startswith("-"):
+        return ""
+    if edit[1] and edit[3].startswith("/"):
+        return ""
+    path = f"{edit[1]}/{edit[3]}" if edit[1] else edit[3]
+    if not _WORKTREE_FILE.fullmatch(path) or {"", ".", "..", ".git"} & set(path[1:].split("/")):
+        return ""
+    return path
+
+
+async def _isolated_paths_confirmed(project: str, targets: frozenset[str], worktree_file: str) -> bool:
+    """실제 실행 호스트에서 링크·작업 사본을 확인한다. 조회 실패는 완화하지 않는다."""
+    checks = []
+    for path in sorted(targets | ({worktree_file} if worktree_file else set())):
+        operand = shlex.quote(path)
+        checks.extend([
+            f'test "$(realpath -m -- {operand})" = {operand}',
+            f'test ! -L {operand}',
+            (
+                f'{{ test ! -e {operand} || {{ test -f {operand} '
+                f'&& test "$(stat -c %h -- {operand})" = 1; }}; }}'
+            ),
+        ])
+    try:
+        from app.api.ceo_chat_tools import run_remote_command_structured
+        from app.core.project_config import get_workdir
+
+        if worktree_file:
+            main = get_workdir(project)
+            match = _WORKTREE_FILE.fullmatch(worktree_file)
+            if not main or main == "/" or not match:
+                return False
+            root = match[1]
+            worktree = shlex.quote(root)
+            name = root.rsplit("/", 1)[1]
+            checks.extend([
+                f"test -f {worktree}/.git && test ! -L {worktree}/.git",
+                f'test "$(git -C {worktree} rev-parse --show-toplevel)" = {worktree}',
+                f'common=$(git -C {shlex.quote(main)} rev-parse --path-format=absolute --git-common-dir)',
+                f'test "$(git -C {worktree} rev-parse --absolute-git-dir)" = "$common/worktrees/{name}"',
+                f'test "$(cat -- "$common/worktrees/{name}/gitdir")" = {worktree}/.git',
+            ])
+
+        result = await asyncio.wait_for(run_remote_command_structured(project, " && ".join(checks)), 10)
+        return result["exit_code"] == 0
+    except Exception as exc:  # noqa: BLE001 - 확인 실패 시 예외 종류에 관계없이 승인을 유지한다.
+        logger.warning("live_trading_path_confirmation_failed", project=project, error=type(exc).__name__)
+        return False
+
+
+def _classify(
+    tool_name: str, tool_input: dict[str, Any], now: datetime | None = None,
+) -> _Classification:
+    original = _Classification(_classify_legacy(tool_name, tool_input))
+    if not _ENABLED or not approval_relax_enabled():
+        return original
+    relaxed = _classify_relaxed(tool_name, tool_input, now, original)
+    if relaxed.intended_tightening:
+        return relaxed
+    return min(original, relaxed, key=lambda result: _TIER_ORDER[result.verdict[0]])
+
+
+def _classify_relaxed(
+    tool_name: str, tool_input: dict[str, Any], now: datetime | None, original: _Classification,
+) -> _Classification:
+    relevant = _code_relevant_text(_text_of(tool_input))
+    project = str(tool_input.get("project") or "").upper()
+    trading_project = project in {"GO100", "KIS"}
+    sensitive = trading_project and bool(_TRADING_TARGET.search(relevant))
+    if tool_name not in _COMMAND_TOOLS:
+        if tool_name == "deploy_safe" and trading_project:
+            return _require_approval("trading_deploy")
+        if sensitive and tool_name in _WRITE_TOOLS and not _NON_CODE_PATH.search(
+            str(tool_input.get("file_path") or tool_input.get("path") or ""),
+        ):
+            return _require_approval("trading_write")
+        return original
+
+    if _writes_live_rule_table(tool_name, tool_input):
+        return original
+    cmd = str(tool_input.get("command") or "")
+    remote = tool_name == "run_remote_command"
+    masked = _mask_quoted(cmd)
+    shell_text = cmd if masked is None else masked
+    maintenance = bool(_MAINTENANCE.search(shell_text))
+    protected = (
+        sensitive or bool(_CRITICAL.search(relevant) or _GUARDED_PATH.search(relevant))
+        or is_approval_protected_path(relevant)
+    )
+    protected_output = _has_file_redirect(shell_text) and (
+        protected or (trading_project and bool(_TRADING_UNIT.search(cmd)))
+    )
+    worktree_file = _worktree_edit_path(cmd) if remote else ""
+    shell_write = trading_project and bool(_SED_SIDE_EFFECT.search(cmd))
+    if not (protected or protected_output or maintenance or worktree_file or shell_write):
+        return original
+
+    targets = _relaxed_read_targets(cmd) if remote else None
+    if targets == set():
+        return _Classification((TIER_PASS, "", ""))
+    if targets:
+        return _require_approval("scratch", scratch=frozenset(targets))
+    if maintenance:
+        restart = _SIMPLE_RESTART.fullmatch(cmd.strip())
+        if (remote and (trading_project or not project) and restart
+                and restart[1] in _NON_ORDER_UNITS and _is_after_hours(now)):
+            return _Classification((TIER_NOTIFY, "medium", "장외 시간 비주문 서비스 재시작"))
+        if trading_project:
+            return _require_approval("maintenance")
+        return original
+    if worktree_file:
+        return _require_approval("worktree", worktree_file=worktree_file)
+    if original.verdict[0] == TIER_APPROVE:
+        return original
+    if sensitive and _TRADING_SQL_WRITE.search(cmd):
+        return _require_approval("trading_write")
+    if shell_write or protected_output:
+        return _require_approval("shell_write")
+    return original
+
+
+def classify_tier(
+    tool_name: str, tool_input: dict[str, Any], *, now: datetime | None = None,
+) -> tuple[str, str, str]:
+    """(등급, 위험도, 사유). 실행 호스트 검증 전에는 승인 등급을 유지한다."""
+    return _classify(tool_name, tool_input, now).verdict
+
+
+async def classify_execution_tier(tool_name: str, tool_input: dict[str, Any]) -> tuple[str, str, str]:
+    """실행 직전 분류. 실행 호스트의 확인이 필요한 예외를 여기서만 적용한다."""
+    result = _classify(tool_name, tool_input)
+    if not (result.scratch or result.worktree_file):
+        return result.verdict
+    project = str(tool_input.get("project") or "").upper()
+    if project not in {"AADS", "GO100", "KIS", "SF", "NTV2"}:
+        return result.verdict
+    if await _isolated_paths_confirmed(project, result.scratch, result.worktree_file):
+        return TIER_PASS, "", ""
+    return result.verdict
+
+
+def _classify_legacy(tool_name: str, tool_input: dict[str, Any]) -> tuple[str, str, str]:
     """(등급, 위험도, 사유).
 
     기준 한 줄 — **되돌릴 수 없고 돈이 걸린 것만 막는다.**
@@ -687,9 +1021,11 @@ def classify_tier(tool_name: str, tool_input: Dict[str, Any]) -> Tuple[str, str,
     return TIER_PASS, "", ""
 
 
-def classify(tool_name: str, tool_input: Dict[str, Any]) -> Tuple[bool, str]:
+def classify(
+    tool_name: str, tool_input: dict[str, Any], *, now: datetime | None = None,
+) -> tuple[bool, str]:
     """(막을 것인가, 사유). 옛 호출부 호환."""
-    tier, _risk, reason = classify_tier(tool_name, tool_input)
+    tier, _risk, reason = classify_tier(tool_name, tool_input, now=now)
     return tier == TIER_APPROVE, reason
 
 
@@ -1184,7 +1520,7 @@ async def check(tool_name: str, tool_input: Dict[str, Any]) -> Optional[str]:
 
     통과면 None. 호출자는 None 일 때만 도구를 실행한다.
     """
-    tier, risk_level, reason = classify_tier(tool_name, tool_input)
+    tier, risk_level, reason = await classify_execution_tier(tool_name, tool_input)
     if tier == TIER_PASS:
         return None
 

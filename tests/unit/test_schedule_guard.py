@@ -61,6 +61,7 @@ def env(monkeypatch):
     monkeypatch.setattr(db_pool, "get_pool", lambda: pool)
     monkeypatch.setattr(guard, "request_approval", request)
     monkeypatch.setattr(guard, "_ENABLED", True)
+    monkeypatch.delenv("APPROVAL_MIN_LIVETRADING_RELAX", raising=False)
     monkeypatch.delenv("SCHEDULE_GUARD_ENFORCE", raising=False)
     sched = FakeScheduler()
     return sched, pool, request
@@ -204,7 +205,10 @@ def test_execution_rechecks_audit_and_enforce(env, execution, monkeypatch, caplo
     assert report["source"] == ("schedule_task" if enforce else "schedule_guard_audit")
 
 
-def test_unset_enforce_defaults_to_audit(env, execution, caplog):
+@pytest.mark.parametrize("relax", [False, True])
+def test_unset_enforce_defaults_to_audit(env, execution, monkeypatch, caplog, relax):
+    if relax:
+        monkeypatch.setenv("APPROVAL_MIN_LIVETRADING_RELAX", "on")
     with caplog.at_level(logging.WARNING):
         asyncio.run(scheduler._execute_scheduled_job("user_old", "remote_command", {
             "command": COMMAND, "report_session_id": SESSION_ID}))
@@ -225,7 +229,9 @@ def test_approved_job_executes_repeatedly_in_enforce(env, execution, monkeypatch
 def test_changed_rules_are_rechecked(env, execution, monkeypatch):
     cfg = {"command": READ_COMMAND, "report_session_id": SESSION_ID}
     monkeypatch.setenv("SCHEDULE_GUARD_ENFORCE", "1")
-    monkeypatch.setattr(guard, "classify_tier", lambda *a: (guard.TIER_APPROVE, "high", "새 규칙"))
+    monkeypatch.setattr(guard, "classify_execution_tier", AsyncMock(
+        return_value=(guard.TIER_APPROVE, "high", "새 규칙"),
+    ))
     asyncio.run(scheduler._execute_scheduled_job("user_old", "remote_command", cfg))
     execution[0].assert_not_awaited()
     assert "새 규칙" in execution[2].call_args.kwargs["body"]
@@ -562,3 +568,34 @@ def test_audit_db_access_is_readonly(monkeypatch):
     assert transactions == [{"isolation": "repeatable_read", "readonly": True}]
     assert connection.fetch.call_args.args[0].startswith("SELECT id, job_state FROM apscheduler_jobs")
     connection.close.assert_awaited_once()
+
+
+def test_relaxed_restart_notifies_at_execution_only(env, execution, monkeypatch):
+    monkeypatch.setenv("APPROVAL_MIN_LIVETRADING_RELAX", "true")
+    monkeypatch.setattr(guard, "_is_after_hours", lambda now: True)
+    notify = AsyncMock()
+    monkeypatch.setattr(guard, "notify_only", notify)
+    command = "systemctl restart go100-frontend-blue.service"
+    assert register(env, command=command)["persisted"]
+    notify.assert_not_awaited()
+
+    asyncio.run(scheduler._execute_scheduled_job("user_guard", "remote_command", {
+        "command": command, "report_session_id": SESSION_ID,
+    }))
+    notify.assert_awaited_once()
+    assert notify.call_args.kwargs["gate_source"] == "scheduled_job"
+    execution[0].assert_awaited_once()
+
+
+def test_relaxed_restart_can_be_blocked_when_schedule_runs_during_market(env, execution, monkeypatch):
+    monkeypatch.setenv("APPROVAL_MIN_LIVETRADING_RELAX", "true")
+    monkeypatch.setenv("SCHEDULE_GUARD_ENFORCE", "1")
+    command = "systemctl restart go100-frontend-blue.service"
+    monkeypatch.setattr(guard, "_is_after_hours", lambda now: True)
+    assert register(env, command=command)["persisted"]
+
+    monkeypatch.setattr(guard, "_is_after_hours", lambda now: False)
+    asyncio.run(scheduler._execute_scheduled_job("user_guard", "remote_command", {
+        "command": command, "report_session_id": SESSION_ID,
+    }))
+    execution[0].assert_not_awaited()

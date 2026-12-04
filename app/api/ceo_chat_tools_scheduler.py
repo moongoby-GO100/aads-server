@@ -288,14 +288,22 @@ def _schedule_guard_scope(job_id: str, action_config: Dict[str, Any]) -> Dict[st
     }
 
 
-async def _scheduled_guard_reason(job_id: str, action_config: Dict[str, Any], session_id: str):
+async def _scheduled_guard_reason(
+    job_id: str, action_config: dict[str, Any], session_id: str, *, notify: bool = False,
+):
     from app.services import live_trading_guard as guard
 
     tool_input = {
         "project": action_config.get("project", "GO100"),
         "command": action_config.get("command", ""),
     }
-    tier, risk, reason = guard.classify_tier("run_remote_command", tool_input)
+    tier, risk, reason = await guard.classify_execution_tier("run_remote_command", tool_input)
+    if tier == guard.TIER_NOTIFY and notify:
+        await guard.notify_only(
+            "run_remote_command", tool_input, reason, session_id=session_id,
+            tenant_id=str(action_config.get("tenant_id") or ""), gate_source="scheduled_job",
+            risk_level=risk,
+        )
     if tier != guard.TIER_APPROVE:
         return "", risk
     approved = await guard.is_approved(
@@ -401,7 +409,9 @@ async def _execute_scheduled_job(job_id: str, action_type: str, action_config: D
         if action_type == "remote_command":
             project = action_config.get("project", "GO100")
             command = action_config.get("command", "")
-            guard_reason, _ = await _scheduled_guard_reason(job_id, action_config, report_session_id)
+            guard_reason, _ = await _scheduled_guard_reason(
+                job_id, action_config, report_session_id, notify=True,
+            )
             if guard_reason:
                 guard_blocked = os.getenv("SCHEDULE_GUARD_ENFORCE", "0") == "1"
                 mode = "강제 모드: 실행하지 않음" if guard_blocked else "감사 모드: 실행 계속"
