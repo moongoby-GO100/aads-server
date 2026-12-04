@@ -13,7 +13,7 @@ import structlog
 
 from app.core.db_pool import get_pool
 from app.core.feature_flags import get_flag
-from app.services import todo_nudge
+from app.services import session_auto_approve_policy, todo_nudge
 from app.services.chat_todo_service import todo_priority
 from app.services.runner_todo_sync import title_of
 
@@ -237,6 +237,16 @@ _MESSAGES = {
     "milestone": ("멈춘 마일스톤", "직전 판단(ms:{milestone_id}:state)과 막힌 이유, 다음 조치를 보고하세요."),
     "todo": ("진행이 멈춘 TODO", "현재 진행 상황과 막힌 이유를 확인하세요."),
 }
+
+_REPORT_INSTRUCTIONS = (
+    "근거와 다음에 필요한 조치만 보고하세요. 승인 카드, 배포, 러너 작업은 생성하거나 실행하지 마세요."
+)
+_ACT_INSTRUCTIONS = (
+    "이 세션의 자동승인 범위(허용: {labels}) 안의 다음 조치는 실제로 진행하세요. "
+    "실행은 propose_next_steps 로 올려 자동승인을 거치거나 이미 승인된 범위의 도구를 쓰세요. "
+    "범위 밖(실매매·삭제·자격증명·운영 배포·DB 쓰기 중 허용되지 않은 것)은 카드만 올리고 멈추세요. "
+    "이번 순찰에서 실행하는 조치는 1건까지입니다. 결과(job_id·커밋·문서 key)를 보고하세요."
+)
 
 _LOCK = "SELECT pg_try_advisory_xact_lock(hashtext($1))"
 
@@ -488,16 +498,20 @@ async def _prepare(conn, rows, now, *, limit, nudge_sessions):
             continue
         used_sessions.add(session_id)
         seen[key] = now
-        notices.append((session_id, _message(row, now), key))
+        notices.append((session_id, _message(row, now), key, row["tenant_id"]))
         if len(notices) == limit:
             break
     return notices, len(skipped_disabled)
 
 
-async def _send(session_id, message, key):
+async def _send(session_id, message, key, *, allowed_categories):
+    instructions = _REPORT_INSTRUCTIONS
+    if allowed_categories is not None:
+        labels = ", ".join(session_auto_approve_policy.SELECTABLE_CATEGORIES[category][0]
+                           for category in allowed_categories)
+        instructions = _ACT_INSTRUCTIONS.format(labels=labels or "없음")
     # 스탠바이 핸드오프와 진행 중인 지시 보호 경로는 큐에 원문만 보존한다.
-    content = (f"{message}\n근거와 다음에 필요한 조치만 보고하세요. "
-               f"승인 카드, 배포, 러너 작업은 생성하거나 실행하지 마세요.\n순찰 키 {key}")
+    content = f"{message}\n{instructions}\n순찰 키 {key}"
 
     async def consume():
         async with todo_nudge._send_semaphore():
@@ -519,6 +533,7 @@ async def _send(session_id, message, key):
 
 async def run_stuck_work_patrol_cycle() -> int:
     try:
+        active_policies = {}
         async with asyncio.timeout(_CYCLE_SECONDS):
             async with asyncio.timeout(_QUERY_SECONDS):
                 if not await get_flag(_FLAG, default=False):
@@ -535,12 +550,26 @@ async def run_stuck_work_patrol_cycle() -> int:
                 notices, skipped_disabled = await _prepare(
                     conn, rows, now, limit=_cycle_limit(), nudge_sessions=nudge_sessions,
                 )
-        for session_id, message, key in notices:
-            task = asyncio.create_task(_send(session_id, message, key))
+                if notices:
+                    recipients = [(tenant_id, UUID(session_id)) for session_id, _, _, tenant_id in notices]
+                    try:
+                        # 정책 조회 실패가 순찰 트랜잭션을 중단하지 않도록 한다.
+                        async with conn.transaction(), asyncio.timeout(_QUERY_SECONDS):
+                            active_policies = await session_auto_approve_policy.read_active_policies(conn, recipients)
+                    except Exception as exc:
+                        active_policies = {}
+                        logger.warning("stuck_work_patrol_policy_lookup_failed", error=str(exc) or type(exc).__name__)
+        act_mode = 0
+        for session_id, message, key, tenant_id in notices:
+            allowed_categories = active_policies.get((tenant_id, UUID(session_id)))
+            if allowed_categories is not None:
+                act_mode += 1
+            task = asyncio.create_task(_send(session_id, message, key, allowed_categories=allowed_categories))
             _send_tasks[session_id] = task
             task.add_done_callback(lambda _, sid=session_id: _send_tasks.pop(sid, None))
         sent = len(notices)
-        logger.info("stuck_work_patrol_cycle", detected=len(rows), scheduled=sent, skipped_disabled=skipped_disabled)
+        logger.info("stuck_work_patrol_cycle", detected=len(rows), scheduled=sent, skipped_disabled=skipped_disabled,
+                    act_mode=act_mode, report_mode=sent - act_mode)
         return sent
     except Exception:
         logger.exception("stuck_work_patrol_cycle_failed")

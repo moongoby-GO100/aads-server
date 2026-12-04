@@ -15,6 +15,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from app import services
+from app.services import session_auto_approve_policy as policy
 from app.services import stuck_work_patrol as patrol
 
 NOW = datetime(2026, 12, 4, 3, tzinfo=UTC)
@@ -46,6 +47,15 @@ def item(kind, **overrides):
     return {**row, **extras[kind], **overrides}
 
 
+def policy_grant(**overrides):
+    return {
+        "enabled": True, "max_count": 20, "used_count": 19,
+        "expires_at": datetime.now(UTC) + timedelta(hours=1),
+        "excluded_categories": [*policy.DEFAULT_EXCLUSIONS, policy.OPT_IN_V2_MARKER],
+        **overrides,
+    }
+
+
 class Connection:
     def __init__(self):
         self.rows = {}
@@ -55,6 +65,9 @@ class Connection:
         self.settings = {}
         self.settings_error = None
         self.settings_batches = []
+        self.policies = {}
+        self.policy_error = None
+        self.policy_batches = []
         self.owner_session = SESSION
         self.acquired = False
         self.transaction_depth = 0
@@ -91,6 +104,14 @@ class Connection:
                 raise self.settings_error
             return [{"tenant_id": tenant, "session_id": str(sid)}
                     for (tenant, sid), enabled in self.settings.items() if (tenant, sid) in keys and not enabled]
+        if sql == policy._RECIPIENT_POLICIES:
+            keys = set(zip(*params, strict=True))
+            self.policy_batches.append(keys)
+            assert self.transaction_depth == 2
+            if self.policy_error:
+                raise self.policy_error
+            return [{"tenant_id": tenant, "session_id": sid, **grant}
+                    for (tenant, sid), grant in self.policies.items() if (tenant, sid) in keys]
         rows = self.rows.get(sql, [])
         if isinstance(rows, Exception):
             raise rows
@@ -221,7 +242,7 @@ async def test_daily_limit_cooldown_and_rollover(conn):
             notices, _ = await patrol._prepare(conn, [row], now, limit=10, nudge_sessions=set())
         assert len(notices) == expected
         conn.history.extend({"idempotency_key": key, "tenant_id": TENANT, "created_at": now}
-                            for _, _, key in notices)
+                            for _, _, key, _ in notices)
 
     yesterday = patrol._message_keys(row, date(2026, 12, 3))
     today = patrol._message_keys(row, date(2026, 12, 4))
@@ -267,9 +288,10 @@ async def test_disabled_resolved_recipient_is_skipped_and_missing_setting_defaul
     await asyncio.gather(*patrol._send_tasks.values())
 
     assert conn.settings_batches == [{(TENANT, UUID(SESSION)), (TENANT, other_session)}]
+    assert conn.policy_batches == [{(TENANT, other_session)}]
     assert [message["session_id"] for message in conn.messages] == [str(other_session)]
     assert logs == [{"event": "stuck_work_patrol_cycle", "log_level": "info",
-                     "detected": 3, "scheduled": 1, "skipped_disabled": 1}]
+                     "detected": 3, "scheduled": 1, "skipped_disabled": 1, "act_mode": 0, "report_mode": 1}]
 
 
 @pytest.mark.asyncio
@@ -322,6 +344,90 @@ async def test_cycle_uses_chat_stream_after_returning_connection_without_sql_wri
     assert writes == []
     assert "direct.tenant_id = n.tenant_id" in patrol._RECIPIENTS
     assert "tm.tenant_id = n.tenant_id AND tm.role = 'owner'" in patrol._RECIPIENTS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overrides, allowed_labels", [
+    pytest.param({}, "러너 푸시 전용, 문서 초안", id="finite"),
+    pytest.param({"expires_at": None}, "러너 푸시 전용, 문서 초안", id="unlimited-time"),
+    pytest.param({"max_count": None, "used_count": 200}, "러너 푸시 전용, 문서 초안", id="unlimited-count"),
+    pytest.param({"expires_at": None, "max_count": None}, "러너 푸시 전용, 문서 초안", id="both-unlimited"),
+    pytest.param({"excluded_categories": []}, "없음", id="legacy-default-exclusions"),
+    pytest.param(None, None, id="missing"),
+    pytest.param({"expires_at": datetime(2000, 1, 1, tzinfo=UTC)}, None, id="expired"),
+    pytest.param({"used_count": 20}, None, id="exhausted"),
+    pytest.param({"enabled": False}, None, id="disabled"),
+])
+async def test_policy_validity_controls_patrol_prompt(conn, delivery, overrides, allowed_labels):
+    now = datetime.now(UTC)
+    conn.rows[patrol._DEPLOYS] = [item("deploy", status="blocked", stalled_at=now)]
+    if overrides is not None:
+        conn.policies[TENANT, UUID(SESSION)] = policy_grant(**overrides)
+
+    assert await patrol.run_stuck_work_patrol_cycle() == 1
+    await asyncio.gather(*patrol._send_tasks.values())
+
+    sent, = conn.messages
+    instructions, key_line = sent["content"].splitlines()[-2:]
+    assert key_line == f"순찰 키 {sent['idempotency_key']}"
+    if allowed_labels is None:
+        assert instructions == (
+            "근거와 다음에 필요한 조치만 보고하세요. 승인 카드, 배포, 러너 작업은 생성하거나 실행하지 마세요."
+        )
+    else:
+        assert f"자동승인 범위(허용: {allowed_labels}) 안의 다음 조치는 실제로 진행하세요." in instructions
+        assert "propose_next_steps 로 올려 자동승인을 거치거나 이미 승인된 범위의 도구를 쓰세요." in instructions
+        assert "범위 밖(실매매·삭제·자격증명·운영 배포·DB 쓰기 중 허용되지 않은 것)은 카드만 올리고 멈추세요." in instructions
+        assert "이번 순찰에서 실행하는 조치는 1건까지입니다. 결과(job_id·커밋·문서 key)를 보고하세요." in instructions
+
+
+@pytest.mark.asyncio
+async def test_cycle_batches_policies_for_resolved_recipients_and_logs_modes(conn, delivery):
+    reporter = UUID(int=21)
+    now = datetime.now(UTC)
+    conn.rows[patrol._DEPLOYS] = [
+        item("deploy", item_id="owner-fallback", session_id=None, status="blocked", stalled_at=now),
+        item("deploy", item_id="reporter", session_id=str(reporter), status="blocked", stalled_at=now),
+    ]
+    conn.policies[TENANT, UUID(SESSION)] = policy_grant()
+    conn.policies[UUID(int=11), reporter] = policy_grant()
+
+    with capture_logs() as logs:
+        assert await patrol.run_stuck_work_patrol_cycle() == 2
+    await asyncio.gather(*patrol._send_tasks.values())
+
+    assert conn.policy_batches == [{(TENANT, UUID(SESSION)), (TENANT, reporter)}]
+    assert conn.sql.index(patrol._HISTORY) < conn.sql.index(policy._RECIPIENT_POLICIES)
+    assert "JOIN session_auto_approve_policies p USING (tenant_id, session_id)" in policy._RECIPIENT_POLICIES
+    messages = {message["session_id"]: message["content"] for message in conn.messages}
+    assert "자동승인 범위(허용: 러너 푸시 전용, 문서 초안)" in messages[SESSION]
+    assert "근거와 다음에 필요한 조치만 보고하세요." in messages[str(reporter)]
+    assert logs == [{"event": "stuck_work_patrol_cycle", "log_level": "info", "detected": 2,
+                     "scheduled": 2, "skipped_disabled": 0, "act_mode": 1, "report_mode": 1}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error, log_error", [
+    (RuntimeError("policy store unavailable"), "policy store unavailable"),
+    (TimeoutError(), "TimeoutError"),
+])
+async def test_policy_lookup_failure_reports_and_warns(conn, delivery, error, log_error):
+    now = datetime.now(UTC)
+    conn.rows[patrol._DEPLOYS] = [item("deploy", status="blocked", stalled_at=now)]
+    conn.policies[TENANT, UUID(SESSION)] = policy_grant()
+    conn.policy_error = error
+
+    with capture_logs() as logs:
+        assert await patrol.run_stuck_work_patrol_cycle() == 1
+    await asyncio.gather(*patrol._send_tasks.values())
+
+    sent, = conn.messages
+    assert "승인 카드, 배포, 러너 작업은 생성하거나 실행하지 마세요." in sent["content"]
+    assert logs == [
+        {"event": "stuck_work_patrol_policy_lookup_failed", "log_level": "warning", "error": log_error},
+        {"event": "stuck_work_patrol_cycle", "log_level": "info", "detected": 1,
+         "scheduled": 1, "skipped_disabled": 0, "act_mode": 0, "report_mode": 1},
+    ]
 
 
 @pytest.mark.asyncio
@@ -525,6 +631,7 @@ async def test_cycle_caps_total_and_picks_most_urgent_per_resolved_session(conn,
     assert await patrol.run_stuck_work_patrol_cycle() == expected
     await asyncio.gather(*patrol._send_tasks.values())
     assert len({row["session_id"] for row in conn.messages}) == expected
+    assert [len(batch) for batch in conn.policy_batches] == ([expected] if expected else [])
     if expected:
         first, *others = conn.messages
         assert first["session_id"] == SESSION and "근거 urgent" in first["content"]
@@ -537,6 +644,7 @@ async def test_standby_handoff_leaves_key_for_deferred_history(conn, delivery):
     now = datetime.now(UTC)
     row = item("deploy", status="blocked", stalled_at=now)
     conn.rows[patrol._DEPLOYS] = [row]
+    conn.policies[TENANT, UUID(SESSION)] = policy_grant()
     delivery.return_value = "deferred"
     assert await patrol.run_stuck_work_patrol_cycle() == 1
     await asyncio.gather(*patrol._send_tasks.values())
@@ -545,6 +653,7 @@ async def test_standby_handoff_leaves_key_for_deferred_history(conn, delivery):
     assert delivery.await_args.args[0] == SESSION
     key = patrol._message_keys(row, now.astimezone(patrol._KST).date())[0]
     assert delivery.await_args.args[1].endswith(f"순찰 키 {key}")
+    assert "다음 조치는 실제로 진행하세요." in delivery.await_args.args[1]
     assert "FROM chat_deferred_reactions q" in patrol._HISTORY
     conn.history = [{"idempotency_key": key, "tenant_id": TENANT, "created_at": now}]
     assert await patrol.run_stuck_work_patrol_cycle() == 0

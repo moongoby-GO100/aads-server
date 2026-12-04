@@ -43,6 +43,13 @@ _NEXT_STEP_BLOCKED_TOOLS = frozenset({
 })
 _DB_WRITE_TOOLS = frozenset(tool for tool, category in CATEGORY_ACTIONS.items() if category == "db_write")
 
+_RECIPIENT_POLICIES = """
+SELECT p.tenant_id, p.session_id, p.enabled, p.expires_at, p.max_count, p.used_count,
+       p.excluded_categories
+  FROM unnest($1::uuid[], $2::uuid[]) AS r(tenant_id, session_id)
+  JOIN session_auto_approve_policies p USING (tenant_id, session_id)
+"""
+
 
 async def try_apply_policy(conn, request_id, tenant_id, session_id):
     """An unavailable policy store leaves the existing card pending."""
@@ -268,6 +275,33 @@ async def apply_policy(conn, request_id, tenant_id, session_id):
         return dict(row)
 
 
+def _policy_status(row, now):
+    if row is None:
+        return False, 0, 0
+    expires_at, max_count = row["expires_at"], row["max_count"]
+    seconds = None if expires_at is None else max(0, int((expires_at - now).total_seconds()))
+    remaining = None if max_count is None else max(0, max_count - row["used_count"])
+    enabled = bool(row["enabled"] and (seconds is None or seconds > 0)
+                   and (remaining is None or remaining > 0))
+    return enabled, remaining, seconds
+
+
+def _selectable_allowed_categories(exclusions):
+    effective_exclusions = _effective_exclusions(exclusions)
+    return [category for category in SELECTABLE_CATEGORIES if category not in effective_exclusions]
+
+
+async def read_active_policies(conn, recipients):
+    """Read the active grant scopes for the given (tenant_id, session_id) pairs."""
+    tenant_ids, session_ids = zip(*recipients)
+    rows = await conn.fetch(_RECIPIENT_POLICIES, tenant_ids, session_ids)
+    now = datetime.now(timezone.utc)
+    return {
+        (row["tenant_id"], row["session_id"]): _selectable_allowed_categories(row["excluded_categories"])
+        for row in rows if _policy_status(row, now)[0]
+    }
+
+
 async def read_policy(conn, tenant_id, session_id):
     await disable_spent(conn, tenant_id, session_id)
     row = await conn.fetchrow(
@@ -282,23 +316,12 @@ async def read_policy(conn, tenant_id, session_id):
     )
     result = dict(row) if row else {}
     exclusions = result.get("excluded_categories", DEFAULT_EXCLUSIONS)
-    effective_exclusions = _effective_exclusions(exclusions)
-    allowed = [category for category in SELECTABLE_CATEGORIES if category not in effective_exclusions]
-    unlimited_time = row is not None and result["expires_at"] is None
-    seconds = 0
-    if row:
-        seconds = None if unlimited_time else max(
-            0, int((result["expires_at"] - datetime.now(timezone.utc)).total_seconds())
-        )
-    unlimited = row is not None and result["max_count"] is None
-    remaining = 0
-    if row:
-        remaining = None if unlimited else max(0, result["max_count"] - result["used_count"])
+    allowed = _selectable_allowed_categories(exclusions)
+    enabled, remaining, seconds = _policy_status(row, datetime.now(timezone.utc))
     result.update(
-        enabled=bool(result.get("enabled") and (seconds is None or seconds > 0)
-                     and (remaining is None or remaining > 0)),
-        unlimited=unlimited,
-        unlimited_time=unlimited_time,
+        enabled=enabled,
+        unlimited=remaining is None,
+        unlimited_time=seconds is None,
         remaining_count=remaining, remaining_seconds=seconds,
         excluded_categories=[category for category in exclusions
                              if category not in (OPT_IN_MARKER, OPT_IN_V2_MARKER)],
