@@ -35,6 +35,7 @@ class Connection:
         self.goal_queries = 0
         self.link_queries = 0
         self.link_args = []
+        self.link_sqls = []
 
     @asynccontextmanager
     async def transaction(self):
@@ -86,17 +87,24 @@ class Connection:
             statuses, cutoff = args
             return [copy.deepcopy(j) for j in self.jobs if j['chat_session_id'] is not None
                     and (j['status'] in statuses or j['updated_at'] >= cutoff)]
-        if 'instruction ~' in sql:
+        if 'WITH links AS' in sql:
             self.link_queries += 1
             self.link_args.append(args[0])
-            assert isinstance(args[0], list) and all(isinstance(s, str) for s in args[0])
-            assert "status='done' OR phase='push_only_by_directive'" in sql
-            rows = [j for j in self.jobs if j['chat_session_id'] is not None
-                    and str(j['chat_session_id']) in args[0]
-                    and (any(link in j['instruction'] for link in ('RETRY_OF_LINK', 'REWORK_OF', 'AUTO_REWORK_OF'))
-                         or ('TASK_ID' in j['instruction']
-                             and (j['status'] == 'done' or j['phase'] == 'push_only_by_directive')))]
-            return [copy.deepcopy(j) for j in sorted(rows, key=lambda j: (j['created_at'], j['job_id']))]
+            self.link_sqls.append((sql, args))
+            sessions, parents, task_ids = args
+            rows, completed = [], {}
+            for j in sorted(self.jobs, key=lambda j: (j['created_at'], j['job_id'])):
+                if str(j['chat_session_id']) not in sessions:
+                    continue
+                fields = {k: j[k] for k in ('job_id', 'chat_session_id', 'status', 'phase', 'created_at')}
+                for parent in sync.LINK.findall(j['instruction']):
+                    if parent in parents:
+                        rows.append(dict(fields, parent_job_id=parent, base_task_id=None))
+                task_id = sync._base_task_id(j['instruction'])
+                if task_id in task_ids and sync._job_state(j) in ('done', 'push_only_by_directive'):
+                    completed[str(j['chat_session_id']), task_id] = dict(
+                        fields, parent_job_id=None, base_task_id=task_id)
+            return sorted(rows + list(completed.values()), key=lambda j: (j['created_at'], j['job_id']))
         sid, cutoff = args
         return [copy.deepcopy(j) for j in self.jobs if str(j['chat_session_id']) == sid
                 and (j['created_at'] <= cutoff if 'created_at <=' in sql else j['created_at'] > cutoff)]
@@ -617,6 +625,47 @@ async def test_many_failed_jobs_across_sessions_use_one_link_query(db):
     # 사이클마다 정확히 1회 — job 수에 비례하지 않는다.
     await sync.sync_runner_todos()
     assert db.link_queries == 2
+
+
+@run_async
+async def test_link_query_projects_only_extracted_values_and_filters_failed_ids(db):
+    parent = failed_job('runner-f0000001')
+    parent['instruction'] += '\nTASK_ID: AADS-TODO-12-R1'
+    other = failed_job('runner-f0000002', SID2, 'error')
+    other['instruction'] += '\nTASK_ID: AADS-TODO-34-R2'
+    db.jobs = [parent, other, successor_job('runner-a0000001', parent['job_id'])]
+    await sync.sync_runner_todos()
+
+    sql, (sessions, parents, task_ids) = db.link_sqls[0]
+    assert sessions == sorted([SID, SID2])
+    assert parents == ['runner-f0000001', 'runner-f0000002']
+    assert task_ids == ['AADS-TODO-12', 'AADS-TODO-34']
+    projection = sql.split('SELECT job_id, chat_session_id, parent_job_id, status, phase, created_at,', 1)[1]
+    assert 'instruction' not in projection
+    assert 'parent_job_id = ANY($2::text[])' in sql
+    assert 'base_task_id = ANY($3::text[])' in sql
+    assert 'DISTINCT ON (chat_session_id, base_task_id)' in sql
+
+
+@run_async
+async def test_latest_completed_task_and_duplicate_links(db):
+    parent = failed_job('runner-f0000001')
+    parent['instruction'] += '\nTASK_ID: AADS-TODO-12-R1'
+    older = job('done')
+    older.update(job_id='runner-a0000001', instruction='TASK_ID: AADS-TODO-12-R2',
+                 created_at=parent['created_at'] + timedelta(seconds=1))
+    newest = job('done')
+    newest.update(job_id='runner-a0000002', instruction='TASK_ID: AADS-TODO-12-R3',
+                  created_at=older['created_at'])
+    db.jobs = [parent, newest, older]
+    index, completed = await sync._link_index(db, [parent])
+    assert not index
+    assert completed[SID, 'AADS-TODO-12']['job_id'] == newest['job_id']
+    linked = successor_job('runner-a0000003', parent['job_id'])
+    linked['instruction'] += '\nREWORK_OF: ' + parent['job_id']
+    db.jobs.append(linked)
+    index, _ = await sync._link_index(db, [parent])
+    assert [row['job_id'] for row in index[SID, parent['job_id']]] == [linked['job_id']]
 
 
 @run_async

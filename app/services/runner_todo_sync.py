@@ -191,29 +191,59 @@ async def _link_index(conn, jobs):
     """명시적 재작업 링크와 세션·TASK_ID별 최신 완료 job을 한 번에 조회한다.
 
     실패 job 이 없으면 조회하지 않는다. lookback 제한을 두지 않는다: 후속 job 이 lookback 밖이어도
-    찾아야 한다(이 결과로 TODO 를 만들지는 않는다). SQL 의 정규식은 후보를 줄이는 거친 필터일 뿐이고,
-    최종 판정은 state_of 와 같은 LINK(^ 앵커·re.M)가 한다. 행 순서(created_at, job_id)는 유지한다.
+    찾아야 한다(이 결과로 TODO 를 만들지는 않는다). 링크 행은 created_at, job_id 순으로 유지한다.
     """
-    sessions = sorted({str(j['chat_session_id']) for j in jobs if is_failed(j)})
-    if not sessions:
+    failed = [j for j in jobs if is_failed(j)]
+    if not failed:
         return {}, {}
+    sessions = sorted({str(j['chat_session_id']) for j in failed})
+    parents = sorted({j['job_id'] for j in failed})
+    task_ids = sorted({task_id for j in failed if (task_id := _base_task_id(j.get('instruction')))})
     index = {}
     completed = {}
     for row in await conn.fetch(
-            "SELECT job_id,chat_session_id,instruction,status,phase,created_at FROM pipeline_jobs "
-            "WHERE chat_session_id = ANY($1::text[]) "
-            r"AND (instruction ~ '(RETRY_OF_LINK|REWORK_OF|AUTO_REWORK_OF)\s*:' "
-            "OR ((status='done' OR phase='push_only_by_directive') AND instruction LIKE '%TASK_ID%')) "
-            "ORDER BY created_at,job_id", sessions):
+            r"""
+            WITH links AS (
+                SELECT j.job_id, j.chat_session_id, m.parts[1] AS parent_job_id,
+                       j.status, j.phase, j.created_at
+                FROM pipeline_jobs j
+                CROSS JOIN LATERAL regexp_matches(j.instruction,
+                    '^\s*(?:RETRY_OF_LINK|REWORK_OF|AUTO_REWORK_OF)\s*:\s*(runner-[0-9a-f]{8})(?![[:alnum:]_])', 'gn') AS m(parts)
+                WHERE j.chat_session_id = ANY($1::text[])
+            ), task_candidates AS (
+                SELECT j.job_id, j.chat_session_id, j.status, j.phase, j.created_at,
+                       regexp_replace(substring(j.instruction from
+                           '(?n)^[ \t]*TASK_ID[ \t]*:[ \t]*([^\s]+)[ \t]*\r?$'), '-R[0-9]+$', '') AS base_task_id
+                FROM pipeline_jobs j
+                WHERE j.chat_session_id = ANY($1::text[])
+                  AND (j.status='done' OR j.phase='push_only_by_directive')
+                  AND COALESCE(j.phase, '') NOT IN ('rejected_done', 'cancelled')
+            ), completed AS (
+                SELECT DISTINCT ON (chat_session_id, base_task_id)
+                       job_id, chat_session_id, status, phase, created_at, base_task_id
+                FROM task_candidates
+                WHERE base_task_id = ANY($3::text[])
+                ORDER BY chat_session_id, base_task_id, created_at DESC, job_id DESC
+            )
+            SELECT job_id, chat_session_id, parent_job_id, status, phase, created_at,
+                   NULL::text AS base_task_id
+            FROM links WHERE parent_job_id = ANY($2::text[])
+            UNION ALL
+            SELECT job_id, chat_session_id, NULL::text AS parent_job_id, status, phase, created_at,
+                   base_task_id FROM completed
+            ORDER BY created_at, job_id
+            """, sessions, parents, task_ids):
         row = dict(row)
         session = str(row['chat_session_id'])
-        instruction = row.get('instruction') or ''
-        for parent in set(LINK.findall(instruction)):
-            index.setdefault((session, parent), []).append(row)
-        if _job_state(row) in ('done', 'push_only_by_directive'):
-            task_id = _base_task_id(instruction)
-            if task_id:
-                completed[session, task_id] = row
+        parent = row['parent_job_id']
+        if parent:
+            # state_of 의 기존 링크 판정에는 추출한 부모 ID만 전달한다.
+            row['instruction'] = f'REWORK_OF: {parent}'
+            entries = index.setdefault((session, parent), [])
+            if not entries or entries[-1]['job_id'] != row['job_id']:
+                entries.append(row)
+        else:
+            completed[session, row['base_task_id']] = row
     return index, completed
 
 
