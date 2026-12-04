@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import json
 import time
+from unittest.mock import AsyncMock
 
 import pytest
 import httpx
@@ -1621,6 +1622,116 @@ async def test_stream_cli_relay_retries_same_model_before_returning_done(monkeyp
     assert len(attempts) == 2
     assert attempts[1][-1]["role"] == "user"
     assert "직전 Claude CLI 응답이 연결 문제로 중단되었습니다" in attempts[1][-1]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("visible_event", "fresh_succeeds"),
+    [(None, True), (None, False), ("delta", False), ("tool_use", False), ("tool_result", False)],
+)
+async def test_claude_stale_resume_keeps_slot_and_model_or_stops(monkeypatch, visible_event, fresh_succeeds):
+    from app.services import oauth_usage_tracker, slot_projects
+    from scripts.claude_model_contract import CONTRACT_VERSION, session_key
+
+    ms = model_selector
+    model = "claude-opus-5-5"
+    session = "stale-session"
+    stale_key = session_key(session, "4", model)
+    other_key = session_key(session, "1", model)
+    sessions = {stale_key: "stale-cli", other_key: "slot1-cli"}
+    requests = []
+    first_events = [
+        {"type": "system", "subtype": "init", "session_id": "stale-cli"},
+        {"type": "rate_limit_event", "rate_limit_info": {}},
+    ]
+    if visible_event == "delta":
+        first_events.append({"type": "assistant", "message": {"content": [{"type": "text", "text": "partial"}]}})
+    elif visible_event == "tool_use":
+        first_events.append({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "1"}]}})
+    elif visible_event == "tool_result":
+        first_events.append({"type": "tool_result", "content": "already executed"})
+    stale = {"type": "result", "is_error": True, "result": "No conversation found with session ID"}
+    if not visible_event:
+        stale.update(error_type="stale_resume", oauth_slot="4")
+    first_events.append(stale)
+
+    def handle(request):
+        if request.url.path.endswith("/health"):
+            return httpx.Response(200, json={
+                "claude_model_contract": {"version": CONTRACT_VERSION},
+                "fresh_session_supported": True,
+            })
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            events = first_events
+        else:
+            assert len(requests) == 2
+            assert stale_key not in sessions
+            events = (
+                [
+                    {"type": "assistant", "message": {"content": [{"type": "text", "text": "recovered"}]}},
+                    {"type": "result", "session_id": "fresh-cli"},
+                ] if fresh_succeeds
+                else [{"type": "error", "content": "CLI Relay timeout (600s)"}]
+            )
+        return httpx.Response(200, text="\n".join(json.dumps(event) for event in events))
+
+    client_class = httpx.AsyncClient
+    monkeypatch.setattr(ms.httpx, "AsyncClient", lambda **kw: client_class(transport=httpx.MockTransport(handle), **kw))
+    monkeypatch.setattr(ms, "_cli_session_map", sessions)
+    monkeypatch.setattr(ms, "_CLAUDE_CLI_ENABLED", True)
+    monkeypatch.setattr(ms, "_byok_owner_context", AsyncMock(return_value={"exempt": True}))
+    monkeypatch.setattr(ms, "_get_db_key", AsyncMock(return_value=""))
+    monkeypatch.setattr(ms, "_resolve_registered_model_alias", AsyncMock(return_value=(model, {
+        "provider": "anthropic", "is_active": True, "is_executable": True,
+        "metadata": {"execution_backend": "claude_cli_relay"},
+    })))
+    monkeypatch.setattr(ms, "resolve_executable_claude_model", AsyncMock(return_value=model))
+    monkeypatch.setattr(ms, "get_available_model_ids", AsyncMock(return_value={model}))
+    monkeypatch.setattr(ms, "_record_ceiling_shadow", AsyncMock())
+    monkeypatch.setattr(ms, "_session_project_key", AsyncMock(return_value="AADS"))
+    monkeypatch.setattr(ms, "_get_claude_slot_records", AsyncMock(return_value={
+        "4": {"priority": 1}, "1": {"priority": 2},
+    }))
+    monkeypatch.setattr(ms, "_is_slot_available", lambda slot: True)
+    monkeypatch.setattr(slot_projects, "order_slots_for_project", AsyncMock(return_value=["4", "1"]))
+    monkeypatch.setattr(oauth_usage_tracker, "get_exhausted_slots", AsyncMock(return_value={"1": "weekly"}))
+    monkeypatch.setattr(oauth_usage_tracker, "record_slot_rate_limit", AsyncMock())
+    monkeypatch.setattr(ms, "_log_oauth_usage", lambda **kw: None)
+    sdk = AsyncMock(side_effect=AssertionError("Agent SDK must not run for stale resume"))
+    monkeypatch.setattr(ms, "_iter_agent_sdk_fallback", sdk)
+
+    result = [
+        event async for event in ms.call_stream(
+            IntentResult(intent="cto_strategy", model=model, use_tools=True, tool_group="all"),
+            "system", [{"role": "user", "content": "Earlier"}, {"role": "user", "content": "Continue"}],
+            model_override=model, session_id=session,
+        )
+    ]
+
+    sdk.assert_not_called()
+    assert any(event["type"] == "model_info" for event in result)
+    assert any(event["type"] == "heartbeat" for event in result)
+    assert sessions[other_key] == "slot1-cli"
+    assert len(requests) == (1 if visible_event else 2)
+    assert all((req["session_id"], req["oauth_slot"], req["model"]) == (session, "4", model) for req in requests)
+    assert "fresh_session" not in requests[0]
+    assert "AADS 대화 연속성 컨텍스트" in requests[0]["messages_text"]
+    if not visible_event:
+        assert requests[1]["fresh_session"] is True
+        assert "AADS 대화 연속성 컨텍스트" not in requests[1]["messages_text"]
+        assert "Earlier" in requests[1]["messages_text"]
+    if fresh_succeeds:
+        assert [event["content"] for event in result if event["type"] == "delta"] == ["recovered"]
+        assert result[-1]["type"] == "done"
+        assert sessions[stale_key] == "fresh-cli"
+    else:
+        assert result[-1]["type"] == "error"
+        assert result[-1]["terminal"] is True
+        assert result[-1]["error_type"] == ("stale_resume" if visible_event else "stale_resume_recovery_failed")
+        assert stale_key not in sessions
+    if visible_event:
+        assert sum(event["type"] == visible_event for event in result) == 1
 
 
 async def _agy_failure():

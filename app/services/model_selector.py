@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import uuid
+from contextlib import aclosing
 from decimal import Decimal
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple, Union
 
@@ -2247,7 +2248,7 @@ async def _stream_codex_fallback_chain(
         error = error or {"type": "error", "content": "empty_response"}
         stage = "agy" if buffered else "claude" if alias in _ANTHROPIC_MODEL_ID else "litellm"
         errors.append({**error, "stage": stage, "model": candidate})
-        if emitted and not buffered:
+        if error.get("terminal") or (emitted and not buffered):
             yield {**error, "fallback_errors": errors}
             return
     yield {"type": "_chain_failed", "errors": errors}
@@ -2680,6 +2681,8 @@ async def call_stream(
                 defaults=_CODEX_FB.get(model, []), per_model=_has_model_chain,
             )
             def _codex_final_error(errors: list[dict[str, Any]]) -> dict[str, Any]:
+                if errors and errors[-1].get("terminal"):
+                    return {**errors[-1], "fallback_errors": errors}
                 content = _codex_error_content
                 if _codex_pinned and not _cx_blocked:
                     content = f"provider=codex model={model}: {content}"
@@ -2840,9 +2843,11 @@ async def call_stream(
 
                 _err = False
                 _err_msg = ""
-                _yielded = 0
                 async for event in _stream_cli_relay(_target_model, system_prompt, messages, tools=tools, session_id=session_id, oauth_slot=_slot):
                     if event.get("type") == "error":
+                        if event.get("terminal"):
+                            yield event
+                            return
                         _err = True
                         _err_msg = event.get("content", "")
                         logger.warning(f"relay_err: {_target_model}/slot{_slot}[{_si}] — {_err_msg[:80]}")
@@ -2864,27 +2869,7 @@ async def call_stream(
                         elif _is_cli_auth_error(_err_msg):
                             _auth_failed_slots.add(_slot)
                         break
-                    _yielded += 1
                     yield event
-
-                # 낡은 resume ID 는 계정 문제가 아니므로 슬롯을 바꾸지 않는다.
-                # 릴레이가 방금 그 매핑을 지웠으니 같은 슬롯으로 다시 부르면 새
-                # CLI 세션으로 나간다. CLI 는 찾지 못한 세션에 대해 아무것도
-                # 출력하지 못하고 죽으므로(_yielded == 0) 재시도가 내용을
-                # 중복시키지 않는다. 이 조건이 성립할 때만 재시도한다.
-                if _err and _yielded == 0 and _is_stale_resume_error(_err_msg):
-                    logger.info("stale_resume_retry: slot=%s model=%s", _slot, _target_model)
-                    _err = False
-                    _err_msg = ""
-                    async for event in _stream_cli_relay(_target_model, system_prompt, messages, tools=tools, session_id=session_id, oauth_slot=_slot):
-                        if event.get("type") == "error":
-                            _err = True
-                            _err_msg = event.get("content", "")
-                            logger.warning(
-                                "stale_resume_retry_failed: slot=%s — %s", _slot, _err_msg[:80]
-                            )
-                            break
-                        yield event
 
                 if not _err:
                     return
@@ -2925,6 +2910,9 @@ async def call_stream(
             _yielded = 0
             async for event in _stream_cli_relay(_fm, system_prompt, messages, tools=tools, session_id=session_id, oauth_slot=_fs):
                 if event.get("type") == "error":
+                    if event.get("terminal"):
+                        yield event
+                        return
                     _err = True
                     _err_msg = event.get("content", "")
                     logger.warning(f"relay_err: {_fm}/slot{_fs}[{_fi}] — {_err_msg[:80]}")
@@ -2959,9 +2947,6 @@ async def call_stream(
                 _yielded += 1
                 yield event
 
-            # 낡은 resume ID 는 계정·모델 문제가 아니다. 강등 경로에서도 슬롯을
-            # 바꾸거나 모델을 내리지 않고 같은 조건으로 한 번 다시 붙는다.
-            # 릴레이가 매핑을 이미 지웠으므로 재호출은 새 CLI 세션으로 나간다.
             # 출력 없이 사라진 CLI 도 같은 자리에서 한 번 더 붙어 본다.
             # 종료코드가 지어낸 값일 수 있어(asyncio 255) 계정을 탓할 근거가
             # 없다. 한 번뿐이라 낭비도 한 번이다.
@@ -2971,27 +2956,14 @@ async def call_stream(
                 _err_msg = ""
                 async for event in _stream_cli_relay(_fm, system_prompt, messages, tools=tools, session_id=session_id, oauth_slot=_fs):
                     if event.get("type") == "error":
+                        if event.get("terminal"):
+                            yield event
+                            return
                         _err = True
                         _err_msg = event.get("content", "")
                         logger.warning("cli_no_output_retry_failed: slot=%s — %s", _fs, _err_msg[:100])
                         # 두 번 연속이면 그때는 슬롯을 의심한다.
                         _mark_slot_cooldown(_fs, duration_override=60)
-                        break
-                    _yielded += 1
-                    yield event
-
-            if _err and _yielded == 0 and _is_stale_resume_error(_err_msg):
-                logger.info("stale_resume_retry: slot=%s model=%s (fallback)", _fs, _fm)
-                _err = False
-                _err_msg = ""
-                async for event in _stream_cli_relay(_fm, system_prompt, messages, tools=tools, session_id=session_id, oauth_slot=_fs):
-                    if event.get("type") == "error":
-                        _err = True
-                        _err_msg = event.get("content", "")
-                        logger.warning(
-                            "stale_resume_retry_failed: slot=%s model=%s — %s",
-                            _fs, _fm, _err_msg[:80],
-                        )
                         break
                     yield event
 
@@ -4013,6 +3985,7 @@ async def _stream_cli_relay_once(
     oauth_slot: Optional[str] = None,
     force_oauth_refresh: bool = False,
     activation_probe: bool = False,
+    fresh_session_model: Optional[str] = None,
 ) -> AsyncGenerator[Dict[str, Any], None]:
     """CLI Relay 서버(host.docker.internal:8199)를 통한 스트리밍.
 
@@ -4021,6 +3994,8 @@ async def _stream_cli_relay_once(
     """
     try:
         sdk_model = resolve_model(model) if activation_probe else await resolve_executable_claude_model(model)
+        if fresh_session_model is not None and sdk_model != fresh_session_model:
+            raise ValueError("Claude model changed during stale resume recovery")
     except ValueError as exc:
         yield {"type": "error", "content": str(exc), "error_type": "unsupported_claude_model"}
         return
@@ -4029,7 +4004,9 @@ async def _stream_cli_relay_once(
     # 세션 이어가기 여부 — 이 슬롯/모델에 세션이 있을 때만 True.
     # 슬롯을 무시하면 "이어가기"라고 판단해 최신 메시지만 보내는데, 정작 그
     # 슬롯에는 세션이 없어 모델이 맥락 없이 답하게 된다.
-    _has_resume = bool(_cli_session_map.get(_cli_session_key(session_id, oauth_slot, sdk_model))) if session_id else False
+    resume_key = _cli_session_key(session_id, oauth_slot, sdk_model)
+    cached_cli_sid = _cli_session_map.get(resume_key)
+    _has_resume = bool(cached_cli_sid) and fresh_session_model is None
     formatted = _format_messages_for_llm(messages, has_resume=_has_resume)
 
     req_body: Dict[str, Any] = {
@@ -4044,6 +4021,8 @@ async def _stream_cli_relay_once(
         req_body["oauth_slot"] = oauth_slot
     if force_oauth_refresh:
         req_body["force_oauth_refresh"] = True
+    if fresh_session_model is not None:
+        req_body["fresh_session"] = True
 
     # 세션 추론 강도: CLI 는 실행 중 프로세스를 바꿀 수 없다. 이번 요청이 띄우는 새 프로세스의
     # --effort 인자로만 전달하고, 릴레이가 effort_ack 로 확인해 줄 때만 적용으로 기록한다.
@@ -4084,7 +4063,7 @@ async def _stream_cli_relay_once(
 
     full_text = ""
     _tool_id_to_name: Dict[str, str] = {}
-    _captured_cli_sid = _cli_session_map.get(_cli_session_key(session_id, oauth_slot, sdk_model), "") if session_id else ""
+    _captured_cli_sid = cached_cli_sid if _has_resume else None
 
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0)) as client:
@@ -4100,6 +4079,9 @@ async def _stream_cli_relay_once(
                 health = hc.json()
                 if (health.get("claude_model_contract") or {}).get("version") != CONTRACT_VERSION:
                     yield {"type": "error", "content": "CLI Relay model_contract_version_mismatch"}
+                    return
+                if fresh_session_model is not None and health.get("fresh_session_supported") is not True:
+                    yield {"type": "error", "content": "CLI Relay fresh_session_unsupported"}
                     return
                 # An old validation receipt is not an auth failure. Only skip
                 # a slot with affirmative evidence that authentication is unavailable.
@@ -4166,6 +4148,25 @@ async def _stream_cli_relay_once(
 
                     # Observe provider receipts locally as well as at the relay.
                     event["aads_model_contract"] = observation.observe(event)
+
+                    raw_type = event.get("type")
+                    if raw_type == "error" or (raw_type == "result" and event.get("is_error")):
+                        error_text = event.get("result") or event.get("content") or event.get("error")
+                        if event.get("error_type") == "stale_resume" or _is_stale_resume_error(error_text):
+                            failed_slot = event.get("oauth_slot") or oauth_slot
+                            failed_key = _cli_session_key(session_id, failed_slot, sdk_model)
+                            if (
+                                failed_key == resume_key and _has_resume
+                                and _cli_session_map.get(resume_key) == cached_cli_sid
+                            ):
+                                _cli_session_map.pop(resume_key)
+                            yield {
+                                "type": "error",
+                                "content": _redact_secret_text(error_text or "No conversation found with session ID"),
+                                "error_type": "stale_resume",
+                                "oauth_slot": failed_slot,
+                            }
+                            return
 
                     if event.get("type") == "error":
                         yield {
@@ -4367,6 +4368,9 @@ async def _stream_cli_relay_once(
                                 _captured_cli_sid = result_sid
                             aads_evt["actual_model"] = aads_evt.get("actual_model") or "unverified"
                             aads_evt["model"] = sdk_model
+                            if resume_key and _captured_cli_sid:
+                                _cli_session_map[resume_key] = _captured_cli_sid
+                                logger.info("cli_relay_session_map: aads=%s -> cli=%s", session_id[:8], _captured_cli_sid[:8])
 
                         yield aads_evt
 
@@ -4398,8 +4402,8 @@ async def _stream_cli_relay_once(
         return
 
     # 세션 매핑 저장
-    if session_id and _captured_cli_sid:
-        _cli_session_map[_cli_session_key(session_id, oauth_slot, sdk_model)] = _captured_cli_sid
+    if resume_key and _captured_cli_sid and _cli_session_map.get(resume_key) != _captured_cli_sid:
+        _cli_session_map[resume_key] = _captured_cli_sid
         logger.info(f"cli_relay_session_map: aads={session_id[:8]} -> cli={_captured_cli_sid[:8]}")
 
 
@@ -4926,36 +4930,76 @@ async def _stream_cli_relay(
     auth_retry_used = False
     busy_attempt_idx = 0
     busy_delays = _oauth_slot_busy_retry_delays()
+    emitted_output = False
+    fresh_session_model = None
+    retry_slot = oauth_slot
+    session_prefix = (session_id or "default")[:8]
 
     while True:
         last_error: Optional[str] = None
+        error_event: Dict[str, Any] = {}
+        resolved_model = None
         relay_once_kwargs: Dict[str, Any] = {
             "tools": tools,
             "session_id": session_id,
-            "oauth_slot": oauth_slot,
+            "oauth_slot": retry_slot,
         }
         if auth_retry_used:
             relay_once_kwargs["force_oauth_refresh"] = True
-        async for event in _stream_cli_relay_once(
-            model,
-            system_prompt,
-            retry_messages,
-            **relay_once_kwargs,
-        ):
-            event_type = event.get("type")
-            if event_type == "delta":
-                partial_content += event.get("content", "")
+        if fresh_session_model is not None:
+            relay_once_kwargs["fresh_session_model"] = fresh_session_model
+        async with aclosing(_stream_cli_relay_once(model, system_prompt, retry_messages, **relay_once_kwargs)) as stream:
+            async for event in stream:
+                event_type = event.get("type")
+                if event_type == "model_info":
+                    resolved_model = event.get("model")
+                elif event_type == "delta":
+                    delta = event.get("content", "")
+                    partial_content += delta
+                    emitted_output = emitted_output or bool(delta)
+                elif event_type in ("tool_use", "tool_result"):
+                    emitted_output = True
+                elif event_type == "error":
+                    error_event = event
+                    last_error = _redact_secret_text(event.get("content", "CLI relay error"))
+                    break
                 yield event
-                continue
-            if event_type == "error":
-                last_error = _redact_secret_text(event.get("content", "CLI relay error"))
-                break
-            yield event
-            if event_type == "done":
-                return
+                if event_type == "done":
+                    return
+
+        if fresh_session_model is not None:
+            last_error = last_error or "Claude CLI fresh session ended without a result"
+            logger.warning(
+                "stale_resume_retry_failed: session=%s slot=%s model=%s error=%s",
+                session_prefix, retry_slot, fresh_session_model, last_error[:120],
+            )
+            yield {
+                "type": "error", "content": last_error,
+                "error_type": "stale_resume_recovery_failed", "terminal": True,
+            }
+            return
 
         if not last_error:
             return
+
+        if error_event.get("error_type") == "stale_resume" or _is_stale_resume_error(last_error):
+            # Metadata is forwarded throughout the turn. Only replay if no answer
+            # text or tool event from any attempt has already reached the caller.
+            retry_slot = error_event.get("oauth_slot") or oauth_slot
+            if emitted_output or not retry_slot or not resolved_model:
+                logger.warning(
+                    "stale_resume_retry_skipped: session=%s slot=%s model=%s output=%s",
+                    session_prefix, retry_slot, model, emitted_output,
+                )
+                yield {"type": "error", "content": last_error, "error_type": "stale_resume", "terminal": True}
+                return
+            fresh_session_model = resolved_model
+            retry_messages = messages
+            logger.info(
+                "stale_resume_retry: session=%s slot=%s model=%s",
+                session_prefix, retry_slot, fresh_session_model,
+            )
+            continue
 
         # A refresh-capable CLI normally renews during the first call.  Some
         # versions surface the initial 401 before persisting the new token, so

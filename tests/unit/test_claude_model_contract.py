@@ -122,11 +122,10 @@ async def test_relay_rejects_unknown_before_launch_or_lease(monkeypatch):
     launch.assert_not_called()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("requested", list(AADS_MODEL_IDS))
-async def test_relay_passes_exact_model_to_process_and_reports_receipt(monkeypatch, requested):
+@pytest.fixture
+def claude_process(monkeypatch):
     from scripts import claude_relay_server as relay
-    expected = resolve_model(requested)
+
     proc = Mock(pid=123, returncode=0, stderr=None)
     proc.stdin.drain = AsyncMock()
     launch = AsyncMock(return_value=proc)
@@ -134,6 +133,7 @@ async def test_relay_passes_exact_model_to_process_and_reports_receipt(monkeypat
     monkeypatch.setattr(relay, "_DIRECT_OAUTH_ENABLED", False)
     monkeypatch.setattr(relay, "_semaphore", asyncio.Semaphore(15))
     monkeypatch.setattr(relay, "_session_map", {})
+    monkeypatch.setattr(relay, "_resume_failures", {})
     monkeypatch.setattr(relay, "_resolve_cli_command", lambda *_: {"mode": "test"})
     monkeypatch.setattr(relay, "_preflight_cli_command", lambda *_: {"ok": True})
     monkeypatch.setattr(relay, "_load_mcp_template", lambda *_: {"mcpServers": {}})
@@ -146,6 +146,16 @@ async def test_relay_passes_exact_model_to_process_and_reports_receipt(monkeypat
     monkeypatch.setattr(relay, "_stream_write", writer)
     monkeypatch.setattr(relay, "_stream_write_eof", AsyncMock())
     monkeypatch.setattr(relay, "_save_session_map", lambda: None)
+    return proc, launch, writer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requested", list(AADS_MODEL_IDS))
+async def test_relay_passes_exact_model_to_process_and_reports_receipt(monkeypatch, claude_process, requested):
+    from scripts import claude_relay_server as relay
+
+    expected = resolve_model(requested)
+    _, launch, writer = claude_process
 
     async def lines(*a, **kw):
         for event in [
@@ -170,6 +180,76 @@ async def test_relay_passes_exact_model_to_process_and_reports_receipt(monkeypat
     assert result["aads_model_contract"]["actual_model"] == expected
     assert result["aads_model_contract"]["model_verified"] is True
     assert relay._session_map[session_key("test", "0", expected)] == "fake-cli"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("stderr", "result_error", "exit_code"), [
+    ("generic stderr", "No conversation found with session ID: stale-cli", 1),
+    ("No conversation found with session ID: stale-cli", "generic result", 0),
+    ("No conversation found with session ID: stale-cli", None, 1),
+])
+async def test_relay_clears_stale_mapping_before_emitting_error(
+    monkeypatch, claude_process, stderr, result_error, exit_code,
+):
+    from scripts import claude_relay_server as relay
+
+    proc, launch, writer = claude_process
+    model = "claude-opus-5-5"
+    stale_key = session_key("test", "4", model)
+    neighbors = {
+        session_key("test", "1", model): "slot1-cli",
+        session_key("test", "4", "claude-opus-5"): "other-model-cli",
+        session_key("other-session", "4", model): "other-session-cli",
+    }
+    relay._session_map.update({**neighbors, stale_key: "stale-cli"})
+    relay._resume_failures[stale_key] = 0
+    proc.returncode = exit_code
+    proc.stderr = Mock(read=AsyncMock(return_value=stderr.encode()))
+    monkeypatch.setattr(relay, "_DIRECT_OAUTH_ENABLED", True)
+    pick_auth = Mock(return_value={"token": "", "slot": "4", "label": "slot4", "source": "env_fallback"})
+    monkeypatch.setattr(relay, "_pick_auth", pick_auth)
+
+    async def lines(*args, **kwargs):
+        yield json.dumps({"type": "system", "subtype": "init", "session_id": "stale-cli"}).encode()
+        if result_error is not None:
+            yield json.dumps({"type": "result", "is_error": True, "errors": [result_error]}).encode()
+
+    async def check_mapping_before_write(response, data):
+        if json.loads(data).get("error_type") == "stale_resume":
+            assert relay._session_map == neighbors
+
+    monkeypatch.setattr(relay, "_iter_ndjson_lines", lines)
+    writer.side_effect = check_mapping_before_write
+    request = AsyncMock()
+    request.json.return_value = {
+        "model": model, "messages_text": "test", "session_id": "test", "oauth_slot": "4",
+        "model_contract_version": CONTRACT_VERSION,
+    }
+    await relay.handle_stream(request)
+    assert launch.call_args.args[launch.call_args.args.index("--resume") + 1] == "stale-cli"
+    assert relay._session_map == neighbors
+    assert stale_key not in relay._resume_failures
+    failures = [event for call in writer.call_args_list if (event := json.loads(call.args[1])).get("is_error")]
+    assert len(failures) == 1
+    assert failures[0]["error_type"] == "stale_resume"
+    assert failures[0]["oauth_slot"] == "4"
+
+    # A fresh request still bypasses --resume if another request populated the key.
+    relay._session_map[stale_key] = "concurrent-cli"
+    proc.returncode = 0
+    proc.stderr = None
+
+    async def fresh_lines(*args, **kwargs):
+        yield json.dumps({"type": "system", "subtype": "init", "session_id": "fresh-cli"}).encode()
+        yield json.dumps({"type": "result", "session_id": "fresh-cli"}).encode()
+
+    monkeypatch.setattr(relay, "_iter_ndjson_lines", fresh_lines)
+    request.json.return_value["fresh_session"] = True
+    await relay.handle_stream(request)
+    assert "--resume" not in launch.call_args.args
+    assert launch.call_args.args[launch.call_args.args.index("--model") + 1] == model
+    assert pick_auth.call_args.kwargs["preferred_slot"] == "4"
+    assert relay._session_map == {**neighbors, stale_key: "fresh-cli"}
 
 
 @pytest.mark.parametrize("model", list(AADS_MODEL_IDS) + ["claude-opus-4-8", "claude-sonnet-4-5"])
@@ -205,17 +285,23 @@ async def test_stale_registry_alias_cannot_change_explicit_version(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_api_rejects_old_relay_before_model_request(monkeypatch):
+@pytest.mark.parametrize(("health", "fresh_session_model", "error"), [
+    ({"status": "ok"}, None, "model_contract_version_mismatch"),
+    ({"claude_model_contract": {"version": CONTRACT_VERSION}},
+     resolve_model("claude-opus"), "fresh_session_unsupported"),
+])
+async def test_api_rejects_old_relay_before_model_request(monkeypatch, health, fresh_session_model, error):
     from app.services import model_selector
     client = AsyncMock()
-    client.get.return_value = Mock(status_code=200, json=lambda: {"status": "ok"})
+    client.get.return_value = Mock(status_code=200, json=lambda: health)
     client.stream = Mock()
     factory = Mock()
     factory.return_value.__aenter__ = AsyncMock(return_value=client)
     factory.return_value.__aexit__ = AsyncMock(return_value=False)
     monkeypatch.setattr(model_selector.httpx, "AsyncClient", factory)
+    monkeypatch.setattr(model_selector, "resolve_executable_claude_model", AsyncMock(return_value=resolve_model("claude-opus")))
     events = [event async for event in model_selector._stream_cli_relay_once(
-        "claude-opus", "", [{"role": "user", "content": "test"}],
+        "claude-opus", "", [{"role": "user", "content": "test"}], fresh_session_model=fresh_session_model,
     )]
-    assert "model_contract_version_mismatch" in events[-1]["content"]
+    assert error in events[-1]["content"]
     client.stream.assert_not_called()

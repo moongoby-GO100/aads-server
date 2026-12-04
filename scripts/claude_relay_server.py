@@ -1837,6 +1837,7 @@ async def handle_stream(request):
     content_blocks = body.get("content_blocks")
     model = body.get("model", "claude-opus")
     aads_session_id = body.get("session_id", "")
+    fresh_session = body.get("fresh_session") is True
     effort = _normalize_effort(body.get("effort"), _CLAUDE_EFFORT_VALUES)
 
     if not messages_text and not content_blocks:
@@ -1880,8 +1881,11 @@ async def handle_stream(request):
     else:
         token, slot, label = "", "0", "proxy"
 
+    if fresh_session and str(body.get("oauth_slot", "")) != slot:
+        return web.json_response({"error": "fresh_session_slot_mismatch"}, status=409)
+
     _resume_key = _session_key(aads_session_id, slot, resume_model) if aads_session_id else ""
-    cli_session_id = _session_map.get(_resume_key) if _resume_key else None
+    cli_session_id = _session_map.get(_resume_key) if _resume_key and not fresh_session else None
     if cli_session_id is not None:
         _fails = _resume_failures.get(_resume_key, 0)
         if _fails >= _RESUME_DROP_AFTER:
@@ -2211,13 +2215,41 @@ async def handle_stream(request):
                 except Exception:
                     pass
 
+            stale_resume = is_resume and (
+                _is_missing_conversation_error(stderr_text)
+                or _is_missing_conversation_error(last_result_error)
+            )
+            if stale_resume:
+                # 실패를 알리기 전에 해당 resume 매핑을 지운다. 다른 요청이
+                # 같은 키에 새 CLI 세션을 이미 저장했다면 그 세션을 보존한다.
+                if _session_map.get(_resume_key) == cli_session_id:
+                    del _session_map[_resume_key]
+                    _resume_failures.pop(_resume_key, None)
+                    _save_session_map()
+                    logger.info(
+                        "Cleared stale session: session=%s slot=%s model=%s",
+                        _short_session(aads_session_id), slot, cli_model,
+                    )
+                if pending_error_event is None:
+                    pending_error_event = {
+                        "aads_model_contract": observation.observe({"type": "result"}),
+                    }
+                pending_error_event.update({
+                    "type": "result",
+                    "subtype": "error_during_execution",
+                    "is_error": True,
+                    "result": "No conversation found with session ID",
+                    "error_type": "stale_resume",
+                    "oauth_slot": slot,
+                })
+
             # 붙들어 둔 오류 result 를 stderr 와 합쳐 내보낸다. returncode 와
             # 무관하게 반드시 흘려보내야 한다 — 여기서 빠지면 앱은 오류 이벤트를
             # 영영 받지 못하고 스트림이 조용히 끝난 것처럼 보인다.
             if pending_error_event is not None:
                 _detail = (stderr_text or "").strip()
                 _cur = str(pending_error_event.get("result") or "").strip()
-                if _detail and _detail not in _cur:
+                if not stale_resume and _detail and _detail not in _cur:
                     _merged = _detail if (not _cur or _cur == "CLI error") else "%s: %s" % (_cur, _detail)
                     pending_error_event["result"] = redact_secret_text(_merged)[:1200]
                     last_result_error = pending_error_event["result"]
@@ -2254,7 +2286,7 @@ async def handle_stream(request):
                         ok=False,
                         error=stderr_text or last_result_error,
                     )
-                if not saw_result:
+                if not saw_result and not stale_resume:
                     # stderr 가 비면 종료코드만 남는데, 그 종료코드가 진짜라는
                     # 보장이 없다. 자식 프로세스를 다른 곳에서 먼저 거둬 가면
                     # asyncio 는 실제 상태 대신 **255 를 지어내** 돌려준다
@@ -2298,17 +2330,7 @@ async def handle_stream(request):
                             aads_session_id[:8],
                         )
                 _stale_key = _session_key(aads_session_id, slot, resume_model)
-                _failure_text = stderr_text or last_result_error
-                if (
-                    is_resume
-                    and _stale_key
-                    and _stale_key in _session_map
-                    and _is_missing_conversation_error(_failure_text)
-                ):
-                    del _session_map[_stale_key]
-                    _save_session_map()
-                    logger.info("Cleared stale session: key=%s", _stale_key[:20])
-                elif is_resume and _stale_key in _session_map:
+                if not stale_resume and is_resume and _stale_key in _session_map:
                     # 실패했지만 대화가 없어진 것은 아니다. 버리지 않는다 —
                     # 버리면 다음 시도가 이어받지 못해 같은 일을 처음부터 다시
                     # 한다. 다만 연속 실패는 세어 둔다.
@@ -2317,16 +2339,17 @@ async def handle_stream(request):
                         "Kept session mapping after failure: key=%s rc=%s fails=%s",
                         _stale_key[:20], proc.returncode, _resume_failures[_stale_key],
                     )
-                elif _stale_key:
+                elif not stale_resume and _stale_key:
                     _resume_failures.pop(_stale_key, None)
 
             # init 에서 이미 남겼지만, result 이벤트로만 id 가 온 경우를 위해
             # 한 번 더 부른다(같으면 아무것도 하지 않는다).
-            _remember_cli_session(
-                aads_session_id, slot, resume_model, captured_cli_session_id,
-            )
-            if proc.returncode == 0 and _resume_key:
-                _resume_failures.pop(_resume_key, None)
+            if not stale_resume:
+                _remember_cli_session(
+                    aads_session_id, slot, resume_model, captured_cli_session_id,
+                )
+                if proc.returncode == 0 and _resume_key:
+                    _resume_failures.pop(_resume_key, None)
             try:
                 await _stream_write_eof(response)
             except ConnectionResetError:
@@ -3626,6 +3649,7 @@ async def handle_health(request):
               "process_started_at": _PROCESS_STARTED_AT, "port": PORT, "sessions": len(_session_map),
               "current_oauth": current_oauth,
               "claude_model_contract": {"version": CONTRACT_VERSION, "models": sorted(EXACT_MODEL_IDS), "source": "pattern+fallback"},
+              "fresh_session_supported": True,
               "auth_mode": "direct_oauth" if _DIRECT_OAUTH_ENABLED else "litellm_proxy",
               "claude_cmd_mode": _resolve_cli_command("claude").get("mode", "unknown"),
               "codex_cmd_mode": _resolve_cli_command("codex").get("mode", "unknown"),
