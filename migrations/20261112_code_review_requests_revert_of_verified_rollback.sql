@@ -1,4 +1,5 @@
 -- 정본: migrations/20261112_code_review_requests_revert_of_verified_rollback.sql; rollback/*.down.sql 은 동일 내용의 호환 별칭 사본이다.
+-- 실행은 scripts/run_migration_down.sh 로만 한다(지문 함수 선주입)
 \set ON_ERROR_STOP on
 -- 주의: 이 스크립트는 내부 트랜잭션(BEGIN ... COMMIT)을 포함하므로 psql --single-transaction 옵션과 함께 실행하지 마십시오.
 -- 실행 예시: psql -v ON_ERROR_STOP=1 -X -f migrations/rollback/20261112_code_review_requests_revert_of_verified.down.sql
