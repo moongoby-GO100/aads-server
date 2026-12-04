@@ -64,6 +64,15 @@ class _TransactionCtx:
         return False
 
 
+@pytest.fixture
+def mock_chat_background_models(monkeypatch):
+    from app.services import fact_extractor, self_evaluator
+
+    monkeypatch.setattr(fact_extractor, "extract_facts", AsyncMock())
+    monkeypatch.setattr(self_evaluator, "evaluate_response", AsyncMock())
+    monkeypatch.setattr(self_evaluator, "auto_reflexion_loop", AsyncMock())
+
+
 @pytest.mark.asyncio
 async def test_get_last_html_artifact():
     session_id = str(uuid.uuid4())
@@ -148,11 +157,14 @@ def test_fast_response_mode_skips_completion_contract():
         ("auto-default-llm", "auto-default-llm"),
     ],
 )
-async def test_send_message_stream_applies_db_default_over_auto_routed_models(classified_model, model_override):
+async def test_send_message_stream_applies_db_default_over_auto_routed_models(
+    classified_model, model_override, mock_chat_background_models,
+):
     captured = {}
     session_id = str(uuid.uuid4())
     execution_id = uuid.uuid4()
     conn = AsyncMock()
+    conn.transaction = Mock(return_value=_TransactionCtx())
 
     async def _mock_fetchrow(query, *args):
         if "FROM chat_messages WHERE idempotency_key" in query:
@@ -802,16 +814,19 @@ async def test_cleanup_stale_streaming_placeholders_promotes_message_and_interru
     execution_id = str(uuid.uuid4())
     message_id = uuid.uuid4()
     conn = AsyncMock()
-    conn.fetch = AsyncMock(return_value=[
-        {
+    async def fetch(query, *_args):
+        if "-- continuation:source" in query:
+            return [{"id": execution_id, "content": "부분 응답입니다.", "tools_called": None}]
+        return [{
             "id": message_id,
             "session_id": session_id,
             "execution_id": execution_id,
             "content": "부분 응답입니다.\n\n⏳ _생성 중..._",
-        }
-    ])
+        }]
+
+    conn.fetch.side_effect = fetch
     conn.fetchval = AsyncMock(return_value=None)
-    conn.execute = AsyncMock()
+    conn.execute = AsyncMock(return_value="UPDATE 1")
     chat_service._streaming_state[session_id] = {
         "content": "",
         "completed": True,
@@ -828,6 +843,7 @@ async def test_cleanup_stale_streaming_placeholders_promotes_message_and_interru
         assert any("intent = 'interrupted_partial'" in sql for sql in executed_sql)
         assert any("UPDATE chat_turn_executions" in sql and "status = 'interrupted'" in sql for sql in executed_sql)
         assert any("UPDATE chat_sessions" in sql and "current_execution_id = NULL" in sql for sql in executed_sql)
+        assert any("-- continuation:store" in sql for sql in executed_sql)
         assert chat_service._streaming_state[session_id]["completed"] is True
         assert "부분 응답입니다." in chat_service._streaming_state[session_id]["content"]
     finally:
@@ -1125,6 +1141,185 @@ def test_cross_provider_chat_fallback_chain_uses_claude_and_codex_peers():
         "gemini" in model or "deepseek" in model
         for model in chat_service._cross_provider_chat_fallback_chain("qwen-turbo")
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure", ["weekly_limit", "quota_429", "first_timeout", "empty", "exhausted", "user_action", "superseded", "auth"],
+)
+async def test_pinned_chat_stream_retries_and_switches_only_on_provider_failure(failure, mock_chat_background_models):
+    from app.services.model_selector import StreamStallError
+
+    original = "claude-opus-5-5"
+    codex = "codex:gpt-6.2-astra"
+    agy = "antigravity:claude-opus-5-5-high"
+    session_id = str(uuid.uuid4())
+    execution_id = uuid.uuid4()
+    conn = AsyncMock()
+    conn.transaction = Mock(return_value=_TransactionCtx())
+
+    async def fetchrow(query, *args):
+        if "FROM chat_workspaces w" in query:
+            return {
+                "workspace_id": uuid.uuid4(), "workspace_name": "AADS", "system_prompt": "BASE_SYSTEM",
+                "workspace_settings": {}, "role_key": "", "session_settings": {},
+            }
+        if "FROM chat_session_stats" in query:
+            return {"cost_total": 0, "message_count": 0}
+        if "SELECT settings FROM chat_users" in query:
+            return {"settings": {}}
+        return None
+
+    conn.fetchrow.side_effect = fetchrow
+    conn.fetch.return_value = []
+    conn.fetchval.return_value = execution_id
+    calls = []
+
+    async def stream(*, model_override, **kwargs):
+        calls.append((model_override, kwargs.get("retry_override", False)))
+        if failure in {"user_action", "superseded"}:
+            yield {"type": "interrupted", "reason": failure, "content": "429"}
+        elif failure == "auth":
+            yield {"type": "error", "content": "401 unauthorized"}
+        elif failure == "exhausted" or model_override == codex:
+            yield {"type": "done", "model": model_override, "cost": "0"}
+        elif model_override == agy:
+            yield {"type": "delta", "content": "재시도 후 동급 모델이 답변을 완료했습니다."}
+            yield {"type": "done", "model": model_override, "cost": "0"}
+        elif failure == "first_timeout":
+            raise StreamStallError(model_override, "첫 출력 대기", 10)
+        elif failure == "empty":
+            yield {"type": "done", "model": original, "cost": "0"}
+        elif failure == "quota_429":
+            yield {"type": "error", "content": "429 usage limit"}
+        else:
+            yield {
+                "type": "interrupted", "terminal": True, "reason": "provider_fallback_exhausted",
+                "content": "You've hit your weekly limit",
+            }
+
+    saved = AsyncMock()
+    switch = AsyncMock()
+    with (
+        patch("app.services.chat_service.get_pool", return_value=_Pool(conn)),
+        patch("app.services.chat_service.create_trace", return_value=None),
+        patch("app.services.chat_service._get_last_html_artifact", new=AsyncMock(return_value=None)),
+        patch("app.services.context_builder.build_messages_context",
+              new=AsyncMock(return_value=([{"role": "user", "content": "보고해"}], "BASE_SYSTEM"))),
+        patch("app.services.intent_router.classify", new=AsyncMock(return_value=SimpleNamespace(
+            intent="general", model=original, use_tools=False, tool_group=None, use_gemini_direct=False,
+        ))),
+        patch("app.services.contradiction_detector.detect_contradictions", new=AsyncMock(return_value="")),
+        patch("app.services.chat_embedding_service.embed_texts", new=AsyncMock(return_value=[])),
+        patch("app.services.output_validator.validate_response", return_value=SimpleNamespace(is_valid=True)),
+        patch("app.services.response_critic.critique_response", new=AsyncMock(return_value=None)),
+        patch("app.services.chat_service._save_message", new=AsyncMock(return_value={"id": uuid.uuid4()})),
+        patch("app.services.chat_service._save_and_update_session", new=saved),
+        patch("app.services.chat_service._pinned_same_tier_fallback_models", new=AsyncMock(return_value=[codex, agy])),
+        patch("app.services.chat_service._persist_retry_model_switch", new=switch),
+        patch("app.services.chat_service._mark_execution_interrupted", new=AsyncMock()),
+        patch("app.services.chat_service._generation_heartbeat", new=AsyncMock()),
+        patch("app.services.chat_service._heartbeat_asyncio.sleep", new=AsyncMock()),
+        patch("app.services.model_selector.call_stream", new=stream),
+    ):
+        events = [
+            json.loads(chunk.removeprefix("data: ").strip())
+            async for chunk in chat_service.send_message_stream(
+                session_id=session_id, content="보고해", attachments=[], model_override=original,
+            )
+            if chunk.startswith("data: {")
+        ]
+
+    errors = [event for event in events if event["type"] == "error"]
+    if failure in {"user_action", "superseded", "auth"}:
+        assert calls == [(original, False)]
+        assert [error["reason"] for error in errors] == ["pinned_model_failed" if failure == "auth" else failure]
+        assert "폴백이 모두 실패했습니다" not in errors[0]["content"]
+        switch.assert_not_awaited()
+        saved.assert_not_awaited()
+        return
+
+    assert calls == [(original, False)] * 3 + [(codex, True), (agy, True)]
+    assert [call.args[2] for call in switch.await_args_list] == [codex, agy]
+    chain = switch.await_args.args[1]
+    assert [(entry["from"], entry["to"]) for entry in chain] == [(original, codex), (codex, agy)]
+    if failure == "exhausted":
+        assert len(errors) == 1
+        assert "같은 모델 재시도와 동급 모델(codex·agy) 폴백이 모두 실패했습니다" in errors[0]["content"]
+        saved.assert_not_awaited()
+    else:
+        assert errors == []
+        assert [event["model"] for event in events if event["type"] == "done"] == [agy]
+        saved.assert_awaited_once()
+        assert saved.await_args.kwargs["fallback_info"] == chain
+        assert saved.await_args.args[1].lstrip().startswith(f"[{original} 응답 실패")
+        assert f"→ {agy}로 응답" in saved.await_args.args[1]
+
+
+@pytest.mark.asyncio
+async def test_pinned_resume_preserves_provider_and_tracks_fallbacks(monkeypatch):
+    original = "codex:gpt-6.2-sol"
+    codex = "codex:gpt-6.1-sol"
+    agy = "antigravity:claude-sonnet-5-5-high"
+    session_id, execution_id = str(uuid.uuid4()), str(uuid.uuid4())
+    conn = AsyncMock()
+    conn.fetch.return_value = []
+    conn.fetchrow.return_value = None
+
+    async def execution_value(query, *_args):
+        if "um.model_used" in query:
+            return original
+        if "fallback_chain" in query:
+            return "[]"
+        return 0
+
+    conn.fetchval.side_effect = execution_value
+    called_models = []
+
+    async def stream(*, model_override, **_kwargs):
+        called_models.append(model_override)
+        if model_override == agy:
+            yield {"type": "delta", "content": "복구 응답입니다."}
+            yield {"type": "done", "model": agy}
+        else:
+            yield {"type": "interrupted", "terminal": True, "reason": "provider_fallback_exhausted"}
+
+    claim = AsyncMock(return_value=1)
+    save = AsyncMock()
+    publish = AsyncMock()
+    monkeypatch.setattr(chat_service, "get_pool", lambda: _Pool(conn))
+    monkeypatch.setattr(chat_service, "_is_local_active_api_slot", lambda: True)
+    monkeypatch.setattr(chat_service, "_load_execution_response_mode", AsyncMock(return_value=None))
+    monkeypatch.setattr(chat_service, "_wait_for_resume_slot_cooldown", AsyncMock())
+    monkeypatch.setattr(chat_service, "_interrupt_execution_if_newer_user", AsyncMock(return_value=False))
+    monkeypatch.setattr(chat_service, "_build_resume_vision_blocks", AsyncMock(return_value=([], "")))
+    monkeypatch.setattr(chat_service, "_pinned_same_tier_fallback_models", AsyncMock(return_value=[codex, agy]))
+    monkeypatch.setattr(chat_service, "_claim_resume_model_attempt", claim)
+    monkeypatch.setattr(chat_service, "_save_and_update_session", save)
+    monkeypatch.setattr(chat_service._redis_stream, "reconstruct_from_stream", AsyncMock(return_value=("", False)))
+    monkeypatch.setattr(chat_service._redis_stream, "publish_token", publish)
+    monkeypatch.setattr(chat_service._redis_stream, "mark_stream_done", AsyncMock())
+    monkeypatch.setattr(chat_service._heartbeat_asyncio, "sleep", AsyncMock())
+
+    with (
+        patch("app.services.model_selector.call_stream", stream),
+        patch("app.services.context_builder.build_messages_context", new=AsyncMock(return_value=([], "system"))),
+        patch("app.services.tool_registry.ToolRegistry.get_tools", return_value=[]),
+    ):
+        await chat_service._resume_single_stream(
+            session_id, None, "이전 응답. ", "보고해", "AADS", execution_id=execution_id,
+            requested_model=original, resume_model_override="claude-sonnet", owner_epoch=7,
+        )
+
+    assert called_models == [original] * 3 + [codex, agy]
+    assert claim.await_count == len(called_models)
+    save.assert_awaited_once()
+    assert save.await_args.kwargs["requested_model"] == original
+    assert save.await_args.kwargs["model_used"] == agy
+    assert save.await_args.kwargs["expected_owner_epoch"] == 7
+    assert [entry["to"] for entry in save.await_args.kwargs["fallback_info"]] == [codex, agy]
+    assert save.await_args.args[1].lstrip().startswith(f"[{original} 응답 실패")
+    assert f"→ {agy}로 응답" in json.loads(publish.await_args.args[1].removeprefix("data: "))["content"]
 
 
 def test_active_stream_hard_timeout_is_auto_resumable():
@@ -1845,13 +2040,14 @@ async def test_interrupt_execution_for_newer_user_marks_terminal_and_clears_curr
 
 
 @pytest.mark.asyncio
-async def test_html_context_injection():
+async def test_html_context_injection(mock_chat_background_models):
     captured = {}
     session_id = str(uuid.uuid4())
     artifact_id = uuid.uuid4()
     now = datetime.now(timezone.utc)
 
     conn = AsyncMock()
+    conn.transaction = Mock(return_value=_TransactionCtx())
 
     async def _mock_fetchrow(query, *args):
         if "FROM chat_messages WHERE idempotency_key" in query:
@@ -1875,6 +2071,7 @@ async def test_html_context_injection():
 
     conn.fetchrow = AsyncMock(side_effect=_mock_fetchrow)
     conn.fetch = AsyncMock(return_value=[])
+    conn.fetchval = AsyncMock(return_value=uuid.uuid4())
 
     async def _mock_call_stream(*, system_prompt, **kwargs):
         captured["system_prompt"] = system_prompt
@@ -1948,11 +2145,12 @@ async def test_html_context_injection():
 
 
 @pytest.mark.asyncio
-async def test_multistep_request_injects_todo_prompt_block():
+async def test_multistep_request_injects_todo_prompt_block(mock_chat_background_models):
     captured = {}
     session_id = str(uuid.uuid4())
     execution_id = uuid.uuid4()
     conn = AsyncMock()
+    conn.transaction = Mock(return_value=_TransactionCtx())
 
     async def _mock_fetchrow(query, *args):
         if "FROM chat_messages WHERE idempotency_key" in query:
@@ -2101,10 +2299,11 @@ async def test_todo_completion_gate_appends_missing_note():
 
 
 @pytest.mark.asyncio
-async def test_deferred_interrupt_rewrites_no_tool_stream_before_save():
+async def test_deferred_interrupt_rewrites_no_tool_stream_before_save(mock_chat_background_models):
     session_id = str(uuid.uuid4())
     execution_id = uuid.uuid4()
     conn = AsyncMock()
+    conn.transaction = Mock(return_value=_TransactionCtx())
 
     async def _mock_fetchrow(query, *args):
         if "model_used = 'interrupted'" in query and "content = $2" in query:
@@ -2301,10 +2500,11 @@ async def test_discussion_endpoint_proxies_structured_result():
 
 
 @pytest.mark.asyncio
-async def test_send_message_stream_discussion_branch_uses_orchestrator():
+async def test_send_message_stream_discussion_branch_uses_orchestrator(mock_chat_background_models):
     session_id = str(uuid.uuid4())
     execution_id = uuid.uuid4()
     conn = AsyncMock()
+    conn.transaction = Mock(return_value=_TransactionCtx())
 
     async def _mock_fetchrow(query, *args):
         if "FROM chat_messages WHERE idempotency_key" in query:

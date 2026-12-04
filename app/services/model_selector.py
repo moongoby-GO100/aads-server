@@ -1479,6 +1479,7 @@ def _split_provider_qualified_model(model_id: str) -> tuple[str | None, str]:
     raw_model = raw_model.strip()
     known_providers = {
         "anthropic",
+        "antigravity",
         "codex",
         "deepseek",
         "gemini",
@@ -2390,7 +2391,7 @@ async def call_stream(
     # 턴 모델 계약이 정한 요청 모델(사용자 선택·자동응답 운영 기본값·재개 원 모델)은 intent 정책이 강등하지 않는다.
     _turn_contract = getattr(intent_result, "turn_model_contract", None)
     _policy_exempt = bool(getattr(intent_result, "policy_exempt", False))
-    # 사용자가 직접 고른 모델이 실패하면 다른 모델로 바꾸지 않고 오류를 그대로 올린다.
+    # 고정 턴의 모델 전환은 채팅 서비스의 재시도 루프가 담당한다.
     _pinned_no_switch = bool(getattr(_turn_contract, "user_pinned", False))
     if _policy_exempt and not _explicit_model_requested:
         logger.info(
@@ -2574,7 +2575,7 @@ async def call_stream(
                 messages,
                 tools=tools,
                 session_id=session_id,
-                **({"allow_fallback": False} if _provider_pinned else {}),
+                **({"allow_fallback": False} if _provider_pinned or _pinned_no_switch else {}),
             ):
                 yield event
             return
@@ -2607,7 +2608,9 @@ async def call_stream(
         elif backend == "codex_cli":
             _cx_blocked, _cx_detail = await _codex_quota_exhausted()
             _codex_pinned = bool(_provider_pinned or _pinned_no_switch)
-            _codex_switch_allowed = not _codex_pinned or os.getenv("AADS_CODEX_PINNED_FALLBACK", "1") != "0"
+            _codex_switch_allowed = not _pinned_no_switch and (
+                not _codex_pinned or os.getenv("AADS_CODEX_PINNED_FALLBACK", "1") != "0"
+            )
             _codex_original_error: dict[str, Any] = {}
             _codex_had_error = False
             _codex_error_content = ""
@@ -3096,10 +3099,11 @@ async def call_stream(
                 logger.error(f"last_resort_sonnet_failed: {e}")
 
         if not _samegrade_success:
-            yield {
-                "type": "delta",
-                "content": "\n\n⚠️ _전체 LLM 장애 — 잠시 후 다시 시도해주세요._\n\n",
-            }
+            if not _pinned_no_switch:
+                yield {
+                    "type": "delta",
+                    "content": "\n\n⚠️ _전체 LLM 장애 — 잠시 후 다시 시도해주세요._\n\n",
+                }
             yield {
                 "type": "interrupted",
                 "content": "All LLM providers failed",
@@ -3119,6 +3123,11 @@ async def call_stream(
     if model in _ANTIGRAVITY_MODELS:
         _had_error = False
         async for event in _stream_antigravity_relay(model, system_prompt, messages, tools=tools, session_id=session_id):
+            if _pinned_no_switch:
+                if event.get("type") in {"model_info", "done"}:
+                    event = {**event, "actual_model": f"antigravity:{model}"}
+                yield event
+                continue
             if event.get("type") == "error":
                 _had_error = True
                 logger.warning(f"antigravity_fallback: {model} failed, falling back to configured Codex model")
@@ -3137,7 +3146,7 @@ async def call_stream(
     if model in _GEMINI_MODELS:
         _had_error = False
         async for event in _stream_litellm(model, system_prompt, messages, tools=tools, session_id=session_id):
-            if event.get("type") == "error":
+            if event.get("type") == "error" and not _pinned_no_switch:
                 _had_error = True
                 logger.warning(f"gemini_fallback: {model} failed, falling back to same-grade model")
                 break
@@ -3168,7 +3177,7 @@ async def call_stream(
             display_model=model,
             cost_model=model,
         ):
-            if event.get("type") == "error":
+            if event.get("type") == "error" and not _pinned_no_switch:
                 _had_error = True
                 logger.warning(f"litellm_fallback: {model} failed, falling back to configured Codex model")
                 break
@@ -3187,7 +3196,7 @@ async def call_stream(
         _or_model = model
         _had_error = False
         async for event in _stream_litellm_openai(_or_model, system_prompt, messages, tools=tools, session_id=session_id):
-            if event.get("type") == "error":
+            if event.get("type") == "error" and not _pinned_no_switch:
                 _had_error = True
                 logger.warning(f"openrouter_fallback: {model} ({_or_model}) failed, falling back to configured Codex model")
                 break
@@ -3207,7 +3216,7 @@ async def call_stream(
     if model in _ALIBABA_MODELS:
         _had_error = False
         async for event in _stream_litellm_openai(model, system_prompt, messages, tools=tools, session_id=session_id):
-            if event.get("type") == "error":
+            if event.get("type") == "error" and not _pinned_no_switch:
                 _had_error = True
                 logger.warning(f"alibaba_fallback: {model} failed, falling back to configured Codex model")
                 break
@@ -3228,7 +3237,7 @@ async def call_stream(
     if model in _KIMI_MODELS or model in _MINIMAX_MODELS:
         _had_error = False
         async for event in _stream_litellm_openai(model, system_prompt, messages, tools=tools, session_id=session_id):
-            if event.get("type") == "error":
+            if event.get("type") == "error" and not _pinned_no_switch:
                 _had_error = True
                 logger.warning(f"kimi_minimax_fallback: {model} failed, falling back to configured Codex model")
                 break
@@ -3280,7 +3289,7 @@ async def call_stream(
     if model in _OPENAI_MODELS:
         _had_error = False
         async for event in _stream_litellm_openai(model, system_prompt, messages, tools=tools, session_id=session_id):
-            if event.get("type") == "error":
+            if event.get("type") == "error" and not _pinned_no_switch:
                 _had_error = True
                 logger.warning(f"openai_fallback: {model} failed, falling back to configured Codex model")
                 break

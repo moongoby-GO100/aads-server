@@ -360,7 +360,7 @@ _INTERRUPT_REASON_CATEGORIES = {
         "stale_retrying_cleanup_after",
         "stream_stall_timeout",
     ),
-    "user_action": ("stopped by user",),
+    "user_action": ("stopped by user", "user_action"),
     "superseded": ("superseded", "newer"),
     "auto_recovery": ("recovery_auto_retry", "auto-settled"),
     "final_save_missing": ("final_save_missing",),
@@ -529,6 +529,7 @@ def _should_auto_resume_interrupted_reason(reason: str) -> bool:
         return False
     blocked_tokens = (
         "CancelledError",
+        "user_action",
         "superseded",
         "newer_user",
         "new_execution",
@@ -1348,13 +1349,146 @@ async def _drop_unregistered_codex_retry_candidates(chain: List[str], base_model
     return kept
 
 
-async def _turn_retry_fallback_models(contract: Any) -> List[str]:
-    """재시도 예비 모델 목록. 사용자가 고른 모델(user_pinned)은 예비 모델이 없다."""
-    if contract.user_pinned:
+_PINNED_MODEL_ATTEMPTS = 3  # 최초 호출 + 기존 같은 모델 재시도 2회
+_ANTIGRAVITY_PEERS = {
+    "claude-opus-5-5-high": ("S", "premium"),
+    "claude-sonnet-5-5-high": ("A", "standard"),
+}
+
+
+async def _pinned_same_tier_fallback_models(base: str) -> List[str]:
+    from app.services.model_registry import list_registered_models
+    from app.services.model_selector import (
+        _canonical_codex_model_id,
+        _get_registered_model_row,
+        _split_provider_qualified_model,
+    )
+
+    def model_tier(row: Dict[str, Any]) -> tuple[Optional[str], Optional[str]]:
+        tier = row.get("tier")
+        group = row.get("fallback_group")
+        if row.get("provider") == "antigravity":
+            mapped_tier, mapped_group = _ANTIGRAVITY_PEERS.get(row.get("model_id"), (None, None))
+            return tier or mapped_tier, group or mapped_group
+        return tier, group
+
+    try:
+        provider, model_id = _split_provider_qualified_model(base)
+        origin = await _get_registered_model_row(_canonical_codex_model_id(model_id), provider=provider)
+        if not origin:
+            return []
+        tier, group = model_tier(origin)
+        if tier not in {"S", "A", "B", "C"} or not group:
+            return []
+        rows = await list_registered_models()
+    except Exception as exc:
+        logger.warning("pinned_retry_registry_lookup_failed model=%s error=%s", base, type(exc).__name__)
         return []
+
+    peers: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        provider = row.get("provider")
+        model_id = str(row.get("model_id") or "").strip()
+        if provider not in {"codex", "antigravity"} or not model_id:
+            continue
+        if provider == origin.get("provider") and model_id == origin.get("model_id"):
+            continue
+        if any(blocked in model_id.lower() for blocked in ("gemini", "deepseek")):
+            continue
+        if provider == "antigravity" and model_id not in _ANTIGRAVITY_PEERS:
+            continue
+        if (
+            row.get("is_active") is not True
+            or row.get("is_executable") is not True
+            or row.get("is_selectable") is not True
+            or row.get("verification_status") != "verified"
+            or row.get("retired_at")
+            or model_tier(row) != (tier, group)
+        ):
+            continue
+        current = peers.get(provider)
+        if current is None or (row.get("release_date") or "") > (current.get("release_date") or ""):
+            peers[provider] = row
+
+    return [
+        f"{provider}:{peers[provider]['model_id']}"
+        for provider in ("codex", "antigravity") if provider in peers
+    ]
+
+
+async def _turn_retry_fallback_models(contract: Any) -> List[str]:
+    """재시도 예비 모델 목록. 고정 모델은 검증된 레지스트리 동급 모델만 사용한다."""
     base = str(contract.requested_model or "").strip()
+    if contract.user_pinned:
+        return await _pinned_same_tier_fallback_models(base)
     chain = await _drop_unregistered_codex_retry_candidates(_cross_provider_chat_fallback_chain(base), base)
     return chain[1:3]
+
+
+def _first_response_timeout_for_context(context_chars: int) -> float:
+    if _FIRST_RESPONSE_TIMEOUT_SEC <= 0:
+        return _FIRST_RESPONSE_TIMEOUT_SEC
+    # 20만 자마다 60초를 추가한다. 기존 watchdog과 시도별 제한에 같이 적용한다.
+    return _FIRST_RESPONSE_TIMEOUT_SEC + min(210.0, max(0, context_chars) / 200_000.0 * 60.0)
+
+
+def _pinned_first_response_timeout(context_chars: int, stall_limit: float) -> float:
+    return min(
+        (limit for limit in (_first_response_timeout_for_context(context_chars), stall_limit) if limit > 0),
+        default=0.0,
+    )
+
+
+def _stream_failure_detail(event: Dict[str, Any]) -> str:
+    return " ".join(
+        str(event.get(key) or "") for key in ("reason", "code", "error_type", "status_code", "content")
+    ).strip()
+
+
+def _is_user_stream_interruption(error: object) -> bool:
+    detail = str(error or "").lower()
+    return any(token in detail for token in (
+        "user_action", "superseded", "user_stopped", "stopped_by_user", "stopped by user",
+        "stop_requested", "newer_user",
+    ))
+
+
+def _pinned_retry_blocked(error: object) -> bool:
+    return (
+        isinstance(error, (_heartbeat_asyncio.CancelledError, ResumeFencedOut, ResumeAttemptLimitExceeded))
+        or _is_user_stream_interruption(error)
+        or "tenant_usage_limit_exceeded" in str(error or "").lower()
+    )
+
+
+def _pinned_retry_allowed(
+    error: object,
+    attempt: int,
+    total_attempts: int,
+    *,
+    retry_same_model: bool,
+    provider_terminal: bool = False,
+) -> bool:
+    if attempt + 1 >= total_attempts or _pinned_retry_blocked(error):
+        return False
+    detail = str(error or "").lower()
+    if attempt >= _PINNED_MODEL_ATTEMPTS:
+        return True  # 동급 체인에 진입한 뒤에는 남은 후보를 한 번씩 시도한다.
+    if getattr(error, "status_code", None) in {401, 403} or re.search(
+        r"\b(?:401|403|unauthorized|forbidden|codex_auth_failed)\b", detail,
+    ):
+        return False
+    if provider_terminal or "terminal_provider" in detail or "provider_fallback_exhausted" in detail:
+        eligible = "oauth_slot_busy" not in detail
+    else:
+        failure_reason = _safe_fallback_reason(error)
+        eligible = (
+            getattr(error, "status_code", None) == 429
+            or failure_reason in {"한도 초과", "빈 응답"}
+            or (failure_reason == "시간 초과" and getattr(error, "phase", None) != "출력 이후 대기")
+            or any(token in detail for token in ("weekly_limit", "usage_limit", "resume_no_meaningful_response"))
+        )
+    return eligible or (attempt + 1 < _PINNED_MODEL_ATTEMPTS and retry_same_model)
 
 
 def _plan_attempt_model(
@@ -1362,13 +1496,16 @@ def _plan_attempt_model(
     base_model: str,
     fallback_models: List[str],
     attempt: int,
+    *,
+    user_pinned: bool = False,
 ) -> tuple[Optional[str], str, bool]:
     """시도 번호별 (call_stream 에 넘길 override, 실제 모델, 재시도가 고른 모델 여부)."""
     from app.services.turn_model_contract import is_auto_selection
 
     attempt_override = model_override
-    if attempt > 0 and attempt - 1 < len(fallback_models):
-        attempt_override = fallback_models[attempt - 1]
+    fallback_index = attempt - (_PINNED_MODEL_ATTEMPTS if user_pinned else 1)
+    if 0 <= fallback_index < len(fallback_models):
+        attempt_override = fallback_models[fallback_index]
     is_retry_override = attempt > 0 and attempt_override != model_override
     effective = str(
         (attempt_override if not is_auto_selection(attempt_override) else "") or base_model or ""
@@ -1429,10 +1566,13 @@ async def _persist_retry_model_switch(
         async with get_pool().acquire() as conn:
             await conn.execute(
                 "UPDATE chat_turn_executions SET fallback_chain = $1::jsonb, "
-                "actual_model = COALESCE($2, actual_model), updated_at = NOW() WHERE id = $3",
+                "actual_model = COALESCE($2, actual_model), updated_at = NOW() WHERE id = $3 "
+                "AND owner_instance = $4 AND owner_epoch = $5 AND status IN ('running', 'retrying')",
                 json.dumps(chain, ensure_ascii=False),
                 str(actual_model) if actual_model else None,
                 uuid.UUID(str(execution_id)),
+                _EXECUTION_OWNER_INSTANCE,
+                _expected_execution_write_epoch(execution_id),
             )
     except Exception as exc:
         logger.warning("retry_switch_record_failed execution=%s: %s", str(execution_id)[:8], type(exc).__name__)
@@ -5959,6 +6099,7 @@ async def _mark_execution_interrupted(
     expected_owner_epoch: Optional[int] = None,
     tool_count: Optional[int] = None,
     last_tool: str = "",
+    failure_notice: str = "",
 ) -> None:
     """실패/취소된 실행을 terminal 상태로 닫아 자동 복구가 오작동하지 않게 한다."""
     sid = uuid.UUID(str(session_id))
@@ -6145,7 +6286,7 @@ async def _mark_execution_interrupted(
                           _INTERRUPT_MARKER_PROVIDER, _INTERRUPT_MARKER_STOPPED,
                           _INTERRUPT_MARKER_GENERIC)
             )
-            final_content = clean_partial if _already else clean_partial + "\n\n" + _marker
+            final_content = (clean_partial if _already else clean_partial + "\n\n" + _marker) + failure_notice
             _intent = '_archived_partial' if is_superseded_cancel else (
                 'interrupted_partial' if len(clean_partial) > 50 else 'interruption_notice'
             )
@@ -6203,7 +6344,7 @@ async def _mark_execution_interrupted(
                 _format_interruption_notice(
                     reason,
                     diagnostics=interruption_quality_details,
-                ),
+                ) + failure_notice,
                 pid,
             )
             assistant_message_id = pid
@@ -6262,7 +6403,7 @@ async def _mark_execution_interrupted(
         fallback_content = _format_interruption_notice(
             reason,
             diagnostics=interruption_quality_details,
-        )
+        ) + failure_notice
         assistant_message_id = await conn.fetchval(
             """
             INSERT INTO chat_messages (session_id, execution_id, role, content, model_used, intent, tools_called)
@@ -7877,6 +8018,8 @@ async def with_background_completion(
                         elif _t == "done":
                             state["saw_done_event"] = True
                             state["first_response_at"] = state.get("first_response_at") or _bg_time.monotonic()
+                        elif state.get("user_pinned") and _t in {"error", "interrupted"}:
+                            state["_producer_incomplete_exit"] = str(_d.get("reason") or "pinned_model_failed")
                         # SSE heartbeat keeps the client connection alive, but is not
                         # evidence of a relay/LLM response. Do not let it reset the
                         # first-response watchdog's inactivity clock.
@@ -7959,7 +8102,7 @@ async def with_background_completion(
                     or any(k in _err_str for k in ("429", "rate", "overloaded", "529", "quota", "timeout", "502", "503", "connection closed", "connection reset"))
                 )
             )
-            if _is_retryable:
+            if _is_retryable and not state.get("user_pinned"):
                 _max_retries = 30
                 _retry_delay_sec = 3
                 _retried = False
@@ -8568,17 +8711,11 @@ async def with_background_completion(
 
         무한정 늘리지는 않는다. 상한을 두어 진짜로 멎은 스트림은 여전히 닫는다.
         """
-        base = _FIRST_RESPONSE_TIMEOUT_SEC
-        if base <= 0:
-            return base
         try:
             chars = int(state.get("context_chars") or 0)
-        except Exception:
+        except (TypeError, ValueError):
             chars = 0
-        if chars <= 0:
-            return base
-        # 20만자마다 60초. 상한 +210초(=최대 5분).
-        return base + min(210.0, (chars / 200_000.0) * 60.0)
+        return _first_response_timeout_for_context(chars)
 
     async def _maybe_abort_first_response_timeout(source: str) -> bool:
         """LLM/relay가 첫 실제 이벤트를 주지 못한 채 heartbeat만 유지되는 상태를 닫는다."""
@@ -8586,7 +8723,7 @@ async def with_background_completion(
             return False
         if state.get("_first_response_timeout_triggered"):
             return True
-        if state.get("first_response_at") or state.get("saw_done_event"):
+        if state.get("first_response_at") or state.get("saw_done_event") or state.get("_model_attempt_watchdog"):
             return False
         _execution_id = state.get("execution_id")
         if not _execution_id:
@@ -8629,7 +8766,7 @@ async def with_background_completion(
                 try:
                     _cur_model = state.get("requested_model") or state.get("model")
                     _fb_chain = _cross_provider_chat_fallback_chain(_cur_model)
-                    if len(_fb_chain) > 1:
+                    if len(_fb_chain) > 1 and not state.get("user_pinned"):
                         await _conn.execute(
                             "UPDATE chat_turn_executions SET resume_model_override = $1 WHERE id = $2",
                             _fb_chain[1], uuid.UUID(str(_execution_id)),
@@ -9226,6 +9363,8 @@ async def _resume_single_stream(
     recovery_reason: Optional[str] = None,
 ) -> None:
     """단일 세션의 중단된 스트리밍을 이어서 생성."""
+    if _is_user_stream_interruption(recovery_reason):
+        return
     _resume_task = _heartbeat_asyncio.current_task()
     _started_at = _bg_time.monotonic()
     _execution_uuid = uuid.UUID(execution_id) if execution_id else None
@@ -9258,6 +9397,7 @@ async def _resume_single_stream(
             raise ResumeFencedOut(f"resume_lease_lost_while_{stage}")
 
     _resume_plan_token: Any = None
+    _pinned_exhaustion_notice = ""
     try:
         _current_execution_id.set(execution_id)
         _current_execution_owner_epoch.set(owner_epoch)
@@ -9608,7 +9748,11 @@ async def _resume_single_stream(
                 )
 
             # 4. LLM 호출 (도구 포함)
-            from app.services.model_selector import call_stream
+            from app.services.model_selector import (
+                call_stream,
+                iter_with_stall_timeout,
+                stream_stall_limits,
+            )
             from app.services.intent_router import IntentResult
 
             # BUG-4 FIX v4: 세션/워크스페이스/DB 기본까지만 이어쓰기 모델로 허용한다.
@@ -9621,6 +9765,7 @@ async def _resume_single_stream(
             _resume_override_applied: Optional[str] = None
             _origin_requested_model = str(requested_model or "").strip() or None
             _origin_pinned = False
+            _origin_fallback_chain: List[Dict[str, Any]] = []
             try:
                 async with pool.acquire() as conn:
                     # 원 턴이 선택창에서 고른 모델이면(user 메시지 model_used) 고정 턴이다.
@@ -9636,6 +9781,15 @@ async def _resume_single_stream(
                         )
                         if _origin_pinned and not _origin_requested_model:
                             _origin_requested_model = str(_origin_user_model).strip()
+                        if _origin_pinned:
+                            _stored_chain = await conn.fetchval(
+                                "SELECT fallback_chain FROM chat_turn_executions WHERE id = $1",
+                                _execution_uuid,
+                            )
+                            if isinstance(_stored_chain, str):
+                                _stored_chain = json.loads(_stored_chain)
+                            if isinstance(_stored_chain, list):
+                                _origin_fallback_chain = _stored_chain
                     if resume_model_override and _origin_pinned:
                         logger.info(
                             "resume_override_ignored_pinned session=%s override=%s origin=%s",
@@ -9652,7 +9806,10 @@ async def _resume_single_stream(
                     # gpt-5.6-sol 로 이어졌다(2026-10-02 실측).
                     if not _resume_model and _origin_requested_model:
                         from app.services.intent_router import get_model_for_override
-                        _resume_model = get_model_for_override(_origin_requested_model)
+                        _resume_model = (
+                            _origin_requested_model if _origin_pinned
+                            else get_model_for_override(_origin_requested_model)
+                        )
                         logger.info(f"resume_model_from_execution session={session_id[:8]} model={_resume_model}")
                     # P1 FIX: 세션 설정 모델 (CEO 드롭다운 — frontend fallback 오염 방지)
                     if not _resume_model:
@@ -9757,6 +9914,7 @@ async def _resume_single_stream(
                 override_applied=_resume_override_applied,
             )
             _resume_contract.apply_to_intent_result(intent_result)
+            _resume_contract.fallback_chain.extend(_origin_fallback_chain)
             logger.info("resume_model_contract session=%s %s", session_id[:8], _resume_contract.as_log())
 
             from app.services.tool_registry import ToolRegistry
@@ -9847,38 +10005,66 @@ async def _resume_single_stream(
                 full_response = partial_content  # 기존 부분 응답에 이어붙임
                 cost_usd = Decimal("0")
                 tools_called = []
-                # 고정 모델은 예비 모델 없이 같은 모델로만 재시도한다.
-                _resume_model_chain = (
-                    [_resume_model] if _resume_contract.user_pinned
-                    else _cross_provider_chat_fallback_chain(_resume_model)
-                )
+                if _resume_contract.user_pinned:
+                    _resume_fallback_models = await _turn_retry_fallback_models(_resume_contract)
+                    _resume_model_chain = [_resume_model] * _PINNED_MODEL_ATTEMPTS + _resume_fallback_models
+                    _resume_attempt_count = len(_resume_model_chain)
+                else:
+                    _resume_model_chain = _cross_provider_chat_fallback_chain(_resume_model)
+                    _resume_attempt_count = len(retry_delays) + 1
                 _resume_model_used = _resume_model_chain[0] if _resume_model_chain else _resume_model
                 _resume_prev_attempt_model = _resume_model_used
+                _resume_failed_models: List[str] = []
+                _resume_failure_reason = ""
+                _resume_first_failure_reason = ""
 
                 _resume_attempt_charge = {"charged": False}
-                for attempt in range(len(retry_delays) + 1):
+                for attempt in range(_resume_attempt_count):
                     _token_idx = 0
                     full_response = partial_content
                     tools_called = []
                     cost_usd = Decimal("0")
                     _resume_saw_done_event = False
+                    _resume_has_content = False
+                    _resume_banner = ""
                     _resume_model_attempt = (
                         _resume_model_chain[min(attempt, len(_resume_model_chain) - 1)]
                         if _resume_model_chain else _resume_model
                     )
                     _resume_model_used = _resume_model_attempt
-                    if attempt > 0:
+                    if attempt > 0 and not _resume_contract.user_pinned:
                         _resume_contract.note_switch(
                             _resume_prev_attempt_model, _resume_model_attempt,
                             reason="재개 재시도", kind="resume_retry",
+                        )
+
+                    if _execution_uuid and attempt > 0 and _resume_contract.user_pinned:
+                        async with pool.acquire() as _retry_conn:
+                            if await _interrupt_execution_if_newer_user(
+                                _retry_conn, session_id, str(_execution_uuid),
+                                partial_content=_newest_resume_partial(session_id, execution_id, partial_content),
+                                placeholder_id=str(placeholder_id) if placeholder_id else None,
+                            ):
+                                return
+                    _resume_switched = _resume_contract.user_pinned and _resume_prev_attempt_model != _resume_model_attempt
+                    if _resume_switched:
+                        if not _resume_failed_models:
+                            _resume_first_failure_reason = _resume_failure_reason
+                        _resume_failed_models.append(_resume_prev_attempt_model)
+                        _resume_banner = _note_retry_model_switch(
+                            _resume_contract.fallback_chain,
+                            prev_model=_resume_prev_attempt_model, new_model=_resume_model_attempt,
+                            base_model=_resume_model, reason=_resume_failure_reason,
+                            failed_path=_resume_failed_models, banner_reason=_resume_first_failure_reason,
                         )
                     _resume_prev_attempt_model = _resume_model_attempt
 
                     _raise_if_fenced_out("between_model_attempts")
                     if _execution_uuid:
-                        if attempt == 0:
+                        if attempt == 0 or _resume_contract.user_pinned:
+                            _resume_attempt_charge["charged"] = False
                             async with pool.acquire() as _attempt_conn:
-                                attempt_number = await _claim_resume_model_attempt(
+                                await _claim_resume_model_attempt(
                                     _attempt_conn,
                                     _execution_uuid,
                                     owner_epoch,
@@ -9895,7 +10081,6 @@ async def _resume_single_stream(
                             len(_resume_model_chain) if _resume_model_chain else 1,
                             _resume_model_attempt,
                         )
-
                     try:
                         logger.info(
                             "resume_model_call session=%s execution=%s attempt=%s model=%s chain=%s",
@@ -9905,19 +10090,37 @@ async def _resume_single_stream(
                             _resume_model_attempt,
                             _resume_model_chain,
                         )
-                        async for event in call_stream(
+                        _resume_events = call_stream(
                             intent_result=intent_result,
                             system_prompt=system_prompt,
                             messages=messages,
                             tools=tools_for_api,
                             model_override=_resume_model_attempt,
                             session_id=session_id,
-                        ):
+                            **({"retry_override": True} if _resume_banner else {}),
+                        )
+                        if _resume_contract.user_pinned:
+                            _resume_stall_first, _resume_stall_idle = stream_stall_limits()
+                            _resume_events = iter_with_stall_timeout(
+                                _resume_events,
+                                label=_resume_model_attempt,
+                                first_output_sec=_pinned_first_response_timeout(
+                                    len(system_prompt), _resume_stall_first,
+                                ),
+                                idle_sec=_resume_stall_idle,
+                            )
+                        async for event in _resume_events:
                             _raise_if_fenced_out("streaming_model_response")
                             etype = event.get("type", "")
                             if etype == "delta":
                                 delta_content = event.get("content", "")
                                 full_response += delta_content
+                                if delta_content.strip():
+                                    _resume_has_content = True
+                                    if _resume_banner:
+                                        full_response = _resume_banner + full_response
+                                        delta_content = _resume_banner + delta_content
+                                        _resume_banner = ""
                                 _merge_resume_state(
                                     content=full_response,
                                     updated_at=_bg_time.monotonic(),
@@ -9968,6 +10171,11 @@ async def _resume_single_stream(
                             elif etype == "done":
                                 _resume_saw_done_event = True
                                 cost_usd = Decimal(str(event.get("cost", "0")))
+                            elif _resume_contract.user_pinned and etype in {"error", "interrupted"}:
+                                _detail = _stream_failure_detail(event)
+                                if event.get("terminal"):
+                                    _detail = "terminal_provider:" + _detail
+                                raise RuntimeError(_detail.strip() or "resume_stream_error")
                             elif etype == "error":
                                 raise RuntimeError(str(event.get("content") or "resume_stream_error"))
 
@@ -9979,7 +10187,9 @@ async def _resume_single_stream(
                                 logger.info("resume_force_accepted_long session=%s len=%d", session_id[:8], _rfl)
                             else:
                                 _require_resume_done_event(False, _rfl)
-                        if not _has_meaningful_partial_content(full_response):
+                        if not _has_meaningful_partial_content(full_response) or (
+                            _resume_contract.user_pinned and not _resume_has_content
+                        ):
                             raise RuntimeError("resume_no_meaningful_response")
                         last_error = None
                         break
@@ -9993,10 +10203,27 @@ async def _resume_single_stream(
                                 "resume_no_meaningful_response",
                             )
                         )
+                        if _resume_contract.user_pinned:
+                            _resume_failure_reason = "빈 응답" if is_incomplete_stream else _safe_fallback_reason(stream_error)
+                            if not _pinned_retry_allowed(
+                                stream_error, attempt, _resume_attempt_count,
+                                retry_same_model=_is_resume_retryable(stream_error),
+                            ):
+                                if (
+                                    attempt >= _PINNED_MODEL_ATTEMPTS
+                                    and attempt + 1 == _resume_attempt_count
+                                    and not _pinned_retry_blocked(stream_error)
+                                ):
+                                    _pinned_exhaustion_notice = _tmc.pinned_failure_notice(
+                                        _resume_model, _resume_failure_reason,
+                                    )
+                                raise
                         if is_incomplete_stream:
                             if (
-                                _incomplete_stream_count >= _RESUME_INCOMPLETE_STREAM_MAX_RETRIES
-                                or attempt >= len(retry_delays)
+                                not _resume_contract.user_pinned and (
+                                    _incomplete_stream_count >= _RESUME_INCOMPLETE_STREAM_MAX_RETRIES
+                                    or attempt >= len(retry_delays)
+                                )
                             ):
                                 raise
                             _incomplete_stream_count += 1
@@ -10032,7 +10259,9 @@ async def _resume_single_stream(
                             )
                             await _heartbeat_asyncio.sleep(_relay_delay)
                             continue
-                        if attempt >= len(retry_delays) or not _is_resume_retryable(stream_error):
+                        if not _resume_contract.user_pinned and (
+                            attempt >= len(retry_delays) or not _is_resume_retryable(stream_error)
+                        ):
                             raise
 
                         delay = retry_delays[attempt]
@@ -10048,6 +10277,11 @@ async def _resume_single_stream(
                         _raise_if_fenced_out("waiting_to_retry_model")
                         await _wait_for_resume_slot_cooldown()
                         _raise_if_fenced_out("waiting_for_retry_slot_cooldown")
+                    finally:
+                        if _resume_switched:
+                            await _persist_retry_model_switch(
+                                execution_id, _resume_contract.fallback_chain, _resume_model_attempt,
+                            )
 
                 if last_error is not None:
                     raise last_error
@@ -10146,12 +10380,15 @@ async def _resume_single_stream(
                         c,
                         session_id,
                         str(_execution_uuid),
-                        f"resume_single_stream_error: {str(e)[:400]}",
+                        ("terminal_provider:pinned_model_failed" if _pinned_exhaustion_notice
+                         else f"resume_single_stream_error: {str(e)[:400]}"),
                         partial_content=final,
                         placeholder_id=str(placeholder_id) if placeholder_id else None,
-                        delete_empty_placeholder=not bool(final),
+                        delete_empty_placeholder=not bool(final or _pinned_exhaustion_notice),
                         expected_owner_epoch=owner_epoch,
+                        failure_notice=_pinned_exhaustion_notice,
                     )
+                    final += _pinned_exhaustion_notice
                 else:
                     _clean_partial = _strip_resume_fail_markers(
                         _newest_resume_partial(session_id, execution_id, partial_content)
@@ -10161,6 +10398,7 @@ async def _resume_single_stream(
                         if _clean_partial
                         else _RESUME_FAIL_SUFFIX_ALT
                     )
+                    final += _pinned_exhaustion_notice
                     _upd_result = await c.execute(
                         "UPDATE chat_messages SET content = $1, intent = 'interruption_notice', model_used = 'interrupted' WHERE id = $2",
                         final,
@@ -15699,6 +15937,9 @@ async def send_message_stream(
         )
         _turn_contract.response_mode = response_mode
         _turn_contract.apply_to_intent_result(intent_result)
+        _turn_state = _streaming_state.get(session_id)
+        if _turn_state is not None and _turn_state.get("execution_id") == _execution_id_str:
+            _turn_state["user_pinned"] = _turn_contract.user_pinned
         logger.info("turn_model_contract session=%s %s", session_id[:8], _turn_contract.as_log())
 
         if _execution_id_str and _turn_contract.requested_model:
@@ -16574,8 +16815,11 @@ async def send_message_stream(
         tools_called: list = []  # 구조화된 tool_events 리스트 (프론트 UI 복원용)
         # 요청 모델은 턴 시작에 확정한 계약의 값이다. 재시도 루프는 이것을 다시 정하지 않는다.
         _base_stream_model = str(_turn_contract.requested_model or intent_result.model or "").strip()
-        # 사용자가 고른 모델(user_pinned)은 예비 모델 없이 같은 모델로만 재시도한다.
         _missing_done_fallback_models = await _turn_retry_fallback_models(_turn_contract)
+        _user_pinned = _turn_contract.user_pinned
+        _stream_attempt_count = _PINNED_MODEL_ATTEMPTS + len(_missing_done_fallback_models) if _user_pinned else 3
+        if _user_pinned and _turn_state is not None and _turn_state.get("execution_id") == _execution_id_str:
+            _turn_state["_model_attempt_watchdog"] = True
         # 재시도가 모델을 바꾸면 화면(배너)·DB(fallback_chain) 양쪽에 남긴다.
         # 계약의 fallback_chain 과 같은 리스트라 정책 강등 기록도 함께 저장된다.
         _retry_fallback_chain: list = _turn_contract.fallback_chain
@@ -16585,12 +16829,20 @@ async def send_message_stream(
         _failed_attempt_models: list = []
         _prev_attempt_model = _base_stream_model
 
-        # ── LLM 스트림 호출 + 즉시 재시도 (AADS-003: 최대 3회, 에러 유형별 백오프) ──
-        for _stream_attempt in range(3):
-            _stream_error = False
+        # ── LLM 스트림 호출 + 즉시 재시도 (에러 유형별 백오프) ──
+        from app.core.interrupt_queue import has_interrupt as _has_interrupt
+
+        for _stream_attempt in range(_stream_attempt_count):
+            if _user_pinned and _stream_attempt > 0 and _has_interrupt(session_id):
+                break  # 새 지시는 아래 deferred interrupt 처리로 넘긴다.
             _stream_done_seen = False
+            _attempt_has_content = False
+            _last_fallback_attempt = _user_pinned and _stream_attempt >= _PINNED_MODEL_ATTEMPTS and (
+                _stream_attempt + 1 == _stream_attempt_count
+            )
             _attempt_model_override, _attempt_effective_model, _attempt_is_retry_override = _plan_attempt_model(
                 model_override, _base_stream_model, _missing_done_fallback_models, _stream_attempt,
+                user_pinned=_user_pinned,
             )
             if _stream_attempt > 0:
                 if not _failed_attempt_models:
@@ -16626,8 +16878,6 @@ async def send_message_stream(
             _interrupt_stream_break = False
             _saw_tool_since_last_delta = False
             try:
-                from app.core.interrupt_queue import has_interrupt as _has_interrupt
-
                 _interrupt_notified = False
                 # 실제로 보내는 시점의 크기를 잰다.
                 # ctx_done 직후에 재면 그 뒤에 붙는 응답모드·reply_to·테넌트·
@@ -16653,6 +16903,8 @@ async def send_message_stream(
                     pass
                 _timer.mark("request_sent")
                 _stall_first, _stall_idle = stream_stall_limits(grace=60.0)
+                if _user_pinned:
+                    _stall_first = _pinned_first_response_timeout(_timer.prompt_chars, _stall_first)
                 async for event in iter_with_stall_timeout(
                     call_stream(
                         intent_result=intent_result,
@@ -16676,7 +16928,11 @@ async def send_message_stream(
 
                     # 재시도가 모델을 바꿨다면 응답 맨 앞에 전환 배너를 붙인다.
                     # 실패한 시도에는 붙이지 않도록 첫 본문 이벤트에서 낸다.
-                    if _pending_switch_banner and etype in ("delta", "tool_use"):
+                    _has_output = etype in {"tool_use", "tool_result"} or (
+                        etype == "delta" and bool(str(event.get("content") or "").strip())
+                    )
+                    _attempt_has_content = _attempt_has_content or _has_output
+                    if _pending_switch_banner and (_has_output if _user_pinned else etype in ("delta", "tool_use")):
                         full_response += _pending_switch_banner
                         yield f"data: {json.dumps({'type': 'delta', 'content': _pending_switch_banner})}\n\n"
                         _pending_switch_banner = ""
@@ -16791,14 +17047,26 @@ async def send_message_stream(
                                     yield f"data: {json.dumps(_closing, ensure_ascii=False)}\n\n"
                             except Exception as _effort_close_err:
                                 logger.debug("session_effort_finalize_failed: %s", _effort_close_err)
-                    elif etype == "error" or (etype == "interrupted" and event.get("terminal")):
+                    elif etype == "error" or (
+                        etype == "interrupted"
+                        and (event.get("terminal") or (_user_pinned and _is_user_stream_interruption(_stream_failure_detail(event))))
+                    ):
                         _provider_terminal = bool(event.get("terminal"))
-                        _err_content = event.get('content', '오류')
+                        _err_content = str(event.get("content") or "오류")
                         _err_lower = _err_content.lower()
                         _attempt_failure_reason = _safe_fallback_reason(_err_content)
                         _is_auth_err = any(k in _err_lower for k in ("401", "403", "unauthorized", "forbidden"))
+                        _failure_detail = _stream_failure_detail(event)
+                        _can_retry = (
+                            _pinned_retry_allowed(
+                                _failure_detail, _stream_attempt, _stream_attempt_count,
+                                retry_same_model=not _is_auth_err and not _provider_terminal,
+                                provider_terminal=_provider_terminal and not _is_auth_err,
+                            ) if _user_pinned else
+                            _stream_attempt < 2 and not _is_auth_err and not _provider_terminal
+                        )
 
-                        if _stream_attempt < 2 and not _is_auth_err and not _provider_terminal:
+                        if _can_retry:
                             # ── 재시도 가능: 에러 유형별 백오프 ──
                             if any(k in _err_lower for k in ("529", "overloaded", "overload")):
                                 _backoff = 2 * (2 ** _stream_attempt)  # 2s, 4s
@@ -16806,7 +17074,7 @@ async def send_message_stream(
                                 _backoff = 3  # CEO: 429는 고정 3초
                             else:  # ConnectionError, timeout, 기타
                                 _backoff = 0.5 * (2 ** _stream_attempt)  # 0.5s, 1s
-                            logger.warning(f"stream_retry: session={session_id[:8]} attempt={_stream_attempt+1}/3 error={_err_content[:80]} partial_len={len(full_response)} backoff={_backoff}s")
+                            logger.warning(f"stream_retry: session={session_id[:8]} attempt={_stream_attempt+1}/{_stream_attempt_count} error={_err_content[:80]} partial_len={len(full_response)} backoff={_backoff}s")
                             if full_response:
                                 _preserved_message = await _save_interrupted_partial_message(
                                     session_id,
@@ -16825,31 +17093,37 @@ async def send_message_stream(
                                 tools_called = []
                             yield f"data: {json.dumps({'type': 'heartbeat'})}\n\n"
                             await _heartbeat_asyncio.sleep(_backoff)
-                            _stream_error = True
                             break  # async for 탈출 → 다음 시도
                         # ── 마지막 시도 또는 인증 에러: 기존 로직 ──
                         if _stream_attempt > 0:
-                            logger.error(f"stream_retry_exhausted: session={session_id[:8]} attempts=3 error={_err_content[:80]}")
-                        _terminal_err_event = {'type': 'error', 'content': _err_content, 'model': model_used or intent_result.model, 'cost': str(cost_usd), 'input_tokens': input_tokens, 'output_tokens': output_tokens}
+                            logger.error(f"stream_retry_exhausted: session={session_id[:8]} attempts={_stream_attempt+1} error={_err_content[:80]}")
+                        _retry_blocked = _user_pinned and _pinned_retry_blocked(_failure_detail)
+                        _failure_notice = (
+                            _tmc.pinned_failure_notice(_turn_contract.requested_model, _attempt_failure_reason)
+                            if _last_fallback_attempt and not _retry_blocked else ""
+                        )
+                        _terminal_err_event = {'type': 'error', 'content': _err_content + _failure_notice, 'model': model_used or intent_result.model, 'cost': str(cost_usd), 'input_tokens': input_tokens, 'output_tokens': output_tokens}
+                        _interrupt_reason = _err_content or "stream_retry_exhausted"
                         if _provider_terminal:
                             _terminal_reason = event.get('reason') or event.get('error_type') or _err_content
+                            _interrupt_reason = (
+                                "oauth_slot_busy" if "oauth_slot_busy" in str(_terminal_reason)
+                                else "terminal_provider:" + str(_terminal_reason)
+                            )
                             _terminal_err_event.update(
                                 terminal=True, stream_status='interrupted', reason=_terminal_reason,
                                 error_type=event.get('error_type') or _terminal_reason,
                             )
-                            if etype == 'interrupted':
-                                yield f"data: {json.dumps(event)}\n\n"
-                        if _turn_contract.user_pinned and not _provider_terminal:
-                            # 직접 고른 모델은 바꾸지 않는다. 분류된 실패 원인만 덧붙여 그대로 알린다.
-                            _terminal_err_event['content'] = _err_content + _tmc.pinned_failure_notice(
-                                _turn_contract.requested_model, _attempt_failure_reason, retried=_stream_attempt > 0,
-                            )
+                        if etype == 'interrupted':
+                            _interrupted_event = {**event, "content": _err_content + _failure_notice} if _failure_notice else event
+                            yield f"data: {json.dumps(_interrupted_event)}\n\n"
+                        if _retry_blocked:
+                            _interrupt_reason = str(event.get("reason") or event.get("code") or _err_content)
+                            _terminal_err_event["reason"] = _interrupt_reason
+                        elif _user_pinned and not _provider_terminal:
+                            _interrupt_reason = "terminal_provider:pinned_model_failed"
                             _terminal_err_event['reason'] = 'pinned_model_failed'
                             _terminal_err_event['failure_class'] = _attempt_failure_reason or '요청 오류'
-                            logger.warning(
-                                "pinned_turn_failed_no_switch session=%s model=%s class=%s attempt=%s",
-                                session_id[:8], _turn_contract.requested_model, _attempt_failure_reason, _stream_attempt + 1,
-                            )
                         yield f"data: {json.dumps(_terminal_err_event)}\n\n"
                         # Terminal LLM/provider errors must not promote a partial
                         # answer as completed. Keep the same visible bubble as an
@@ -16867,10 +17141,10 @@ async def send_message_stream(
                                         _conn,
                                         session_id,
                                         _execution_id_str,
-                                        (("oauth_slot_busy" if "oauth_slot_busy" in str(_terminal_reason) else "terminal_provider:" + str(_terminal_reason))
-                                         if _provider_terminal else (_err_content or "stream_retry_exhausted")),
+                                        _interrupt_reason,
                                         partial_content=full_response,
                                         delete_empty_placeholder=False,
+                                        failure_notice=_failure_notice,
                                     )
                             except Exception as _interrupt_err:
                                 logger.warning(
@@ -16882,7 +17156,7 @@ async def send_message_stream(
                         return
                 else:
                     # async for 정상 완료 (break 없이) → 성공
-                    if not _stream_done_seen:
+                    if not _stream_done_seen or (_user_pinned and not _attempt_has_content):
                         _attempt_failure_reason = "빈 응답"
                         _reason = (
                             "missing_done_event_stream_closed:"
@@ -16891,13 +17165,14 @@ async def send_message_stream(
                             f"partial_len={len(full_response)}"
                         )
                         logger.warning(
-                            "stream_missing_done_retry session=%s attempt=%s/3 model=%s partial_len=%s",
+                            "stream_missing_done_retry session=%s attempt=%s/%s model=%s partial_len=%s",
                             session_id[:8],
                             _stream_attempt + 1,
+                            _stream_attempt_count,
                             _attempt_model_override or intent_result.model,
                             len(full_response),
                         )
-                        if _stream_attempt < 2:
+                        if _stream_attempt + 1 < _stream_attempt_count:
                             if full_response:
                                 _preserved_message = await _save_interrupted_partial_message(
                                     session_id,
@@ -16914,12 +17189,11 @@ async def send_message_stream(
                                 tools_called = []
                             _retry_progress_text = (
                                 '완료 신호 미수신으로 같은 모델에 재시도합니다.'
-                                if _turn_contract.user_pinned
+                                if _user_pinned and _stream_attempt + 1 < _PINNED_MODEL_ATTEMPTS
                                 else '완료 신호 미수신으로 동급 모델에 재시도합니다.'
                             )
-                            yield f"data: {json.dumps({'type': 'retry_progress', 'attempt': _stream_attempt + 2, 'max_attempts': 3, 'content': _retry_progress_text})}\n\n"
+                            yield f"data: {json.dumps({'type': 'retry_progress', 'attempt': _stream_attempt + 2, 'max_attempts': _stream_attempt_count, 'content': _retry_progress_text})}\n\n"
                             yield f"data: {json.dumps({'type': 'heartbeat'})}\n\n"
-                            _stream_error = True
                             continue
                         if full_response.strip():
                             await _save_interrupted_partial_message(
@@ -16928,31 +17202,46 @@ async def send_message_stream(
                                 reason=_reason,
                                 execution_id=_execution_id_str,
                             )
+                        _failure_notice = (
+                            _tmc.pinned_failure_notice(_turn_contract.requested_model, '빈 응답')
+                            if _last_fallback_attempt else ""
+                        )
                         if _execution_id_str:
                             async with get_pool().acquire() as _conn:
                                 await _mark_execution_interrupted(
                                     _conn,
                                     session_id,
                                     _execution_id_str,
-                                    _reason,
+                                    "terminal_provider:pinned_model_failed:" + _reason if _user_pinned else _reason,
                                     partial_content=full_response,
                                     delete_empty_placeholder=False,
+                                    failure_notice=_failure_notice,
                                 )
                         _missing_done_text = (
                             'LLM 스트림이 완료 신호 없이 종료되어 완료 처리하지 않았습니다. 중간 응답은 보존했고 동급 모델 재시도도 실패했습니다.'
-                            if not _turn_contract.user_pinned
-                            else 'LLM 스트림이 완료 신호 없이 종료되어 완료 처리하지 않았습니다. 중간 응답은 보존했고 '
-                            + _tmc.pinned_failure_notice(_turn_contract.requested_model, '빈 응답').strip()
+                            if not _user_pinned
+                            else 'LLM 스트림에서 응답을 받지 못했습니다. 중간 응답은 보존했습니다.'
                         )
+                        _missing_done_text += _failure_notice
                         yield f"data: {json.dumps({'type': 'error', 'content': _missing_done_text, 'recoverable': True, 'reason': 'missing_done_event', 'model': model_used or intent_result.model, 'cost': str(cost_usd), 'input_tokens': input_tokens, 'output_tokens': output_tokens})}\n\n"
                         return
                     break  # retry 루프 탈출
             except Exception as _stream_exc:
                 # call_stream 자체 예외 (ConnectionError, TimeoutError 등)
                 _attempt_failure_reason = _safe_fallback_reason(_stream_exc)
-                if isinstance(_stream_exc, StreamStallError) and _stream_attempt >= 2:
+                _can_retry = (
+                    _pinned_retry_allowed(
+                        _stream_exc, _stream_attempt, _stream_attempt_count,
+                        retry_same_model=True,
+                    ) if _user_pinned else _stream_attempt < 2
+                )
+                if isinstance(_stream_exc, StreamStallError) and not _can_retry:
                     # 마지막 시도까지 멈췄다. 예외로 던지면 사용자 화면에는 아무것도 남지 않는다.
                     _stall_reason = f"stream_stall_timeout:{_stream_exc.label}:{int(_stream_exc.waited)}s"
+                    _failure_notice = (
+                        _tmc.pinned_failure_notice(_turn_contract.requested_model, '시간 초과')
+                        if _last_fallback_attempt else ""
+                    )
                     logger.error("stream_stall_exhausted: session=%s %s", session_id[:8], _stall_reason)
                     if full_response.strip():
                         await _save_interrupted_partial_message(
@@ -16967,21 +17256,22 @@ async def send_message_stream(
                                 _conn,
                                 session_id,
                                 _execution_id_str,
-                                _stall_reason,
+                                "terminal_provider:pinned_model_failed:" + _stall_reason if _user_pinned else _stall_reason,
                                 partial_content=full_response,
                                 delete_empty_placeholder=False,
+                                failure_notice=_failure_notice,
                             )
                     _stall_text = (
                         'LLM 응답이 멈춰 시도를 취소했고 대체 모델도 응답하지 못했습니다. 중간 응답은 보존했습니다.'
-                        if not _turn_contract.user_pinned
+                        if not _user_pinned
                         else 'LLM 응답이 멈춰 시도를 취소했습니다. 중간 응답은 보존했습니다.'
-                        + _tmc.pinned_failure_notice(_turn_contract.requested_model, '시간 초과')
                     )
+                    _stall_text += _failure_notice
                     yield f"data: {json.dumps({'type': 'error', 'content': _stall_text, 'recoverable': True, 'reason': 'stream_stall_timeout', 'model': model_used or intent_result.model, 'cost': str(cost_usd), 'input_tokens': input_tokens, 'output_tokens': output_tokens})}\n\n"
                     return
-                if _stream_attempt < 2:
+                if _can_retry:
                     _backoff = 0.5 * (2 ** _stream_attempt)
-                    logger.warning(f"stream_exception_retry: session={session_id[:8]} attempt={_stream_attempt+1}/3 exc={type(_stream_exc).__name__}: {str(_stream_exc)[:80]} backoff={_backoff}s")
+                    logger.warning(f"stream_exception_retry: session={session_id[:8]} attempt={_stream_attempt+1}/{_stream_attempt_count} exc={type(_stream_exc).__name__}: {str(_stream_exc)[:80]} backoff={_backoff}s")
                     if full_response:
                         _preserved_message = await _save_interrupted_partial_message(
                             session_id,
@@ -17000,8 +17290,22 @@ async def send_message_stream(
                         tools_called = []
                     yield f"data: {json.dumps({'type': 'heartbeat'})}\n\n"
                     await _heartbeat_asyncio.sleep(_backoff)
-                    _stream_error = True
                     continue  # 다음 시도
+                if _user_pinned and not _pinned_retry_blocked(_stream_exc):
+                    _failure_notice = (
+                        _tmc.pinned_failure_notice(_turn_contract.requested_model, _attempt_failure_reason)
+                        if _last_fallback_attempt else ""
+                    )
+                    _failure_text = f"LLM 응답 실패 ({_attempt_failure_reason})" + _failure_notice
+                    if _execution_id_str:
+                        async with get_pool().acquire() as _conn:
+                            await _mark_execution_interrupted(
+                                _conn, session_id, _execution_id_str, "terminal_provider:pinned_model_failed",
+                                partial_content=full_response, delete_empty_placeholder=False,
+                                failure_notice=_failure_notice,
+                            )
+                    yield f"data: {json.dumps({'type': 'error', 'content': _failure_text, 'reason': 'pinned_model_failed'})}\n\n"
+                    return
                 raise  # 마지막 시도 실패 → 상위 try/except로 전파
             # CEO 추가 지시로 async for 를 끊은 것은 실패가 아니다. 여기서 루프를
             # 빠져나가 아래 deferred interrupt 처리로 넘긴다. 빠져나가지 않으면 다음

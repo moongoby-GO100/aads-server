@@ -210,7 +210,7 @@ def build_resume_contract(
         contract = TurnModelContract(
             requested_model=origin, source=SOURCE_RESUME_ORIGIN, user_pinned=origin_user_pinned,
         )
-        if override_applied:
+        if override_applied and not origin_user_pinned:
             contract.note_switch(origin, override_applied, reason=override_reason, kind="resume_override")
         return contract
     contract = TurnModelContract(
@@ -234,8 +234,8 @@ def build_resume_contract(
 
 def pinned_failure_notice(model: object, reason: Optional[str], *, retried: bool = True) -> str:
     """고정 모델이 최종 실패했을 때 사용자에게 붙이는 안내. reason 은 분류된 고정 문구만 받는다."""
-    tail = "같은 모델로 재시도했지만 실패했습니다." if retried else "인증·권한 오류는 재시도하지 않습니다."
-    return (
-        f"\n\n[{model} 응답 실패 ({reason or '요청 오류'}) — "
-        f"직접 선택하신 모델이라 다른 모델로 바꾸지 않았습니다. {tail}]"
+    tail = (
+        "같은 모델 재시도와 동급 모델(codex·agy) 폴백이 모두 실패했습니다"
+        if retried else "인증·권한 오류는 재시도하지 않습니다."
     )
+    return f"\n\n[{model} 응답 실패 ({reason or '요청 오류'}) — {tail}]"

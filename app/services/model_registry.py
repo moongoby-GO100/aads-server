@@ -3068,7 +3068,7 @@ async def _fetch_registry_rows(conn: asyncpg.Connection) -> list[dict[str, Any]]
                    linked_key_name, metadata, updated_at,
                    execution_model_id, discovery_source, first_seen_at, last_seen_at,
                    retired_at, verification_status, last_verified_at, capabilities,
-                   pricing, is_selectable, is_executable, tier
+                   pricing, is_selectable, is_executable, tier, fallback_group
             FROM llm_models
             ORDER BY
                 CASE WHEN metadata->'raw'->>'created' ~ '^[0-9]+$'

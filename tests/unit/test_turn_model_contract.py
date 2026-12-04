@@ -2,8 +2,7 @@
 
 2026-10-02 하루에 모델 바꿔치기 수정이 5건 들어갔다(6개 결정 지점이 서로 덮어씀).
 행렬: {Opus 5.5, codex gpt-6.1-sol} x {정상, 인터럽트, 재개, 자동응답, 401 인증 실패, 정체}.
-기대: 요청 모델 == 실행 모델. 사용자 고정 모델이 최종 실패하면 전환 없이 분류된 오류.
-전환과 fallback_chain 은 user_pinned=false 일 때만 생긴다.
+기대: 고정 모델을 먼저 실행하고 재시도한다. 동급 모델로 전환하면 이력과 배너를 남긴다.
 """
 from __future__ import annotations
 
@@ -13,7 +12,7 @@ import json
 
 import pytest
 
-from app.services import chat_service, model_selector
+from app.services import chat_service, model_registry, model_selector
 from app.services import turn_model_contract as tmc
 from app.services.intent_router import IntentResult
 
@@ -36,9 +35,43 @@ def _auto_reaction(default_model):
 
 
 def _attempts(contract, model_override, fallbacks):
-    """send_message_stream 재시도 루프와 같은 함수로 3회 시도의 (override, 실제 모델, 재시도 지정) 를 만든다."""
+    """send_message_stream과 같은 모델 선택기로 전체 시도 순서를 만든다."""
     base = contract.requested_model
-    return [chat_service._plan_attempt_model(model_override, base, fallbacks, n) for n in range(3)]
+    count = chat_service._PINNED_MODEL_ATTEMPTS + len(fallbacks) if contract.user_pinned else 3
+    return [
+        chat_service._plan_attempt_model(model_override, base, fallbacks, n, user_pinned=contract.user_pinned)
+        for n in range(count)
+    ]
+
+
+@pytest.fixture
+def same_tier_registry(monkeypatch):
+    def row(provider, model_id, tier, group, **overrides):
+        return {
+            "provider": provider, "model_id": model_id, "tier": tier, "fallback_group": group,
+            "is_active": True, "is_executable": True, "is_selectable": True,
+            "verification_status": "verified", **overrides,
+        }
+
+    rows = [
+        row("anthropic", OPUS, "S", "premium"),
+        row("codex", "gpt-6-astra", "S", "premium", release_date="2026-09-03"),
+        row("codex", "gpt-6.2-astra", "S", "premium", release_date="2026-11-17"),
+        row("codex", "gpt-6.2-sol", "A", "standard", release_date="2026-11-17"),
+        row("codex", "gpt-6.1-sol", "A", "standard", release_date="2026-09-29"),
+        row("codex", "gpt-6-sol", "A", "standard", release_date="2026-09-03"),
+        row("codex", "gpt-test-wrong-group", "S", "standard", release_date="2026-12-03"),
+        row("antigravity", "claude-opus-5-5-high", None, None),
+        row("antigravity", "claude-sonnet-5-5-high", None, None),
+        row("antigravity", "gemini-4-high", "S", "premium"),
+    ]
+
+    async def list_rows(*, active_only=False):
+        return [entry for entry in rows if not active_only or entry["is_active"]]
+
+    monkeypatch.setattr(model_registry, "list_registered_models", list_rows)
+    monkeypatch.setattr(model_selector, "_list_registered_models", list_rows)
+    return rows
 
 
 # ── 계약 생성 ────────────────────────────────────────────────────────────
@@ -135,13 +168,31 @@ async def test_normalization_failure_keeps_original_value(monkeypatch):
 # ── 행렬: 정상 ───────────────────────────────────────────────────────────
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", MODELS)
-async def test_normal_pinned_turn_runs_requested_model_on_every_attempt(model):
+@pytest.mark.parametrize(("model", "expected"), [
+    (OPUS, ["codex:gpt-6.2-astra", "antigravity:claude-opus-5-5-high"]),
+    ("codex:gpt-6.2-sol", [SOL, "antigravity:claude-sonnet-5-5-high"]),
+])
+async def test_pinned_turn_retries_requested_model_before_same_tier_fallback(same_tier_registry, model, expected):
     c = _pinned(model)
     fallbacks = await chat_service._turn_retry_fallback_models(c)
-    assert fallbacks == []
-    for override, effective, is_retry in _attempts(c, model, fallbacks):
-        assert override == model and effective == model and is_retry is False
+    # 새 계약은 원 모델 재시도를 모두 쓴 뒤에만 검증된 동급 후보로 전환한다.
+    assert fallbacks == expected
+    assert model not in fallbacks
+    assert _attempts(c, model, fallbacks) == [(model, model, False)] * 3 + [
+        (peer, peer, True) for peer in expected
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("flag", "value"), [
+    ("is_active", False), ("is_executable", False), ("is_selectable", False),
+    ("verification_status", "unverified"),
+])
+async def test_pinned_fallback_rejects_unavailable_models(same_tier_registry, flag, value):
+    for row in same_tier_registry:
+        if row["model_id"] in {"gpt-6.2-astra", "claude-opus-5-5-high"}:
+            row[flag] = value
+    assert await chat_service._turn_retry_fallback_models(_pinned(OPUS)) == ["codex:gpt-6-astra"]
 
 
 @pytest.mark.asyncio
@@ -174,6 +225,7 @@ def test_interrupt_break_leaves_contract_untouched(model):
 def test_resume_keeps_origin_requested_model_and_ignores_override_for_pinned(model):
     c = tmc.build_resume_contract(
         resolved_model="gpt-5.6-sol", origin_requested_model=model, origin_user_pinned=True,
+        override_applied="gpt-5.6-sol",
     )
     assert (c.requested_model, c.source, c.user_pinned) == (model, tmc.SOURCE_RESUME_ORIGIN, True)
     assert c.fallback_chain == []
@@ -208,8 +260,9 @@ def test_resume_single_stream_wires_contract_and_keeps_origin_first():
     assert "resume_override_ignored_pinned" in src
     assert "fallback_info=_resume_contract.fallback_chain" in src
     assert src.index("resume_model_from_execution") < src.index("resume_model_from_session_current")
-    # 고정 턴 이어쓰기는 같은 모델로만 재시도한다.
-    assert "[_resume_model] if _resume_contract.user_pinned" in src
+    # 이어쓰기에서도 원 모델 예산을 먼저 소진하고 동일 레지스트리 규칙을 적용한다.
+    assert "_turn_retry_fallback_models(_resume_contract)" in src
+    assert "[_resume_model] * _PINNED_MODEL_ATTEMPTS + _resume_fallback_models" in src
 
 
 # ── 행렬: 자동응답 ───────────────────────────────────────────────────────
@@ -221,7 +274,7 @@ async def test_auto_reaction_runs_operational_default_and_switches_only_with_rec
     fallbacks = await chat_service._turn_retry_fallback_models(c)
     plan = _attempts(c, None, fallbacks)
     assert plan[0][1] == model and plan[0][2] is False
-    # 비고정 턴만 재시도가 모델을 바꿀 수 있고, 바꾸면 chain 과 배너가 같이 남는다.
+    # 자동응답의 기존 전환은 chain과 배너에 남는다.
     prev = model
     for _override, effective, is_retry in plan[1:]:
         banner = chat_service._note_retry_model_switch(
@@ -242,22 +295,29 @@ async def test_auto_reaction_runs_operational_default_and_switches_only_with_rec
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model", MODELS)
 @pytest.mark.parametrize("reason", ["인증 오류", "Codex 인증 실패(재로그인 필요)", "시간 초과", "한도 초과"])
-async def test_pinned_failure_never_switches_and_reports_classified_error(model, reason):
+async def test_pinned_fallback_switches_are_recorded_and_exhaustion_reports_classified_error(
+    same_tier_registry, model, reason,
+):
     c = _pinned(model)
     fallbacks = await chat_service._turn_retry_fallback_models(c)
-    assert fallbacks == []
-    for override, effective, is_retry in _attempts(c, model, fallbacks):
-        assert (override, effective, is_retry) == (model, model, False)
-    for n in range(1, 3):
+    # 같은 모델 시도는 기록 없이 유지하고, 동급 전환만 기록·표시한다.
+    assert len(fallbacks) == 2
+    plan = _attempts(c, model, fallbacks)
+    assert plan[:3] == [(model, model, False)] * 3
+    previous = model
+    for _, effective, switched in plan[1:]:
         banner = chat_service._note_retry_model_switch(
-            c.fallback_chain, prev_model=model, new_model=_attempts(c, model, fallbacks)[n][1],
+            c.fallback_chain, prev_model=previous, new_model=effective,
             base_model=model, reason=reason,
         )
-        assert banner == ""
-    assert c.fallback_chain == []
+        assert bool(banner) is switched
+        previous = effective
+    assert [(entry["from"], entry["to"]) for entry in c.fallback_chain] == [
+        (model, fallbacks[0]), (fallbacks[0], fallbacks[1]),
+    ]
     notice = tmc.pinned_failure_notice(model, reason, retried=True)
-    assert model in notice and reason in notice and "바꾸지 않았습니다" in notice
-    assert "재시도" in notice
+    assert model in notice and reason in notice
+    assert "같은 모델 재시도와 동급 모델(codex·agy) 폴백이 모두 실패했습니다" in notice
 
 
 def test_pinned_notice_for_auth_says_no_retry():
@@ -293,7 +353,7 @@ def test_retry_loop_gates_terminal_errors_on_user_pinned():
     assert "_turn_retry_fallback_models(_turn_contract)" in src
     assert "_plan_attempt_model(" in src
     assert "pinned_failure_notice(" in src
-    assert "pinned_turn_failed_no_switch" in src
+    assert "_pinned_retry_allowed(" in src and "if _last_fallback_attempt" in src
     # 5cf57465 / 62feede6 는 그대로: 인터럽트 중단 처리와 정체 가드.
     assert "_interrupt_stream_break" in src and "iter_with_stall_timeout(" in src and "StreamStallError" in src
     assert "_retry_fallback_chain: list = _turn_contract.fallback_chain" in src
@@ -506,6 +566,52 @@ async def test_unpinned_codex_401_still_falls_back_with_visible_notice(codex_401
     events = await _run_codex_turn(_auto_reaction(SOL), model_override=None, locked=False)
     assert codex_401_harness == ["claude-fable-5-1"]
     assert any(e.get("type") == "model_fallback" and e.get("to_model") == "claude-fable-5-1" for e in events)
+
+
+@pytest.mark.asyncio
+async def test_pinned_codex_quota_returns_error_to_chat_retry_loop(monkeypatch, codex_401_harness):
+    async def quota_exhausted():
+        return True, "weekly limit"
+
+    async def unexpected_candidates(*_args, **_kwargs):
+        pytest.fail("고정 턴의 한도 오류는 채팅 재시도 루프로 반환해야 한다")
+
+    monkeypatch.setattr(model_selector, "_codex_quota_exhausted", quota_exhausted)
+    monkeypatch.setattr(model_selector, "_configured_llm_fallback_candidates", unexpected_candidates)
+    events = await _run_codex_turn(_pinned(SOL), model_override=SOL, locked=True)
+
+    assert codex_401_harness == []
+    assert events[-1]["type"] == "error" and "weekly limit" in events[-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_pinned_antigravity_peer_returns_error_without_inner_codex_switch(monkeypatch, codex_401_harness):
+    model_id = "claude-opus-5-5-high"
+    row = {
+        "provider": "antigravity", "model_id": model_id,
+        "is_active": True, "is_executable": True,
+        "metadata": {"execution_backend": "antigravity_relay"},
+    }
+    calls = []
+
+    async def alias(model, provider=None):
+        assert (model, provider) == (model_id, "antigravity")
+        return model, row
+
+    async def agy(model, *_args, **_kwargs):
+        calls.append(model)
+        yield {"type": "error", "content": "AGY 429"}
+
+    async def unexpected_codex():
+        pytest.fail("고정 턴의 AGY 실패는 채팅 재시도 루프로 반환해야 한다")
+
+    monkeypatch.setattr(model_selector, "_resolve_registered_model_alias", alias)
+    monkeypatch.setattr(model_selector, "_stream_antigravity_relay", agy)
+    monkeypatch.setattr(model_selector, "_get_codex_cli_fallback_model_from_db", unexpected_codex)
+    events = await _run_codex_turn(_pinned(OPUS), model_override=f"antigravity:{model_id}", locked=True)
+
+    assert calls == [model_id]
+    assert events[-1] == {"type": "error", "content": "AGY 429"}
 
 
 # ── actual_model: 메인 모델 vs 보조 모델 ─────────────────────────────────
