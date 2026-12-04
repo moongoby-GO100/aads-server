@@ -50,10 +50,11 @@ class MonthReopenIn(BaseModel):
 
 
 async def _month_operation(user, business_id, month, operation, payload=None):
+    employee_scope = None
     if operation != 'status':
         ws._require_attendance_admin(user)
     else:
-        ws._require_route_read(user, 'attendance')
+        employee_scope = ws._require_route_read(user, 'attendance')
     await ws._clock_business(user, business_id)
     tenant = ws.upload_svc._tenant(user)
     conn = await ws.upload_svc._connect()
@@ -64,7 +65,7 @@ async def _month_operation(user, business_id, month, operation, payload=None):
                 return await month_close.confirm(conn, tenant, business_id, month, user, payload.expected_unapproved)
             if operation == 'reopen':
                 return await month_close.reopen(conn, tenant, business_id, month, user, payload.reason)
-            return await month_close.month_status(conn, tenant, business_id, month)
+            return await month_close.month_status(conn, tenant, business_id, month, employee_scope=employee_scope)
     finally:
         await conn.close()
 

@@ -6,7 +6,14 @@
   const dates = r => [decode(r.requested).work_date, decode(r.original).work_date].filter(Boolean).map(v=>String(v).slice(0,10));
   const badge = rows => rows.length ? `신청 ${rows.length}건 · 근무 신청 ${rows.filter(r=>r.kind==='new_entry').length} · 정정 ${rows.filter(r=>r.kind!=='new_entry').length}` : '';
   const allowed = (s, month, today) => s.can_confirm === true && s.status !== 'confirmed' && month < today.slice(0,7) && !s.blockers.pending_requests && !s.blockers.open_records;
-  const failure = e => `${e.message || '연결 실패'} · ${Number(e.status)===409?'최신 상태로 새로 고침하세요. 확정된 달이면 관리자에게 확정 해제를 요청하세요.':Number(e.status)===403?'계정·사업자 권한을 확인한 후 새로 고침하세요.':'연결을 확인하고 새로 고침하여 처리 결과를 확인하세요.'}`;
+  function failure(e, admin=false) {
+    const reason=e.message || '연결 실패';
+    if(Number(e.status)===409) {
+      const advice=admin?'':' 확정된 달이면 관리자에게 확정 해제를 요청하세요.';
+      return `${reason} · 최신 상태로 새로 고침하세요.${advice}`;
+    }
+    return `${reason} · ${Number(e.status)===403?'계정·사업자 권한을 확인한 후 새로 고침하세요.':'연결을 확인하고 새로 고침하여 처리 결과를 확인하세요.'}`;
+  }
   async function mount(host, o) {
     const {api,businessId,month,role,today,records,schedules,email,onSaved,current,allRecords=records,onNavigate,selectedDay,readOnly=false}=o;
     const admin=!readOnly&&['owner','admin'].includes(role), base=`/${encodeURIComponent(businessId)}/attendance`;
@@ -46,12 +53,13 @@
     async function write(path,payload,method='POST'){
       if(busy||!active()||!admin)return;
       busy=true;fit();try{await api(base+path,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(active())await onSaved();}
-      catch(e){if(active())message.textContent=failure(e);}finally{busy=false;}
+      catch(e){if(active())message.textContent=failure(e,admin);}finally{busy=false;}
     }
     function open(day){
       if(!active()||!status)return;
       const closed=status.status==='confirmed', pending=items.filter(r=>dates(r).includes(day)&&(!email||r.employee_email===email)), rows=records.filter(r=>String(r.work_date).slice(0,10)===day);
-      panel.innerHTML=`<h3>${esc(day)} · 기록·근무표·신청</h3>${closed?'<p>확정됨 · 수정하려면 관리자에게 확정 해제를 요청하세요.</p>':''}`+schedules.filter(s=>String(s.work_date).slice(0,10)===day).map(s=>`<p>근무표 ${esc(s.start_time)}–${esc(s.end_time)} · ${esc(s.judgment?.status)}</p>`).join('')+rows.map(r=>`<p>기록 ${esc(r.start_at||r.check_in_at)} → ${esc(r.end_at||r.check_out_at||'퇴근 누락')} · ${esc(r.status)}</p>`).join('');
+      const closedNotice=admin?'확정됨 · 수정하려면 이 달을 확정 해제하세요.':'확정됨 · 수정하려면 관리자에게 확정 해제를 요청하세요.';
+      panel.innerHTML=`<h3>${esc(day)} · 기록·근무표·신청</h3>${closed?`<p>${closedNotice}</p>`:''}`+schedules.filter(s=>String(s.work_date).slice(0,10)===day).map(s=>`<p>근무표 ${esc(s.start_time)}–${esc(s.end_time)} · ${esc(s.judgment?.status)}</p>`).join('')+rows.map(r=>`<p>기록 ${esc(r.start_at||r.check_in_at)} → ${esc(r.end_at||r.check_out_at||'퇴근 누락')} · ${esc(r.status)}</p>`).join('');
       if(readOnly&&!rows.length&&!schedules.some(s=>String(s.work_date).slice(0,10)===day))panel.innerHTML+='<p>근태 기록과 근무표가 없습니다.</p>';
       panel.innerHTML+=warnings(dayAnomalies(day));
       if(admin&&!closed&&day<=today){
@@ -76,13 +84,21 @@
         anomalies=anomalyResult.data?.items||[];anomalyFailed=!!anomalyResult.failed;
         status=s;items=res.items.filter(r=>r.status==='pending');
         bar.innerHTML=`<h3>월 확정 · ${esc(month)}</h3><p>${s.status==='confirmed'?`확정됨 · ${esc(s.confirmed_by)} · ${esc(s.confirmed_at)}`:'확정 전'}</p><p>${esc(s.reason)}</p><p>확정하면 승인 대기 기록 ${s.blockers.unapproved_records}건도 함께 승인됩니다.</p>`;bar.innerHTML+=anomalyFailed?'<p>이상항목을 불러오지 못했습니다</p>':`<p>이상항목 ${anomalies.length}건(확인 권장)</p>`;bar.append(message);
+        const payrollLocked=s.payroll_locked_employees||[];
+        if(admin&&payrollLocked.length){
+          const notice=document.createElement('p');
+          const employees=payrollLocked.map(r=>`${r.employee_name} (${r.status==='paid'?'지급':'확정'})`).join(', ');
+          const when=s.status==='confirmed'?'확정 해제 후에도 다음 직원의 근태는 잠겨 있습니다.':'다음 직원의 근태는 잠겨 있습니다.';
+          notice.textContent=`${when} ${employees} · 급여명세 정정 후 수정하십시오.`;
+          bar.append(notice);
+        }
         const jump=(label,n,day,employeeEmail)=>{const b=document.createElement('button');b.textContent=`${label} ${n}건`;b.onclick=()=>{if(day){if(onNavigate&&employeeEmail&&employeeEmail!==email)onNavigate(String(day).slice(0,10),employeeEmail);else open(String(day).slice(0,10));}else message.textContent='해당 직원·날짜를 선택해 확인한 후 새로 고침하세요.';};bar.append(b);};
         const pending=items.find(r=>dates(r).some(d=>d.startsWith(month))),missing=allRecords.find(r=>String(r.work_date).startsWith(month)&&r.check_in_at&&!r.check_out_at&&r.status!=='rejected');
         jump('대기 신청',s.blockers.pending_requests,pending&&dates(pending).find(d=>d.startsWith(month)),pending?.employee_email);jump('퇴근 누락',s.blockers.open_records,missing?.work_date,missing?.employee_email);
         if(admin){const b=document.createElement('button');b.textContent=s.status==='confirmed'?'확정 해제':'이 달 확정';b.disabled=s.status!=='confirmed'&&!allowed(s,month,today);b.onclick=()=>{if(s.status==='confirmed'){const reason=prompt('확정 해제 사유 (2자 이상)');if(reason?.trim().length>=2)write(`/month-close/${month}/reopen`,{reason:reason.trim()});}else if(confirm(`승인 대기 기록 ${s.blockers.unapproved_records}건을 포함해 ${month}을 확정할까요?`))write(`/month-close/${month}/confirm`,{expected_unapproved:s.blockers.unapproved_records});};bar.append(b);}
         lock(!admin||s.status==='confirmed');
         host.querySelectorAll('[data-day]').forEach(b=>{const pending=items.filter(r=>dates(r).includes(b.dataset.day)&&(!email||r.employee_email===email));const text=badge(pending);if(b.obysRequestBadge)b.obysRequestBadge.remove();if(text){const span=document.createElement('span');span.textContent=text;b.append(span);b.obysRequestBadge=span;}if(b.obysAnomalyBadge)b.obysAnomalyBadge.remove();const n=dayAnomalies(b.dataset.day).length;if(n){const span=document.createElement('span');span.textContent=`이상 ${n}`;b.append(span);b.obysAnomalyBadge=span;}b.onclick=()=>open(b.dataset.day);});bar.append(retry);retry.disabled=false;if(selectedDay?.startsWith(month))open(selectedDay);fit();
-      }catch(e){if(active()){message.textContent=failure(e);retry.disabled=false;}}
+      }catch(e){if(active()){message.textContent=failure(e,admin);retry.disabled=false;}}
     }
     if(readOnly){
       host.querySelectorAll('[data-day]').forEach(button=>button.onclick=()=>open(button.dataset.day));

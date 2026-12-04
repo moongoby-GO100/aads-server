@@ -11,6 +11,7 @@ from app.services import obys_attendance_default as dp
 from app.services import yeoljeong_finance_service as svc
 
 DAY = date(2026, 11, 5)
+USER = {"tenant_id": "00000000-0000-0000-0000-000000000001"}
 A, B = "a@x.test", "b@x.test"
 MEMO = "결근(대표 확인)"
 T0 = datetime(2026, 11, 1, 9, 0)
@@ -31,6 +32,8 @@ class FakeDb:
         return [r for r in self.records if r["employee_email"].lower() == email and r["work_date"] == day and not r.get("deleted_at")]
 
     async def fetch(self, sql, *args):
+        if "FROM yeoljeong_payroll_statements" in sql:
+            return []
         self.queries.append((sql, args))
         await asyncio.sleep(0)  # 동시 요청이 끼어들 틈
         if sql == api.ABSENCE_DAY_ROWS_SQL:
@@ -130,7 +133,7 @@ def _audit_to_db(monkeypatch):
 
 async def run(db, email, action, day=DAY):
     try:
-        return await api.apply_attendance_absence(db, "biz", {}, email, day, action, None)
+        return await api.apply_attendance_absence(db, "biz", USER, email, day, action, None)
     finally:  # 트랜잭션 종료 = 어드바이저리 락 해제
         while db.held:
             db.held.pop().release()

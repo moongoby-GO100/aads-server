@@ -165,7 +165,7 @@ async def test_employee_cannot_decide(db, operation):
 @pytest.mark.asyncio
 async def test_approval_blocked_by_confirmed_payroll(db):
     await svc.run({}, 'b', 'create_new', payload=entry())
-    db.fetch.return_value = [{'id': 'p', 'payroll_month': '2026-11', 'status': 'paid'}]
+    db.fetch.return_value = [{'id': 'p', 'payroll_month': '2026-11', 'status': 'paid', 'employee_name': '직원'}]
     with pytest.raises(HTTPException) as e:
         await svc.run({}, 'b', 'approve', correction_id=db.request['id'], payload=svc.DecisionIn(version=1, reason='확인'))
     assert e.value.status_code == 409

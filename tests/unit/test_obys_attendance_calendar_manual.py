@@ -4,12 +4,12 @@ from datetime import timedelta, time
 import pytest
 from fastapi import HTTPException
 from app.api import obys_workspaces as api
-from tests.unit.test_obys_absence_server_judgment import FakeDb, A, DAY, sched, _audit_to_db
+from tests.unit.test_obys_absence_server_judgment import FakeDb, A, DAY, USER, sched, _audit_to_db
 
 
 async def apply(db, action, last=None, email=A):
     try:
-        return await api.apply_attendance_absence(db, "biz", {}, email, DAY, action, last)
+        return await api.apply_attendance_absence(db, "biz", USER, email, DAY, action, last)
     finally:
         while db.held:
             db.held.pop().release()

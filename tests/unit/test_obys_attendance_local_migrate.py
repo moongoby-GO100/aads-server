@@ -55,8 +55,10 @@ def test_migration_logic_runs_in_node(tmp_path):
           { id: "b", date: "2026-10-01", staff: "나", branch: "B1", start: "09:00" },
           { id: "c", date: "2026-10-02", staff: "다", branch: "B1", start: "09:00" },
           { id: "d", date: "2026-10-02", staff: "라", branch: "NOPE", start: "09:00" },
+          { id: "e", date: "2026-10-03", staff: "마", branch: "B1", start: "09:00" },
         ] };
         let serverShifts = []; let serverShiftsError = ""; let employeePreview = null;
+        const authSession = { legacy_access: true };
         const hasServerAuth = () => true;
         const businessIdForBranchName = n => (n === "B1" ? "biz1" : "");
         const selectedSettingsBusinessId = () => "";
@@ -64,8 +66,9 @@ def test_migration_logic_runs_in_node(tmp_path):
         async function loadAttendanceRecords() { serverShifts = [{ businessId: "biz1" }, { businessId: "biz1" }]; }
         async function saveShiftToServer(shift) {
           posts += 1;
-          if (shift.id === "b") { const e = new Error("dup"); e.status = 409; throw e; }
+          if (shift.id === "b") { const e = new Error("같은 직원·근무일·시작시각 근태가 이미 있습니다"); e.status = 409; throw e; }
           if (shift.id === "c") { const e = new Error("boom"); e.status = 500; throw e; }
+          if (shift.id === "e") { const e = new Error("급여명세 정정 후 수정하십시오"); e.status = 409; throw e; }
         }
         __SRC__
         (async () => {
@@ -83,15 +86,15 @@ def test_migration_logic_runs_in_node(tmp_path):
     out = subprocess.run(["node", str(script)], capture_output=True, text=True, timeout=30)
     assert out.returncode == 0, out.stderr
     data = json.loads(out.stdout)
-    assert data["first"]["attempted"] == 3 and data["first"]["succeeded"] == 2
-    assert data["first"]["duplicate"] == 1 and data["first"]["failed"] == 1
-    assert data["afterFirst"] == ["c", "d"]
+    assert data["first"]["attempted"] == 4 and data["first"]["succeeded"] == 2
+    assert data["first"]["duplicate"] == 1 and data["first"]["failed"] == 2
+    assert data["afterFirst"] == ["c", "d", "e"]
     assert data["secondPosts"] == 0
     entry = data["ledger"]["businesses"]["biz1"]
-    assert entry["failedIds"] == ["c"] and entry["failed"] == 1
-    assert data["ledger"]["lastRun"]["localBefore"] == 4 and data["ledger"]["lastRun"]["localAfter"] == 2
+    assert entry["failedIds"] == ["c", "e"] and entry["failed"] == 2
+    assert data["ledger"]["lastRun"]["localBefore"] == 5 and data["ledger"]["lastRun"]["localAfter"] == 3
     assert data["ledger"]["lastRun"]["serverCounts"] == {"biz1": 2}
-    assert any("2건 이관, 1건 실패" in t for t in data["toasts"])
+    assert any("2건 이관, 2건 실패" in t for t in data["toasts"])
     assert not any("biz1" in t for t in data["toasts"])
 
 

@@ -2594,16 +2594,18 @@ async def _lock_schedule_employees(connection, business_id, emails):
 async def _retire_excluded_schedule_days(connection, business_id, payload, user):
     # Only plain work plans are replaceable. Leave/off and annotated manual
     # exceptions remain intact; attendance and payroll tables are never written.
-    await assert_month_open(connection, business_id, *(
-        payload.date_from + timedelta(days=i)
-        for i in range((payload.date_to - payload.date_from).days + 1)))
+    emails = tuple(sorted({e.employee_email.strip().lower() for e in payload.employees}))
+    days = (payload.date_from + timedelta(days=i)
+            for i in range((payload.date_to - payload.date_from).days + 1))
+    await assert_month_open(connection, business_id, *days,
+                            tenant=upload_svc._tenant(user), employee_emails=emails)
     rows = await connection.fetch("""
         UPDATE yeoljeong_work_schedules SET deleted_at=now(),updated_at=now()
         WHERE business_id=$1 AND employee_email=ANY($2::text[])
           AND work_date BETWEEN $3 AND $4 AND deleted_at IS NULL
           AND NOT ((extract(isodow FROM work_date)::int - 1)=ANY($5::int[]))
           AND kind='work' AND memo='' RETURNING *
-    """, business_id, sorted({e.employee_email.strip().lower() for e in payload.employees}),
+    """, business_id, list(emails),
         payload.date_from, payload.date_to, payload.weekdays)
     for row in rows:
         await _attendance_audit(connection, business_id, user, "attendance.schedule.replace",
@@ -2613,12 +2615,16 @@ async def _retire_excluded_schedule_days(connection, business_id, payload, user)
 async def _save_work_schedule(connection, business_id, payload, user, schedule_id=None, *, preserve_existing=False):
     from uuid import uuid4
     values = _schedule_values(payload)
-    await assert_month_open(connection, business_id, payload.work_date)
+    tenant = upload_svc._tenant(user)
+    await assert_month_open(connection, business_id, payload.work_date,
+                            tenant=tenant, employee_emails=(payload.employee_email,))
     if schedule_id is not None:
-        old_day = await connection.fetchval(
-            "SELECT work_date FROM yeoljeong_work_schedules WHERE business_id=$1 AND id=$2 AND deleted_at IS NULL",
+        previous = await connection.fetchrow(
+            "SELECT employee_email,work_date FROM yeoljeong_work_schedules WHERE business_id=$1 AND id=$2 AND deleted_at IS NULL",
             business_id, schedule_id)
-        await assert_month_open(connection, business_id, old_day)
+        if previous is not None:
+            await assert_month_open(connection, business_id, previous["work_date"],
+                                    tenant=tenant, employee_emails=(previous["employee_email"],))
     await _lock_schedule_employees(connection, business_id, [payload.employee_email])
     if schedule_id is not None:
         row = await connection.fetchrow("""
@@ -2977,8 +2983,12 @@ async def delete_work_schedule(business_id: str, schedule_id: str,
     try:
         async with connection.transaction():
             await assert_month_open(connection, business_id)
-            old_day = await connection.fetchval("SELECT work_date FROM yeoljeong_work_schedules WHERE business_id=$1 AND id=$2 AND deleted_at IS NULL", business_id, schedule_id)
-            await assert_month_open(connection, business_id, old_day)
+            previous = await connection.fetchrow(
+                "SELECT employee_email,work_date FROM yeoljeong_work_schedules WHERE business_id=$1 AND id=$2 AND deleted_at IS NULL",
+                business_id, schedule_id)
+            if previous is not None:
+                await assert_month_open(connection, business_id, previous["work_date"],
+                                        tenant=upload_svc._tenant(current_user), employee_emails=(previous["employee_email"],))
             row = await connection.fetchrow("""UPDATE yeoljeong_work_schedules
                 SET deleted_at=now(),updated_at=now()
                 WHERE business_id=$1 AND id=$2 AND deleted_at IS NULL RETURNING id""", business_id, schedule_id)
@@ -3002,7 +3012,8 @@ async def create_attendance_record(
     connection = await upload_svc._connect()
     try:
         async with connection.transaction():
-            await assert_month_open(connection, business_id, payload.work_date)
+            await assert_month_open(connection, business_id, values["work_date"],
+                                    tenant=upload_svc._tenant(current_user), employee_emails=(values["employee_email"],))
             # 같은 키의 soft delete 행이 있으면 되살린다. 살아 있는 행과 겹치면 409.
             row = await connection.fetchrow(
                 f"""INSERT INTO yeoljeong_attendance_records
@@ -3079,7 +3090,9 @@ async def update_attendance_record(
     connection = await upload_svc._connect()
     try:
         async with connection.transaction():
-            await assert_month_open(connection, business_id, payload.work_date)
+            tenant = upload_svc._tenant(current_user)
+            await assert_month_open(connection, business_id, values["work_date"],
+                                    tenant=tenant, employee_emails=(values["employee_email"],))
             # 직원·근무일이 바뀔 수 있어 변경 전 주도 다시 집계해야 한다.
             previous = await connection.fetchrow(
                 """SELECT employee_email,work_date FROM yeoljeong_attendance_records
@@ -3088,7 +3101,8 @@ async def update_attendance_record(
             )
             if previous is None:
                 raise HTTPException(status_code=404, detail="현재 사업자의 근태를 찾을 수 없습니다")
-            await assert_month_open(connection, business_id, previous["work_date"], payload.work_date)
+            await assert_month_open(connection, business_id, previous["work_date"],
+                                    tenant=tenant, employee_emails=(previous["employee_email"],))
             row = await connection.fetchrow(
                 f"""UPDATE yeoljeong_attendance_records SET
                       employee_email=$3, employee_email_masked=$4, employee_name=$5, branch=$6,
@@ -3132,8 +3146,13 @@ async def delete_attendance_record(
     try:
         async with connection.transaction():
             await assert_month_open(connection, business_id)
-            old_day = await connection.fetchval("SELECT work_date FROM yeoljeong_attendance_records WHERE business_id=$1 AND id=$2 AND deleted_at IS NULL", business_id, record_id)
-            await assert_month_open(connection, business_id, old_day)
+            previous = await connection.fetchrow(
+                "SELECT employee_email,work_date FROM yeoljeong_attendance_records WHERE id=$1 AND business_id=$2 AND deleted_at IS NULL FOR UPDATE",
+                record_id, business_id)
+            if previous is None:
+                raise HTTPException(status_code=404, detail="현재 사업자의 근태를 찾을 수 없습니다")
+            await assert_month_open(connection, business_id, previous["work_date"],
+                                    tenant=upload_svc._tenant(current_user), employee_emails=(previous["employee_email"],))
             # 물리 삭제하지 않는다 — 급여 산정 근거가 되므로 이력을 남긴다.
             deleted = await connection.fetchrow(
                 """UPDATE yeoljeong_attendance_records SET deleted_at=now(), updated_at=now()
@@ -3240,7 +3259,8 @@ def _absence_judgment(schedule, rows, last_work_date):
 async def apply_attendance_absence(connection, business_id: str, user: dict[str, Any], email: str,
                                    day: date, action: str, last_work_date=None) -> dict[str, Any]:
     """결근·복원 판정과 반영. 호출자가 트랜잭션을 연다."""
-    await assert_month_open(connection, business_id, day)
+    await assert_month_open(connection, business_id, day,
+                            tenant=upload_svc._tenant(user), employee_emails=(email,))
     email = email.strip().lower()
     employee = await connection.fetchrow(ABSENCE_EMPLOYEE_SQL, business_id, email) \
         or await connection.fetchrow(ABSENCE_EMPLOYEE_ROSTER_SQL, business_id, email)
@@ -3753,6 +3773,8 @@ async def attendance_check_in(
     connection = await upload_svc._connect()
     try:
         async with connection.transaction():
+            await assert_month_open(connection, business_id, now.date(),
+                                    tenant=upload_svc._tenant(current_user), employee_emails=(identity["email"],))
             await _clock_lock(connection, business_id, identity["email"])
             if payload.trigger == "auto_open":
                 consent = await _clock_consent(connection, business_id, current_user)
@@ -3828,7 +3850,8 @@ async def attendance_check_out(
             record = await _clock_open_record(connection, business_id, identity["email"], now)
             if record is None:
                 raise HTTPException(status_code=409, detail="출근 기록이 없어 퇴근을 기록할 수 없습니다")
-            await assert_month_open(connection, business_id, record["work_date"])
+            await assert_month_open(connection, business_id, record["work_date"],
+                                    tenant=upload_svc._tenant(current_user), employee_emails=(identity["email"],))
             # 퇴근은 출근한 지점 기준으로 판정한다.
             branch, consent_at, verdict = await _clock_judge(
                 connection, business_id, current_user, payload,

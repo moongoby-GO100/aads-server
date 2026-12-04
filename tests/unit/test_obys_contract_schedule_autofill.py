@@ -150,8 +150,16 @@ async def test_concurrent_insert_preserves_manual_schedule(monkeypatch):
     class InsertConnection:
         async def execute(self, sql, *args):
             assert 'pg_advisory_xact_lock' in sql
-            assert args[0] == 'obys-schedule:biz-a:staff@example.test'
+            assert args[0] in {'correction:biz-a', 'obys-schedule:biz-a:staff@example.test'}
             return 'SELECT 1'
+
+        async def fetchval(self, sql, *args):
+            assert 'FROM obys_attendance_month_closes' in sql
+            return None
+
+        async def fetch(self, sql, *args):
+            assert 'FROM yeoljeong_payroll_statements' in sql
+            return []
 
         async def fetchrow(self, sql, *args):
             assert 'DO NOTHING RETURNING *' in sql
@@ -161,7 +169,8 @@ async def test_concurrent_insert_preserves_manual_schedule(monkeypatch):
     audit = AsyncMock()
     monkeypatch.setattr(api, '_attendance_audit', audit)
     result = await api._save_work_schedule(InsertConnection(), 'biz-a', api.WorkScheduleIn(
-        employee_email='staff@example.test', work_date='2026-10-26', start_time='09:00', end_time='18:00'), {}, preserve_existing=True)
+        employee_email='staff@example.test', work_date='2026-10-26', start_time='09:00', end_time='18:00'),
+        {'tenant_id': '00000000-0000-0000-0000-000000000001'}, preserve_existing=True)
     assert result is None
     audit.assert_not_awaited()
 

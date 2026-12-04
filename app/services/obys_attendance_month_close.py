@@ -22,7 +22,23 @@ async def lock(conn, business_id):
     await conn.execute('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', 'correction:' + business_id)
 
 
-async def assert_month_open(conn, business_id, *work_dates):
+# The payroll write trigger takes the same business lock. A plain read here
+# avoids waiting on a payroll row held by a writer waiting for that lock.
+async def _payroll_locks(conn, tenant, business_id, months, employee_emails=None):
+    return await conn.fetch(
+        """SELECT id,payroll_month,status,lower(btrim(employee_email)) AS employee_email,employee_name
+           FROM yeoljeong_payroll_statements
+           WHERE tenant_id=$1 AND business_id=$2 AND left(payroll_month,7)=ANY($3::text[])
+             AND status IN ('confirmed','paid') AND deleted_at IS NULL
+             AND NULLIF(btrim(statement_payload->>'superseded_by'),'') IS NULL
+             AND NULLIF(btrim(employee_email),'') IS NOT NULL
+             AND ($4::text[] IS NULL OR lower(btrim(employee_email))=ANY($4::text[]))
+           ORDER BY left(payroll_month,7), lower(btrim(employee_email)), (status='paid') DESC, id""",
+        tenant, business_id, months, employee_emails)
+
+
+async def assert_month_open(conn, business_id, *work_dates, tenant=None, employee_emails=(),
+                            include_payroll_impact=False):
     await lock(conn, business_id)
     months = sorted({str(day)[:7] for day in work_dates if day is not None})
     if not months:
@@ -32,9 +48,19 @@ async def assert_month_open(conn, business_id, *work_dates):
         "AND month=ANY($2::text[]) AND status='confirmed' ORDER BY month LIMIT 1", business_id, months)
     if closed:
         raise HTTPException(409, f'{closed} 근태는 확정되었습니다. 확정 해제 후 수정하십시오')
+    if employee_emails:
+        emails = sorted({email.strip().lower() for email in employee_emails})
+        locked = await _payroll_locks(conn, tenant, business_id, months, emails)
+        if locked:
+            name = (locked[0]['employee_name'] or '').strip() or locked[0]['employee_email']
+            reason = f'{name} 직원의 근태는 확정·지급된 급여명세로 잠겨 있습니다. 급여명세 정정 후 수정하십시오'
+            if include_payroll_impact:
+                impact = [{key: row[key] for key in ('id', 'payroll_month', 'status')} for row in locked]
+                raise HTTPException(409, {'reason': reason, 'payroll_impact': impact, 'months': months})
+            raise HTTPException(409, reason)
 
 
-async def month_status(conn, tenant, business_id, month):
+async def month_status(conn, tenant, business_id, month, *, employee_scope=None):
     from app.api import obys_workspaces as ws
     first, nxt = bounds(month)
     history = await conn.fetch(
@@ -45,11 +71,18 @@ async def month_status(conn, tenant, business_id, month):
         "AND ((requested->>'work_date'>=$3 AND requested->>'work_date'<$4) "
         "OR (original->>'work_date'>=$3 AND original->>'work_date'<$4))",
         tenant, business_id, first.isoformat(), nxt.isoformat())
+    locked_employees = {}
+    for row in await _payroll_locks(conn, tenant, business_id, [month]):
+        email = row['employee_email']
+        locked_employees.setdefault(email, {'employee_email': email,
+                                           'employee_name': (row['employee_name'] or '').strip() or email,
+                                           'status': row['status']})
     counts = await conn.fetchrow(
         "SELECT count(*) AS records, count(*) FILTER (WHERE check_in_at IS NOT NULL AND check_out_at IS NULL "
-        "AND status<>'rejected') AS open_records, count(*) FILTER (WHERE status NOT IN ('approved','rejected')) "
+        "AND status<>'rejected') AS open_records, count(*) FILTER (WHERE status NOT IN ('approved','rejected') "
+        "AND COALESCE(lower(btrim(employee_email)),'')<>ALL($4::text[])) "
         'AS unapproved_records FROM yeoljeong_attendance_records WHERE business_id=$1 '
-        'AND work_date >= $2 AND work_date < $3 AND deleted_at IS NULL', business_id, first, nxt)
+        'AND work_date >= $2 AND work_date < $3 AND deleted_at IS NULL', business_id, first, nxt, list(locked_employees))
     blockers = {key: int(counts[key]) for key in ('open_records', 'unapproved_records')}
     blockers['pending_requests'] = int(pending)
     active = next((dict(r) for r in history if r['status'] == 'confirmed'), None)
@@ -60,6 +93,8 @@ async def month_status(conn, tenant, business_id, month):
             'confirmed_at': ws._json_value(active['confirmed_at']) if active else None,
             'confirmed_by': active['confirmed_by'] if active else None,
             'history': ws._json_value([dict(r) for r in history]), 'blockers': blockers,
+            'payroll_locked_employees': [item for email, item in locked_employees.items()
+                                         if employee_scope is None or email == employee_scope],
             'can_confirm': not bool(reason), 'reason': reason, 'record_count': int(counts['records'])}
 
 
@@ -75,8 +110,9 @@ async def confirm(conn, tenant, business_id, month, actor, expected_unapproved):
         first, nxt = bounds(month)
         rows = await conn.fetch(
             "UPDATE yeoljeong_attendance_records SET status='approved',updated_at=now() WHERE business_id=$1 "
-            "AND work_date >= $2 AND work_date < $3 AND deleted_at IS NULL AND status NOT IN ('approved','rejected') RETURNING *",
-            business_id, first, nxt)
+            "AND work_date >= $2 AND work_date < $3 AND deleted_at IS NULL AND status NOT IN ('approved','rejected') "
+            "AND COALESCE(lower(btrim(employee_email)),'')<>ALL($4::text[]) RETURNING *",
+            business_id, first, nxt, [employee['employee_email'] for employee in state['payroll_locked_employees']])
         weeks = {}
         for row in rows:
             await ws._attendance_audit(conn, business_id, actor, 'attendance.month_confirm_approve', str(row['id']), dict(row))
@@ -104,9 +140,6 @@ async def reopen(conn, tenant, business_id, month, actor, reason):
                                   "AND month=$3 AND status='confirmed' FOR UPDATE", tenant, business_id, month)
         if not row:
             raise HTTPException(409, '확정된 달이 아닙니다')
-        if await conn.fetchval("SELECT EXISTS(SELECT 1 FROM yeoljeong_payroll_statements WHERE tenant_id=$1 "
-                               "AND business_id=$2 AND left(payroll_month,7)=$3 AND status IN ('confirmed','paid') AND deleted_at IS NULL)", tenant, business_id, month):
-            raise HTTPException(409, '확정된 급여명세가 있어 해제할 수 없습니다. 급여명세 정정 절차를 먼저 진행하십시오')
         await conn.execute("UPDATE obys_attendance_month_closes SET status='reopened',reopened_by=$2,reopened_at=now(),"
                            'reopen_reason=$3,version=version+1 WHERE id=$1', row['id'], ws.upload_svc._actor(actor), reason.strip())
         await ws._attendance_audit(conn, business_id, actor, 'attendance.month_reopened', row['id'], {'reason': reason.strip()})

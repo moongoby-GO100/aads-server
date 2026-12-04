@@ -85,6 +85,8 @@ class FakeConnection:
         return "INSERT 0 1"
 
     async def fetch(self, sql, business_id, *args):
+        if "FROM yeoljeong_payroll_statements" in sql:
+            return []
         if "FROM yeoljeong_attendance_weekly" in sql:
             week_start, *own = args
             rows = [dict(w) for w in self.db.weekly.values()
@@ -165,9 +167,6 @@ class FakeConnection:
     async def fetchval(self, sql, *args):
         if "FROM obys_attendance_month_closes" in sql:
             return None
-        if sql.startswith("SELECT work_date FROM yeoljeong_attendance_records"):
-            row = self.db.rows.get(args[1])
-            return row['work_date'] if row and row['business_id'] == args[0] and row['deleted_at'] is None else None
         business_id, email, week_start, week_end = args
         assert "SUM(worked_minutes)" in sql and "deleted_at IS NULL" in sql and "status<>'rejected'" in sql
         return sum(r["worked_minutes"] for r in self.db.rows.values()

@@ -107,6 +107,8 @@ class FakeConnection:
                 if b["business_id"] == business_id and b["deleted_at"] is None]
 
     async def fetch(self, sql, *args):
+        if "FROM yeoljeong_payroll_statements" in sql:
+            return []
         if "FROM yeoljeong_branches" in sql:
             return self._branches(args[0])
         assert "FROM yeoljeong_attendance_records" in sql
@@ -377,7 +379,7 @@ def test_second_check_in_same_day_is_409(client, db, clock):
     again = _punch(client, "check-in", meters=10)
     assert again.status_code == 409
     assert len(db.rows) == 1
-    assert db.locks and all(key == f"obys-clock:{BUSINESS['id']}:staff@example.com" for key in db.locks)
+    assert db.locks == [f"correction:{BUSINESS['id']}", f"obys-clock:{BUSINESS['id']}:staff@example.com"] * 2
 
 
 def test_check_out_without_check_in_is_409(client, db):

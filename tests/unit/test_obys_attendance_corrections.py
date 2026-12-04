@@ -60,7 +60,6 @@ class DB:
 @pytest.fixture
 def db(monkeypatch):
     db=DB()
-    monkeypatch.setattr(svc, "assert_month_open", AsyncMock())
     monkeypatch.setattr(svc.ws,'_clock_identity',lambda u:{'email':'me@example.com'})
     monkeypatch.setattr(svc.ws,'_clock_business',AsyncMock())
     monkeypatch.setattr(svc.ws,'_require_attendance_admin',lambda u:None)
@@ -89,7 +88,8 @@ async def test_transaction_effects(db,operation):
 @pytest.mark.parametrize('failure', ['payroll','stale','other_employee','pending','resubmit'])
 async def test_conflicts_rollback(db,failure):
     op='approve'
-    if failure=='payroll': db.fetch.return_value=[{'id':'p','payroll_month':'2026-11','status':'paid'}]
+    if failure=='payroll':
+        db.fetch.return_value=[{'id':'p','payroll_month':'2026-11','status':'paid','employee_name':'직원'}]
     if failure=='stale': db.record['break_minutes']=30
     if failure=='other_employee':
         op='create'; db.record['employee_email']='other@example.com'

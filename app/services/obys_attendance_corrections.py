@@ -7,7 +7,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 from pydantic import BaseModel, Field, model_validator
 from app.api import obys_workspaces as ws
-from app.services.obys_attendance_month_close import assert_month_open
+from app.services.obys_attendance_month_close import assert_month_open, lock
 
 
 class CorrectionIn(BaseModel):
@@ -131,7 +131,7 @@ async def run(user, business_id, operation, *, record_id=None, correction_id=Non
                     tenant, business_id, manager, identity["email"])
                 return {"items": [ws._json_value(dict(r)) for r in rows]}
             # Serialize requests/decisions within the business, including weekly totals.
-            await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", "correction:" + business_id)
+            await lock(conn, business_id)
             request = None
             if operation == "create_new":
                 request = await create_new_entry(conn, tenant, business_id, identity, payload)
@@ -185,19 +185,11 @@ async def run(user, business_id, operation, *, record_id=None, correction_id=Non
 
 async def approve(conn, tenant, business_id, record_id, record, request, before):
     requested = CorrectionIn(**decoded(request["requested"]), reason=request["reason"])
-    await assert_month_open(conn, business_id, record["work_date"], requested.work_date)
+    await assert_month_open(
+        conn, business_id, record["work_date"], requested.work_date,
+        tenant=tenant, employee_emails=(record["employee_email"],), include_payroll_impact=True)
     if attendance_revision(before) != attendance_revision(request["original"]):
         raise HTTPException(409, "원본 근태가 변경되었습니다. 새 정정 버전으로 신청하십시오")
-    months = sorted({record["work_date"].strftime("%Y-%m"), requested.work_date.strftime("%Y-%m")})
-    # Payroll writes acquire the same business lock via a DB trigger.
-    # This fences confirmation/inserts without blocking other businesses.
-    locked = await conn.fetch(
-        "SELECT id,payroll_month,status FROM yeoljeong_payroll_statements WHERE tenant_id=$1 AND business_id=$2 "
-        "AND lower(employee_email)=$3 AND left(payroll_month,7)=ANY($4::text[]) "
-        "AND status IN ('confirmed','paid') AND deleted_at IS NULL FOR UPDATE",
-        tenant, business_id, email(request["employee_email"]), months)
-    if locked:
-        raise HTTPException(409, {"reason": "마감 근태 변경은 급여 정정 버전이 필요합니다", "payroll_impact": ws._json_value([dict(r) for r in locked]), "months": months})
     if await conn.fetchval(
         "SELECT EXISTS(SELECT 1 FROM yeoljeong_attendance_records WHERE business_id=$1 "
         "AND lower(employee_email)=$2 AND work_date=$3 AND id<>$4 AND deleted_at IS NULL)",
@@ -213,7 +205,8 @@ async def approve(conn, tenant, business_id, record_id, record, request, before)
 
 
 async def create_request(conn, tenant, business_id, record_id, identity, payload, before):
-    await assert_month_open(conn, business_id, before["work_date"], payload.work_date)
+    await assert_month_open(conn, business_id, before["work_date"], payload.work_date,
+                            tenant=tenant, employee_emails=(identity["email"],))
     if await conn.fetchval("SELECT EXISTS(SELECT 1 FROM obys_attendance_corrections WHERE business_id=$1 AND record_id=$2 AND status='pending')", business_id, record_id):
         raise HTTPException(409, "처리 대기 중인 정정 요청이 있습니다")
     if payload.supersedes_id:
@@ -236,7 +229,8 @@ NEW_ENTRY_STATUS = {"approve": "approved", "reject": "rejected", "withdraw": "wi
 
 async def create_new_entry(conn, tenant, business_id, identity, payload):
     """원본 근태 없는 신규 근무 신청. 신청자는 항상 로그인 직원 본인이다."""
-    await assert_month_open(conn, business_id, payload.work_date)
+    await assert_month_open(conn, business_id, payload.work_date,
+                            tenant=tenant, employee_emails=(identity["email"],))
     if await conn.fetchval(
         "SELECT EXISTS(SELECT 1 FROM yeoljeong_attendance_records WHERE business_id=$1 "
         "AND lower(employee_email)=$2 AND work_date=$3 AND start_at=$4 AND deleted_at IS NULL)",
@@ -273,16 +267,9 @@ async def decide_new_entry(conn, tenant, business_id, operation, request, identi
 
 async def approve_new_entry(conn, tenant, business_id, request, approver):
     requested = NewEntryIn(**decoded(request["requested"]), reason=request["reason"])
-    await assert_month_open(conn, business_id, requested.work_date)
     applicant = email(request["employee_email"])
-    month = requested.work_date.strftime("%Y-%m")
-    locked = await conn.fetch(
-        "SELECT id,payroll_month,status FROM yeoljeong_payroll_statements WHERE tenant_id=$1 AND business_id=$2 "
-        "AND lower(employee_email)=$3 AND left(payroll_month,7)=ANY($4::text[]) "
-        "AND status IN ('confirmed','paid') AND deleted_at IS NULL FOR UPDATE",
-        tenant, business_id, applicant, [month])
-    if locked:
-        raise HTTPException(409, {"reason": "마감 근태 변경은 급여 정정 버전이 필요합니다", "payroll_impact": ws._json_value([dict(r) for r in locked]), "months": [month]})
+    await assert_month_open(conn, business_id, requested.work_date,
+                            tenant=tenant, employee_emails=(applicant,), include_payroll_impact=True)
     profile = await conn.fetchrow(
         "SELECT employee_name,branch,hourly_wage FROM yeoljeong_attendance_records WHERE business_id=$1 "
         "AND lower(employee_email)=$2 ORDER BY created_at DESC LIMIT 1", business_id, applicant)

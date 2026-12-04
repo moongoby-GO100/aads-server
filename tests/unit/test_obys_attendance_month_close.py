@@ -19,7 +19,7 @@ class DB:
         self.history = []
         self.pending = 0
         self.open = 0
-        self.payroll = False
+        self.payroll = []
         self.records = [{'id': 'r1', 'employee_email': 'me@x.test', 'work_date': date(2025, 1, 5), 'status': 'pending'}]
         self.queries = []
         self.closed = set()
@@ -40,8 +40,6 @@ class DB:
         self.queries.append((sql, args))
         if 'count(*) FROM obys_attendance_corrections' in sql:
             return self.pending
-        if 'yeoljeong_payroll_statements' in sql:
-            return self.payroll
         if 'FROM obys_attendance_month_closes' in sql:
             return next((month for month in args[1] if (args[0], month) in self.closed), None)
         raise AssertionError(sql)
@@ -50,17 +48,31 @@ class DB:
         self.queries.append((sql, args))
         if 'AS unapproved_records' in sql:
             return dict(records=len(self.records), open_records=self.open,
-                        unapproved_records=sum(r['status'] not in ('approved', 'rejected') for r in self.records))
+                        unapproved_records=sum(r['status'] not in ('approved', 'rejected')
+                                               and r['employee_email'] not in args[3] for r in self.records))
         if 'FROM obys_attendance_month_closes' in sql:
             return next((r for r in self.history if r['status'] == 'confirmed'), None)
         raise AssertionError(sql)
 
     async def fetch(self, sql, *args):
         self.queries.append((sql, args))
+        if 'FROM yeoljeong_payroll_statements' in sql:
+            assert "tenant_id=$1 AND business_id=$2 AND left(payroll_month,7)=ANY($3::text[])" in sql
+            assert "status IN ('confirmed','paid') AND deleted_at IS NULL" in sql
+            assert "NULLIF(btrim(statement_payload->>'superseded_by'),'') IS NULL" in sql
+            assert "lower(btrim(employee_email))=ANY($4::text[])" in sql
+            tenant, business, months, emails = args
+            matches = [r for r in self.payroll if r['tenant_id'] == tenant and r['business_id'] == business
+                       and r['payroll_month'][:7] in months and r['status'] in ('confirmed', 'paid')
+                       and not r.get('deleted_at') and r['employee_email']
+                       and not r.get('statement_payload', {}).get('superseded_by', '').strip()
+                       and (emails is None or r['employee_email'] in emails)]
+            return sorted(matches, key=lambda row: (row['employee_email'], row['status'] != 'paid'))
         if sql.startswith('SELECT * FROM obys_attendance_month_closes'):
             return self.history
         if sql.startswith('UPDATE yeoljeong_attendance_records'):
-            rows = [r for r in self.records if r['status'] not in ('approved', 'rejected')]
+            rows = [r for r in self.records if r['status'] not in ('approved', 'rejected')
+                    and r['employee_email'] not in args[3]]
             for r in rows:
                 r['status'] = 'approved'
             return rows
@@ -120,12 +132,12 @@ async def test_reopen_and_preserve_history(db):
     with pytest.raises(HTTPException) as err:
         await svc.reopen(db, 'tenant', 'biz', '2025-01', {}, ' ')
     assert err.value.status_code == 400
-    db.payroll = True
-    with pytest.raises(HTTPException, match='확정된 급여명세'):
-        await svc.reopen(db, 'tenant', 'biz', '2025-01', {}, '정정')
-    db.payroll = False
+    db.payroll = [dict(id='p1', tenant_id='tenant', business_id='biz', payroll_month='2025-01', status='paid',
+                       employee_email='me@x.test', employee_name='직원')]
     result = await svc.reopen(db, 'tenant', 'biz', '2025-01', {}, '정정')
     assert result['status'] == 'open' and result['history'][0]['status'] == 'reopened'
+    assert result['payroll_locked_employees'] == [
+        {'employee_email': 'me@x.test', 'employee_name': '직원', 'status': 'paid'}]
     assert db.history[0]['version'] == 2 and db.records[0]['status'] == 'approved'
     await svc.confirm(db, 'tenant', 'biz', '2025-01', {}, 0)
     assert len(db.history) == 2
@@ -136,6 +148,16 @@ async def test_reopen_open_month(db):
     with pytest.raises(HTTPException) as err:
         await svc.reopen(db, 'tenant', 'biz', '2025-01', {}, '정정')
     assert err.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_confirm_only_auto_approves_records_without_payroll_lock(db):
+    db.records.append(dict(db.records[0], id='r2', employee_email='other@x.test'))
+    db.payroll = [dict(id='p1', tenant_id='tenant', business_id='biz', payroll_month='2025-01',
+                       status='confirmed', employee_email='me@x.test', employee_name='직원')]
+    await svc.confirm(db, 'tenant', 'biz', '2025-01', {}, 1)
+    assert [r['status'] for r in db.records] == ['pending', 'approved']
+    assert db.history[0]['snapshot']['auto_approved_ids'] == ['r2']
 
 
 @pytest.mark.asyncio
@@ -151,7 +173,8 @@ async def test_fence_dates_business_and_advisory_lock(db):
 
 
 @pytest.mark.parametrize('fn', [ws.create_attendance_record, ws.update_attendance_record, ws.delete_attendance_record,
-    ws.apply_attendance_absence, ws.attendance_check_out, ws._save_work_schedule, ws.delete_work_schedule,
+    ws.apply_attendance_absence, ws.attendance_check_in, ws.attendance_check_out,
+    ws._save_work_schedule, ws.delete_work_schedule,
     ws._retire_excluded_schedule_days, corrections.create_request, corrections.create_new_entry,
     corrections.approve, corrections.approve_new_entry])
 def test_every_write_uses_fence(fn):
@@ -206,15 +229,10 @@ def test_payroll_unreadable_month_store(monkeypatch):
 async def test_closed_month_writes_rejected(db, monkeypatch, operation):
     db.closed.add(('biz', '2025-01'))
     db.close = AsyncMock()
-    original_fetchval = db.fetchval
-    async def fetchval(sql, *args):
-        if sql.startswith('SELECT work_date FROM'):
-            return date(2025, 1, 5)
-        return await original_fetchval(sql, *args)
-    db.fetchval = fetchval
     original_fetchrow = db.fetchrow
     async def fetchrow(sql, *args):
-        if 'SELECT employee_email,work_date FROM yeoljeong_attendance_records' in sql:
+        if sql.startswith(('SELECT employee_email,work_date FROM yeoljeong_attendance_records',
+                           'SELECT employee_email,work_date FROM yeoljeong_work_schedules')):
             return {'employee_email': 'me@x.test', 'work_date': date(2025, 1, 5)}
         return await original_fetchrow(sql, *args)
     db.fetchrow = fetchrow
@@ -222,6 +240,7 @@ async def test_closed_month_writes_rejected(db, monkeypatch, operation):
     monkeypatch.setattr(ws, '_business', AsyncMock(return_value={'id': 'biz', 'name': '사업자'}))
     monkeypatch.setattr(ws, '_schedule_business', AsyncMock())
     monkeypatch.setattr(ws.upload_svc, '_connect', AsyncMock(return_value=db))
+    monkeypatch.setattr(ws.upload_svc, '_tenant', lambda user: 'tenant')
     payload = ws.AttendanceRecordIn(employee_email='me@x.test', employee_name='직원', work_date='2025-01-05',
                                     start_at='09:00', end_at='18:00', break_minutes=60)
     schedule = ws.WorkScheduleIn(employee_email='me@x.test', employee_name='직원', work_date='2025-01-05',
@@ -254,14 +273,16 @@ async def test_closed_month_requests_rejected(db, operation):
     db.closed.add(('biz', '2025-01'))
     values = dict(work_date='2025-01-05', start_at='09:00', end_at='18:00', break_minutes=60, reason='누락')
     payload = corrections.CorrectionIn(**values)
-    request = {'requested': json.loads(payload.model_dump_json(exclude={'reason', 'supersedes_id'})), 'reason': '누락'}
+    request = {'requested': json.loads(payload.model_dump_json(exclude={'reason', 'supersedes_id'})),
+               'reason': '누락', 'employee_email': 'me@x.test'}
     with pytest.raises(HTTPException) as err:
         if operation == 'create_request':
-            await corrections.create_request(db, 'tenant', 'biz', 'r1', {}, payload, {'work_date': '2025-02-05'})
+            await corrections.create_request(db, 'tenant', 'biz', 'r1', {'email': 'me@x.test'}, payload, {'work_date': '2025-02-05'})
         elif operation == 'create_new':
-            await corrections.create_new_entry(db, 'tenant', 'biz', {}, corrections.NewEntryIn(**values))
+            await corrections.create_new_entry(db, 'tenant', 'biz', {'email': 'me@x.test'}, corrections.NewEntryIn(**values))
         elif operation == 'approve':
-            await corrections.approve(db, 'tenant', 'biz', 'r1', {'work_date': date(2025, 2, 5)}, request, {})
+            await corrections.approve(db, 'tenant', 'biz', 'r1',
+                                      {'work_date': date(2025, 2, 5), 'employee_email': 'me@x.test'}, request, {})
         else:
             await corrections.approve_new_entry(db, 'tenant', 'biz', request, 'admin@x.test')
     assert err.value.status_code == 409

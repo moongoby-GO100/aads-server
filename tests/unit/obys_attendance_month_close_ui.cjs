@@ -27,8 +27,16 @@ const button=(el,label)=>el.children.find(e=>e.tag==='button'&&e.textContent===l
  button(a,'반려').onclick();await flush();assert(writes[2].path.endsWith('/reject'));assert.equal(writes[2].payload.reason,'시간 변경');
  reset();status.blockers.open_records=1;x=await setup();assert(button(x.bar,'이 달 확정').disabled);assert(button(x.bar,'퇴근 누락 1건'));
  reset();x=await setup();button(x.bar,'이 달 확정').onclick();await flush();assert.equal(writes[0].payload.expected_unapproved,3);
- mode='409';button(x.bar,'이 달 확정').onclick();await flush();assert(x.bar.children.some(e=>e.textContent?.includes('새로 고침')));assert(ui.failure({status:409,message:'충돌'}).includes('확정 해제'));
- reset();status.status='confirmed';x=await setup();assert(button(x.bar,'확정 해제'));assert(!button(x.bar,'이 달 확정'));x.day.onclick();assert(!x.panel.children.some(e=>e.tag==='button'));button(x.bar,'확정 해제').onclick();await flush();assert(writes[0].path.endsWith('/reopen'));
+ mode='409';button(x.bar,'이 달 확정').onclick();await flush();
+ const error=x.bar.children.find(e=>e.textContent?.startsWith('확정 대상 변경'));
+ assert(error?.textContent.includes('새로 고침'));
+ assert(!error.textContent.includes('관리자에게'));
+ assert(ui.failure({status:409,message:'충돌'}).includes('확정 해제'));
+ reset();status.status='confirmed';status.payroll_locked_employees=[{employee_name:'직원 A',status:'paid'},{employee_name:'직원 B',status:'confirmed'}];
+ x=await setup();
+ const notice=x.bar.children.findIndex(e=>e.textContent?.includes('직원 A (지급), 직원 B (확정)'));
+ assert(notice>=0 && notice<x.bar.children.indexOf(button(x.bar,'확정 해제')));
+ assert(!button(x.bar,'이 달 확정'));x.day.onclick();assert(!x.panel.children.some(e=>e.tag==='button'));button(x.bar,'확정 해제').onclick();await flush();assert(writes[0].path.endsWith('/reopen'));
  reset();x=await setup('viewer');assert(!button(x.bar,'이 달 확정'));assert(!button(x.bar,'확정 해제'));x.day.onclick();assert(!x.panel.children.some(e=>e.tag==='button'));
  const html=fs.readFileSync('app/static/apps/obys/admin.html','utf8');assert(!html.includes('ObysAttendanceCorrections.mount'));assert(html.includes('ObysAttendanceMonthClose.mount'));assert(html.includes('const rows=personalAll.filter'));assert.equal(ui.allowed({...status,can_confirm:true,blockers:{pending_requests:0,open_records:0}},'2026-12','2026-12-01'),false);
  console.log('PASS month close calendar UI');

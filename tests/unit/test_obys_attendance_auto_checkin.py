@@ -206,11 +206,13 @@ def checkin_api(geofence_api):
         _clock_now=lambda: datetime(2026, 11, 30, 9, tzinfo=ZoneInfo("Asia/Seoul")), time=time,
         run_in_threadpool=AsyncMock(return_value=True), finance_svc=SimpleNamespace(attendance_employee_allowed=None),
         _clock_lock=AsyncMock(), _clock_judge=AsyncMock(return_value=(branches[0], "consented", verdict)),
+        assert_month_open=AsyncMock(),
         _attendance_audit=AsyncMock(), ATTENDANCE_CLOCK_COLUMNS="test-columns",
         _clock_response=lambda business, row, verdict: {"record": row},
         asyncpg=SimpleNamespace(UniqueViolationError=type("UniqueViolationError", (Exception,), {})),
     )
     scope["upload_svc"]._actor = lambda u: u["email"]
+    scope["upload_svc"]._tenant = lambda u: "tenant"
     source = ast.parse((ROOT / "app/api/obys_workspaces.py").read_text())
     nodes = [n for n in source.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
              and n.name in {"attendance_check_in", "_clock_memo", "_clock_audit"}]

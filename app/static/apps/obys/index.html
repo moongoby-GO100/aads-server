@@ -14206,7 +14206,7 @@
           result.succeeded += 1;
           state.shifts = state.shifts.filter(item => item.id !== shift.id);
         } catch (error) {
-          if (Number(error?.status) === 409) {
+          if (Number(error?.status) === 409 && error?.message === "같은 직원·근무일·시작시각 근태가 이미 있습니다") {
             result.succeeded += 1;
             result.duplicate += 1;
             state.shifts = state.shifts.filter(item => item.id !== shift.id);

@@ -112,6 +112,8 @@ class Connection:
         yield
 
     async def fetch(self, sql, business, *args):
+        if "FROM yeoljeong_payroll_statements" in sql:
+            return []
         if "UPDATE yeoljeong_work_schedules SET deleted_at" in sql:
             emails, start, end, weekdays = args
             retired = []
@@ -159,7 +161,8 @@ class Connection:
             return dict(zip(keys, args))
         assert "WHERE business_id=$1 AND id=$2 AND deleted_at IS NULL" in sql
         row = next(
-            (r for r in self.rows if r["business_id"] == args[0] and r["id"] == args[1]), None
+            (r for r in self.rows if r["business_id"] == args[0] and r["id"] == args[1]
+             and not r.get("deleted_at")), None
         )
         if row is not None and sql.lstrip().startswith("UPDATE"):
             keys = ("employee_email", "employee_email_masked", "employee_name", "branch",
@@ -168,12 +171,8 @@ class Connection:
         return row
 
     async def fetchval(self, sql, *args):
-        if 'FROM obys_attendance_month_closes' in sql:
-            return None
-        assert 'SELECT work_date FROM yeoljeong_work_schedules' in sql
-        row = next((r for r in self.rows if r['business_id'] == args[0] and r['id'] == args[1]
-                    and not r.get('deleted_at')), None)
-        return row['work_date'] if row else None
+        assert 'FROM obys_attendance_month_closes' in sql
+        return None
 
     async def execute(self, *args):
         return "INSERT 0 1"
