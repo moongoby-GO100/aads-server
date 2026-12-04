@@ -202,9 +202,11 @@ async def disable_spent(conn, tenant_id, session_id):
     await conn.execute(
         """UPDATE session_auto_approve_policies
            SET enabled=false, disabled_at=now(),
-               disabled_reason=CASE WHEN expires_at <= now() THEN 'expired' ELSE 'count_exhausted' END
+               disabled_reason=CASE WHEN expires_at IS NOT NULL AND expires_at <= now()
+                                    THEN 'expired' ELSE 'count_exhausted' END
            WHERE tenant_id=$1::uuid AND session_id=$2::uuid AND enabled
-             AND (expires_at <= now() OR (max_count IS NOT NULL AND used_count >= max_count))""",
+             AND ((expires_at IS NOT NULL AND expires_at <= now())
+                  OR (max_count IS NOT NULL AND used_count >= max_count))""",
         tenant_id, session_id,
     )
 
@@ -213,7 +215,8 @@ async def consume_policy(conn, tenant_id, policy_id):
     """Reserve one approval atomically; callers commit it with the card decision."""
     return await conn.fetchrow(
         """UPDATE session_auto_approve_policies SET used_count=used_count+1
-           WHERE tenant_id=$1::uuid AND id=$2::uuid AND enabled AND expires_at > now()
+           WHERE tenant_id=$1::uuid AND id=$2::uuid AND enabled
+             AND (expires_at IS NULL OR expires_at > now())
              AND (max_count IS NULL OR used_count < max_count)
            RETURNING *""", tenant_id, policy_id,
     )
@@ -238,7 +241,8 @@ async def apply_policy(conn, request_id, tenant_id, session_id):
         policy = await conn.fetchrow(
             """SELECT * FROM session_auto_approve_policies
                WHERE tenant_id=$1::uuid AND session_id=$2::uuid AND enabled
-                 AND expires_at > now() AND (max_count IS NULL OR used_count < max_count)""",
+                 AND (expires_at IS NULL OR expires_at > now())
+                 AND (max_count IS NULL OR used_count < max_count)""",
             tenant_id, session_id,
         )
         if not policy:
@@ -280,14 +284,21 @@ async def read_policy(conn, tenant_id, session_id):
     exclusions = result.get("excluded_categories", DEFAULT_EXCLUSIONS)
     effective_exclusions = _effective_exclusions(exclusions)
     allowed = [category for category in SELECTABLE_CATEGORIES if category not in effective_exclusions]
-    seconds = max(0, int((result["expires_at"] - datetime.now(timezone.utc)).total_seconds())) if row else 0
+    unlimited_time = row is not None and result["expires_at"] is None
+    seconds = 0
+    if row:
+        seconds = None if unlimited_time else max(
+            0, int((result["expires_at"] - datetime.now(timezone.utc)).total_seconds())
+        )
     unlimited = row is not None and result["max_count"] is None
     remaining = 0
     if row:
         remaining = None if unlimited else max(0, result["max_count"] - result["used_count"])
     result.update(
-        enabled=bool(result.get("enabled") and seconds > 0 and (remaining is None or remaining > 0)),
+        enabled=bool(result.get("enabled") and (seconds is None or seconds > 0)
+                     and (remaining is None or remaining > 0)),
         unlimited=unlimited,
+        unlimited_time=unlimited_time,
         remaining_count=remaining, remaining_seconds=seconds,
         excluded_categories=[category for category in exclusions
                              if category not in (OPT_IN_MARKER, OPT_IN_V2_MARKER)],
@@ -317,7 +328,9 @@ async def put_policy(conn, tenant_id, session_id, user_id, *, enabled, hours, ma
             """INSERT INTO session_auto_approve_policies
                (tenant_id, session_id, enabled, expires_at, max_count, created_by,
                 excluded_categories, disabled_at, disabled_reason)
-               VALUES ($1::uuid,$2::uuid,$3,now()+make_interval(hours => $4::int),$5,$6,$7::text[],
+               VALUES ($1::uuid,$2::uuid,$3,
+                       CASE WHEN $4::int IS NULL THEN NULL ELSE now()+make_interval(hours => $4::int) END,
+                       $5,$6,$7::text[],
                        CASE WHEN $3 THEN NULL ELSE now() END,
                        CASE WHEN $3 THEN NULL ELSE 'manual' END)
                ON CONFLICT (tenant_id,session_id) DO UPDATE

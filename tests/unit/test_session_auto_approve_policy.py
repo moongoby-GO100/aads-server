@@ -85,7 +85,8 @@ class DB:
         result = dict(row)
         if 'excluded_categories' in result:
             result['excluded_categories'] = json.loads(result['excluded_categories'])
-            result['expires_at'] = datetime.fromtimestamp(result['expires_at'], timezone.utc)
+            if result['expires_at'] is not None:
+                result['expires_at'] = datetime.fromtimestamp(result['expires_at'], timezone.utc)
         return result
 
     async def fetchval(self, sql, *args):
@@ -382,6 +383,69 @@ def test_api_unlimited_policy_preserves_creation_record(monkeypatch):
     assert grant['expires_at'] == NOW + 24 * 3600
     assert client.put(url, json={'max_count': None, 'hours': 25}).status_code == 422
     assert client.delete(url).json()['enabled'] is False
+
+
+def test_api_unlimited_time_and_count_approves_until_manual_delete(monkeypatch):
+    db = DB()
+    client = api_client(monkeypatch, db, {'auth_type': 'human_session', 'user_id': 'ceo', 'is_admin': True})
+    url = f'/api/v1/chat/sessions/{SESSION}/auto-approve-policy'
+    assert client.get(url).json()['unlimited_time'] is False
+    response = client.put(url, json={'hours': None, 'max_count': None})
+    assert response.status_code == 200, response.text
+    grant = response.json()
+    assert db.grant_state(grant['id'])['expires_at'] is None
+    for result in (grant, client.get(url).json()):
+        assert result['enabled'] is True
+        assert result['unlimited_time'] is True
+        assert result['remaining_seconds'] is None
+        assert result['remaining_count'] is None
+    for _ in range(101):
+        assert run(policy.apply_policy(db, db.card(), TENANT, SESSION))['decision'] == 'approved'
+    run(policy.disable_spent(db, TENANT, SESSION))
+    assert db.grant_state(grant['id'])['enabled']
+    assert db.grant_state(grant['id'])['disabled_reason'] is None
+    result = client.delete(url).json()
+    assert result['enabled'] is False and result['disabled_reason'] == 'manual'
+    assert result['unlimited_time'] is True and result['remaining_seconds'] is None
+    card = db.card()
+    assert run(policy.apply_policy(db, card, TENANT, SESSION)) is None
+    assert db.state(card)['decision'] == 'pending'
+
+
+def test_unlimited_time_finite_count_still_exhausts(monkeypatch):
+    db = DB()
+    client = api_client(monkeypatch, db, {'auth_type': 'human_session', 'user_id': 'ceo', 'is_admin': True})
+    url = f'/api/v1/chat/sessions/{SESSION}/auto-approve-policy'
+    grant = client.put(url, json={'hours': None, 'max_count': 20}).json()
+    db.db.execute('UPDATE session_auto_approve_policies SET used_count=19 WHERE id=?', (grant['id'],))
+    assert run(policy.apply_policy(db, db.card(), TENANT, SESSION))['decision'] == 'approved'
+    result = client.get(url).json()
+    assert result['enabled'] is False and result['disabled_reason'] == 'count_exhausted'
+    assert result['unlimited_time'] is True and result['remaining_seconds'] is None
+
+
+@pytest.mark.parametrize(('payload', 'hours'), [({}, 1), ({'hours': 1}, 1),
+                                             ({'hours': 8}, 8), ({'hours': 24}, 24)])
+def test_api_finite_hours_and_default(monkeypatch, payload, hours):
+    db = DB()
+    client = api_client(monkeypatch, db, {'auth_type': 'human_session', 'user_id': 'ceo', 'is_admin': True})
+    url = f'/api/v1/chat/sessions/{SESSION}/auto-approve-policy'
+    response = client.put(url, json=payload)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert db.grant_state(result['id'])['expires_at'] == NOW + hours * 3600
+    assert result['unlimited_time'] is False and result['remaining_seconds'] > 0
+    assert client.put(url, json={'hours': 12}).status_code == 422
+
+
+def test_unlimited_time_migration_and_card_expiry_guards():
+    migration = Path('migrations/20261205_session_auto_approve_unlimited_time.sql').read_text()
+    verify = Path('migrations/20261205_session_auto_approve_unlimited_time.verify.sql').read_text()
+    assert 'ALTER COLUMN expires_at DROP NOT NULL' in migration
+    assert "attname = 'expires_at'" in verify and 'NOT attnotnull' in verify
+    source = Path('app/services/session_auto_approve_policy.py').read_text()
+    assert "AND decision='pending' AND expires_at > now() FOR UPDATE" in source
+    assert "AND r.decision='approved' AND r.expires_at > now()" in source
 
 
 @pytest.mark.parametrize(('payload', 'limit'), [
@@ -824,9 +888,10 @@ def test_high_next_step_requires_explicit_category(tool, reason, category, mode)
         'write_remote_file', 'patch_remote_file', 'run_remote_command', 'pc_execute', 'device_command',
     )),
 ])
-def test_high_next_step_unknown_stays_pending_with_allow_all(tool, reason, risk):
+@pytest.mark.parametrize('hours,max_count', [(1, 50), (None, None)])
+def test_high_next_step_unknown_stays_pending_with_allow_all(tool, reason, risk, hours, max_count):
     db = DB()
-    grant = run(policy.put_policy(db, TENANT, SESSION, 'ceo', enabled=True, hours=1, max_count=50,
+    grant = run(policy.put_policy(db, TENANT, SESSION, 'ceo', enabled=True, hours=hours, max_count=max_count,
                                   excluded_categories=[], allow_all=True))
     scope = {'policy_tool': 'deploy_safe', 'policy_tool_raw': tool}
     if reason is not None:
