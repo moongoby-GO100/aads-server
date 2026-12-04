@@ -762,6 +762,12 @@ def test_manual_attendance_save_feedback_calendar_record_and_single_person():
     assert 'id="attendanceManualStatus">${esc(state.attendanceManualNotice||"")}</p>' in html
     assert "저장 완료 · " in html and '"(익일)"' in html and "아래 표와 출근 달력에 표시됩니다" in html
     # 근무표가 없어도 기록이 있으면 달력에 기록 시각을 보여준다.
-    assert '(r?`기록 ${attendanceTimeV41(raw(r).check_in_at||raw(r).start_at)}' in html
+    # 2f79f6ac 이후 기록 분기 안에 '결근(대표 확인)' 반려만 '결근'으로 보이는 조건이 들어갔다.
+    # 기록 시각 표시는 그 조건의 else 쪽에 그대로 남아 있어야 한다(동작 검증은
+    # test_obys_attendance_calendar_no_schedule.py 가 node 로 실제 렌더해 확인한다).
+    assert (
+        '(r?(raw(r).status==="rejected"&&raw(r).memo==="결근(대표 확인)"?"결근":'
+        '`기록 ${attendanceTimeV41(raw(r).check_in_at||raw(r).start_at)}'
+    ) in html
     # 기록 이메일은 마스킹되므로, 이름이 유일할 때만 같은 사람으로 잇는다(동명이인은 분리 유지).
     assert "sameName.length===1&&approvedPeople.filter(" in html
