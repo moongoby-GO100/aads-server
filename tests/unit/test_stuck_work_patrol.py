@@ -23,7 +23,7 @@ SESSION = str(UUID(int=20))
 
 SOURCES = {
     "approval": "approvals", "expiring_approval": "approvals", "document": "documents",
-    "runner_job": "runner_jobs", "deploy": "deploys", "todo": "todos",
+    "runner_job": "runner_jobs", "deploy": "deploys", "milestone": "milestones", "todo": "todos",
 }
 
 
@@ -40,6 +40,7 @@ def item(kind, **overrides):
         "document": {"state": "draft", "verdict": "attempt_failed", "doc_tier": "D2", "review_id": 42},
         "runner_job": {"has_followup": False, "instruction": "TITLE: 작업"},
         "deploy": {"status": "running"},
+        "milestone": {"goal_title": "목표", "stalled_at": NOW - timedelta(hours=25)},
         "todo": {"metadata": {"priority": "P1"}, "nudge_last_at": None},
     }
     return {**row, **extras[kind], **overrides}
@@ -173,13 +174,19 @@ async def test_priority_and_one_notice_for_overlapping_approval_kinds(conn):
         query = patrol._SCANS[SOURCES[kind]]
         conn.rows.setdefault(query, []).append(item(kind))
     conn.rows[patrol._TODOS].append(item("todo", item_id="p0", metadata={"priority": "P0"}))
+    conn.rows[patrol._DOCUMENTS].append(item("document", item_id="p2-document", priority="P2"))
+    conn.rows[patrol._MILESTONES].extend([
+        item("milestone", item_id="p1-milestone", priority="P1"),
+        item("milestone", item_id="p3-milestone", priority="P3"),
+    ])
     conn.rows[patrol._APPROVALS][-1]["action_type"] = "next_step"
 
     rows, _ = await patrol._scan(conn, NOW, (False, set()))
     assert [r["item_id"] for r in rows] == [
-        "p0", "approval", "expiring_approval", "document", "deploy", "runner_job", "todo",
+        "p0", "p1-milestone", "todo", "p2-document", "p3-milestone",
+        "approval", "expiring_approval", "document", "deploy", "runner_job", "milestone",
     ]
-    notice = patrol._message(rows[2], NOW)
+    notice = patrol._message(next(r for r in rows if r["kind"] == "expiring_approval"), NOW)
     assert "만료까지 120분" in notice
     assert notice.count("\n") == 2
 
@@ -244,15 +251,15 @@ async def test_global_flag_off_overrides_enabled_session(conn, monkeypatch, deli
 
 
 @pytest.mark.asyncio
-async def test_disabled_resolved_recipient_is_skipped_and_missing_setting_defaults_on(conn, delivery):
-    now = datetime.now(UTC)
+@pytest.mark.parametrize("kind", ["deploy", "milestone"])
+async def test_disabled_resolved_recipient_is_skipped_and_missing_setting_defaults_on(conn, delivery, kind):
     other_session = UUID(int=21)
     conn.settings[TENANT, UUID(SESSION)] = False
     conn.settings[UUID(int=11), other_session] = False
-    conn.rows[patrol._DEPLOYS] = [
-        item("deploy", item_id="direct", status="blocked", stalled_at=now),
-        item("deploy", item_id="fallback", session_id=None, status="blocked", stalled_at=now),
-        item("deploy", item_id="enabled", session_id=str(other_session), status="blocked", stalled_at=now),
+    conn.rows[patrol._SCANS[SOURCES[kind]]] = [
+        item(kind, item_id="direct"),
+        item(kind, item_id="fallback", session_id=None),
+        item(kind, item_id="enabled", session_id=str(other_session)),
     ]
 
     with capture_logs() as logs:
@@ -263,6 +270,23 @@ async def test_disabled_resolved_recipient_is_skipped_and_missing_setting_defaul
     assert [message["session_id"] for message in conn.messages] == [str(other_session)]
     assert logs == [{"event": "stuck_work_patrol_cycle", "log_level": "info",
                      "detected": 3, "scheduled": 1, "skipped_disabled": 1}]
+
+
+@pytest.mark.asyncio
+async def test_milestone_delivery_prefers_goal_owner_and_falls_back_to_project_owner(conn):
+    goal_owner = str(UUID(int=21))
+    milestone = item("milestone", item_id=str(UUID(int=42)), session_id=goal_owner, title="세부 작업")
+    fallback = item("milestone", item_id=str(UUID(int=43)), session_id=None)
+    conn.rows[patrol._MILESTONES] = [milestone, fallback]
+
+    async with conn.transaction():
+        rows, nudge_sessions = await patrol._scan(conn, NOW, (False, set()))
+        notices, _ = await patrol._prepare(conn, rows, NOW, limit=20, nudge_sessions=nudge_sessions)
+
+    assert [notice[0] for notice in notices] == [goal_owner, SESSION]
+    message = notices[0][1]
+    assert message.splitlines()[0] == "[멈춘 일] AADS · 멈춘 마일스톤 · 목표 / 세부 작업 · 1500분 경과"
+    assert message.endswith(f"직전 판단(ms:{milestone['item_id']}:state)과 막힌 이유, 다음 조치를 보고하세요.")
 
 
 @pytest.mark.asyncio
@@ -384,8 +408,109 @@ def test_deploy_scan_returns_recent_blocked_runs_without_a_newer_run():
     assert next(row["stalled_at"] for row in results if row["item_id"] == 4) == "2026-12-02 01:00:00"
 
 
+@pytest.fixture
+def milestone_scan_db():
+    # PostgreSQL 날짜·정규식 문법과 NULL을 건너뛰는 GREATEST를 SQLite에 맞춘다.
+    query = (patrol._MILESTONES.replace("::text", "").replace("btrim(", "trim(")
+             .replace("$1::timestamptz - interval '24 hours'", "datetime(:now, '-24 hours')")
+             .replace("substring(title FROM ", "priority_tag(title, "))
+
+    def priority_tag(title, pattern):
+        match = re.search(pattern, title)
+        return match.group(1) if match else None
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.row_factory = sqlite3.Row
+        db.create_function("greatest", 4, lambda *values: max((v for v in values if v is not None), default=None))
+        db.create_function("priority_tag", 2, priority_tag)
+        db.executescript("""
+            CREATE TABLE goals (id, tenant_id, project, status, owner_session_id, priority, title);
+            CREATE TABLE milestones (id, goal_id, tenant_id, project, status, updated_at, title);
+            CREATE TABLE work_items (milestone_id, goal_id, tenant_id, project, updated_at);
+            CREATE TABLE goal_task_links (milestone_id, tenant_id, task_type, task_id, link_state);
+            CREATE TABLE pipeline_jobs (job_id, tenant_id, project, updated_at);
+            CREATE TABLE project_handover_entries (tenant_id, project_key, entry_key, updated_at);
+        """)
+        yield db, query
+
+
+def test_milestone_scan_uses_latest_scoped_activity(milestone_scan_db):
+    db, query = milestone_scan_db
+    old = "2026-12-02 03:00:00"
+    latest_old = "2026-12-03 02:59:59"
+    boundary = "2026-12-03 03:00:00"
+    recent = "2026-12-03 03:00:01"
+    db.executemany("INSERT INTO goals VALUES (?, ?, ?, ?, ?, ?, ?)", [
+        (1, "tenant", "AADS", "active", SESSION, "P1", "목표"),
+        (2, "tenant", "AADS", "blocked", None, "P2", "막힌 목표"),
+        (3, "tenant", "AADS", "completed", SESSION, "P1", "완료된 목표"),
+    ])
+    db.executemany("INSERT INTO milestones VALUES (?, ?, ?, ?, ?, ?, ?)", [
+        ("scoped", 1, "tenant", "AADS", "in_progress", old, "마일스톤"),
+        ("blocked", 2, "tenant", "AADS", "blocked", old, "마일스톤"),
+        ("recent-milestone", 1, "tenant", "AADS", "in_progress", recent, "마일스톤"),
+        ("exactly-24h", 1, "tenant", "AADS", "in_progress", boundary, "마일스톤"),
+        ("recent-handover", 1, "tenant", "AADS", "in_progress", old, "마일스톤"),
+        ("recent-work", 1, "tenant", "AADS", "in_progress", old, "마일스톤"),
+        ("recent-runner", 1, "tenant", "AADS", "blocked", old, "마일스톤"),
+        ("done-goal", 3, "tenant", "AADS", "blocked", old, "마일스톤"),
+        ("pending", 1, "tenant", "AADS", "pending", old, "마일스톤"),
+        ("other-tenant", 1, "different", "AADS", "in_progress", old, "마일스톤"),
+        ("other-project", 1, "tenant", "OTHER", "in_progress", old, "마일스톤"),
+    ])
+    db.executemany("INSERT INTO work_items VALUES (?, ?, ?, ?, ?)", [
+        ("scoped", 1, "tenant", "AADS", latest_old),
+        ("scoped", 1, "different", "AADS", recent),
+        ("scoped", 1, "tenant", "OTHER", recent),
+        ("recent-work", 1, "tenant", "AADS", old),
+        ("recent-work", 1, "tenant", "AADS", recent),
+    ])
+    db.executemany("INSERT INTO goal_task_links VALUES (?, ?, ?, ?, ?)", [
+        ("scoped", "different", "pipeline_job", "other-tenant", "active"),
+        ("scoped", "tenant", "pipeline_job", "other-tenant", "active"),
+        ("scoped", "tenant", "pipeline_job", "other-project", "active"),
+        ("scoped", "tenant", "pipeline_job", "recent", "detached"),
+        ("scoped", "tenant", "chat_session", "recent", "active"),
+        ("recent-runner", "tenant", "pipeline_job", "older", "active"),
+        ("recent-runner", "tenant", "pipeline_job", "recent", "active"),
+    ])
+    db.executemany("INSERT INTO pipeline_jobs VALUES (?, ?, ?, ?)", [
+        ("other-tenant", "different", "AADS", recent),
+        ("other-project", "tenant", "OTHER", recent),
+        ("recent", "tenant", "AADS", recent),
+        ("older", "tenant", "AADS", old),
+    ])
+    db.executemany("INSERT INTO project_handover_entries VALUES (?, ?, ?, ?)", [
+        ("tenant", "AADS", "ms:recent-handover:state", recent),
+        ("different", "AADS", "ms:scoped:state", recent),
+        ("tenant", "OTHER", "ms:scoped:state", recent),
+        ("tenant", "AADS", "ms:scoped:note", recent),
+    ])
+
+    rows = db.execute(query, {"now": NOW.strftime("%F %T")}).fetchall()
+    assert [(r["item_id"], r["session_id"], r["stalled_at"]) for r in rows] == [
+        ("scoped", SESSION, latest_old), ("blocked", None, old),
+    ]
+
+
+def test_milestone_scan_keeps_highest_priorities_within_limit(milestone_scan_db):
+    db, query = milestone_scan_db
+    db.executemany("INSERT INTO goals VALUES (?, 'tenant', 'AADS', 'active', NULL, ?, '목표')", [
+        (1, "P2"), (2, " p0 "), (3, None),
+    ])
+    db.executemany("INSERT INTO milestones VALUES (?, ?, 'tenant', 'AADS', 'blocked', ?, ?)", [
+        *((f"p2-{i:03}", 1, "2026-12-01 03:00:00", "마일스톤") for i in range(500)),
+        ("p0", 2, "2026-12-02 03:00:00", "마일스톤"),
+        ("p1", 3, "2026-12-02 03:00:00", "[P1/M] 마일스톤"),
+    ])
+
+    rows = db.execute(query, {"now": NOW.strftime("%F %T")}).fetchall()
+    assert len(rows) == 500
+    assert [row["item_id"] for row in rows[:3]] == ["p0", "p1", "p2-000"]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("limit, expected", [(None, 10), ("2", 2), ("0", 0)])
+@pytest.mark.parametrize("limit, expected", [(None, 20), ("2", 2), ("0", 0)])
 async def test_cycle_caps_total_and_picks_most_urgent_per_resolved_session(conn, monkeypatch, delivery, limit, expected):
     if limit is not None:
         monkeypatch.setenv("STUCK_WORK_PATROL_MAX_PER_CYCLE", limit)
@@ -394,7 +519,7 @@ async def test_cycle_caps_total_and_picks_most_urgent_per_resolved_session(conn,
         item("deploy", item_id="less-urgent", status="blocked", stalled_at=now, session_id=None),
         item("deploy", item_id="urgent", status="blocked", stalled_at=now, priority="P0"),
         *[item("deploy", item_id=f"deploy-{i:02}", status="blocked", stalled_at=now,
-               session_id=str(UUID(int=100 + i))) for i in range(12)],
+               session_id=str(UUID(int=100 + i))) for i in range(22)],
     ]
     conn.rows[patrol._TODOS] = [item("todo", item_id="same-session-todo")]
     assert await patrol.run_stuck_work_patrol_cycle() == expected

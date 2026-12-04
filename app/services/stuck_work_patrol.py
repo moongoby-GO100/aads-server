@@ -23,7 +23,7 @@ _FLAG = "stuck_work_patrol"
 _QUERY_SECONDS = 5
 _CYCLE_SECONDS = 30
 _DAILY_LIMIT = 3
-_MAX_PER_CYCLE = 10
+_MAX_PER_CYCLE = 20
 _RETRY_AFTER = timedelta(minutes=60)
 _KST = ZoneInfo("Asia/Seoul")
 _send_tasks: dict[str, asyncio.Task] = {}
@@ -130,6 +130,36 @@ SELECT 'runner_job' AS kind, j.job_id AS item_id, j.tenant_id,
  LIMIT 500
 """
 
+_MILESTONES = r"""
+WITH activity AS (
+    SELECT 'milestone' AS kind, m.id::text AS item_id, m.tenant_id,
+           g.owner_session_id::text AS session_id, g.project, g.priority,
+           g.title AS goal_title, m.title,
+           GREATEST(m.updated_at, h.updated_at,
+               (SELECT max(w.updated_at) FROM work_items w
+                 WHERE w.milestone_id = m.id AND w.goal_id = g.id
+                   AND w.tenant_id = m.tenant_id AND w.project = g.project),
+               (SELECT max(j.updated_at) FROM goal_task_links l
+                 JOIN pipeline_jobs j ON j.job_id = l.task_id AND j.tenant_id = l.tenant_id
+                  AND j.project = g.project
+                 WHERE l.milestone_id = m.id AND l.tenant_id = m.tenant_id
+                   AND l.task_type = 'pipeline_job' AND l.link_state = 'active')
+           ) AS stalled_at
+      FROM milestones m
+      JOIN goals g ON g.id = m.goal_id AND g.tenant_id = m.tenant_id AND g.project = m.project
+      LEFT JOIN project_handover_entries h ON h.tenant_id = m.tenant_id AND h.project_key = g.project
+           AND h.entry_key = 'ms:' || m.id::text || ':state'
+     WHERE g.status IN ('active', 'blocked') AND m.status IN ('in_progress', 'blocked')
+)
+SELECT * FROM activity
+ WHERE stalled_at < $1::timestamptz - interval '24 hours'
+ ORDER BY CASE WHEN upper(btrim(priority)) IN ('P0', 'P1', 'P2', 'P3')
+               THEN upper(btrim(priority))
+               ELSE substring(title FROM '\[(P[0-3])(?:/(?:XS|S|M|L|XL))?\]') END NULLS LAST,
+          stalled_at, item_id
+ LIMIT 500
+"""
+
 _TODOS = r"""
 SELECT 'todo' AS kind, t.id::text AS item_id, s.tenant_id, s.id::text AS session_id,
        w.project_key AS project, t.title, t.metadata, t.updated_at AS stalled_at,
@@ -188,12 +218,14 @@ _SCANS = {
     "documents": _DOCUMENTS,
     "runner_jobs": _RUNNER_JOBS,
     "deploys": _DEPLOYS,
+    "milestones": _MILESTONES,
     "todos": _TODOS,
 }
 
+_PRIORITY_ORDER = ("P0", "P1", "P2", "P3", None)
 _ORDER = {
     "expiring_approval": 0, "approval": 0, "document": 1,
-    "deploy": 2, "runner_job": 3, "todo": 4,
+    "deploy": 2, "runner_job": 3, "milestone": 4, "todo": 5,
 }
 
 _MESSAGES = {
@@ -202,6 +234,7 @@ _MESSAGES = {
     "document": ("검토·승인 대기 정본 문서", "최신 판본의 교차검토 결과와 남은 승인 단계를 확인하세요."),
     "deploy": ("멈춘 배포 단계", "배포 단계의 차단 사유와 최근 상태 기록을 확인하세요."),
     "runner_job": ("후속 작업이 없는 러너 오류", "실패 로그를 확인하고 재작업 필요 여부를 판단하세요."),
+    "milestone": ("멈춘 마일스톤", "직전 판단(ms:{milestone_id}:state)과 막힌 이유, 다음 조치를 보고하세요."),
     "todo": ("진행이 멈춘 TODO", "현재 진행 상황과 막힌 이유를 확인하세요."),
 }
 
@@ -264,7 +297,7 @@ def _priority(row):
 
 
 def _sort_key(row):
-    return _priority(row) != "P0", _ORDER[row["kind"]], row["stalled_at"], row["item_id"]
+    return _PRIORITY_ORDER.index(_priority(row)), _ORDER[row["kind"]], row["stalled_at"], row["item_id"]
 
 
 def _message(row, now):
@@ -273,6 +306,10 @@ def _message(row, now):
     title = " ".join((row["title"] or "").split())[:120]
     location = row["project"] or ("담당 세션" if row["session_id"] else "출처 세션 미지정")
     evidence = row["item_id"]
+    if row["kind"] == "milestone":
+        goal_title = " ".join(row["goal_title"].split())[:120]
+        title = f"{goal_title} / {title}"
+        action = action.format(milestone_id=evidence)
     if row.get("review_id"):
         evidence += f", 검토 {row['review_id']} ({row['verdict']})"
     expiry = ""
