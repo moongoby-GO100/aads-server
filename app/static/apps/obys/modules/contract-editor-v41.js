@@ -3,11 +3,12 @@
  * PRD AADS-LAYOUT-025(obys-admin-contract-prd v1.0.1) 구현. 기존 관리화면으로 이동하지 않고
  * 직원 현황(employees)과 계약·인사증빙(hr-docs) 두 진입점이 같은 편집기를 연다.
  *
- * 서버 API 는 기존 것을 그대로 쓴다(새 API·DB 변경 없음):
+ * 서버 API (DB 스키마 변경 없음):
  *   GET  /employees/approved                      승인 직원(회사·점포 연결)
  *   GET  /employees/archived                      보관(삭제)된 직원 목록
  *   DELETE /employees/approved/{id}, POST …/{id}/restore  직원 보관·복구
  *   GET  /tenant-registry/businesses              회사(사업자) 목록 — 실패해도 편집기는 열린다
+ *   GET  /contracts/creation-reference            작성 권한으로 현재 통장 정보 확인
  *   GET  /contracts, POST /contracts              목록·저장(서버 validator 가 최종 판정)
  *   GET  /contracts/{id}/signature-duplicate-check 발송 전 같은 사업장 중복 계정 경고(차단 아님)
  *   POST /contracts/{id}/request-signature        서명요청 — 계약 결과와 notify.status 가 따로 온다
@@ -640,6 +641,7 @@
   C.setBusinessResolver(businessRecord);
   function fmtTime(value) { return String(value || "").replace("T", " ").slice(0, 16) || "-"; }
 
+  const bankAutomaticValues = new WeakMap();
   function valuesFromEmployee(employee) {
     const business = businessRecord(employee.business_id);
     const contractType = "part_time";
@@ -671,6 +673,7 @@
       healthCertificateValidUntil: employee.health_certificate_valid_until || "",
       onboardingDocumentSummary: employee.onboarding_document_summary || ""
     });
+    bankAutomaticValues.set(values, { ...values });
     return values;
   }
   function valuesFromContract(contract) {
@@ -994,6 +997,59 @@
     ensureDialog();
     render();
     if (!dialog.open) dialog.showModal();
+    if (!contract && employee) refreshBankReference();
+  }
+  const bankFields = { bank_name: "bankName", bank_account_holder: "bankAccountHolder", bank_account_number: "bankAccountNumber" };
+  function bankReferenceHtml() {
+    if (!E?.employee || E.contract) return "";
+    const ref = E.bankReference;
+    const message = E.bankMessage || (ref?.extract_status === "extracted" ? "통장 판독 정보 확인됨" : "통장 판독 정보 확인 중 — 직접 입력할 수 있습니다.");
+    return `<small role="status">${esc(message)}</small>${ref?.document_id ? `<button class="btn" type="button" data-cv41-reextract="${esc(ref.document_id)}" data-extract-kind="bankbook" ${E.bankBusy ? "disabled" : ""}>통장 재판독</button>` : ""}<button class="btn" type="button" data-cv41-bank-refresh>등록 정보 다시 확인</button>`;
+  }
+  function updateBankReferenceUi() {
+    const box = dialog?.querySelector("#cv41BankReference");
+    if (!box) return;
+    box.innerHTML = bankReferenceHtml();
+    wireMissing(box);
+    box.querySelector("[data-cv41-bank-refresh]")?.addEventListener("click", () => refreshBankReference());
+  }
+  async function refreshBankReference() {
+    const editor = E;
+    if (!editor?.employee || editor.contract) return;
+    const employeeId = employeeKey(editor.employee);
+    const sequence = editor.bankSequence = (editor.bankSequence || 0) + 1;
+    try {
+      const ref = await api(`/contracts/creation-reference?employee_request_id=${encodeURIComponent(employeeId)}&business_id=${encodeURIComponent(editor.target.business_id)}`);
+      if (E !== editor || employeeKey(E.employee || {}) !== employeeId || editor.bankSequence !== sequence || E.contract) return;
+      E.bankReference = ref;
+      const entries = Object.entries(bankFields);
+      const automatic = bankAutomaticValues.get(E.values) || {};
+      const manual = name => E.bankManual?.has(name) ||
+        (String(E.values[name] || "") !== String(automatic[name] || ""));
+      const manualNumber = manual("bankAccountNumber") ? String(E.values.bankAccountNumber || "").replace(/\D/g, "") : "";
+      const conflict = !!manualNumber && manualNumber !== String(ref.fields?.bank_account_number || "").replace(/\D/g, "");
+      if (ref.extract_status === "extracted" && !ref.last_attempt_failed && !conflict) {
+        entries.forEach(([key, name]) => {
+          if (!manual(name) && ref.fields?.[key]) {
+            E.values[name] = ref.fields[key];
+            automatic[name] = ref.fields[key];
+            const input = dialog.querySelector(`[data-cv41-field][name="${name}"]`);
+            if (input) input.value = ref.fields[key];
+            E.dirty = true; E.previewed = false;
+          }
+        });
+        E.values.bankAccountMasked = ref.fields.bank_account_masked || "";
+        bankAutomaticValues.set(E.values, automatic);
+      }
+      E.bankMessage = ref.last_attempt_failed ? "최근 재판독 실패 — 이전 판독값을 확인하거나 직접 입력하십시오."
+        : conflict ? "수기 계좌를 유지했습니다. 은행·예금주·계좌번호를 함께 확인하십시오."
+        : ref.extract_status === "extracted" ? "통장 판독 정보 확인됨"
+        : "통장 판독 정보 없음·확인 필요 — 서류 등록·재판독 또는 직접 입력하십시오.";
+    } catch (_error) {
+      if (E !== editor || employeeKey(E.employee || {}) !== employeeId || editor.bankSequence !== sequence) return;
+      E.bankMessage = "통장 정보 조회 실패 — 다시 확인하거나 직접 입력하십시오.";
+    }
+    updateBankReferenceUi();
   }
   function closeEditor() {
     if (E?.dirty && !confirm("저장하지 않은 계약 조건이 있습니다. 닫으면 입력값이 사라집니다. 닫을까요?")) return;
@@ -1088,7 +1144,7 @@
     const scopeButton = field.name === "freelancerScope" && scopePresetEditable()
       ? '<button class="btn primary" type="button" data-cv41-restaurant-scope>배달식당 운영관리 기본안 넣기</button>' : "";
     const suggestHtml = suggestion ? `<button class="btn cv41-suggest" type="button" data-cv41-suggest="${esc(field.name)}">추천값 넣기: ${esc(shortText(suggestion.value))}</button>` : "";
-    return `<div class="form-field ${invalid ? "invalid" : ""} ${field.type === "textarea" ? "wide" : ""}"><label for="${id}">${esc(wageLabelOf(field))}${invalid ? ' <span class="cv41-req">필수·비어 있음</span>' : ""}${schedBadge(field.name)}</label>${control}${scopeButton}${autoToggleHtml(field.name)}${suggestHtml}${hint ? `<small id="${id}_hint">${esc(hint)}</small>` : ""}${field.name === "baseSalary" ? `<div id="cv41WageNote" aria-live="polite">${wageNoteHtml()}</div>` : ""}</div>`;
+    return `<div class="form-field ${invalid ? "invalid" : ""} ${field.type === "textarea" ? "wide" : ""}"><label for="${id}">${esc(wageLabelOf(field))}${invalid ? ' <span class="cv41-req">필수·비어 있음</span>' : ""}${schedBadge(field.name)}</label>${control}${field.name === "bankAccountNumber" ? `<div id="cv41BankReference">${bankReferenceHtml()}</div>` : ""}${scopeButton}${autoToggleHtml(field.name)}${suggestHtml}${hint ? `<small id="${id}_hint">${esc(hint)}</small>` : ""}${field.name === "baseSalary" ? `<div id="cv41WageNote" aria-live="polite">${wageNoteHtml()}</div>` : ""}</div>`;
   }
   function stepConditions() {
     const type = E.values.contractType || "part_time";
@@ -1227,6 +1283,9 @@
     dialog.querySelectorAll("[data-cv41-close]").forEach(button => button.addEventListener("click", closeEditor));
     dialog.querySelector("#cv41Employee")?.addEventListener("change", event => {
       const employee = S.employees.find(item => employeeKey(item) === event.target.value) || null;
+      E.bankSelection = Symbol("employment");
+      E.bankSequence = (E.bankSequence || 0) + 1;
+      E.bankReference = null; E.bankMessage = ""; E.bankBusy = false; E.bankManual = new Set();
       E.employee = employee;
       E.target = employee ? { employee_request_id: employee.id, business_id: employee.business_id, branch: employee.branch } : null;
       E.values = employee ? valuesFromEmployee(employee) : {};
@@ -1238,6 +1297,7 @@
       setUrl(employee ? { cv41_request: employee.id } : {});
       render();
       dialog.querySelector("#cv41Employee").value = employee ? employeeKey(employee) : "";
+      if (employee) refreshBankReference();
     });
     if (E.employee && dialog.querySelector("#cv41Employee")) dialog.querySelector("#cv41Employee").value = employeeKey(E.employee);
     dialog.querySelector("[data-cv41-contract-open]")?.addEventListener("click", event => {
@@ -1249,6 +1309,10 @@
         const prevType = E.values.contractType || "part_time";
         const prevTax = E.values.employmentTaxType || "four_insurance";
         E.values[input.name] = input.value;
+        if (Object.values(bankFields).includes(input.name)) {
+          (E.bankManual ||= new Set()).add(input.name);
+          if (input.name === "bankAccountNumber") E.values.bankAccountMasked = "";
+        }
         E.dirty = true;
         E.previewed = false;
         if (input.name === "nonTaxMealAllowance") {
@@ -1295,6 +1359,7 @@
       if (input.name !== "contractType") input.addEventListener("change", refreshMissing);
     });
     wireMissing(dialog);
+    dialog.querySelector("[data-cv41-bank-refresh]")?.addEventListener("click", () => refreshBankReference());
     wireSched();
     wireAuto();
     wireWageFit(dialog.querySelector("#cv41WageNote"));
@@ -1439,12 +1504,29 @@
   function wireMissing(root) {
     if (!root) return;
     root.querySelectorAll("[data-cv41-reextract]").forEach(button => button.addEventListener("click", async () => {
+      const editor = E;
+      const employeeId = employeeKey(editor?.employee || {});
+      const selection = editor?.bankSelection;
+      if (!editor || editor.bankBusy || readOnly()) return;
+      const busyToken = Symbol("bankbook-reread");
+      editor.bankBusy = busyToken;
       button.disabled = true;
       try {
-        await api(`/onboarding/documents/${encodeURIComponent(button.dataset.cv41Reextract)}/${button.dataset.extractKind}-extract`, { method: "POST" });
-        button.textContent = "판독 완료 — 직원을 다시 불러와 확인";
-      } catch (_error) { button.textContent = "재판독 실패 — 직접 입력"; }
-      finally { button.disabled = false; }
+        const suffix = button.dataset.extractKind === "bankbook" ? "?update_contracts=false" : "";
+        const result = await api(`/onboarding/documents/${encodeURIComponent(button.dataset.cv41Reextract)}/${button.dataset.extractKind}-extract${suffix}`, { method: "POST" });
+        if (E !== editor || employeeKey(E.employee || {}) !== employeeId || editor.bankSelection !== selection) return;
+        button.textContent = result.document?.extract_status === "extracted" && !result.document?.extract_last_failed_at ? "판독 완료" : "판독 확인 필요 — 직접 입력";
+        await refreshBankReference();
+      } catch (_error) {
+        if (E === editor && employeeKey(E.employee || {}) === employeeId && editor.bankSelection === selection) {
+          E.bankMessage = "재판독 실패 — 다시 시도하거나 직접 입력하십시오.";
+          button.textContent = E.bankMessage;
+        }
+      } finally {
+        if (editor.bankBusy === busyToken) editor.bankBusy = false;
+        button.disabled = false;
+        if (E === editor && employeeKey(E.employee || {}) === employeeId) updateBankReferenceUi();
+      }
     }));
     root.querySelectorAll("[data-cv41-suggest]").forEach(button => button.addEventListener("click", () => { applySuggestion(button.dataset.cv41Suggest); render(); }));
     root.querySelector("[data-cv41-suggest-all]")?.addEventListener("click", () => {
@@ -1934,6 +2016,6 @@
       if (box && ROUTES.has(route)) renderSection(route, box);
     },
     // 단위 검증용(브라우저 밖 node 테스트)
-    _test: { switchContractType, scopePresetEditable, fieldControl, schedAvailable, schedInitState, schedPatch, wageSplitPatch, wageManualFor, draftFromValues, payloadFromDraft, checkLocally, missingFromMessage, valuesFromContract, FIELD_BY_LABEL, docsOfEmployee, autoInput, initAuto, autoBlockMessage, autoRun, openState: next => (E = { ...freshEditorState(), ...next }) }
+    _test: { refreshBankReference, wireMissing, valuesFromEmployee, configureBankTest: (testDialog, fn) => { dialog = testDialog; S.ctx = {api: fn}; }, setApi: fn => (S.ctx = {api: fn}), switchContractType, scopePresetEditable, fieldControl, schedAvailable, schedInitState, schedPatch, wageSplitPatch, wageManualFor, draftFromValues, payloadFromDraft, checkLocally, missingFromMessage, valuesFromContract, FIELD_BY_LABEL, docsOfEmployee, autoInput, initAuto, autoBlockMessage, autoRun, openState: next => (E = { ...freshEditorState(), ...next }) }
   };
 })();

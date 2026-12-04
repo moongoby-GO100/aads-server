@@ -5947,7 +5947,35 @@ def get_onboarding_document(document_id: str, user: dict[str, Any]) -> tuple[dic
     return record, path
 
 
-async def reextract_bankbook_document(document_id: str, user: dict[str, Any]) -> dict[str, Any]:
+async def reextract_bankbook_document(document_id: str, user: dict[str, Any], *, update_contracts: bool = True) -> dict[str, Any]:
+    # Serialize across slots; creation-only successful rereads have a short cooldown.
+    _tenant_id(user)
+    if not _is_admin(user):
+        raise HTTPException(status_code=403, detail="통장사본 재판독 권한이 없습니다")
+    async with _employee_write_lock(f"bankbook:{_tenant_id(user)}:{document_id}"):
+        record, _ = await asyncio.to_thread(get_onboarding_document, document_id, user)
+        if record.get("document_type") != BANKBOOK_DOCUMENT_TYPE:
+            raise HTTPException(status_code=400, detail="통장사본만 재판독할 수 있습니다")
+        if record.get("deleted_at") or str(record.get("status") or "").strip().lower() == "superseded":
+            raise HTTPException(status_code=409, detail="삭제되거나 대체된 통장사본은 재판독할 수 없습니다")
+        # The creation-only guard must not change the existing contract autofill path.
+        if not update_contracts:
+            employee = _find(await asyncio.to_thread(_read_hr, "employee_join_requests", user), str(record.get("employee_request_id") or ""))
+            if not employee or employee.get("status") != "approved" or _record_business_id(employee) != _record_business_id(record):
+                raise HTTPException(status_code=404, detail="승인된 계약 대상을 찾을 수 없습니다")
+            await asyncio.to_thread(_require_business_for_tenant, _record_business_id(employee), user)
+            last = record.get("bankbook_reextract_success_at")
+            if last and time.time() - float(last) < 30:
+                raise HTTPException(status_code=429, detail="최근 판독이 완료되었습니다. 등록 정보를 다시 확인하십시오")
+        result = await _reextract_bankbook_document(document_id, user, update_contracts=update_contracts)
+        if not update_contracts and result.get("extract_status") == "extracted" and not result.get("extract_last_failed_at"):
+            record, _ = await asyncio.to_thread(get_onboarding_document, document_id, user)
+            record["bankbook_reextract_success_at"] = time.time()
+            await asyncio.to_thread(_write_hr_record, "onboarding_documents", record, user)
+        return result
+
+
+async def _reextract_bankbook_document(document_id: str, user: dict[str, Any], *, update_contracts: bool = True) -> dict[str, Any]:
     """이미 올라온 통장사본을 다시 판독한다. 직원별 현재본(대체되지 않은 1건)만 대상이며 같은 입력이면 같은 결과로 덮어쓴다."""
     _tenant_id(user)
     if not _is_admin(user):
@@ -5955,13 +5983,14 @@ async def reextract_bankbook_document(document_id: str, user: dict[str, Any]) ->
     record, path = await asyncio.to_thread(get_onboarding_document, document_id, user)
     if str(record.get("document_type") or "") != BANKBOOK_DOCUMENT_TYPE:
         raise HTTPException(status_code=400, detail="통장사본만 재판독할 수 있습니다")
-    if str(record.get("status") or "").strip().lower() == "superseded":
-        raise HTTPException(status_code=409, detail="재제출로 대체된 이전본은 재판독할 수 없습니다")
+    if record.get("deleted_at") or str(record.get("status") or "").strip().lower() == "superseded":
+        raise HTTPException(status_code=409, detail="현재 유효 통장사본만 재판독할 수 있습니다")
     result = await bankbook_extract.extract_bankbook_bounded(await asyncio.to_thread(path.read_bytes))
     bankbook_extract.apply_to_record(record, result)
     record["updated_at"] = _now()
     await asyncio.to_thread(_write_hr_record, "onboarding_documents", record, user)
-    await _autofill_contracts_from_bankbook(record, _tenant_id(user), source="bankbook_reextract")
+    if update_contracts:
+        await _autofill_contracts_from_bankbook(record, _tenant_id(user), source="bankbook_reextract")
     return _onboarding_document_view(record)
 
 
@@ -6565,6 +6594,50 @@ def _contract_business(
     return business_id, branch
 
 
+def _contract_bankbook_profile(employee: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
+    """Select one current employment's latest bankbook; never combine accounts."""
+    if str(employee.get("business_id") or _record_business_id(employee)) != _record_business_id(employee):
+        return {"extract_status": "missing", "fields": {}}
+    rows = [row for row in _read_hr("onboarding_documents", user)
+            if row.get("document_type") == BANKBOOK_DOCUMENT_TYPE
+            and str(row.get("employee_request_id") or "") == str(employee["id"])
+            and _record_business_id(row) == _record_business_id(employee)
+            and str(row.get("business_id") or _record_business_id(row)) == _record_business_id(employee)
+            and not row.get("deleted_at")
+            and row.get("status") in {"uploaded", "approved"}]
+    rows.sort(key=lambda row: (str(row.get("uploaded_at") or ""), str(row.get("created_at") or ""), str(row.get("id") or "")), reverse=True)
+    if not rows:
+        return {"extract_status": "missing", "fields": {}}
+    row = rows[0]
+    _require_onboarding_business_scope(row, user)
+    fields = row.get("extracted_fields") if isinstance(row.get("extracted_fields"), dict) else {}
+    number = str(fields.get("bank_account_number") or "").strip()
+    complete = (row.get("extract_status") in {None, "", "extracted"}
+                and all(fields.get(key) for key in ("bank_name", "bank_account_holder"))
+                and bool(re.fullmatch(r"[0-9][0-9 -]*", number))
+                and 8 <= len(re.sub(r"\D", "", number)) <= 20)
+    return {"document_id": row["id"],
+            "extract_status": "extracted" if complete else "needs_review",
+            "last_attempt_failed": bool(row.get("extract_last_failed_at")),
+            "fields": {**{key: fields.get(key, "") for key in ("bank_name", "bank_account_holder", "bank_account_number")},
+                       "bank_account_masked": bankbook_extract.mask_account_number(number)}
+            if complete and not row.get("extract_last_failed_at") else {}}
+
+
+def contract_creation_reference(request_id: str, business_id: str, user: dict[str, Any]) -> dict[str, Any]:
+    _tenant_id(user)
+    if not _is_admin(user):
+        raise HTTPException(status_code=403, detail="계약서 작성 권한이 없습니다")
+    employee = _find(_read_hr("employee_join_requests", user), request_id)
+    if not employee or employee.get("status") != "approved" or _record_business_id(employee) != business_id:
+        raise HTTPException(status_code=404, detail="승인된 계약 대상을 찾을 수 없습니다")
+    if str(employee.get("business_id") or business_id) != business_id:
+        raise HTTPException(status_code=404, detail="승인된 계약 대상을 찾을 수 없습니다")
+    _require_business_for_tenant(business_id, user)
+    _require_onboarding_business_scope(employee, user)
+    return _contract_bankbook_profile(employee, user)
+
+
 def _fill_contract_reference_data(payload: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
     result = dict(payload)
     request_id = str(result.get("employee_request_id") or result.get("employeeRequestId") or "").strip()
@@ -6584,6 +6657,20 @@ def _fill_contract_reference_data(payload: dict[str, Any], user: dict[str, Any])
             employee_request_id=request_id,
             business_id=business_id,
         )
+        # Account fields must originate from the same current document as the editor.
+        for key in (*ONBOARDING_PROFILE_PRIVATE_FIELDS, "bank_name", "bank_account_holder", "bank_account_masked"):
+            document_profile.pop(key, None)
+        bank = _contract_bankbook_profile(employee, user)["fields"]
+        # A different explicit account identifies another account; names alone do not.
+        manual_number = str(_contract_payload_value(result, "bank_account_number", "bankAccountNumber") or "").strip()
+        if manual_number and re.sub(r"\D", "", manual_number) != re.sub(r"\D", "", str(bank.get("bank_account_number") or "")):
+            bank = {}
+        current_mask = str(_contract_payload_value(result, "bank_account_masked", "bankAccountMasked") or "").strip()
+        if current_mask and bank.get("bank_account_number") and not bankbook_extract.account_matches_masked(bank["bank_account_number"], current_mask):
+            bank = {}
+        document_profile.update(bank)
+        if bank.get("bank_account_number"):
+            document_profile["bank_account_masked"] = bankbook_extract.mask_account_number(bank["bank_account_number"])
         employee_defaults = {
             "employee_request_id": request_id,
             "employee_name": employee.get("name") or "",

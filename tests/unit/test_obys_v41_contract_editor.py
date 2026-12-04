@@ -166,7 +166,7 @@ def test_every_server_missing_label_points_to_an_input(node_result):
 
 def test_v41_bumps_contract_module_cache_version():
     assert "modules/contract-core.js?v=20261016-r3" in V41
-    assert "modules/contract-editor-v41.js?v=20261016-r1" in V41
+    assert "modules/contract-editor-v41.js?v=20261130-r2" in V41
     assert "modules/contract-editor-v41.css?v=20261006-r5" in V41
 
 

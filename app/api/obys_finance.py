@@ -820,8 +820,8 @@ async def preview_onboarding_document(document_id: str, current_user: Annotated[
 
 
 @router.post("/onboarding/documents/{document_id}/bankbook-extract")
-async def reextract_bankbook_document(document_id: str, current_user: dict = Depends(get_current_user)) -> dict[str, Any]:
-    return {"document": await svc.reextract_bankbook_document(document_id, current_user)}
+async def reextract_bankbook_document(document_id: str, update_contracts: bool = True, current_user: dict = Depends(get_current_user)) -> dict[str, Any]:
+    return {"document": await svc.reextract_bankbook_document(document_id, current_user, update_contracts=update_contracts)}
 
 
 @router.patch("/onboarding/documents/{document_id}/review")
@@ -912,6 +912,13 @@ async def delete_business_document(document_id: str, current_user: dict = Depend
 @router.get("/contracts")
 async def list_contracts(current_user: dict = Depends(get_current_user)) -> dict[str, Any]:
     return {"contracts": await run_in_threadpool(svc.list_contracts, current_user)}
+
+
+@router.get("/contracts/creation-reference")
+async def contract_creation_reference(employee_request_id: str, business_id: str, response: Response,
+                                      current_user: dict = Depends(get_current_user)) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "private, no-store"
+    return await run_in_threadpool(svc.contract_creation_reference, employee_request_id, business_id, current_user)
 
 
 @router.post("/contracts")

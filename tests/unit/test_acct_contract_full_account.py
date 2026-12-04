@@ -149,10 +149,10 @@ def test_explicit_number_wins_over_the_profile_number():
     assert saved["bank_account_number"] == OTHER_FULL
 
 
-def test_legacy_document_without_number_leaves_masked_fallback():
+def test_legacy_document_without_number_requires_review_consistently():
     _bankbook_doc()
     saved = svc.save_contract(_payload(bank_name="", bank_account_holder=""), ADMIN)
-    assert not saved.get("bank_account_number") and saved["bank_account_masked"] == MASKED
+    assert not saved.get("bank_account_number") and not saved.get("bank_account_masked")
 
 
 # --- 3. 계약서 밖 화면은 마스킹 ------------------------------------------------------------------
@@ -605,3 +605,185 @@ def test_contract_ui_warns_account_check_needed_on_mismatch_and_reuses_the_bank_
     assert html.count('id="contractBankWarnModal"') == 1  # 새 모달을 만들지 않고 기존 경고를 재사용
     assert '["bankbook", "bankbook_copy"].includes(item.document_type)' in html
     assert 'bank_account_masked' in html and "openContractBankWarn(mismatched, true)" in html
+
+# 작성용 참조는 목록과 달리 계약 작성 권한으로만 전체번호를 반환한다.
+def test_creation_reference_initial_triplet_and_private_lists():
+    _bankbook_doc(bank_account_number=FULL)
+    ref = svc.contract_creation_reference("join-mia", "biz-mia", ADMIN)
+    assert ref["extract_status"] == "extracted"
+    assert [ref["fields"][key] for key in ("bank_name", "bank_account_holder", "bank_account_number")] == ["우리은행", "가입 직원", FULL]
+    assert FULL not in json.dumps(svc.list_approved_employees(ADMIN))
+    assert FULL not in json.dumps(svc.list_onboarding_documents(ADMIN))
+
+
+@pytest.mark.parametrize("change", [
+    {"employee_request_id": "other-employment"},
+    {"business_id": "biz-other", "branch": "다른사업장"}, {"tenant_id": "other-tenant"},
+    {"status": "rejected"}, {"status": "superseded"}, {"status": "deleted"},
+    {"extract_status": "needs_review"}, {"deleted_at": "2026-11-30"},
+])
+def test_creation_reference_excludes_wrong_scope_and_invalid_documents(change):
+    _bankbook_doc(bank_account_number=FULL)
+    rows = svc._read_hr("onboarding_documents", ADMIN)
+    rows[0].update(change)
+    svc._write("onboarding_documents", rows)
+    assert not svc.contract_creation_reference("join-mia", "biz-mia", ADMIN)["fields"]
+
+
+@pytest.mark.parametrize("user,business,request_id", [(EMPLOYEE, "biz-mia", "join-mia"), (ADMIN, "biz-other", "join-mia"), ({**ADMIN, "tenant_id": "other"}, "biz-mia", "join-mia"), (ADMIN, "biz-mia", "missing")])
+def test_creation_reference_rejects_unauthorized_target(user, business, request_id):
+    with pytest.raises(HTTPException):
+        svc.contract_creation_reference(request_id, business, user)
+
+
+def test_creation_reference_latest_legacy_document_does_not_mix_old_account():
+    _bankbook_doc(bank_account_number=FULL)
+    rows = svc._read_hr("onboarding_documents", ADMIN)
+    rows.append({**rows[0], "id": "latest", "uploaded_at": "2026-11-30T10:00:00+09:00", "extracted_fields": {}})
+    svc._write("onboarding_documents", rows)
+    ref = svc.contract_creation_reference("join-mia", "biz-mia", ADMIN)
+    assert ref["document_id"] == "latest" and ref["extract_status"] == "needs_review" and not ref["fields"]
+
+
+@pytest.mark.asyncio
+async def test_creation_reextract_recovers_legacy_without_mutating_requested(monkeypatch):
+    monkeypatch.setattr(svc, "_db_available", lambda: False)
+    draft = _save()
+    requested = svc.request_contract_signature(_save()["id"], ADMIN)
+    before = _stored(requested["id"])
+    monkeypatch.setattr(bb, "_default_ocr", _scripted_ocr({"text": "", "confidence": 0}))
+    document = await _upload_bankbook()
+    monkeypatch.setattr(bb, "_default_ocr", _scripted_ocr({"text": f"우리은행\n예금주 : 가입 직원\n계좌번호 {FULL}\n", "confidence": 0.9}))
+    recovered = await svc.reextract_bankbook_document(document["id"], ADMIN, update_contracts=False)
+    assert recovered["extract_status"] == "extracted"
+    assert svc.contract_creation_reference("join-mia", "biz-mia", ADMIN)["fields"]["bank_account_number"] == FULL
+    assert _stored(requested["id"]) == before
+    assert not _stored(draft["id"]).get("bank_account_number")
+    async def unexpected_ocr(*args, **kwargs):
+        raise AssertionError("duplicate OCR")
+    monkeypatch.setattr(bb, "extract_bankbook_bounded", unexpected_ocr)
+    with pytest.raises(HTTPException) as limited:
+        await svc.reextract_bankbook_document(document["id"], ADMIN, update_contracts=False)
+    assert limited.value.status_code == 429
+
+
+def test_manual_other_account_does_not_receive_document_bank_and_holder():
+    _bankbook_doc(bank_account_number=FULL)
+    filled = svc._fill_contract_reference_data(_payload(bank_name="", bank_account_holder="", bank_account_number=OTHER_FULL), ADMIN)
+    assert filled["bank_account_number"] == OTHER_FULL
+    assert not filled.get("bank_name") and not filled.get("bank_account_holder")
+
+
+@pytest.mark.asyncio
+async def test_creation_reference_api_is_not_cacheable(monkeypatch):
+    from fastapi import Response
+    from app.api import obys_finance as api
+
+    _bankbook_doc(bank_account_number=FULL)
+    response = Response()
+    result = await api.contract_creation_reference("join-mia", "biz-mia", response, ADMIN)
+    assert response.headers["cache-control"] == "private, no-store"
+    assert result["fields"]["bank_account_number"] == FULL
+
+
+def test_manual_bank_name_preserved_with_remaining_document_fields():
+    _bankbook_doc(bank_account_number=FULL)
+    filled = svc._fill_contract_reference_data(_payload(bank_name="수기은행", bank_account_holder=""), ADMIN)
+    assert filled["bank_name"] == "수기은행"
+    assert filled["bank_account_holder"] == "가입 직원"
+    assert filled["bank_account_number"] == FULL
+
+
+@pytest.mark.parametrize("status", ["rejected", "needs_review", "approved"])
+@pytest.mark.asyncio
+async def test_creation_reextract_old_document_and_failure_retry(monkeypatch, tmp_path, status):
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def lock(*args):
+        yield
+
+    monkeypatch.setattr(svc, "_employee_write_lock", lock)
+    path = tmp_path / "synthetic-bankbook"
+    path.write_bytes(b"synthetic")
+    record = {"id": "old", "document_type": "bankbook", "status": status,
+              "employee_request_id": "join-mia", "business_id": "biz-mia"}
+    monkeypatch.setattr(svc, "get_onboarding_document", lambda *a: (record, path))
+    monkeypatch.setattr(svc, "_write_hr_record", lambda *a: None)
+    # No reference selection/read is necessary before OCR; old unsuperseded docs can recover.
+    monkeypatch.setattr(svc, "contract_creation_reference", lambda *a: pytest.fail("redundant reference read"))
+    calls = []
+    async def failing(*args):
+        calls.append(1)
+        raise RuntimeError("synthetic OCR failure")
+    monkeypatch.setattr(bb, "extract_bankbook_bounded", failing)
+    for _ in range(2):
+        with pytest.raises(RuntimeError):
+            await svc.reextract_bankbook_document("old", ADMIN, update_contracts=False)
+    assert len(calls) == 2
+    assert "bankbook_reextract_success_at" not in record
+    record["bankbook_reextract_success_at"] = time.time()
+    with pytest.raises(HTTPException) as limited:
+        await svc.reextract_bankbook_document("old", ADMIN, update_contracts=False)
+    assert limited.value.status_code == 429
+    # Existing public autofill path ignores the creation-only cooldown.
+    with pytest.raises(RuntimeError):
+        await svc.reextract_bankbook_document("old", ADMIN)
+    assert len(calls) == 3
+    record["status"] = "superseded"
+    with pytest.raises(HTTPException) as obsolete:
+        await svc.reextract_bankbook_document("old", ADMIN, update_contracts=False)
+    assert obsolete.value.status_code == 409
+    assert len(calls) == 3
+
+
+def test_creation_reference_explicit_business_cannot_be_normalized_into_scope():
+    _bankbook_doc(bank_account_number=FULL)
+    rows = svc._read_hr("onboarding_documents", ADMIN)
+    rows[0]["business_id"] = "biz-other"
+    assert svc._record_business_id(rows[0]) == "biz-mia"
+    svc._write("onboarding_documents", rows)
+    assert not svc.contract_creation_reference("join-mia", "biz-mia", ADMIN)["fields"]
+
+
+@pytest.mark.asyncio
+async def test_creation_reference_respects_document_admin_business_boundary():
+    from fastapi import Response
+    from app.api import obys_finance as api
+    _bankbook_doc(bank_account_number=FULL)
+    employees = svc._read_hr("employee_join_requests", ADMIN)
+    employees.append({**employees[0], "id": "admin-other", "email": ADMIN["email"],
+                      "business_id": "biz-junghwa", "branch": "중화점", "role": "admin"})
+    svc._write("employee_join_requests", employees)
+    assert svc._admin_business_ids(ADMIN) == {"biz-junghwa"}
+    for call in (
+        lambda: svc.get_onboarding_document("doc-bank", ADMIN),
+        lambda: svc.contract_creation_reference("join-mia", "biz-mia", ADMIN),
+    ):
+        with pytest.raises(HTTPException) as denied:
+            call()
+        assert denied.value.status_code == 403
+    with pytest.raises(HTTPException) as denied:
+        await api.contract_creation_reference("join-mia", "biz-mia", Response(), ADMIN)
+    assert denied.value.status_code == 403
+
+
+def test_creation_reference_recomputes_mask_and_withholds_failed_extraction():
+    _bankbook_doc(bank_account_number=FULL, bank_account_masked="old synthetic mask")
+    ref = svc.contract_creation_reference("join-mia", "biz-mia", ADMIN)
+    assert ref["fields"]["bank_account_masked"] == bb.mask_account_number(FULL)
+    rows = svc._read_hr("onboarding_documents", ADMIN)
+    rows[0]["extract_last_failed_at"] = "2026-11-30T10:00:00+09:00"
+    svc._write("onboarding_documents", rows)
+    ref = svc.contract_creation_reference("join-mia", "biz-mia", ADMIN)
+    assert ref["last_attempt_failed"] and not ref["fields"]
+
+
+def test_creation_reference_rejects_employee_explicit_business_branch_mismatch():
+    _bankbook_doc(bank_account_number=FULL)
+    employees = svc._read_hr("employee_join_requests", ADMIN)
+    employees[0]["business_id"] = "biz-other"
+    svc._write("employee_join_requests", employees)
+    with pytest.raises(HTTPException) as denied:
+        svc.contract_creation_reference("join-mia", "biz-mia", ADMIN)
+    assert denied.value.status_code == 404
