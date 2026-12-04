@@ -48,6 +48,19 @@ def test_approval_class(title, tool, risk, detail, expected):
     assert nsp.approval_class(dict(title=title, tool=tool, risk=risk, detail=detail))[0] == expected
 
 
+@pytest.mark.parametrize('title', [
+    '새 목표 생성', '신규 목표 등록', '목표 새로 만들기', 'P0로 상향',
+    '우선순위를 P0로 변경', 'priority P0 로 올림', 'P0 변경',
+    '새 목표 생성은 하지 않는다', 'P0 변경 금지',
+])
+def test_goal_change_text_fails_closed(title):
+    assert nsp.approval_class({'title': title}) == ('ceo', 'goal_state_change')
+
+
+def test_priority_table_label_is_not_a_goal_change():
+    assert nsp.approval_class({'title': 'P0 🟢자동'}) == ('auto', 'auto_class')
+
+
 class _Pool:
     def __init__(self, conn):
         self.conn = conn

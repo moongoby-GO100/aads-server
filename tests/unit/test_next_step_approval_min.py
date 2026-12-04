@@ -28,8 +28,9 @@ LEGACY_CASES = [
     ({"title": "후속 조치 검토"}, ("auto", "auto_class"), "low"),
     ({"title": "로그 확인", "tool": "read_file"}, ("auto", "auto_class"), "low"),
     ({"title": "러너 작업", "tool": "pipeline_runner_submit"}, ("auto", "auto_class"), "low"),
-    ({"title": "새 목표 생성"}, ("auto", "auto_class"), "low"),
-    ({"title": "P0 변경"}, ("auto", "auto_class"), "low"),
+    # 2026-12-04 runner-dda9cebf: 결함 교정으로 기대값 변경
+    ({"title": "새 목표 생성"}, ("ceo", "goal_state_change"), "high"),
+    ({"title": "P0 변경"}, ("ceo", "goal_state_change"), "high"),
     ({"title": "새 목표 생성", "risk": "critical"}, ("ceo", "risk=critical"), "critical"),
     ({"title": "목표 완료 판정"}, ("ceo", "goal_state_change"), "high"),
     ({"title": "실매매 주문 점검"}, ("ceo", "live_trading:실매매"), "high"),

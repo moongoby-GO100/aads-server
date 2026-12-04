@@ -79,6 +79,7 @@ ALWAYS_CARD_KEYWORDS = {
     "goal_state_change": (
         "취소", "보관", "아카이브", "완료 판정", "완료판정", "완료 처리", "완료처리",
         "통합", "흡수", "삭제", "cancel", "archive", "abandon", "merge milestone",
+        "새 목표 생성", "신규 목표 등록", "목표 새로 만들기", "p0 변경",
     ),
     "deploy_restart": (
         "배포", "재기동", "재시작", "restart", "deploy", "systemd", "systemctl",
@@ -100,6 +101,8 @@ ALWAYS_CARD_PATTERNS = (
     ("goal_state_change",
      r"(?:목표|마일스톤|goal|milestone)[^\n]{0,60}?(?:완료|종료|complete|close|finish|done)"),
     ("goal_state_change", r"(?:완료|종료)\s*(?:로|으로)?\s*(?:판정|판단|확정|전환|변경)"),
+    ("goal_state_change", r"p0\s*로\s*(?:상향|변경|올림)"),
+    ("goal_state_change", r"(?:우선순위\s*를?|priority)\s*p0\s*로\s*(?:상향|변경|올림)"),
     ("db_write", r"\b(?:drop|delete|truncate)\b"),
     ("db_write", r"\bupdate\b[\s\S]+?\bset\b"),
     ("process_stop", r"\bkill\b|\bpkill\b"),
