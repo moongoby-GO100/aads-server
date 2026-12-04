@@ -92,6 +92,8 @@ def _segments(command: str) -> Iterator[list[str]]:
 def _unwrap(words: list[str]) -> deque[str]:
     """Consume only wrapper options whose operand positions are understood."""
     args = deque(words)
+    while args and _SAFE_ENV_ASSIGN.fullmatch(args[0]):
+        args.popleft()
     while args and args[0] in {"timeout", "env", "nice", "sudo"}:
         wrapper = args.popleft()
         if wrapper == "timeout":
@@ -331,6 +333,8 @@ _UNIQ_VALUES = frozenset("-f -s -w --skip-fields --skip-chars --check-chars".spl
 _DATE_FLAGS = frozenset("-R -u --rfc-email --utc --universal".split())
 _DATE_VALUES = frozenset("-d -r --date --reference".split())
 _HOSTNAME_FLAGS = frozenset("-a -A -d -f -i -I -s -y --alias --domain --fqdn --ip-address --short".split())
+_PGREP_FLAGS = frozenset("-a -c -f -i -l -n -o -v -x".split())
+_PGREP_VALUES = frozenset("-u -U -g -G -P -s -t".split())
 
 
 def _command_is_readonly(words: list[str]) -> bool:
@@ -370,6 +374,9 @@ def _command_is_readonly(words: list[str]) -> bool:
         return True
     if cmd == "uniq":
         _, operands = _parse_options(args, _UNIQ_FLAGS, _UNIQ_VALUES)
+        return len(operands) <= 1
+    if cmd == "pgrep":
+        _, operands = _parse_options(args, _PGREP_FLAGS, _PGREP_VALUES)
         return len(operands) <= 1
     if cmd == "date":
         _, operands = _parse_options(args, _DATE_FLAGS, _DATE_VALUES)

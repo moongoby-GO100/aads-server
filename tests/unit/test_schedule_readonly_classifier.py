@@ -52,6 +52,13 @@ FALLBACK_REGRESSIONS = (
     "sed -n -e '/start/,/end/p' -e '10p' /tmp/log",
     "awk '$2 > 0 { print $1 }' /tmp/log",
     '''awk '{ print "system(" }' /tmp/log''',
+    "TZ=Asia/Seoul date '+%F %T %Z'",
+    "TZ=Asia/Seoul date '+%F %T KST'; df -BM / | tail -1; cat /proc/loadavg",
+    "TZ=Asia/Seoul date '+%F %T KST'; ls /etc/systemd/system/go100-card310.service.d/",
+    "LANG=C TZ=Asia/Seoul date '+%F'",
+    "pgrep -af orderbook_open30_archive.sh | wc -l",
+    "TZ=Asia/Seoul date '+%F %T KST'; df -BM --output=avail / | tail -1; systemctl show go100-card310 -p ActiveState",
+    "pgrep -fl -u root -U root -g 1 -G 1 -P 1 -s 1 -t pts/0 x",
     'psql -c "SET statement_timeout=5000; SELECT 1"',
     '''psql -XAt --command="set local statement_timeout to '5s'; WITH s AS (SELECT 1) SELECT * FROM s"''',
 ))
@@ -86,6 +93,11 @@ def test_recognized_readonly_commands(command):
     '''awk 'BEGIN { "date" | getline x }' ''', '''awk '{ print $1 |& "date" }' /tmp/log''',
     "sort -o /tmp/out /tmp/in", "uniq /tmp/in /tmp/out", "date -s tomorrow", "hostname example",
     "printf -v name '%s' value", "echo 'docker restart aads-server'",
+    "TZ=Asia/Seoul rm -f /tmp/x", "PATH=/tmp/evil ls", "LD_PRELOAD=/tmp/x.so date",
+    "TZ=Asia/Seoul", "TZ=Asia/Seoul nohup timeout 3000 /opt/go100/ops/x.sh",
+    "pkill -f x", "pgrep --signal 9 x", "timeout 20 TZ=Asia/Seoul date",
+    "TZ=Asia/Seoul$(id) date", "D=/var/lib/x; ls $D",
+    "pgrep -9 x", "pgrep -u", "pgrep x y", "pgrep --unknown x",
 ))
 def test_unrecognized_or_changing_commands_fall_back(command):
     allowed, reason = is_readonly_remote_command(command)
