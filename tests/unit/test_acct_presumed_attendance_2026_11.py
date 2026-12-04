@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def helpers():
     names = {'contract_schedule_pattern', 'contract_schedule_suggestion', '_contract_clock_range',
              '_contract_break_minutes', '_contract_period', 'attendance_worked_minutes',
-             'attendance_night_minutes', '_attendance_values'}
+             'attendance_night_minutes', '_attendance_values', 'work_pattern_fields'}
     tree = ast.parse((ROOT / 'app/api/obys_workspaces.py').read_text())
     namespace = dict(re=re, date=date, time=time, Any=object, AttendanceRecordIn=object,
         HTTPException=ValueError, _NIGHT_WINDOWS=((0, 360), (1320, 1800), (2760, 3240)),
@@ -243,6 +243,91 @@ class AttendanceTests(unittest.TestCase):
         _, rows, _ = self.plan([dict(work_date=date(2026, 11, 9), kind='off')])
         self.assertNotIn(date(2026, 11, 9), [r['work_date'] for r in rows])
         self.assertEqual(len(rows), 4)
+
+    def test_work_pattern_is_third_basis(self):
+        self.contract.update(work_days='상호 협의', work_time='', rest_time='휴게 90분')
+        self.employee['work_pattern'] = dict(weekdays=[0], start_time='22:00', end_time='10:00')
+        original = dict(self.contract)
+        summary, rows, reason = self.plan()
+        self.assertEqual([r['work_date'].day for r in rows], [2, 9, 16, 23, 30])
+        self.assertTrue(all(r['worked_minutes'] == 630 and r['pattern_source'] == 'work_pattern' for r in rows))
+        self.assertTrue(all(r['memo'] == ops.WORK_PATTERN_MEMO for r in rows))
+        self.assertEqual(summary['basis'], 'work_pattern')
+        self.assertIsNone(reason)
+        self.assertEqual(self.contract, original)
+        self.contract['rest_time'] = ''
+        summary, rows, _ = self.plan(existing=[date(2026, 11, 2)])
+        self.assertTrue(all(r['worked_minutes'] == 720 and r['break_minutes'] == 0 for r in rows))
+        self.assertEqual((summary['flags'], summary['skipped_existing']), (['break_assumed_zero'], 1))
+
+    def test_work_pattern_never_outranks_schedule_or_contract(self):
+        self.employee['work_pattern'] = dict(weekdays=[6], start_time='01:00', end_time='02:00')
+        summary, rows, _ = self.plan()
+        self.assertEqual(summary['basis'], 'contract')
+        self.assertTrue(all(r['memo'] == ops.MEMO and 'pattern_source' not in r for r in rows))
+        self.contract['work_days'] = '상호 협의'
+        summary, rows, _ = self.plan([dict(work_date=date(2026, 11, 3), start_time='09:00',
+                                           end_time='18:00', break_minutes=60)])
+        self.assertEqual([(r['work_date'].day, r['worked_minutes']) for r in rows], [(3, 480)])
+        self.assertEqual(summary['basis'], 'schedule')
+
+    def test_roster_without_contract_weekdays_is_presumed(self):
+        # 근태설정으로 근무표를 만든 프리랜서: 계약 근무요일이 없어도 근무표 날짜·시각이 기준이다.
+        self.contract.update(work_days='상호 협의', work_time='', rest_time='')
+        roster = [dict(work_date=date(2026, 11, d), start_time='22:00', end_time='10:00', break_minutes=90)
+                  for d in (4, 11)]
+        for setting in (None, dict(weekdays=[0], start_time='09:00', end_time='09:00')):
+            self.employee['work_pattern'] = setting
+            summary, rows, reason = self.plan(roster)
+            self.assertEqual([(r['work_date'].day, r['worked_minutes']) for r in rows], [(4, 630), (11, 630)])
+            self.assertEqual((summary['basis'], reason), ('schedule', None))
+            self.assertNotIn('skipped_reason', summary)
+
+    def test_work_pattern_fields_are_merged_with_contract(self):
+        self.contract.update(work_days='월', work_time='', rest_time='휴게 60분')
+        self.employee['work_pattern'] = dict(weekdays=[6], start_time='09:00', end_time='18:00')
+        summary, rows, _ = self.plan()  # 요일은 계약, 시각은 근태설정
+        self.assertEqual([r['work_date'].day for r in rows], [2, 9, 16, 23, 30])
+        self.assertEqual(summary['basis'], 'work_pattern')
+        self.assertTrue(all(r['worked_minutes'] == 480 for r in rows))
+        self.contract.update(work_days='상호 협의', work_time='13:00~17:00', rest_time='휴게 30분')
+        self.employee['work_pattern'] = dict(weekdays=[0], start_time='', end_time='')
+        _, rows, _ = self.plan()  # 요일은 근태설정, 시각은 계약
+        self.assertEqual([r['work_date'].day for r in rows], [2, 9, 16, 23, 30])
+        self.assertTrue(all(r['worked_minutes'] == 210 for r in rows))
+        self.contract['work_time'] = ''
+        self.assertIn('시각 미상', self.plan()[2])
+
+    def test_work_pattern_start_equals_end_is_reported(self):
+        self.contract.update(work_days='상호 협의', work_time='', rest_time='')
+        self.employee['work_pattern'] = dict(weekdays=[0], start_time='09:00', end_time='09:00')
+        summary, rows, reason = self.plan()
+        self.assertEqual(rows, [])
+        self.assertEqual(summary['skipped_reason'], 'work_pattern_start_equals_end')
+        self.assertIn('시작·종료 시각이 같아', reason)
+
+        async def scenario():
+            self.contract['contract_type'] = 'part_time'
+            self.finance.EMPLOYMENT_SOURCE_CONTRACT_TYPES = {'part_time'}
+            self.finance._contract_apply_day = lambda c: date(2026, 11, 1)
+            self.finance._contract_belongs_to = lambda c, **kw: True
+            self.finance._db_row_to_record = lambda name, r: r
+            conn = FakeConnection()
+
+            async def fetch(sql, *args):
+                if 'FROM yeoljeong_businesses' in sql:
+                    return [dict(id=b, tenant_id='fixture', name=b) for b in ops.BUSINESSES]
+                if 'FROM yeoljeong_employee_join_requests' in sql:
+                    return [self.employee] if args[0] == 'biz-mia' else []
+                if 'FROM yeoljeong_contracts' in sql:
+                    return [self.contract] if args[0] == 'biz-mia' else []
+                return []
+            conn.fetch = fetch
+            report, _ = await ops.execute(conn, SimpleNamespace(apply=False, rollback=False, expect_total=None),
+                                          self.api, self.finance)
+            self.assertEqual(report['total'], 0)
+            self.assertEqual(report['excluded'][0]['skipped_reason'], 'work_pattern_start_equals_end')
+        asyncio.run(scenario())
 
     def test_employee_filter_and_scoped_rollback(self):
         self.assertEqual(ops.employee_names(SimpleNamespace(employees=' 김기훈, 소다빈 ,')), {'김기훈', '소다빈'})

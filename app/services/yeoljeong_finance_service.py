@@ -12224,6 +12224,8 @@ def _normalize_work_pattern(payload: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="예정 시간대는 시작 시각과 종료 시각을 함께 입력하십시오")
     if start and not (_WORK_PATTERN_TIME_RE.fullmatch(start) and _WORK_PATTERN_TIME_RE.fullmatch(end)):
         raise HTTPException(status_code=400, detail="예정 시간대는 HH:MM 형식이어야 합니다")
+    if start and start == end:
+        raise HTTPException(status_code=422, detail="시작과 종료 시각이 같습니다")
     if not days and start:
         raise HTTPException(status_code=400, detail="근무 요일을 먼저 선택하십시오")
     return {"weekdays": sorted(days), "start_time": start, "end_time": end}

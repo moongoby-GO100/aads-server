@@ -100,7 +100,7 @@ async def stateful(client, monkeypatch):
 def pattern(**updates):
     return {'employees': [{'employee_email': 'fixture@example.test'}],
             'date_from': '2026-11-01', 'date_to': '2026-11-30',
-            'weekdays': [0], 'start_time': '21:00', 'end_time': '09:00', **updates}
+            'weekdays': [0], 'start_time': '21:00', 'end_time': '09:00', 'break_minutes': 0, **updates}
 
 
 def active(db):

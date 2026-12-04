@@ -6,13 +6,14 @@ import argparse
 import asyncio
 import json
 import re
-from datetime import date, timedelta
+from datetime import date, time, timedelta
 
 BUSINESSES = ('biz-junghwa', 'biz-sungshin', 'biz-mia')
 FIRST, LAST = date(2026, 11, 1), date(2026, 11, 30)
 SOURCE = 'ceo_presumed_2026-11'
 ACTOR = 'system:cto-acc75e55'
 MEMO = '대표 지시(2026-12-02) 근태 없는 직원 출근 간주 — 승인 카드 2026-12-03'
+WORK_PATTERN_MEMO = MEMO + ' · 기준: 근태설정(work_pattern)'
 EXCLUDED = {'양재혁': '일정 협의형 회차 프리랜서', '정윤선': '시간 미정',
             '김영주': '본인 정정신청(obys_attendance_corrections) 사용'}
 NO_BREAK = re.compile(r'휴게\s*(?:시간)?\s*없음')
@@ -86,7 +87,13 @@ def plan_employee(api, finance, business, employee, contract, schedules, existin
         return None, [], EXCLUDED[name]
     terms = {**contract, **finance._employment_terms_from_contract(contract)}
     suggested, _, _ = api.contract_schedule_suggestion(terms, api.contract_schedule_pattern(terms))
-    if not suggested['workdays']:
+    setting = api.work_pattern_fields(employee.get('work_pattern'))
+    # 우선순위: 근무표 > 계약서 > 근태설정. 근무표가 있으면 계약 근무요일이 없어도 근무표로 간주한다.
+    has_roster = any(i.get('kind', 'work') == 'work' for i in schedules)
+    weekdays, day_basis = suggested['workdays'], 'contract'
+    if not weekdays and not has_roster:
+        weekdays, day_basis = setting['weekdays'], 'work_pattern'
+    if not weekdays and not has_roster:
         return None, [], '계약에 고정 근무일 없음(패턴 해석 불가)'
     try:
         start = max(FIRST, date.fromisoformat(str(terms.get('start_date') or '')[:10]))
@@ -97,23 +104,44 @@ def plan_employee(api, finance, business, employee, contract, schedules, existin
     candidates = list(schedules)
     for i in range(30):
         day = FIRST + timedelta(days=i)
-        if day.weekday() in suggested['workdays'] and day not in scheduled:
-            item = dict(suggested['weekdays'].get(day.weekday(), {}))
-            if not (item.get('start_time') and item.get('end_time')):
-                item.update(korean_clock(terms.get('work_time')) or {})
-            candidates.append(dict(item, work_date=day, _contract=True))
+        if day.weekday() not in weekdays or day in scheduled:
+            continue
+        item = dict(suggested['weekdays'].get(day.weekday())
+                    or (suggested['default'] if day_basis == 'work_pattern' else {}))
+        if not (item.get('start_time') and item.get('end_time')):
+            item.update(korean_clock(terms.get('work_time')) or {})
+        item.update(work_date=day, _basis=day_basis)
+        missing_keys = [k for k in ('start_time', 'end_time') if not item.get(k)]
+        if missing_keys and setting['skipped_reason']:
+            item['_skipped_reason'] = setting['skipped_reason']
+        elif any(setting[k] is not None for k in missing_keys):
+            item.update({k: setting[k].isoformat()[:5] for k in missing_keys if setting[k] is not None},
+                        _basis='work_pattern')
+            if item.get('break_minutes') is None:
+                item['break_minutes'] = suggested['default']['break_minutes']
+        if item['_basis'] == 'work_pattern' and item.get('start_time') and item.get('end_time'):
+            clocks = [time.fromisoformat(str(item[k])[:5]) for k in ('start_time', 'end_time')]
+            # 근무시간 이상인 계약 휴게는 이 시각에 맞지 않으므로 미상으로 둔다.
+            if clocks[0] != clocks[1] and (item.get('break_minutes') or 0) >= api.attendance_worked_minutes(*clocks, 0):
+                item['break_minutes'] = None
+        candidates.append(item)
     no_break_text = ' '.join(str(terms.get(k) or '') for k in ('rest_time', 'work_time', 'daily_work_schedule'))
     flags = []
     email = str(employee.get('email') or contract.get('employee_email') or '').lower()
     rate = finance._payroll_defaults_from_employment({'contract_id': contract['id'], 'employment': terms}).get('hourly_wage') or 0
-    values, skipped, missing, used = [], 0, 0, set()
+    values, skipped, missing, used, skipped_reason = [], 0, 0, set(), None
     for item in candidates:
         if item.get('kind', 'work') != 'work':
             continue
         day = date.fromisoformat(str(item['work_date'])[:10])
         if not start <= day <= end or not finance.employee_work_date_allowed(employee, day):
             continue
-        used.add('contract' if item.get('_contract') else 'schedule')
+        source = item.get('_basis', 'schedule')
+        if item.get('_skipped_reason'):
+            if day not in existing:
+                skipped_reason = item['_skipped_reason']
+                continue
+        used.add(source)
         if day in existing:
             skipped += 1
             continue
@@ -128,9 +156,14 @@ def plan_employee(api, finance, business, employee, contract, schedules, existin
         payload = api.AttendanceRecordIn(employee_name=name, employee_email=email,
             branch=contract.get('branch') or employee.get('branch') or business.get('name') or '',
             work_date=day.isoformat(), start_at=str(item['start_time'])[:5], end_at=str(item['end_time'])[:5],
-            break_minutes=break_minutes, hourly_wage=rate, status='pending', memo=MEMO)
-        values.append(api._attendance_values(business['id'], payload))
-    basis = '+'.join(k for k in ('schedule', 'contract') if k in used) or ('schedule' if schedules else 'contract')
+            break_minutes=break_minutes, hourly_wage=rate, status='pending',
+            memo=WORK_PATTERN_MEMO if source == 'work_pattern' else MEMO)
+        value = api._attendance_values(business['id'], payload)
+        if source == 'work_pattern':
+            value['pattern_source'] = source  # insert 는 컬럼을 골라 쓰므로 감사 기록(details)에만 남는다.
+        values.append(value)
+    basis = ('+'.join(k for k in ('schedule', 'contract', 'work_pattern') if k in used)
+             or ('schedule' if has_roster else day_basis))
     dates = sorted(v['work_date'].isoformat() for v in values)
     local, _, domain = email.partition('@')
     summary = dict(business_id=business['id'], branch=contract.get('branch') or business.get('name'),
@@ -139,7 +172,11 @@ def plan_employee(api, finance, business, employee, contract, schedules, existin
         first_date=dates[0] if dates else None, last_date=dates[-1] if dates else None)
     if flags:
         summary['flags'] = flags
-    return summary, values, f'시각 미상 {missing}일 제외' if missing else None
+    reasons = [f'시각 미상 {missing}일 제외'] if missing else []
+    if skipped_reason:
+        summary['skipped_reason'] = skipped_reason
+        reasons.append('근태설정의 시작·종료 시각이 같아 제외')
+    return summary, values, ', '.join(reasons) or None
 
 
 async def plan(conn, api, finance, names=None):
@@ -173,7 +210,10 @@ async def plan(conn, api, finance, names=None):
             if summary:
                 report['by_employee'].append(summary)
             if reason:
-                report['excluded'].append(dict(name=employee.get('name'), reason=reason))
+                entry = dict(name=employee.get('name'), reason=reason)
+                if summary and summary.get('skipped_reason'):
+                    entry['skipped_reason'] = summary['skipped_reason']
+                report['excluded'].append(entry)
             records.extend((business, v) for v in values)
     report['total'] = len(records)
     return report, records

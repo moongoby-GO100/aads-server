@@ -2196,7 +2196,8 @@ class WorkScheduleBulkIn(BaseModel):
     employees: list[WorkScheduleEmployee] = Field(min_length=1, max_length=1000)
     date_from: date
     date_to: date
-    weekdays: list[int] = Field(min_length=1, max_length=7)
+    # 근무(kind=work)에서 비운 요일·시작·종료·휴게는 필드별로 계약서 → 근태설정(work_pattern) 순으로 채운다.
+    weekdays: list[int] = Field(default_factory=list, max_length=7)
     start_time: time | None = None
     end_time: time | None = None
     break_minutes: int = Field(default=0, ge=0, lt=1440)
@@ -2697,18 +2698,131 @@ def expand_work_schedules(payload):
             for employee in payload.employees for day in days]
 
 
+def _bulk_needs_default_pattern(payload):
+    # 휴게는 값이 아니라 전송 여부로 본다. 생략하면 기본값을 채우고, 명시한 0분은 그대로 둔다.
+    return (payload.cells is None and payload.kind == "work"
+            and (not payload.weekdays or payload.start_time is None or payload.end_time is None
+                 or "break_minutes" not in payload.model_fields_set))
+
+
+def _saved_work_pattern(employees):
+    """같은 직원의 승인 가입 기록 중 가장 최근에 저장한 근태설정."""
+    patterns = [employee["work_pattern"] for employee in employees
+                if employee.get("status") == "approved" and not employee.get("deleted_at")
+                and isinstance(employee.get("work_pattern"), dict) and employee["work_pattern"].get("weekdays")]
+    return max(patterns, key=lambda p: str(p.get("updated_at") or ""), default={})
+
+
+def _pattern_source(used):
+    """필드별 출처. 날짜마다 출처가 다르면 'contract+work_pattern' 처럼 잇는다. 채운 값이 없으면 None."""
+    def label(*fields):
+        found = set().union(*(used.get(field, set()) for field in fields))
+        return "+".join(s for s in ("request", "contract", "work_pattern") if s in found) or None
+    return {"weekdays": label("weekdays"), "time": label("start_time", "end_time"),
+            "start_time": label("start_time"), "end_time": label("end_time"),
+            "break_minutes": label("break_minutes")}
+
+
+async def _expand_default_schedules(business_id, payload, user):
+    """요청에서 빠진 요일·시작·종료·휴게를 직원별·필드별로 채운다. 우선순위: 요청 값 > 계약서 > work_pattern."""
+    if payload.date_to < payload.date_from or (payload.date_to - payload.date_from).days > 365:
+        raise HTTPException(422, "등록 기간은 최대 366일입니다")
+    if any(day not in range(7) for day in payload.weekdays):
+        raise HTTPException(422, "요일은 월요일 0부터 일요일 6까지입니다")
+    connection = await upload_svc._connect()
+    try:
+        rows = await connection.fetch(CONTRACT_SCHEDULE_SQL, str(upload_svc._tenant(user)), business_id,
+                                      [employee.employee_email.strip().lower() for employee in payload.employees])
+    finally:
+        await connection.close()
+    contracts = {str(row["employee_email"]).strip().lower(): dict(row) for row in rows}
+    records = await run_in_threadpool(finance_svc._read_hr, "employee_join_requests", user)
+    requested = {"start_time": payload.start_time, "end_time": payload.end_time,
+                 "break_minutes": payload.break_minutes if "break_minutes" in payload.model_fields_set else None}
+    values, sources = [], []
+    for employee in payload.employees:
+        email = employee.employee_email.strip().lower()
+        contract = contracts.get(email)
+        terms = _schedule_json(contract.get("contract_payload")) if contract else {}
+        matches = [r for r in records if str(r.get("email") or "").strip().lower() == email
+                   and finance_svc._row_in_business(r, business_id)
+                   and (not contract or finance_svc._contract_belongs_to(
+                       {**terms, **contract}, employee_email=email, employee_request_id=str(r.get("id") or "")))]
+        suggested = contract_schedule_suggestion(terms, contract_schedule_pattern(terms))[0]
+        setting = work_pattern_fields(_saved_work_pattern(matches))
+        weekdays, day_source = set(payload.weekdays), "request"
+        lower, upper = payload.date_from, payload.date_to
+        if not weekdays:
+            day_source = "contract" if suggested["workdays"] else "work_pattern"
+            weekdays = set(suggested["workdays"] or setting["weekdays"])
+            if not weekdays:
+                raise HTTPException(422, f"{employee.employee_name or '선택한 직원'}: 계약서·근태설정에 근무 요일이 없습니다 — 요일을 선택하세요")
+            if contract:
+                try:
+                    lower = max(lower, date.fromisoformat(str(terms.get("start_date") or lower)[:10]))
+                    upper = min(upper, date.fromisoformat(str(terms.get("end_date") or upper)[:10]))
+                except ValueError as exc:
+                    raise HTTPException(422, "계약 기간을 확인하세요 — 요일을 직접 선택하세요") from exc
+        used, skipped_reason = {}, None
+        for offset in range(max((upper - lower).days + 1, 0)):
+            day = lower + timedelta(days=offset)
+            if day.weekday() not in weekdays:
+                continue
+            if not payload.weekdays and matches and not any(
+                    finance_svc.employee_work_date_allowed(r, day) for r in matches):
+                continue
+            value, origin, reason = merge_schedule_fields(day.weekday(), requested, suggested, setting)
+            if reason:
+                skipped_reason = reason
+                continue
+            for field, source in {"weekdays": day_source, **origin}.items():
+                used.setdefault(field, set()).add(source)
+            value["break_minutes"] = value["break_minutes"] or 0
+            values.append(WorkScheduleIn(**employee.model_dump(), work_date=day, **value,
+                                         kind=payload.kind, memo=payload.memo))
+            if len(values) > 1000:
+                raise HTTPException(422, "일괄 등록은 최대 1,000행입니다")
+        if skipped_reason:
+            used.setdefault("weekdays", set()).add(day_source)
+        result = {"employee_email": employee.employee_email, "pattern_source": _pattern_source(used)}
+        if skipped_reason:
+            result["skipped_reason"] = skipped_reason
+        sources.append(result)
+    if not values and not any(s.get("skipped_reason") for s in sources):
+        raise HTTPException(422, "선택한 기간에 등록할 요일이 없습니다")
+    return values, sources
+
+
 @router.post("/{business_id}/attendance/schedules/bulk")
 async def bulk_work_schedules(business_id: str, payload: WorkScheduleBulkIn,
                               current_user: dict[str, Any] = Depends(get_current_user)):
     _require_attendance_admin(current_user)
     await _schedule_business(current_user, business_id)
+    # 요일을 관리자가 고른 경우에만 빠진 요일의 기존 일정을 정리한다. 기본값으로 채운 요일은 삭제 근거가 아니다.
+    replace = (payload if payload.kind == "work" and payload.cells is None and payload.weekdays
+               and not payload.preserve_existing else None)
+    if _bulk_needs_default_pattern(payload):
+        values, sources = await _expand_default_schedules(business_id, payload, current_user)
+        # 한 칸도 만들지 못하고 건너뛴 직원의 기존 일정은 정리하지 않는다.
+        written = {v.employee_email.strip().lower() for v in values}
+        dropped = {s["employee_email"].strip().lower() for s in sources if s.get("skipped_reason")} - written
+        if replace is not None and dropped:
+            kept = [e for e in payload.employees if e.employee_email.strip().lower() not in dropped]
+            replace = replace.model_copy(update={"employees": kept}) if kept else None
+    else:
+        values = expand_work_schedules(payload)
+        requested = _pattern_source({field: {"request"} for field in
+                                     ("weekdays", "start_time", "end_time", "break_minutes")})
+        sources = [{"employee_email": email, "pattern_source": requested}
+                   for email in dict.fromkeys(v.employee_email for v in values)]
     rows = await _write_work_schedules(
-        business_id, expand_work_schedules(payload), current_user,
-        preserve_existing=payload.preserve_existing,
-        replace_pattern=(payload if payload.kind == "work" and payload.cells is None
-                         and not payload.preserve_existing else None))
+        business_id, values, current_user,
+        preserve_existing=payload.preserve_existing, replace_pattern=replace) if values else []
     saved = [row for row in rows if row is not None]
-    return {"schedules": saved, "count": len(saved), "preserved": len(rows) - len(saved)}
+    result = {"schedules": saved, "count": len(saved), "preserved": len(rows) - len(saved)}
+    if payload.kind == "work":  # 휴무·휴가는 시각 패턴이 없어 출처를 붙이지 않는다.
+        result["employees"] = sources
+    return result
 
 
 class ContractSchedulesIn(BaseModel):
@@ -2763,6 +2877,65 @@ def contract_schedule_pattern(payload):
     if days and value:
         return {"월화수목금토일".index(d): value for d in days[1] if d in "월화수목금토일"}
     return {}
+
+
+def work_pattern_fields(work_pattern):
+    """근태설정(work_pattern)을 필드별로 읽는다. 못 읽는 필드만 비우고 나머지는 살린다.
+
+    시작과 종료가 같으면 24시간 근무로 해석하지 않고 시각을 버리되 skipped_reason 으로 알린다.
+    """
+    setting = work_pattern if isinstance(work_pattern, dict) else {}
+    try:
+        days = sorted({int(day) for day in setting.get("weekdays") or [] if int(day) in range(7)})
+    except (TypeError, ValueError):
+        days = []
+    clocks = {}
+    for key in ("start_time", "end_time"):
+        try:
+            clocks[key] = time.fromisoformat(str(setting.get(key) or ""))
+        except ValueError:
+            clocks[key] = None
+    reason = None
+    if clocks["start_time"] is not None and clocks["start_time"] == clocks["end_time"]:
+        clocks, reason = {"start_time": None, "end_time": None}, "work_pattern_start_equals_end"
+    return {"weekdays": days, **clocks, "skipped_reason": reason}
+
+
+def merge_schedule_fields(weekday, requested, suggested, setting):
+    """하루치 시작·종료·휴게를 필드별로 요청 > 계약서 > 근태설정 순으로 고른다.
+
+    suggested 는 contract_schedule_suggestion, setting 은 work_pattern_fields 의 결과다.
+    반환은 (값, 필드별 출처, 건너뛴 사유). 채우지 못한 시각은 None 으로 남긴다.
+    종료 < 시작은 익일 종료다. 근태설정에는 휴게가 없고, 근무시간 이상인 계약 휴게는 미상(None)으로 둔다.
+    """
+    contract = suggested["weekdays"].get(weekday)
+    if contract is None:
+        # 요일별 시각을 적은 계약은 적지 않은 요일에 그 시각을 빌려주지 않는다.
+        contract = ({"break_minutes": suggested["default"].get("break_minutes")} if suggested["weekdays"]
+                    else suggested["default"])
+    value, sources = {}, {}
+    for key in ("start_time", "end_time"):
+        value[key] = requested.get(key)
+        if value[key] is not None:
+            sources[key] = "request"
+        elif contract.get(key):
+            value[key], sources[key] = time.fromisoformat(contract[key]), "contract"
+        elif setting[key] is not None:
+            value[key], sources[key] = setting[key], "work_pattern"
+        elif setting["skipped_reason"]:
+            return None, {}, setting["skipped_reason"]
+    start, end, rest = value["start_time"], value["end_time"], requested.get("break_minutes")
+    if rest is not None:
+        sources["break_minutes"] = "request"
+    else:
+        rest = contract.get("break_minutes")
+        if rest is not None and start is not None and end is not None and start != end \
+                and rest >= attendance_worked_minutes(start, end, 0):
+            rest = None
+        if rest is not None:
+            sources["break_minutes"] = "contract"
+    value["break_minutes"] = rest
+    return value, sources, None
 
 
 CONTRACT_SCHEDULE_FIELDS = ("근무요일", "출근시각", "퇴근시각", "휴게시간", "계약기간")
@@ -2904,18 +3077,52 @@ async def _contract_schedules(business_id, payload, user, *, apply=False):
                                                                employee_request_id=str(employee.get("id") or ""))]
                 pattern = contract_schedule_pattern(terms)
                 suggested, missing, filled = contract_schedule_suggestion(terms, pattern)
+                source, skipped_reason = None, None
+                if pattern:
+                    source = _pattern_source({field: {"contract"} for field in
+                                              ("weekdays", "start_time", "end_time", "break_minutes")})
+                else:
+                    setting = work_pattern_fields(_saved_work_pattern(matches))
+                    day_source = "contract" if suggested["workdays"] else "work_pattern"
+                    fallback, used = {}, {}
+                    for weekday in suggested["workdays"] or setting["weekdays"]:
+                        value, origin, reason = merge_schedule_fields(weekday, {}, suggested, setting)
+                        if reason:
+                            skipped_reason = reason
+                            continue
+                        origin = {"weekdays": day_source, **origin}
+                        # 근태설정이 보탠 것이 없으면 계약서 단독 판정(자동 생성 안 함)을 바꾸지 않는다.
+                        if value["start_time"] is None or value["end_time"] is None \
+                                or "work_pattern" not in origin.values():
+                            continue
+                        fallback[weekday] = {"start_time": value["start_time"].isoformat()[:5],
+                                             "end_time": value["end_time"].isoformat()[:5],
+                                             "break_minutes": value["break_minutes"],
+                                             "overnight": value["end_time"] < value["start_time"]}
+                        for field, name in origin.items():
+                            used.setdefault(field, set()).add(name)
+                    if fallback:
+                        pattern = {day: {**v, "break_minutes": v["break_minutes"] or 0} for day, v in fallback.items()}
+                        source = _pattern_source(used)
+                        # 화면 양식은 suggested 로 미리 채운다. missing·filled_from_contract 는 계약서 기준 그대로 둔다.
+                        suggested = {"workdays": sorted(fallback), "weekdays": fallback,
+                                     "default": dict(fallback[min(fallback)])}
                 result = {"employee_email": contract["employee_email"], "employee_name": contract.get("employee_name", ""),
-                    "contract_type": contract.get("contract_type"), "pattern": pattern,
+                    "contract_type": contract.get("contract_type"), "pattern": pattern, "pattern_source": source,
                     "basis": "\n".join(str(terms.get(k) or "") for k in ("daily_work_schedule", "work_days", "work_time", "rest_time")),
                     "created": 0, "updated": 0, "skipped": 0, "unparseable": int(not bool(pattern)), "schedules": [],
-                    "reason": "" if pattern else "계약서에 고정 근무일 없음(용역·상호 협의) — 직접 등록",
+                    "reason": ("근태설정의 시작·종료 시각이 같아 건너뛰었습니다 — 근태설정을 고치세요" if skipped_reason
+                               else "계약서에 없는 값은 근태설정을 기본으로 채웠습니다" if pattern and "work_pattern" in source.values()
+                               else "" if pattern else "계약서에 고정 근무일 없음(용역·상호 협의) — 직접 등록"),
                     "suggested": suggested, "missing": missing, "filled_from_contract": filled,
                     "contract_period": _contract_period(terms)}
+                if skipped_reason:
+                    result["skipped_reason"] = skipped_reason
                 try:
                     start = max(payload.date_from, date.fromisoformat(str(terms.get("start_date") or payload.date_from)[:10]))
                     end = min(payload.date_to, date.fromisoformat(str(terms.get("end_date") or payload.date_to)[:10]))
                 except ValueError:
-                    result.update(unparseable=1, reason="계약 기간을 확인하세요 — 직접 등록")
+                    result.update(unparseable=1, reason="계약 기간을 확인하세요 — 직접 등록", pattern_source=None)
                     pattern = {}
                 if pattern:
                     for offset in range(max(0, (end-start).days+1)):
@@ -2929,7 +3136,8 @@ async def _contract_schedules(business_id, payload, user, *, apply=False):
                         item = WorkScheduleIn(employee_email=contract["employee_email"],
                             employee_name=contract.get("employee_name") or "", branch=contract.get("branch") or "",
                             work_date=day, **{k:v for k,v in value.items() if k != "overnight"},
-                            memo=f"계약서 기준(서명일 {str(contract.get('signed_at') or '')[:10]})")
+                            memo=("근태설정 기준(work_pattern)" if "work_pattern" in source.values()
+                                  else f"계약서 기준(서명일 {str(contract.get('signed_at') or '')[:10]})"))
                         total += 1
                         if total > 1000:
                             raise HTTPException(422, "계약 일정은 최대 1,000행입니다")
