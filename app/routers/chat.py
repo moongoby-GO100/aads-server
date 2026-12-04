@@ -1171,7 +1171,11 @@ class SessionAutoApprovePolicyIn(BaseModel):
         "production_deploy", "db_write", "live_trading", "cost_over_5", "external_send", "read_only",
         "runner_push_only", "doc_draft",
     ]] = Field(default_factory=list)
-    allowed_opt_in: List[Literal["runner_push_only", "doc_draft"]] = Field(default_factory=list)
+    allowed_opt_in: List[Literal[
+        "production_deploy", "db_write", "live_trading", "cost_over_5", "external_send",
+        "runner_push_only", "doc_draft",
+    ]] = Field(default_factory=list)
+    allow_all: bool = False
 
 
 async def _auto_approve_session(session_id, context):

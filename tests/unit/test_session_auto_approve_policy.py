@@ -139,7 +139,7 @@ def test_a_valid_policy_approves_card():
     assert run(policy.apply_policy(db, card, TENANT, SESSION))['decision'] == 'approved'
     state = db.state(card)
     assert state['decided_by'] == 'policy:' + grant
-    assert '자동승인(정책)' in state['reason']
+    assert state['reason'] == ' 자동승인(정책:read_only)'
     assert json.loads(state['approval_scope'])['target'] == {'id': 'original'}
     assert db.grant_state(grant)['used_count'] == 1
     assert run(policy.apply_policy(db, card, TENANT, SESSION)) is None
@@ -489,7 +489,7 @@ def test_runner_push_only_requires_opt_in(allowed):
     card = db.card(action='next_step', gate='next_step', scope=runner_scope(estimated_cost_usd='5'))
     assert policy.excluded_category(db.state(card)) == 'runner_push_only'
     assert db.grant_state(grant['id'])['excluded_categories'] == json.dumps(sorted(
-        set(policy.DEFAULT_EXCLUSIONS + policy.OPT_IN_CATEGORIES + (policy.OPT_IN_MARKER,)) - set(allowed)
+        set(policy.DEFAULT_EXCLUSIONS + policy.OPT_IN_CATEGORIES + ('opt_in:v2',)) - set(allowed)
     ))
     assert bool(run(policy.apply_policy(db, card, TENANT, SESSION))) == bool(allowed)
     assert db.state(card)['decision'] == ('approved' if allowed else 'pending')
@@ -556,14 +556,21 @@ def test_legacy_policy_excludes_both_opt_in_categories():
     assert db.grant_state(grant)['used_count'] == 0
 
 
-def test_opt_in_cannot_remove_default_exclusions():
+def test_v1_opt_in_cannot_remove_default_exclusions():
     db = DB()
-    grant = write_opt_in_policy(db, *policy.OPT_IN_CATEGORIES, *policy.DEFAULT_EXCLUSIONS)
-    assert set(grant['excluded_categories']) == set(policy.DEFAULT_EXCLUSIONS)
+    grant = db.grant(excluded=['opt_in:v1'])
+    response = run(policy.read_policy(db, TENANT, SESSION))
+    assert response['excluded_categories'] == []
+    assert response['allowed_opt_in'] == list(policy.OPT_IN_CATEGORIES)
+    assert response['allowed_categories'] == list(policy.OPT_IN_CATEGORIES)
+    assert not response['allow_all']
     for action in policy.DEFAULT_EXCLUSIONS:
-        card = db.card(action=action, gate=action)
+        scope = {'estimated_cost_usd': 6} if action == 'cost_over_5' else {}
+        card = db.card(action=action, gate=action, scope=scope)
         assert run(policy.apply_policy(db, card, TENANT, SESSION)) is None
-    assert db.grant_state(grant['id'])['used_count'] == 0
+    assert db.grant_state(grant)['used_count'] == 0
+    runner = db.card(action='next_step', gate='next_step', scope=runner_scope())
+    assert run(policy.apply_policy(db, runner, TENANT, SESSION))['decision'] == 'approved'
 
 
 def test_api_reports_opt_in_categories_and_hides_marker(monkeypatch):
@@ -571,7 +578,7 @@ def test_api_reports_opt_in_categories_and_hides_marker(monkeypatch):
     client = api_client(monkeypatch, db, {'auth_type': 'human_session', 'user_id': 'ceo', 'is_admin': True})
     url = f'/api/v1/chat/sessions/{SESSION}/auto-approve-policy'
     assert client.get(url).json()['allowed_opt_in'] == []
-    assert client.put(url, json={'allowed_opt_in': ['production_deploy']}).status_code == 422
+    assert client.put(url, json={'allowed_opt_in': ['unknown']}).status_code == 422
     response = client.put(url, json={'allowed_opt_in': list(policy.OPT_IN_CATEGORIES),
                                     'excluded_categories': ['doc_draft']})
     assert response.status_code == 200, response.text
@@ -580,3 +587,104 @@ def test_api_reports_opt_in_categories_and_hides_marker(monkeypatch):
         assert result['allowed_opt_in'] == ['runner_push_only']
         assert set(result['excluded_categories']) == set(policy.DEFAULT_EXCLUSIONS + ('doc_draft',))
     assert client.put(url, json={}).json()['allowed_opt_in'] == []
+
+
+def test_v2_selective_policy_and_read_fields(monkeypatch):
+    db = DB()
+    client = api_client(monkeypatch, db, {'auth_type': 'human_session', 'user_id': 'ceo', 'is_admin': True})
+    url = f'/api/v1/chat/sessions/{SESSION}/auto-approve-policy'
+    assert client.get(url).json()['allowed_categories'] == []
+    response = client.put(url, json={'allowed_opt_in': ['production_deploy']})
+    assert response.status_code == 200, response.text
+    grant = response.json()
+    for result in (grant, client.get(url).json()):
+        assert result['allowed_categories'] == ['production_deploy']
+        assert result['allowed_opt_in'] == []
+        assert result['allow_all'] is False
+        assert set(result['excluded_categories']) == (
+            set(policy.DEFAULT_EXCLUSIONS + policy.OPT_IN_CATEGORIES) - {'production_deploy'}
+        )
+        selectable = result['selectable_categories']
+        assert len(selectable) == 7
+        assert {item['key']: item['risk'] for item in selectable} == {
+            'production_deploy': 'high', 'db_write': 'high', 'live_trading': 'high',
+            'cost_over_5': 'high', 'external_send': 'high',
+            'runner_push_only': 'medium', 'doc_draft': 'medium',
+        }
+        assert all(re.search(r'[가-힣]', item['label']) for item in selectable)
+
+    approved = db.card(action='deploy_safe', risk='low')
+    db.db.execute('UPDATE agent_permission_requests SET reason=? WHERE id=?', ('기존 사유', approved))
+    row = run(policy.apply_policy(db, approved, TENANT, SESSION))
+    assert row['decision'] == 'approved'
+    assert row['reason'] == '기존 사유 자동승인(정책:production_deploy)'
+    for card in [
+        db.card(action='deploy_safe', risk='high'),
+        db.card(action='deploy_safe', risk='critical'),
+        db.card(action='deploy_safe', scope={'estimated_cost_usd': 6}),
+        db.card(action='db_safe_write'),
+    ]:
+        assert run(policy.apply_policy(db, card, TENANT, SESSION)) is None
+        assert db.state(card)['decision'] == 'pending'
+    assert db.grant_state(grant['id'])['used_count'] == 1
+
+
+def test_allow_all_approves_seven_categories_and_keeps_unknown_pending(monkeypatch):
+    db = DB()
+    client = api_client(monkeypatch, db, {'auth_type': 'human_session', 'user_id': 'ceo', 'is_admin': True})
+    url = f'/api/v1/chat/sessions/{SESSION}/auto-approve-policy'
+    response = client.put(url, json={'allow_all': True, 'excluded_categories': ['external_send', 'read_only']})
+    assert response.status_code == 200, response.text
+    grant = client.get(url).json()
+    assert grant['allow_all'] is True
+    assert set(grant['allowed_categories']) == set(policy.DEFAULT_EXCLUSIONS + policy.OPT_IN_CATEGORIES)
+    assert grant['excluded_categories'] == ['read_only']
+    assert json.loads(db.grant_state(grant['id'])['excluded_categories']) == ['opt_in:v2', 'read_only']
+
+    for category, card in [
+        ('production_deploy', db.card(action='deploy_safe')),
+        ('db_write', db.card(action='db_safe_write')),
+        ('live_trading', db.card(action='kis_order', gate='live_trading', risk='medium')),
+        ('cost_over_5', db.card(action='paid_action', scope={'estimated_cost_usd': '6.25'})),
+        ('external_send', db.card(action='send_email')),
+        ('runner_push_only', db.card(action='next_step', gate='next_step', scope=runner_scope())),
+        ('doc_draft', db.card(action='next_step', gate='next_step', scope={
+            'policy_tool_raw': 'canonical_document_register',
+            'policy_class_reason': 'tool=canonical_document_register',
+            'doc_policy': {'draft': True, 'approval_requested': False},
+        })),
+    ]:
+        row = run(policy.apply_policy(db, card, TENANT, SESSION))
+        assert row['decision'] == 'approved'
+        assert row['reason'] == f' 자동승인(정책:{category})'
+    for card in [
+        db.card(action='run_remote_command'),
+        db.card(action='run_remote_command', scope={'estimated_cost_usd': 6}),
+        db.card(action='kis_order', gate='live_trading', risk='high'),
+        db.card(),
+    ]:
+        assert run(policy.apply_policy(db, card, TENANT, SESSION)) is None
+        assert db.state(card)['decision'] == 'pending'
+    assert db.grant_state(grant['id'])['used_count'] == 7
+
+
+def test_v2_special_category_requires_approve_tier():
+    db = DB()
+    grant = write_opt_in_policy(db, 'production_deploy')
+    card = db.card(action='deploy_safe')
+    db.db.execute('UPDATE agent_permission_requests SET tier=? WHERE id=?', ('notify', card))
+    assert policy.excluded_category(db.state(card)) == 'unknown'
+    assert run(policy.apply_policy(db, card, TENANT, SESSION)) is None
+    assert db.state(card)['decision'] == 'pending'
+    assert db.grant_state(grant['id'])['used_count'] == 0
+
+
+@pytest.mark.parametrize('estimate', [None, -1, 'invalid', 'NaN', 'Infinity', True])
+def test_cost_opt_in_rejects_invalid_estimates(estimate):
+    db = DB()
+    grant = write_opt_in_policy(db, 'cost_over_5')
+    card = db.card(action='paid_action', scope={'estimated_cost_usd': estimate})
+    assert policy.excluded_category(db.state(card)) == 'unknown'
+    assert run(policy.apply_policy(db, card, TENANT, SESSION)) is None
+    assert db.state(card)['decision'] == 'pending'
+    assert db.grant_state(grant['id'])['used_count'] == 0

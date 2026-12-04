@@ -9,6 +9,16 @@ from decimal import Decimal, InvalidOperation
 DEFAULT_EXCLUSIONS = ("production_deploy", "db_write", "live_trading", "cost_over_5", "external_send")
 OPT_IN_CATEGORIES = ("runner_push_only", "doc_draft")
 OPT_IN_MARKER = "opt_in:v1"
+OPT_IN_V2_MARKER = "opt_in:v2"
+SELECTABLE_CATEGORIES = {
+    "production_deploy": ("운영 배포", "high"),
+    "db_write": ("데이터베이스 쓰기", "high"),
+    "live_trading": ("실매매", "high"),
+    "cost_over_5": ("5달러 초과 비용", "high"),
+    "external_send": ("외부 발송", "high"),
+    "runner_push_only": ("러너 푸시 전용", "medium"),
+    "doc_draft": ("문서 초안", "medium"),
+}
 OPT_IN_TOOLS = ("pipeline_runner_submit", "canonical_document_register")
 # These names denote tools whose implementation cannot deploy, write DB rows,
 # place orders or send messages. Generic shell/browser/proposal text is unknown.
@@ -52,67 +62,92 @@ def require_human_owner(user):
 
 def excluded_category(card):
     """Use persisted structural fields; free-form summaries never establish safety."""
+    return _card_categories(card)[0]
+
+
+def _card_categories(card):
+    if card.get("tier") != "approve" or card.get("risk_level") not in {"low", "medium"}:
+        return ("unknown",)
     action, gate = card.get("action_type"), card.get("gate_source")
     scope = card.get("approval_scope") or {}
     if isinstance(scope, str):
         try:
             scope = json.loads(scope)
         except (ValueError, TypeError):
-            return "unknown"
+            return ("unknown",)
     if not isinstance(scope, dict):
-        return "unknown"
-    if gate == "live_trading":
-        return "live_trading"
-    if action in CATEGORY_ACTIONS:
-        return CATEGORY_ACTIONS[action]
-    if gate in DEFAULT_EXCLUSIONS:
-        return gate
+        return ("unknown",)
+
     next_step = gate == "next_step" and action == "next_step"
     raw_tool = scope.get("policy_tool_raw")
     opt_in_card = next_step and raw_tool in OPT_IN_TOOLS
-    if scope.get("estimated_cost_usd") is not None:
+    if gate == "live_trading":
+        category = gate
+    elif action in CATEGORY_ACTIONS:
+        category = CATEGORY_ACTIONS[action]
+    elif gate in DEFAULT_EXCLUSIONS:
+        category = gate
+    else:
+        # A next-step envelope is classified by its server-persisted tool.
+        if next_step:
+            action = scope.get("policy_tool")
+        elif gate != "general":
+            return ("unknown",)
+        category = "read_only" if action in READ_ACTIONS else CATEGORY_ACTIONS.get(action)
+
+    estimate = scope.get("estimated_cost_usd")
+    if estimate is not None or category == "cost_over_5":
         try:
-            cost = Decimal(str(scope["estimated_cost_usd"]))
-            if not cost.is_finite() or cost < 0:
-                return "unknown"
-            if cost > 5:
-                return "unknown" if opt_in_card else "cost_over_5"
+            cost = Decimal(str(estimate))
         except (InvalidOperation, ValueError):
-            return "unknown"
-    if card.get("tier") != "approve" or card.get("risk_level") not in {"low", "medium"}:
-        return "unknown"
-    # next_step is an envelope, never a safe action by itself. Its tool is
-    # persisted by the server producer, not inferred from action_summary.
-    if next_step:
-        action = scope.get("policy_tool")
-    elif gate != "general":
-        return "unknown"
-    if action in CATEGORY_ACTIONS:
-        return CATEGORY_ACTIONS[action]
-    if action in READ_ACTIONS:
-        return "read_only"
+            return ("unknown",)
+        if not cost.is_finite() or cost < 0:
+            return ("unknown",)
+        if cost > 5:
+            # A price cannot classify an otherwise unknown action or widen
+            # the existing low-cost runner and document grants.
+            if opt_in_card or category is None:
+                return ("unknown",)
+            if category == "read_only":
+                return ("cost_over_5", "read_only")
+            if category != "cost_over_5":
+                return (category, "cost_over_5")
+    if category:
+        return (category,)
     if not opt_in_card or scope.get("policy_class_reason") != f"tool={raw_tool}":
-        return "unknown"
+        return ("unknown",)
     if raw_tool == "pipeline_runner_submit":
         runner = scope.get("runner_policy")
         if (isinstance(runner, dict) and runner.get("push_only") is True
                 and runner.get("deploy_policy") == "push_only"
                 and runner.get("mentions_migration") is False):
-            return "runner_push_only"
+            return ("runner_push_only",)
     else:
         doc = scope.get("doc_policy")
         if (isinstance(doc, dict) and doc.get("draft") is True
                 and doc.get("approval_requested") is False):
-            return "doc_draft"
-    return "unknown"
+            return ("doc_draft",)
+    return ("unknown",)
+
+
+def _effective_exclusions(exclusions):
+    exclusions = set(exclusions)
+    if OPT_IN_V2_MARKER not in exclusions:
+        exclusions.update(DEFAULT_EXCLUSIONS)
+        if OPT_IN_MARKER not in exclusions:
+            exclusions.update(OPT_IN_CATEGORIES)
+    return exclusions
+
+
+def _allowed_category(card, exclusions):
+    categories = _card_categories(card)
+    if categories[0] == "unknown" or _effective_exclusions(exclusions).intersection(categories):
+        return None
+    return categories[0]
 
 
 def is_excluded(card, exclusions):
-    category = excluded_category(card)
-    exclusions = set(exclusions)
-    if OPT_IN_MARKER not in exclusions:
-        exclusions.update(OPT_IN_CATEGORIES)
-    return category == "unknown" or category in DEFAULT_EXCLUSIONS or category in exclusions
+    return _allowed_category(card, exclusions) is None
 
 
 async def disable_spent(conn, tenant_id, session_id):
@@ -158,7 +193,10 @@ async def apply_policy(conn, request_id, tenant_id, session_id):
                  AND expires_at > now() AND used_count < max_count""",
             tenant_id, session_id,
         )
-        if not policy or is_excluded(dict(card), policy["excluded_categories"]):
+        if not policy:
+            return None
+        category = _allowed_category(card, policy["excluded_categories"])
+        if category is None:
             return None
         policy = await consume_policy(conn, tenant_id, policy["id"])
         if not policy:
@@ -166,9 +204,10 @@ async def apply_policy(conn, request_id, tenant_id, session_id):
         row = await conn.fetchrow(
             """UPDATE agent_permission_requests
                SET decision='approved', decided_by=$3, decided_at=now(), updated_at=now(),
-                   reason=COALESCE(reason,'') || ' 자동승인(정책)'
+                   reason=COALESCE(reason,'') || $4::text
                WHERE id=$1::uuid AND tenant_id=$2::uuid AND decision='pending'
                RETURNING *""", request_id, tenant_id, "policy:" + str(policy["id"]),
+            f" 자동승인(정책:{category})",
         )
         if not row:
             # A trigger or a future writer must not leave a charged, unapproved card.
@@ -191,25 +230,36 @@ async def read_policy(conn, tenant_id, session_id):
     )
     result = dict(row) if row else {}
     exclusions = result.get("excluded_categories", DEFAULT_EXCLUSIONS)
+    effective_exclusions = _effective_exclusions(exclusions)
+    allowed = [category for category in SELECTABLE_CATEGORIES if category not in effective_exclusions]
     seconds = max(0, int((result["expires_at"] - datetime.now(timezone.utc)).total_seconds())) if row else 0
     remaining = max(0, result["max_count"] - result["used_count"]) if row else 0
     result.update(
         enabled=bool(result.get("enabled") and seconds > 0 and remaining > 0),
         remaining_count=remaining, remaining_seconds=seconds,
-        excluded_categories=[category for category in exclusions if category != OPT_IN_MARKER],
+        excluded_categories=[category for category in exclusions
+                             if category not in (OPT_IN_MARKER, OPT_IN_V2_MARKER)],
         available_opt_in_categories=list(OPT_IN_CATEGORIES),
-        allowed_opt_in=[category for category in OPT_IN_CATEGORIES
-                        if OPT_IN_MARKER in exclusions and category not in exclusions],
+        allowed_opt_in=[category for category in OPT_IN_CATEGORIES if category in allowed],
+        selectable_categories=[{"key": key, "label": label, "risk": risk}
+                               for key, (label, risk) in SELECTABLE_CATEGORIES.items()],
+        allowed_categories=allowed,
+        allow_all=len(allowed) == len(SELECTABLE_CATEGORIES),
         recent_auto_approvals=[dict(item) for item in recent],
     )
     return result
 
 
 async def put_policy(conn, tenant_id, session_id, user_id, *, enabled, hours, max_count,
-                     excluded_categories, allowed_opt_in=()):
+                     excluded_categories, allowed_opt_in=(), allow_all=False):
     # The unique session row serializes renewal against count reservations.
-    exclusions = sorted(set(DEFAULT_EXCLUSIONS) | set(excluded_categories)
-                        | (set(OPT_IN_CATEGORIES) - set(allowed_opt_in)) | {OPT_IN_MARKER})
+    selectable = set(SELECTABLE_CATEGORIES)
+    exclusions = set(excluded_categories)
+    if allow_all:
+        exclusions.difference_update(selectable)
+    else:
+        exclusions.update(selectable.difference(allowed_opt_in))
+    exclusions = sorted(exclusions | {OPT_IN_V2_MARKER})
     async with conn.transaction():
         await conn.execute(
             """INSERT INTO session_auto_approve_policies
