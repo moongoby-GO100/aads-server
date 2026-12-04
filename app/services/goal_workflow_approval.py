@@ -191,7 +191,8 @@ async def route_change_set(
 ) -> dict[str, Any]:
     """Create every required approval route without conflating execution."""
     row = await conn.fetchrow(
-        """SELECT c.*, w.goal_id FROM work_item_change_sets c
+        """SELECT c.*, w.goal_id, w.version AS current_target_version, w.status AS target_status
+           FROM work_item_change_sets c
            LEFT JOIN work_items w ON w.id=c.target_id AND w.tenant_id=c.tenant_id
            WHERE c.id=$1::uuid AND c.tenant_id=$2::uuid FOR UPDATE OF c""",
         change_set_id, tenant_id,
@@ -216,6 +217,15 @@ async def route_change_set(
             tenant_id, f"goal-workflow:{change_set_id}:{route}",
         )
         if not approval:
+            # Canonical assignment change sets can target a goal instead of a work item.
+            current_version = row.get("current_target_version")
+            if current_version is not None:
+                if row["target_status"] in {"cancelled", "completed"}:
+                    raise _error(409, "work_item_already_closed")
+                if row["base_version"] != current_version:
+                    raise _error(409, "version_conflict")
+                if row["state"] != "pending":
+                    raise _error(409, "approval_already_decided")
             prior_card = await conn.fetchrow(
                 """SELECT id::text FROM agent_permission_requests
                    WHERE tenant_id=$1::uuid AND work_key=$2 AND gate_source='goal_workflow'

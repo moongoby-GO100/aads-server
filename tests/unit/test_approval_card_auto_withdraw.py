@@ -11,10 +11,13 @@ from types import SimpleNamespace
 import pytest
 
 from app.services import approval_card_withdraw as w
+from scripts import audit_card_withdraw_candidates as audit
 
 A = '00000000-0000-0000-0000-000000000001'
 B = '00000000-0000-0000-0000-000000000002'
 X = 'runner-aaaaaaaa'
+CHANGE = '00000000-0000-0000-0000-000000000003'
+ITEM = '00000000-0000-0000-0000-000000000004'
 
 
 def run(coro):
@@ -30,9 +33,13 @@ class DB:
         self.db.executescript('''
         CREATE TABLE tenants(id TEXT);
         CREATE TABLE agent_permission_requests(id TEXT, tenant_id TEXT, decision TEXT,
-          created_at INT, updated_at INT, expires_at INT, reason TEXT, approval_scope TEXT, work_key TEXT);
-        CREATE TABLE pipeline_jobs(job_id TEXT, tenant_id TEXT, instruction TEXT, status TEXT, created_at INT);
+          created_at INT, updated_at INT, expires_at INT, reason TEXT, approval_scope TEXT, work_key TEXT,
+          gate_source TEXT, risk_level TEXT, tier TEXT, action_type TEXT, action_summary TEXT);
+        CREATE TABLE pipeline_jobs(job_id TEXT, tenant_id TEXT, instruction TEXT, status TEXT,
+          created_at INT, completed_at INT);
         CREATE TABLE project_document_events(tenant_id TEXT, head_id TEXT, action TEXT);
+        CREATE TABLE work_item_change_sets(id TEXT, tenant_id TEXT, target_id TEXT, base_version INT, state TEXT);
+        CREATE TABLE work_items(id TEXT, tenant_id TEXT, status TEXT, version INT);
         ''')
         self.db.executemany('INSERT INTO tenants VALUES(?)', [(A,), (B,)])
         self.fail_id = None
@@ -56,9 +63,27 @@ class DB:
     async def fetch(self, sql, *args):
         return self.query(sql, args).fetchall()
 
-    def card(self, id='old', tenant=A, target=None, decision='pending', created=1, key=None):
-        self.db.execute('INSERT INTO agent_permission_requests VALUES(?,?,?,?,?,?,?,?,?)',
-                        (id, tenant, decision, created, created, 200, '', json.dumps({'target': target}), key))
+    def card(self, id='old', tenant=A, target=None, decision='pending', created=1, key=None, *,
+             scope=None, gate_source='next_step', risk_level='medium', tier='approve', action_type='next_step',
+             summary='', updated=None):
+        scope = {'target': target} if scope is None else scope
+        self.db.execute('INSERT INTO agent_permission_requests VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                        (id, tenant, decision, created, created if updated is None else updated,
+                         200, '', json.dumps(scope), key, gate_source, risk_level, tier, action_type, summary))
+
+    def job(self, job_id, tenant, instruction, status, created, completed=None):
+        self.db.execute('INSERT INTO pipeline_jobs VALUES(?,?,?,?,?,?)',
+                        (job_id, tenant, instruction, status, created, completed))
+
+    def goal_card(self, id='old', *, status='ready', version=1, state='pending',
+                  item_tenant=A, change_tenant=A, **card_fields):
+        self.card(id, gate_source='goal_workflow',
+                  scope={'change_set_id': CHANGE, 'target_id': ITEM, 'base_version': 1}, **card_fields)
+        if item_tenant is not None:
+            self.db.execute('INSERT INTO work_items VALUES(?,?,?,?)', (ITEM, item_tenant, status, version))
+        if change_tenant is not None:
+            self.db.execute('INSERT INTO work_item_change_sets VALUES(?,?,?,?,?)',
+                            (CHANGE, change_tenant, ITEM, 1, state))
 
     def state(self, id='old'):
         return self.db.execute('SELECT decision FROM agent_permission_requests WHERE id=?', (id,)).fetchone()[0]
@@ -71,7 +96,7 @@ def retry_target():
 def test_a_running_rework_withdraws():
     db = DB()
     db.card(target=retry_target())
-    db.db.execute('INSERT INTO pipeline_jobs VALUES(?,?,?,?,?)', ('runner-bbbbbbbb', A, f'REWORK_OF: {X}', 'running', 2))
+    db.job('runner-bbbbbbbb', A, f'REWORK_OF: {X}', 'running', 2)
     assert run(w.check_before_approval(db, 'old', A))
     assert db.state() == 'expired'
     assert '[자동 회수:' in db.db.execute('SELECT reason FROM agent_permission_requests').fetchone()[0]
@@ -81,7 +106,7 @@ def test_a_running_rework_withdraws():
 def test_b_original_job_state_does_not_withdraw(status):
     db = DB()
     db.card(target=retry_target())
-    db.db.execute('INSERT INTO pipeline_jobs VALUES(?,?,?,?,?)', (X, A, '', status, 0))
+    db.job(X, A, '', status, 0)
     assert run(w.check_before_approval(db, 'old', A)) is None
     assert db.state() == 'pending'
 
@@ -107,7 +132,7 @@ def test_e_cross_tenant_is_private():
     db = DB()
     db.card(tenant=B, target=retry_target())
     # A has a matching job: removing the card SELECT fence would expose a reason.
-    db.db.execute('INSERT INTO pipeline_jobs VALUES(?,?,?,?,?)', ('runner-bbbbbbbb', A, f'REWORK_OF: {X}', 'running', 2))
+    db.job('runner-bbbbbbbb', A, f'REWORK_OF: {X}', 'running', 2)
     assert run(w.check_before_approval(db, 'old', A)) is None
     assert db.state() == 'pending'
     # Also execute the UPDATE path with a stale/misrouted row to exercise its own fence.
@@ -210,7 +235,7 @@ def test_j_periodic_continues_after_error():
     db.card('bad', target=retry_target())
     db.card('good', target=retry_target())
     db.fail_id = 'bad'
-    db.db.execute('INSERT INTO pipeline_jobs VALUES(?,?,?,?,?)', ('runner-bbbbbbbb', A, f'RETRY_OF_LINK: {X}', 'done', 2))
+    db.job('runner-bbbbbbbb', A, f'RETRY_OF_LINK: {X}', 'done', 2)
     assert run(w.withdraw_pending_cards(db)) == 1
     assert db.state('bad') == 'pending'
     assert db.state('good') == 'expired'
@@ -247,7 +272,7 @@ def test_approved_proposal_and_other_tenant_proposal():
 def test_api_returns_409_and_foreign_card_is_hidden(monkeypatch):
     db = DB()
     db.card(target=retry_target())
-    db.db.execute('INSERT INTO pipeline_jobs VALUES(?,?,?,?,?)', ('runner-bbbbbbbb', A, f'REWORK_OF: {X}', 'running', 2))
+    db.job('runner-bbbbbbbb', A, f'REWORK_OF: {X}', 'running', 2)
     api = approval_api(db, monkeypatch)
     with pytest.raises(HTTPError) as error:
         run(api('old', decision='approved', scope='single', max_executions=1,
@@ -283,7 +308,7 @@ def test_periodic_limit_200():
     db = DB()
     for i in range(205):
         db.card(str(i), target=retry_target())
-    db.db.execute('INSERT INTO pipeline_jobs VALUES(?,?,?,?,?)', ('runner-bbbbbbbb', A, f'REWORK_OF: {X}', 'running', 2))
+    db.job('runner-bbbbbbbb', A, f'REWORK_OF: {X}', 'running', 2)
     assert run(w.withdraw_pending_cards(db)) == 200
     assert db.db.execute("SELECT count(*) FROM agent_permission_requests WHERE decision='pending'").fetchone()[0] == 5
 
@@ -297,7 +322,7 @@ def test_periodic_limit_200():
 def test_rework_must_match_tenant_time_id_and_status(tenant, created, instruction, status):
     db = DB()
     db.card(target=retry_target())
-    db.db.execute('INSERT INTO pipeline_jobs VALUES(?,?,?,?,?)', ('runner-bbbbbbbb', tenant, instruction, status, created))
+    db.job('runner-bbbbbbbb', tenant, instruction, status, created)
     assert run(w.check_before_approval(db, 'old', A)) is None
     assert db.state() == 'pending'
 
@@ -307,3 +332,220 @@ def test_existing_gate_fingerprint_is_not_a_structured_target():
     db.card(target='existing-tool-fingerprint')
     assert run(w.check_before_approval(db, 'old', A)) is None
     assert db.state() == 'pending'
+
+
+@pytest.mark.parametrize('status,version,state,reason', [
+    ('cancelled', 2, 'pending', '대상 업무가 이미 종료됨(cancelled)'),
+    ('completed', 1, 'pending', '대상 업무가 이미 종료됨(completed)'),
+    ('ready', 2, 'pending', '대상 업무 버전이 바뀌어 실행 불가(base 1 → 현재 2)'),
+    ('ready', 1, 'executed', '변경안이 이미 처리됨(executed)'),
+    ('ready', 1, 'rejected', '변경안이 이미 처리됨(rejected)'),
+    ('ready', 1, 'expired', '변경안이 이미 처리됨(expired)'),
+    ('ready', 1, 'pending', None),
+])
+def test_goal_workflow_withdrawal(status, version, state, reason):
+    db = DB()
+    db.goal_card(status=status, version=version, state=state)
+    db.db.execute("UPDATE agent_permission_requests SET reason='기존 사유'")
+    assert run(w.check_before_approval(db, 'old', A)) == reason
+    card = db.db.execute('SELECT decision, expires_at, updated_at, reason FROM agent_permission_requests').fetchone()
+    assert tuple(card) == (('expired', 100, 100, f'기존 사유 [자동 회수: {reason}]')
+                           if reason else ('pending', 200, 1, '기존 사유'))
+    assert tuple(db.db.execute('SELECT status, version FROM work_items').fetchone()) == (status, version)
+    assert db.db.execute('SELECT state FROM work_item_change_sets').fetchone()[0] == state
+
+
+@pytest.mark.parametrize('item_tenant,change_tenant', [(None, A), (A, None), (B, A), (A, B), (B, B)])
+def test_goal_workflow_missing_or_foreign_rows_are_kept(item_tenant, change_tenant, caplog):
+    db = DB()
+    db.goal_card(status='completed', version=2, state='rejected',
+                 item_tenant=item_tenant, change_tenant=change_tenant)
+    assert run(w.check_before_approval(db, 'old', A)) is None
+    assert db.state() == 'pending'
+    assert 'approval_card_withdraw_goal_lookup_mismatch' in caplog.text
+
+
+@pytest.mark.parametrize('invalid_scope', [True, False])
+@pytest.mark.parametrize('criterion', ['work_key', 'runner_finished'])
+def test_unverifiable_goal_target_still_checks_common_criteria(invalid_scope, criterion, caplog):
+    db = DB()
+    if invalid_scope:
+        db.card(gate_source='goal_workflow', scope={}, key='shared', summary=X)
+        warning = 'approval_card_withdraw_invalid_goal_scope'
+    else:
+        db.goal_card(item_tenant=None, key='shared', summary=X)
+        warning = 'approval_card_withdraw_goal_lookup_mismatch'
+
+    if criterion == 'work_key':
+        db.card('new', key='shared', created=2)
+        expected_reason = '같은 작업의 새 카드/처리 완료'
+    else:
+        db.job(X, A, '', 'done', 0, 2)
+        expected_reason = f'러너 {X} 이미 종료'
+
+    assert run(w.check_before_approval(db, 'old', A)) == expected_reason
+    assert db.state() == 'expired'
+    assert warning in caplog.text
+
+
+def test_approval_api_withdraws_stale_untargeted_goal_card(monkeypatch):
+    db = DB()
+    db.goal_card(version=2)
+    api = approval_api(db, monkeypatch)
+    with pytest.raises(HTTPError) as error:
+        run(api('old', decision='approved', scope='single', max_executions=1,
+                context={'tenant': {'id': A}}))
+    assert error.value.status_code == 409
+    assert '대상 업무 버전이 바뀌어 실행 불가' in error.value.detail
+    assert db.state() == 'expired'
+
+
+@pytest.mark.parametrize('decision,created', [('pending', 2), ('approved', 0)])
+def test_untargeted_work_key_matches_only_its_tenant(decision, created):
+    db = DB()
+    db.card(key='shared')
+    db.card('foreign', B, decision=decision, created=created, key='shared')
+    db.card('older', decision='pending', created=0, key='shared')
+    db.card('same-time', decision='pending', created=1, key='shared')
+    assert run(w.check_before_approval(db, 'old', A)) is None
+    db.card('matching', decision=decision, created=created, key='shared')
+    assert run(w.check_before_approval(db, 'old', A)) == '같은 작업의 새 카드/처리 완료'
+
+
+@pytest.mark.parametrize('summary,tenant,status,completed,withdraw', [
+    (X, A, 'done', 2, True), (X, A, 'cancelled', 2, True),
+    (X, B, 'done', 2, False), (X, A, 'done', 1, False),
+    (X, A, 'cancelled', 0, False), (X, A, 'done', None, False),
+    (X, A, 'running', 2, False), (f'{X}1', A, 'done', 2, False),
+    (f'{X} runner-bbbbbbbb', A, 'done', 2, False), (f'{X} / {X}', A, 'done', 2, False),
+    (f'{X}의 재시작', A, 'done', 2, True),
+    (f'{X} 결과로 runner-bbbbbbbb를 재실행', A, 'done', 2, False),
+])
+def test_runner_summary_requires_one_same_tenant_job_finished_after_the_card(summary, tenant, status, completed, withdraw):
+    db = DB()
+    db.card(summary=summary)
+    db.job(X, tenant, '', status, 0, completed)
+    reason = run(w.check_before_approval(db, 'old', A))
+    assert reason == (f'러너 {X} 이미 종료' if withdraw else None)
+
+
+@pytest.mark.parametrize('protected', [
+    {'gate_source': 'live_trading'}, {'risk_level': 'critical'},
+    {'tier': 'APPROVE', 'action_type': 'run_remote_command'},
+    {'tier': 'approve', 'action_type': 'run_remote_command_structured'},
+])
+@pytest.mark.parametrize('target', [None, {'kind': 'proposal_key', 'id': 'shared'}])
+def test_protected_cards_stay_pending_with_matching_work_key_and_runner(protected, target):
+    db = DB()
+    db.card(target=target, key='shared', summary=X, **protected)
+    db.card('approved', decision='approved', key='shared', created=2)
+    db.job(X, A, '', 'done', 0, 2)
+    assert run(w.check_before_approval(db, 'old', A)) is None
+    assert run(w.withdraw_pending_cards(db)) == 0
+    assert db.state() == 'pending'
+
+
+@pytest.mark.parametrize('protected', [
+    {'risk_level': 'critical'}, {'tier': 'approve', 'action_type': 'run_remote_command'},
+])
+def test_protected_goal_cards_stay_pending_with_terminal_target(protected):
+    db = DB()
+    db.goal_card(status='completed', version=2, state='expired', **protected)
+    assert run(w.check_before_approval(db, 'old', A)) is None
+    assert db.state() == 'pending'
+
+
+def test_periodic_processes_targeted_cards_across_tenants_before_untargeted_budget():
+    db = DB()
+    target = {'kind': 'proposal_key', 'id': 'targeted'}
+    db.card('targeted', B, target=target, created=90)
+    db.card('approved', B, decision='approved', key='targeted')
+    for i in range(200):
+        db.card(f'untargeted-{i:03d}', summary=X, updated=0 if i == 199 else 1)
+    db.job(X, A, '', 'done', 0, 2)
+
+    assert run(w.withdraw_pending_cards(db)) == 200
+    assert db.state('targeted') == 'expired'
+    assert db.state('untargeted-199') == 'expired'
+    assert db.state('untargeted-198') == 'pending'
+
+
+@pytest.mark.parametrize('status,version,state,expected_code', [
+    ('cancelled', 1, 'pending', 'work_item_already_closed'),
+    ('completed', 1, 'pending', 'work_item_already_closed'),
+    ('ready', 2, 'pending', 'version_conflict'),
+    ('ready', 1, 'expired', 'approval_already_decided'),
+    ('ready', 1, 'pending', None),
+])
+def test_route_guards_expired_card_reissue(status, version, state, expected_code):
+    writes = []
+
+    class Conn:
+        async def fetchrow(self, sql, *args):
+            if 'FROM work_item_change_sets' in sql:
+                assert args == (CHANGE, A)
+                assert 'w.tenant_id=c.tenant_id' in sql
+                return {'project': 'AADS', 'risk_tier': 'A2', 'current_target_version': version,
+                        'target_status': status, 'base_version': 1, 'state': state, 'target_id': ITEM,
+                        'target_type': 'task', 'patch_hash': 'hash', 'requested_by': 'requester', 'action': 'update'}
+            if 'FROM agent_permission_requests' in sql:
+                return None if "decision='pending'" in sql else {'id': 'expired-card'}
+            assert 'INSERT INTO agent_permission_requests' in sql
+            writes.append(args[1])
+            return {'id': 'new-card'}
+
+        async def execute(self, sql, *args):
+            writes.append(args)
+
+    ns = dict(json=json, _error=HTTPError, goal_workflow_approval_ttl_days=lambda: 14,
+              structlog=SimpleNamespace(get_logger=lambda _: SimpleNamespace(info=lambda *a, **k: None)))
+    route = load_function('app/services/goal_workflow_approval.py', 'route_change_set', ns)
+    actor = SimpleNamespace(may_access=lambda project: project == 'AADS')
+    result = route(Conn(), tenant_id=A, change_set_id=CHANGE, actor=actor)
+    if expected_code:
+        with pytest.raises(HTTPError) as error:
+            run(result)
+        assert (error.value.status_code, error.value.detail) == (409, expected_code)
+        assert writes == []
+    else:
+        assert run(result)['approval_request_ids'] == ['new-card']
+        assert writes[0] == f'goal-workflow:{CHANGE}:project_lead'
+
+
+def test_execution_rejects_approved_change_set_with_stale_base_version():
+    class Conn:
+        async def fetchrow(self, sql, *args):
+            assert 'FROM work_item_change_sets' in sql
+            assert args == (CHANGE, A)
+            return {'project': 'AADS', 'target_project': 'AADS', 'execution_key': None,
+                    'state': 'approved', 'base_version': 1, 'current_target_version': 2}
+
+        async def fetchval(self, sql, *args):
+            assert 'FROM chat_turn_executions' in sql
+            return True
+
+        async def execute(self, sql, *args):
+            assert "state='superseded'" in sql
+            assert args == (CHANGE,)
+
+    ns = dict(_require_enabled=lambda: None, _error=HTTPError)
+    execute = load_function('app/services/goal_workflow_approval.py', 'execute_change_set', ns)
+    actor = SimpleNamespace(may_access=lambda project: project == 'AADS', session_id='owner')
+    with pytest.raises(HTTPError) as error:
+        run(execute(Conn(), tenant_id=A, change_set_id=CHANGE, execution_key='key',
+                    owner_instance='active', owner_epoch=1, actor=actor))
+    assert (error.value.status_code, error.value.detail) == (409, 'approval_superseded')
+
+
+def test_audit_counts_the_same_candidates_without_expiring_any_cards():
+    db = DB()
+    db.goal_card(version=2)
+    db.card('trade', tenant=B, gate_source='live_trading', summary=X)
+    db.card('closed-runner', summary=X)
+    db.card('target-without-match', target={'kind': 'proposal_key', 'id': 'unique'})
+    db.job(X, A, '', 'done', 0, 2)
+    db.db.execute('PRAGMA query_only = ON')
+    assert run(audit.count_candidates(db)) == {
+        'goal_version': 1, 'excluded_live_trading': 1, 'runner_finished': 1, 'kept': 1,
+    }
+    assert db.db.execute("SELECT count(*) FROM agent_permission_requests WHERE decision='pending'").fetchone()[0] == 4
