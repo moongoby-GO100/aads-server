@@ -379,9 +379,11 @@ def test_runner_hook_precedes_every_model_launch_and_is_not_in_start_or_claim():
     text = RUNNER.read_text(encoding="utf-8")
     hook = "retry_execution_charge_or_abort \"$job_id\""
     positions = [m.start() for m in re.finditer(re.escape(hook), text)]
-    assert len(positions) == 3
+    # 2026-11-05 01c70d8e(runner-0c73dea0): AGY 실행 경로 추가로 훅 4곳, claude 훅은 positions[3]
+    assert len(positions) == 4
     launches = {
         "codex": text.index('timeout "$MAX_RUNTIME" codex "${codex_args[@]}"'),
+        "antigravity": text.index('timeout "$MAX_RUNTIME" python3 "$RUNNER_ANTIGRAVITY_EXEC"'),
         "litellm": text.index("litellm_runner.py \\\n                    --model"),
         "claude": text.index('"$RUNNER_CLAUDE_CLI_BIN" "${claude_args[@]}"'),
     }
@@ -393,4 +395,4 @@ def test_runner_hook_precedes_every_model_launch_and_is_not_in_start_or_claim():
         body = text[text.index(anchor):text.index("\n}\n", text.index(anchor))]
         assert "retry_execution_charge" not in body
     assert positions[0] > text.index('record_runner_event "$job_id" "model_attempt_started"')
-    assert positions[2] > text.index('log "MODEL_CONTRACT_REJECTED')
+    assert positions[3] > text.index('log "MODEL_CONTRACT_REJECTED')

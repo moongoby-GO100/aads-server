@@ -70,6 +70,10 @@ class _FakeGoalsDB:
         return []
 
     async def execute(self, query, *args):
+        if query.startswith("SELECT set_config('aads.audit_source'"):
+            # 9af0957e sets transaction-local provenance before the goal update.
+            assert len(args) == 2
+            return "SELECT 1"
         assert query.lstrip().startswith("INSERT INTO goal_status_audit"), query
         if not self.audit_table:
             raise RuntimeError('relation "goal_status_audit" does not exist')
