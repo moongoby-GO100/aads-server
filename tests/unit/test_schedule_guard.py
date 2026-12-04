@@ -15,6 +15,7 @@ import pytest
 from app.api import ceo_chat_tools_scheduler as scheduler
 from app.services import live_trading_guard as guard
 from scripts import audit_scheduled_guard as audit
+from tests.unit.test_schedule_readonly_classifier import FALLBACK_REGRESSIONS, READONLY_REGRESSIONS
 
 COMMAND = "systemctl restart go100-kiwoom-scalping.service"
 READ_COMMAND = "systemctl list-units go100-kiwoom-scalping*"
@@ -183,6 +184,63 @@ def execution(monkeypatch, audit_storage):
     monkeypatch.setitem(sys.modules, "app.services.session_reporter", types.SimpleNamespace(post_session_report=post))
     monkeypatch.setitem(sys.modules, "app.services.telegram_bot", types.SimpleNamespace(get_telegram_bot=lambda: None))
     return run, structured, post
+
+
+@pytest.mark.parametrize("command", READONLY_REGRESSIONS)
+@pytest.mark.parametrize("enforce", ["0", "1"])
+def test_readonly_allowlist_passes_registration_and_execution(env, execution, monkeypatch, caplog, command, enforce):
+    monkeypatch.setenv("SCHEDULE_GUARD_ENFORCE", enforce)
+    verdict = (guard.TIER_APPROVE, "high", "승인 필요")
+    monkeypatch.setattr(guard, "classify_tier", lambda *args, **kwargs: verdict)
+    classify_execution = AsyncMock(return_value=verdict)
+    monkeypatch.setattr(guard, "classify_execution_tier", classify_execution)
+
+    with caplog.at_level(logging.INFO, logger=scheduler.__name__):
+        result = register(env, command)
+        assert result["status"] == "registered" and result["persisted"]
+        job_id, action_type, config = env[0].calls[0]["args"]
+        asyncio.run(scheduler._execute_scheduled_job(job_id, action_type, config))
+
+    classify_execution.assert_not_awaited()
+    env[2].assert_not_awaited()
+    execution[0].assert_awaited_once_with("GO100", command)
+    assert not posted_reports(execution, "schedule_guard_audit")
+    assert "phase=registration reason=readonly_allowlist" in caplog.text
+    assert "phase=execution reason=readonly_allowlist" in caplog.text
+
+
+def test_quoted_search_text_does_not_trigger_an_approval_card(env):
+    command = f"grep '{COMMAND}' /var/log/service.log"
+    tool_input = {"project": "GO100", "command": command}
+    assert guard.classify_tier("run_remote_command", tool_input)[0] == guard.TIER_APPROVE
+    assert register(env, command)["status"] == "registered"
+    env[2].assert_not_awaited()
+
+
+@pytest.mark.parametrize("command", FALLBACK_REGRESSIONS)
+@pytest.mark.parametrize("enforce", ["0", "1"])
+def test_allowlist_fallback_preserves_approval_for_one_off_and_legacy_jobs(env, execution, monkeypatch, command, enforce):
+    monkeypatch.setenv("SCHEDULE_GUARD_ENFORCE", enforce)
+    verdict = (guard.TIER_APPROVE, "high", "승인 필요")
+    classify_execution = AsyncMock(return_value=verdict)
+    monkeypatch.setattr(guard, "classify_execution_tier", classify_execution)
+
+    result = register(env, command, schedule_type="once", schedule_config={"delay_minutes": 5})
+    assert result["error"] == "live_trading_approval_required"
+    assert result["approval_request_id"] == APPROVAL_ID
+    assert not env[0].calls
+    env[2].assert_awaited_once()
+    assert env[2].call_args.kwargs["scheduled_scope"]["schedule"]["type"] == "once"
+
+    execute_legacy(command=command)
+    assert classify_execution.await_count == 2
+    assert execution[0].await_count == int(enforce == "0")
+    assert len(posted_reports(execution, "schedule_guard_audit")) == int(enforce == "0")
+
+
+@pytest.mark.parametrize("command", FALLBACK_REGRESSIONS[:2])
+def test_known_change_commands_still_require_approval(env, command):
+    assert register(env, command)["error"] == "live_trading_approval_required"
 
 
 @pytest.mark.parametrize("enforce", [False, True])

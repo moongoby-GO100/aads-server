@@ -26,6 +26,8 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
+from app.services.schedule_readonly_classifier import is_readonly_remote_command
+
 logger = logging.getLogger(__name__)
 
 # main.py에서 설정되는 전역 scheduler 참조
@@ -297,6 +299,13 @@ async def _scheduled_guard_reason(
         "project": action_config.get("project", "GO100"),
         "command": action_config.get("command", ""),
     }
+    readonly, readonly_reason = is_readonly_remote_command(tool_input["command"])
+    if readonly:
+        logger.info(
+            "scheduled_guard_passed: job=%s phase=%s reason=%s",
+            job_id, "execution" if notify else "registration", readonly_reason,
+        )
+        return "", ""
     tier, risk, reason = await guard.classify_execution_tier("run_remote_command", tool_input)
     if tier == guard.TIER_NOTIFY and notify:
         await guard.notify_only(
