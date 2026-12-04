@@ -116,3 +116,60 @@ async def test_spawn_error_after_stream_prepare_returns_ndjson_not_second_http_r
     assert event["type"] == "error"
     assert event["error_type"] == "codex_relay_internal_error"
     eof.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_codex_idle_limit_resets_with_heartbeat_and_tool_output(monkeypatch):
+    writer, eof = setup_relay(monkeypatch)
+    process = FakeProcess()
+    graceful_finish = {"type": "turn.completed", "usage": {}}
+    tool_start = {"type": "item.started", "item": {"type": "mcp_tool_call", "tool": "read"}}
+    reads = iter([{"type": "heartbeat"}, tool_start, graceful_finish])
+
+    class ProgressStream:
+        async def read(self, _size):
+            event = next(reads, None)
+            if event is None:
+                return b""
+            await asyncio.sleep(0.10)
+            return json.dumps(event).encode() + b"\n"
+
+    process.stdout = ProgressStream()
+    monkeypatch.setattr(relay.asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    monkeypatch.setattr(relay, "_CODEX_IDLE_TIMEOUT_SEC", 0.25)
+    request = AsyncMock()
+    request.json.return_value = {"messages_text": "test"}
+
+    await relay.handle_codex_stream(request)
+
+    events = [json.loads(call.args[1]) for call in writer.await_args_list]
+    assert [event["type"] for event in events] == ["heartbeat", "tool_use", "result"]
+    assert events[-1]["turn_completed"] is True
+    eof.assert_awaited_once()
+
+    with pytest.raises(asyncio.TimeoutError):
+        await anext(relay._iter_ndjson_lines(asyncio.StreamReader(), relay._CODEX_IDLE_TIMEOUT_SEC))
+
+
+@pytest.mark.asyncio
+async def test_codex_eof_preserves_unfinished_text_and_maps_gpt_6_2_sol(monkeypatch, caplog):
+    writer, _ = setup_relay(monkeypatch)
+    spawn = AsyncMock(return_value=FakeProcess())
+    monkeypatch.setattr(relay.asyncio, "create_subprocess_exec", spawn)
+
+    async def lines(*args, **kwargs):
+        yield b'{"type":"message.delta","delta":"partial answer"}'
+
+    monkeypatch.setattr(relay, "_iter_ndjson_lines", lines)
+    request = AsyncMock()
+    request.json.return_value = {"model": "gpt-6.2-sol", "messages_text": "test"}
+
+    await relay.handle_codex_stream(request)
+
+    args = spawn.call_args.args
+    assert args[args.index("-m") + 1] == "gpt-6.2-sol"
+    assert "codex_model_unmapped_passthrough" not in caplog.text
+    result = json.loads(writer.await_args.args[1])
+    assert result["type"] == "result"
+    assert result["result"] == "partial answer"
+    assert result["turn_completed"] is False

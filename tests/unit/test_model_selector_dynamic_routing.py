@@ -1736,3 +1736,37 @@ async def test_claude_stale_resume_keeps_slot_and_model_or_stops(monkeypatch, vi
 
 async def _agy_failure():
     yield {"type": "error", "content": "AGY unavailable"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_result", [True, False])
+async def test_codex_relay_preserves_partial_on_missing_turn_completed(monkeypatch, include_result):
+    partial = "여기까지 생성된 본문"
+    wire_events = [{"type": "assistant", "subtype": "text", "text": partial}]
+    if include_result:
+        wire_events.append({"type": "result", "result": partial, "turn_completed": False})
+
+    def relay_response(request):
+        if request.url.path == "/health":
+            return httpx.Response(200)
+        return httpx.Response(200, text="\n".join(json.dumps(event) for event in wire_events))
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(model_selector, "_CLAUDE_RELAY_URL", "http://relay")
+    monkeypatch.setattr(model_selector, "_load_relay_shared_secret", lambda: "")
+    monkeypatch.setattr(model_selector, "_resolve_codex_project", AsyncMock(return_value="AADS"))
+    monkeypatch.setattr(model_selector, "_codex_account_order_for_project", AsyncMock(return_value=None))
+    monkeypatch.setattr(model_selector, "_byok_owner_context", AsyncMock(return_value={"exempt": True}))
+    monkeypatch.setattr(
+        model_selector.httpx, "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(relay_response), **kwargs),
+    )
+
+    events = [event async for event in model_selector._stream_codex_relay(
+        "gpt-6.2-sol", "", [{"role": "user", "content": "요청"}],
+    )]
+
+    assert [event["type"] for event in events] == ["model_info", "delta", "error"]
+    assert events[1]["content"] == partial
+    assert events[-1]["reason"] == "incomplete_stream"
+    assert events[-1]["terminal"] is True

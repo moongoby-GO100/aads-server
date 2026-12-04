@@ -2833,3 +2833,92 @@ def test_message_revision_counts_runner_progress():
 
     assert "_runner_progress_intent_list_sql" in block
     assert "runner_progress_predicate" in block
+
+
+@pytest.mark.parametrize(("text", "used_tools", "empty"), [
+    (" \n\t", False, True),
+    (" r e v 3 ", True, True),
+    ("확인", False, False),
+    ("1234567890 1234567890", True, False),
+])
+def test_empty_final_answer_whitespace_and_tool_count(text, used_tools, empty):
+    assert chat_service._is_empty_final_answer(text, used_tools) is empty
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("body", "tool_count", "terminal_event", "reason"), [
+    ("", 0, "done", "empty_final_answer"),
+    ("rev3", 11, "done", "empty_final_answer"),
+    ("여기까지 생성한 조사 결과를 보존합니다.", 0, "error", "incomplete_stream"),
+    ("완료 이벤트 없이 생성된 본문입니다.", 0, None, "incomplete_stream"),
+])
+async def test_chat_stream_does_not_complete_failed_answer(
+    monkeypatch, mock_chat_background_models, body, tool_count, terminal_event, reason,
+):
+    session_id = str(uuid.uuid4())
+    execution_id = uuid.uuid4()
+    conn = AsyncMock()
+    conn.transaction = Mock(return_value=_TransactionCtx())
+    conn.fetch = AsyncMock(return_value=[])
+    conn.fetchval = AsyncMock(return_value=execution_id)
+
+    async def fetchrow(query, *_args):
+        if "FROM chat_workspaces w" in query:
+            return {
+                "workspace_id": uuid.uuid4(), "workspace_name": "AADS",
+                "system_prompt": "", "workspace_settings": {}, "role_key": "", "session_settings": {},
+            }
+        if "FROM chat_session_stats" in query:
+            return {"cost_total": 0, "message_count": 0}
+        if "SELECT settings FROM chat_users" in query:
+            return {"settings": {}}
+        return None
+
+    async def model_stream(**_kwargs):
+        for _ in range(tool_count):
+            yield {"type": "tool_use", "tool_name": "read"}
+        if body:
+            yield {"type": "delta", "content": body}
+        if terminal_event == "error":
+            yield {"type": "error", "error_type": reason, "terminal": True}
+        elif terminal_event == "done":
+            yield {"type": "done", "model": "gpt-6.2-sol", "codex_turn_completed": True}
+
+    conn.fetchrow.side_effect = fetchrow
+    mark_interrupted = AsyncMock()
+    save_final = AsyncMock()
+    monkeypatch.setattr(chat_service, "_mark_execution_interrupted", mark_interrupted)
+    monkeypatch.setattr(chat_service, "_save_and_update_session", save_final)
+    with (
+        patch("app.services.chat_service.get_pool", return_value=_Pool(conn)),
+        patch("app.services.chat_service.create_trace", return_value=None),
+        patch("app.services.chat_service._get_last_html_artifact", new=AsyncMock(return_value=None)),
+        patch(
+            "app.services.context_builder.build_messages_context",
+            new=AsyncMock(return_value=([{"role": "user", "content": "요청"}], "SYSTEM")),
+        ),
+        patch("app.services.intent_router.classify", new=AsyncMock(return_value=SimpleNamespace(
+            intent="general", model="gpt-6.2-sol", use_tools=False, tool_group=None,
+            use_gemini_direct=False, gemini_mode=None,
+        ))),
+        patch("app.services.contradiction_detector.detect_contradictions", new=AsyncMock(return_value="")),
+        patch("app.services.chat_embedding_service.embed_texts", new=AsyncMock(return_value=[])),
+        patch("app.services.semantic_cache.SemanticCache.lookup", new=AsyncMock(return_value=None)),
+        patch("app.services.chat_service._save_message", new=AsyncMock(return_value={"id": uuid.uuid4()})),
+        patch("app.services.model_selector.call_stream", new=model_stream),
+    ):
+        chunks = [
+            chunk async for chunk in chat_service.send_message_stream(
+                session_id, "요청", model_override="codex:gpt-6.2-sol",
+            )
+        ]
+
+    events = [json.loads(chunk.split("data: ", 1)[1]) for chunk in chunks if chunk.startswith("data: {")]
+    assert not any(event["type"] == "done" for event in events)
+    failure = next(event for event in events if event.get("reason") == reason)
+    assert failure["stream_status"] == "interrupted"
+    assert "다시 요청" in failure["content"]
+    mark_interrupted.assert_awaited()
+    assert mark_interrupted.await_args.args[3] == reason
+    assert mark_interrupted.await_args.kwargs["partial_content"] == body
+    save_final.assert_not_awaited()

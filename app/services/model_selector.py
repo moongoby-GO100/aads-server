@@ -2631,6 +2631,9 @@ async def call_stream(
 
             async for event in _codex_source():
                 if event.get("type") == "error":
+                    if event.get("error_type") == "incomplete_stream":
+                        yield event
+                        return
                     _codex_had_error = True
                     _codex_original_error = dict(event)
                     _codex_error_content = event.get("content", "")
@@ -2648,6 +2651,8 @@ async def call_stream(
                 elif event.get("type") in ("tool_use", "tool_result"):
                     _codex_emitted_chars += 1  # 도구를 썼다면 빈 응답이 아니다
                 yield event
+                if event.get("type") == "done" and event.get("codex_turn_completed"):
+                    return
             if not _codex_had_error and _codex_emitted_chars == 0:
                 _codex_had_error = True
                 _codex_error_content = (
@@ -4606,7 +4611,10 @@ async def iter_with_stall_timeout(
                 pending = None
                 return
             pending = None
-            if isinstance(event, dict) and event.get("type") in _STALL_PROGRESS_EVENT_TYPES:
+            if isinstance(event, dict) and (
+                event.get("type") in _STALL_PROGRESS_EVENT_TYPES
+                or (seen_output and event.get("type") == "heartbeat" and event.get("relay_progress"))
+            ):
                 seen_output = True
                 last_progress = loop.time()
             yield event
@@ -5216,6 +5224,11 @@ async def _stream_codex_relay_once(
     # done 을 내면 채팅에는 빈 말풍선만 남고 폴백도 돌지 않는다. 출력이 하나도
     # 없었으면 done 이 아니라 error 로 올려 상위 폴백(Claude)이 돌게 한다.
     _saw_output = False
+    saw_tool_activity = False
+    incomplete = {
+        "type": "error", "error_type": "incomplete_stream", "reason": "incomplete_stream",
+        "content": "응답이 중간에 끊겼습니다.", "terminal": True,
+    }
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0)) as client:
             try:
@@ -5279,19 +5292,23 @@ async def _stream_codex_relay_once(
                             yield _effort_event
                     if evt_type == "effort_ack":
                         continue
-                    if evt_type == "assistant" and event.get("subtype") == "text":
+                    if evt_type == "heartbeat":
+                        yield {"type": "heartbeat", "relay_progress": True}
+                    elif evt_type == "assistant" and event.get("subtype") == "text":
                         if event.get("text"):
                             _saw_output = True
                         yield {"type": "delta", "content": event.get("text", "")}
                     elif evt_type == "thinking":
                         yield {"type": "thinking", "thinking": event.get("thinking", "")}
                     elif evt_type == "tool_use":
+                        saw_tool_activity = True
                         tool_name = event.get("tool_name", "")
                         if _is_internal_cli_command_tool(tool_name):
                             command = event.get("tool_input", {}).get("command", "")
                             yield {
                                 "type": "thinking",
                                 "thinking": "[명령 실행 관찰] %s" % str(command)[:240],
+                                "tool_call": True,
                             }
                             continue
                         yield {
@@ -5302,6 +5319,7 @@ async def _stream_codex_relay_once(
                             "provider_executed": True,
                         }
                     elif evt_type == "tool_result":
+                        saw_tool_activity = True
                         tool_name = event.get("tool_name", "")
                         if _is_internal_cli_command_tool(tool_name):
                             status = "실패" if event.get("is_error") else "완료"
@@ -5354,9 +5372,13 @@ async def _stream_codex_relay_once(
                     elif evt_type == "result":
                         in_tok = event.get("input_tokens", 0)
                         out_tok = event.get("output_tokens", 0)
+                        turn_completed = event.get("turn_completed")
+                        result_text = str(event.get("result") or "")
                         if (
-                            not _saw_output
-                            and not str(event.get("result") or "").strip()
+                            turn_completed is not True
+                            and not (turn_completed is False and saw_tool_activity)
+                            and not _saw_output
+                            and not result_text.strip()
                             and not int(in_tok or 0)
                             and not int(out_tok or 0)
                         ):
@@ -5378,6 +5400,9 @@ async def _stream_codex_relay_once(
                                     "content": _codex_auth_failure_message(_empty_kind, _revoked_accounts),
                                 }
                                 return
+                            if turn_completed is False:
+                                yield incomplete
+                                return
                             logger.warning(
                                 "codex_empty_result: model=%s session=%s — CLI 가 출력 없이 종료",
                                 model, (session_id or "default")[:8],
@@ -5389,6 +5414,11 @@ async def _stream_codex_relay_once(
                                     "(계정 인증 또는 구독 한도를 확인해라)"
                                 ),
                             }
+                            return
+                        if not _saw_output and result_text:
+                            yield {"type": "delta", "content": result_text}
+                        if turn_completed is False:
+                            yield incomplete
                             return
                         cost = _estimate_cost(model, in_tok, out_tok)
                         # Claude 와 별도 쿼터를 쓰지만, 경로별 소비 비교가 되어야
@@ -5413,11 +5443,16 @@ async def _stream_codex_relay_once(
                                 "codex_relay_usage_log_failed: %s", str(_usage_err)[:120]
                             )
                         yield {"type": "done", "model": display_model, "cost": str(cost),
-                               "input_tokens": in_tok, "output_tokens": out_tok}
+                               "input_tokens": in_tok, "output_tokens": out_tok,
+                               **({"codex_turn_completed": True} if turn_completed is True else {})}
+                        return
+                yield incomplete
     except httpx.ConnectError as e:
         yield {"type": "error", "content": f"Codex Relay connect failed: {e}"}
     except httpx.ReadTimeout:
         yield {"type": "error", "content": "Codex Relay timeout (300s)"}
+    except (httpx.RemoteProtocolError, httpx.ReadError):
+        yield incomplete
     except Exception as e:
         logger.error(f"codex_relay_error: {e}")
         yield {"type": "error", "content": str(e)}
@@ -5487,6 +5522,9 @@ async def _stream_codex_relay(
                 yield event
                 continue
             if event_type == "error":
+                if event.get("error_type") == "incomplete_stream":
+                    yield event
+                    return
                 last_error = str(event.get("content", "Codex error"))
                 break
             yield event

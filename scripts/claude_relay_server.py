@@ -1441,6 +1441,7 @@ async def _iter_ndjson_lines(stream, timeout_sec, chunk_size=16384, max_line_siz
     subprocess stdout에 매우 긴 단일 JSON line이 오면 readline()은 내부 limit(약 64KiB)에 걸려
     `Separator is not found, and chunk exceed the limit`를 발생시킬 수 있다.
     청크 기반으로 읽고 newline을 직접 복원해 Codex/Claude 모두 동일하게 처리한다.
+    timeout_sec는 다음 stdout 청크를 기다리는 최대 무출력 시간이다.
     """
     buffer = bytearray()
     while True:
@@ -2401,7 +2402,10 @@ async def handle_stream(request):
                 pass
 
 
+_CODEX_IDLE_TIMEOUT_SEC = float(os.getenv("AADS_CODEX_RELAY_IDLE_TIMEOUT_SEC", "300"))
+
 _CODEX_MODEL_MAP = {
+    "gpt-6.2-sol": "gpt-6.2-sol",
     "gpt-6-astra": "gpt-6-astra",
     "gpt-5.6-sol": "gpt-5.6-sol",
     "gpt-5.6-terra": "gpt-5.6-terra",
@@ -2755,14 +2759,14 @@ async def handle_codex_stream(request):
             _lease.attach_proc(proc.pid, codex_model or "")
             full_text = ""
             input_tokens = output_tokens = 0
-            result_sent = False
+            turn_completed = False
             shell_starts = {} if codex_shell_exec_audit is not None else None
             await _write_effort_ack(response, codex_effort)
             try:
                 proc.stdin.write(prompt.encode("utf-8"))
                 await proc.stdin.drain()
                 proc.stdin.close()
-                async for raw_line in _iter_ndjson_lines(proc.stdout, timeout_sec=300):
+                async for raw_line in _iter_ndjson_lines(proc.stdout, timeout_sec=_CODEX_IDLE_TIMEOUT_SEC):
                     try:
                         event = json.loads(raw_line.decode("utf-8", errors="replace"))
                     except json.JSONDecodeError:
@@ -2771,6 +2775,9 @@ async def handle_codex_stream(request):
                     tool_evt = _parse_codex_tool_event(event, session_id=session_id, shell_starts=shell_starts)
                     if tool_evt:
                         await _stream_write(response, json.dumps(tool_evt).encode() + b"\n")
+                        continue
+                    if evt_type == "heartbeat":
+                        await _stream_write(response, b'{"type":"heartbeat"}\n')
                         continue
                     text = ""
                     if evt_type == "item.completed":
@@ -2813,18 +2820,19 @@ async def handle_codex_stream(request):
                             await asyncio.sleep(0.015)
                         full_text += text
                     elif evt_type == "turn.completed":
+                        turn_completed = True
                         usage = event.get("usage", {})
                         input_tokens += usage.get("input_tokens", 0)
                         output_tokens += usage.get("output_tokens", 0)
                 await _stream_write(response, json.dumps({
                     "type": "result", "result": full_text,
                     "input_tokens": input_tokens, "output_tokens": output_tokens, "model": model,
+                    "turn_completed": turn_completed,
                 }).encode() + b"\n")
-                result_sent = True
             except ConnectionResetError:
                 logger.info("Codex relay client disconnected: session=%s", (session_id or "default")[:8])
             except asyncio.TimeoutError:
-                logger.error("Codex timeout (300s): model=%s", codex_model)
+                logger.error("Codex stdout idle timeout (%gs): model=%s", _CODEX_IDLE_TIMEOUT_SEC, codex_model)
                 try:
                     await _stream_write(response, json.dumps({"type": "error", "content": "Codex CLI timeout"}).encode() + b"\n")
                 except ConnectionResetError:
@@ -2879,14 +2887,6 @@ async def handle_codex_stream(request):
                         transport.close()
                 except Exception:
                     pass
-            if not result_sent:
-                try:
-                    await _stream_write(response, json.dumps({
-                        "type": "result", "result": full_text,
-                        "input_tokens": input_tokens, "output_tokens": output_tokens, "model": model,
-                    }).encode() + b"\n")
-                except ConnectionResetError:
-                    logger.info("Codex result write skipped: client already closed session=%s", (session_id or "default")[:8])
             try:
                 await _stream_write_eof(response)
             except ConnectionResetError:

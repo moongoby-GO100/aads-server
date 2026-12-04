@@ -116,6 +116,10 @@ _INTERRUPT_MARKER_STOPPED = "_(사용자 요청으로 중단되었습니다.)_"
 _INTERRUPT_MARKER_GENERIC = (
     "_(여기까지 생성한 뒤 중단되었습니다. 이어서 진행하려면 다시 요청해 주세요.)_"
 )
+_STREAM_ANSWER_FAILURE_NOTICES = {
+    "incomplete_stream": "응답이 중간에 끊겼습니다. 이어서 진행하려면 다시 요청해 주세요.",
+    "empty_final_answer": "최종 답변을 받지 못했습니다. 다시 요청해 주세요.",
+}
 
 
 # 재개하지 않고 버려지는 중단(추가지시 교체 66건, 사용자 중지 28건)은 중복 실행
@@ -177,6 +181,8 @@ def _interrupt_marker_for(reason: str, *, is_superseded: bool = False) -> str:
         return _INTERRUPT_MARKER_SUPERSEDED
     if "stopped by user" in r or "user_stop" in r:
         return _INTERRUPT_MARKER_STOPPED
+    if r in _STREAM_ANSWER_FAILURE_NOTICES:
+        return _STREAM_ANSWER_FAILURE_NOTICES[r]
     if "hard_cap" in r or "attempt" in r:
         return _INTERRUPT_MARKER_EXHAUSTED
     if "providers failed" in r or "resume_single_stream_error" in r or "all_slots_failed" in r:
@@ -366,6 +372,8 @@ _INTERRUPT_REASON_CATEGORIES = {
     "final_save_missing": ("final_save_missing",),
     "stale_empty": ("stale empty execution",),
     "resume_no_response": ("resume_no_meaningful_response",),
+    "incomplete_stream": ("incomplete_stream",),
+    "empty_final_answer": ("empty_final_answer",),
     "producer_incomplete": (
         "background_producer_incomplete_exit",
         "missing_done_event",
@@ -3820,6 +3828,8 @@ def _producer_interruption_diagnostic_reason(state: Dict[str, Any]) -> str:
         or ("rate_limited" if state.get("_rate_limited") else "")
         or "missing_done_event"
     )
+    if raw_reason in _STREAM_ANSWER_FAILURE_NOTICES:
+        return raw_reason
     if raw_reason.startswith("background_producer_incomplete_exit"):
         base_reason = raw_reason
     else:
@@ -3893,6 +3903,8 @@ def _format_interruption_notice(
     diagnostics: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Create a visible final notice when an execution ends without report content."""
+    if reason in _STREAM_ANSWER_FAILURE_NOTICES:
+        return _STREAM_ANSWER_FAILURE_NOTICES[reason]
     details = diagnostics or {}
     category = str(details.get("category") or _classify_interruption_reason(reason))
     partial_len = int(details.get("partial_len") or 0)
@@ -4375,6 +4387,32 @@ def _clean_assistant_final_content(content: str) -> str:
             clean_content = _normalize_glued_paragraph_breaks(clean_content)
         clean_content = clean_content.strip()
     return clean_content
+
+
+def _is_empty_final_answer(content: str, used_tools: bool) -> bool:
+    body = "".join(_clean_assistant_final_content(content).split())
+    return not body or (used_tools and len(body) < 20)
+
+
+async def _finish_stream_answer_failure(
+    session_id: str, execution_id: Optional[str], reason: str, content: str,
+) -> str:
+    if execution_id:
+        async def mark_interrupted() -> None:
+            async with get_pool().acquire() as conn, conn.transaction():
+                await _mark_execution_interrupted(
+                    conn, session_id, execution_id, reason, partial_content=content,
+                    expected_owner_epoch=_expected_execution_write_epoch(execution_id),
+                )
+
+        await _retry_background_finalize_step(
+            session_id=session_id, execution_id=execution_id, step_name=reason, operation=mark_interrupted,
+        )
+    event = {
+        "type": "error", "content": _STREAM_ANSWER_FAILURE_NOTICES[reason],
+        "reason": reason, "error_type": reason, "stream_status": "interrupted", "terminal": True,
+    }
+    return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
 
 def _format_recent_user_context(raw_messages: Optional[List[Dict[str, Any]]]) -> str:
@@ -6404,6 +6442,8 @@ async def _mark_execution_interrupted(
             reason,
             diagnostics=interruption_quality_details,
         ) + failure_notice
+        if clean_partial and reason in _STREAM_ANSWER_FAILURE_NOTICES:
+            fallback_content = f"{clean_partial}\n\n{fallback_content}"
         assistant_message_id = await conn.fetchval(
             """
             INSERT INTO chat_messages (session_id, execution_id, role, content, model_used, intent, tools_called)
@@ -8018,12 +8058,14 @@ async def with_background_completion(
                         elif _t == "done":
                             state["saw_done_event"] = True
                             state["first_response_at"] = state.get("first_response_at") or _bg_time.monotonic()
+                        elif _t == "error" and _d.get("reason") in _STREAM_ANSWER_FAILURE_NOTICES:
+                            state["_producer_incomplete_exit"] = _d["reason"]
                         elif state.get("user_pinned") and _t in {"error", "interrupted"}:
                             state["_producer_incomplete_exit"] = str(_d.get("reason") or "pinned_model_failed")
-                        # SSE heartbeat keeps the client connection alive, but is not
-                        # evidence of a relay/LLM response. Do not let it reset the
-                        # first-response watchdog's inactivity clock.
-                        if _t and _t != "heartbeat":
+                        # Relay progress refreshes the idle clock only after the first response.
+                        if _t and (
+                            _t != "heartbeat" or (_d.get("relay_progress") and state.get("first_response_at"))
+                        ):
                             state["last_event_at"] = _bg_time.monotonic()
                     except Exception:
                         pass
@@ -8462,6 +8504,7 @@ async def with_background_completion(
                                 _producer_interruption_reason,
                                 partial_content=state.get("content", ""),
                                 delete_empty_placeholder=False,
+                                expected_owner_epoch=state.get("owner_epoch"),
                             )
                     await _retry_background_finalize_step(
                         session_id=session_id,
@@ -10026,6 +10069,8 @@ async def _resume_single_stream(
                     cost_usd = Decimal("0")
                     _resume_saw_done_event = False
                     _resume_has_content = False
+                    _resume_used_tools = False
+                    _resume_answer_failure = ""
                     _resume_banner = ""
                     _resume_model_attempt = (
                         _resume_model_chain[min(attempt, len(_resume_model_chain) - 1)]
@@ -10140,6 +10185,7 @@ async def _resume_single_stream(
                                     _current_stream_event_id.set(str(_entry_id))
                                 _token_idx += 1
                             elif etype == "tool_use":
+                                _resume_used_tools = True
                                 # 이벤트 전체를 남긴다. 예전에는 이름 문자열만
                                 # 쌓았고(`tools_called.append(event["tool_name"])`),
                                 # `normalize_tool_events` 가 문자열을
@@ -10171,6 +10217,16 @@ async def _resume_single_stream(
                             elif etype == "done":
                                 _resume_saw_done_event = True
                                 cost_usd = Decimal(str(event.get("cost", "0")))
+                                if event.get("codex_turn_completed") and _is_empty_final_answer(
+                                    full_response, _resume_used_tools,
+                                ):
+                                    _resume_answer_failure = "empty_final_answer"
+                                    break
+                            elif etype == "thinking" and event.get("tool_call"):
+                                _resume_used_tools = True
+                            elif etype == "error" and event.get("error_type") == "incomplete_stream":
+                                _resume_answer_failure = "incomplete_stream"
+                                break
                             elif _resume_contract.user_pinned and etype in {"error", "interrupted"}:
                                 _detail = _stream_failure_detail(event)
                                 if event.get("terminal"):
@@ -10179,6 +10235,18 @@ async def _resume_single_stream(
                             elif etype == "error":
                                 raise RuntimeError(str(event.get("content") or "resume_stream_error"))
 
+                        if _resume_answer_failure:
+                            _failure_chunk = await _finish_stream_answer_failure(
+                                session_id, execution_id, _resume_answer_failure, full_response,
+                            )
+                            await _redis_stream.publish_token(
+                                _stream_id, _failure_chunk, _token_idx, owner_epoch=owner_epoch,
+                            )
+                            _merge_resume_state(
+                                content=full_response, completed=True,
+                                _producer_incomplete_exit=_resume_answer_failure,
+                            )
+                            return
                         if not _resume_saw_done_event:
                             _rfl = len((full_response or "").strip())
                             if _rfl > 800 and not _looks_like_incomplete_progress_tail(full_response or ""):
@@ -10525,7 +10593,10 @@ def get_streaming_status(session_id: str, acked_completion_token: Optional[str] 
 
         # P0-FIX: producer가 done 이벤트 없이 비정상 종료 시 just_completed=False 반환.
         # 단, 명시적으로 중단 보존된 터미널 메시지는 화면 reload 신호를 유지한다.
-        _completion_signal_allowed = bool(s.get("saw_done_event")) or _looks_terminal_interrupt_content(_content)
+        _answer_failed = s.get("_producer_incomplete_exit") in _STREAM_ANSWER_FAILURE_NOTICES
+        _completion_signal_allowed = (
+            _answer_failed or bool(s.get("saw_done_event")) or _looks_terminal_interrupt_content(_content)
+        )
         _emit_just_completed = is_completed and _completion_signal_allowed
         if is_completed and _completion_token and _emit_just_completed:
             _emit_just_completed = should_emit_completion_signal(
@@ -10535,7 +10606,7 @@ def get_streaming_status(session_id: str, acked_completion_token: Optional[str] 
             )
 
         _canonical_status = (
-            "completed"
+            ("needs_continuation" if _answer_failed else "completed")
             if is_completed else
             ("tool_running" if int(s.get("tool_count") or 0) > 0 else "generating")
         )
@@ -16824,6 +16895,7 @@ async def send_message_stream(
         # 계약의 fallback_chain 과 같은 리스트라 정책 강등 기록도 함께 저장된다.
         _retry_fallback_chain: list = _turn_contract.fallback_chain
         _pending_switch_banner = ""
+        _applied_switch_banner = ""
         _attempt_failure_reason = ""
         _first_failure_reason = ""
         _failed_attempt_models: list = []
@@ -16836,6 +16908,8 @@ async def send_message_stream(
             if _user_pinned and _stream_attempt > 0 and _has_interrupt(session_id):
                 break  # 새 지시는 아래 deferred interrupt 처리로 넘긴다.
             _stream_done_seen = False
+            _codex_turn_completed = False
+            _applied_switch_banner = ""
             _attempt_has_content = False
             _last_fallback_attempt = _user_pinned and _stream_attempt >= _PINNED_MODEL_ATTEMPTS and (
                 _stream_attempt + 1 == _stream_attempt_count
@@ -16933,6 +17007,7 @@ async def send_message_stream(
                     )
                     _attempt_has_content = _attempt_has_content or _has_output
                     if _pending_switch_banner and (_has_output if _user_pinned else etype in ("delta", "tool_use")):
+                        _applied_switch_banner = _pending_switch_banner
                         full_response += _pending_switch_banner
                         yield f"data: {json.dumps({'type': 'delta', 'content': _pending_switch_banner})}\n\n"
                         _pending_switch_banner = ""
@@ -16958,7 +17033,7 @@ async def send_message_stream(
                             session_id[:8], model_used or "?",
                         )
                     if etype == "heartbeat":
-                        yield f"data: {json.dumps({'type': 'heartbeat'})}\n\n"
+                        yield f"data: {json.dumps(event)}\n\n"
                     elif etype == "model_info":
                         model_used = event.get("model", model_used)
                         actual_model_used = event.get("actual_model", actual_model_used or model_used)
@@ -16985,6 +17060,8 @@ async def send_message_stream(
                         full_response += _delta_chunk
                         yield f"data: {json.dumps({'type': 'delta', 'content': _delta_chunk})}\n\n"
                     elif etype == "thinking":
+                        if event.get("tool_call"):
+                            _timer.tool_calls += 1
                         if full_response.strip():
                             _saw_tool_since_last_delta = True
                         thinking_summary += event.get("thinking", "")
@@ -17028,6 +17105,7 @@ async def send_message_stream(
                         yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
                     elif etype == "done":
                         _stream_done_seen = True
+                        _codex_turn_completed = bool(event.get("codex_turn_completed"))
                         _done_display_model = event.get("model", intent_result.model)
                         _done_actual_model = event.get("actual_model") or _done_display_model
                         model_used = _done_display_model
@@ -17047,6 +17125,11 @@ async def send_message_stream(
                                     yield f"data: {json.dumps(_closing, ensure_ascii=False)}\n\n"
                             except Exception as _effort_close_err:
                                 logger.debug("session_effort_finalize_failed: %s", _effort_close_err)
+                    elif etype == "error" and event.get("error_type") == "incomplete_stream":
+                        yield await _finish_stream_answer_failure(
+                            session_id, _execution_id_str, "incomplete_stream", full_response,
+                        )
+                        return
                     elif etype == "error" or (
                         etype == "interrupted"
                         and (event.get("terminal") or (_user_pinned and _is_user_stream_interruption(_stream_failure_detail(event))))
@@ -17155,7 +17238,22 @@ async def send_message_stream(
                                 )
                         return
                 else:
-                    # async for 정상 완료 (break 없이) → 성공
+                    if not _stream_done_seen and _attempt_has_content:
+                        yield await _finish_stream_answer_failure(
+                            session_id, _execution_id_str, "incomplete_stream", full_response,
+                        )
+                        return
+                    if (
+                        _stream_done_seen
+                        and (not _user_pinned or _attempt_has_content or _codex_turn_completed)
+                        and _is_empty_final_answer(
+                            full_response.removeprefix(_applied_switch_banner), bool(_timer.tool_calls),
+                        )
+                    ):
+                        yield await _finish_stream_answer_failure(
+                            session_id, _execution_id_str, "empty_final_answer", full_response,
+                        )
+                        return
                     if not _stream_done_seen or (_user_pinned and not _attempt_has_content):
                         _attempt_failure_reason = "빈 응답"
                         _reason = (
@@ -17986,6 +18084,14 @@ async def send_message_stream(
             logger.warning("recommendation_append_skipped session=%s error=%s", session_id[:8], _rec_err)
 
         # ═══ #19: Phase C — 응답 저장 (별도 커넥션) ═══
+        if _is_empty_final_answer(
+            full_response.removeprefix(_applied_switch_banner),
+            bool(_timer.tool_calls) or any(event.get("type") == "tool_use" for event in tools_called),
+        ):
+            yield await _finish_stream_answer_failure(
+                session_id, _execution_id_str, "empty_final_answer", full_response,
+            )
+            return
         _thinking_truncated = (thinking_summary or "")[:2000] or None
         if thinking_summary and len(thinking_summary) > 2000:
             logger.info(f"thinking_truncated original_len={len(thinking_summary)} session={session_id[:8]}")
