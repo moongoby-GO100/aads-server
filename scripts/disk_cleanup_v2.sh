@@ -94,19 +94,13 @@ is_active_image() {
 
 prune_project_images() {
     local protected_releases
-    if ! protected_releases="$(docker exec aads-postgres psql -U aads -d aads -qAtc "
-        WITH recent_success AS (
-            SELECT release_sha FROM deploy_runs
-            WHERE project='AADS' AND status='success'
-            ORDER BY updated_at DESC LIMIT 3
-        )
-        SELECT DISTINCT release_sha FROM deploy_runs
-        WHERE project='AADS' AND release_sha IS NOT NULL AND (
-            status IN ('queued','running','verifying','syncing_standby','success_partial')
-            OR (status='blocked' AND updated_at>NOW()-INTERVAL '24 hours')
-        )
-        UNION SELECT release_sha FROM recent_success;
-    " 2>/dev/null)"; then
+    local cleanup_script="${BASH_SOURCE[0]}"
+    # The selector can also be evaluated in a shell rooted at the repository.
+    [[ "$cleanup_script" != environment ]] || cleanup_script=scripts/disk_cleanup_v2.sh
+    if ! protected_releases="$(
+        source "$(dirname "$cleanup_script")/reclaim_stale_release_images.sh" &&
+        docker exec aads-postgres psql -U aads -d aads -qAtc "$(protected_release_sql)" 2>/dev/null
+    )"; then
         echo "[DOCKER] release ledger unavailable; tagged-image cleanup deferred" >> "$LOG"
         return 0
     fi

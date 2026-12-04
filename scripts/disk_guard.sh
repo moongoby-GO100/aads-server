@@ -11,6 +11,7 @@
 set -uo pipefail
 
 THRESHOLD="${AADS_DISK_GUARD_THRESHOLD:-82}"
+RECLAIM_THRESHOLD="${AADS_STALE_IMAGE_RECLAIM_THRESHOLD:-74}"
 CLEANUP="/root/aads/aads-server/scripts/disk_cleanup_v2.sh"
 STAMP="/tmp/.aads-disk-guard-last"
 # 연속 실행으로 정리가 겹치지 않도록 최소 간격을 둔다.
@@ -31,6 +32,12 @@ usage_pct() { df -P / | awk 'NR==2 {gsub(/%/,"",$5); print $5}'; }
 
 USED="$(usage_pct)"
 [[ "$USED" =~ ^[0-9]+$ ]] || exit 0
+
+if [[ "$RECLAIM_THRESHOLD" =~ ^[0-9]{1,3}$ ]] && [ "$USED" -ge "$RECLAIM_THRESHOLD" ]; then
+    bash "$(dirname "${BASH_SOURCE[0]}")/reclaim_stale_release_images.sh"
+    USED="$(usage_pct)"
+    [[ "$USED" =~ ^[0-9]+$ ]] || exit 0
+fi
 
 if [ "$USED" -lt "$THRESHOLD" ]; then
     exit 0
