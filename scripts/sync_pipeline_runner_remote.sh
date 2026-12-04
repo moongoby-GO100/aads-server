@@ -275,6 +275,14 @@ remote_runner_maintenance_state() {
     [[ "$state" == AWARE ]] && printf AWARE || printf BOOTSTRAP_REQUIRED
 }
 
+# The same validator is sent with the remote transaction.
+source "${SCRIPT_DIR}/runner_hold_gate.sh"
+runner_hold_blocks_start() {
+    local rc=0
+    runner_hold_gate || rc=$?
+    [[ "$rc" == 75 ]]
+}
+
 # Executed on the target host, with both maintenance EX leases inherited.
 # Only regular, checksum-pinned bundle members are accepted. All active paths
 # change in this one process; there is no SCP/install/restart lease gap.
@@ -383,6 +391,12 @@ PY_RUNNER_BUNDLE
     ) || return 1
     [[ "$changed" =~ ^[01]$ && "$restart_required" =~ ^[01]$ ]] || return 1
     if [[ "$restart" == 1 && "$restart_required" == 1 ]]; then
+        if [[ -e "${AADS_RUNNER_HOLD_FILE:-/var/lib/aads-runner/hold}" || -L "${AADS_RUNNER_HOLD_FILE:-/var/lib/aads-runner/hold}" ]] &&
+           [[ "$(systemctl is-active "$service" 2>/dev/null || true)" != active ]] && runner_hold_blocks_start; then
+            systemctl daemon-reload || return 1
+            printf 'MAINTENANCE_APPLIED changed=%s restart=deferred_stopped\n' "$changed"
+            return 4
+        fi
         systemctl daemon-reload || return 1
         restart_plan=$(runner_maintenance_metadata restart-plan /run/aads-runner-maintenance "$service") || return 1
         systemctl restart "$service" || return 1
@@ -511,7 +525,7 @@ sync_one_target() {
         fi
         return 0
     fi
-    local archive expected remote_archive payload rc=0
+    local archive expected remote_archive payload rc=0 deferred_stopped=0
     archive=$(mktemp /tmp/aads-runner-bundle.XXXXXXXX.tar) || return 1
     make_runner_bundle "$archive" "$remote_runner" "$service" "$service_unit" || { rm -f "$archive"; return 1; }
     if runner_bundle_matches_remote "$archive" "$host"; then
@@ -527,7 +541,7 @@ sync_one_target() {
     rm -f "$archive"
     payload="$(remote_set_args "$service" "$remote_archive" "$expected" "$remote_runner" "$RESTART_SERVICES")"$'\n'
     if (( drain_wait > 0 )); then
-        payload+="$(declare -f runner_maintenance_metadata runner_maintenance_transaction runner_apply_bundle runner_drain_apply)"
+        payload+="$(declare -f runner_maintenance_metadata runner_maintenance_transaction runner_hold_gate runner_hold_blocks_start runner_apply_bundle runner_drain_apply)"
         payload+=$'\n''trap '\''rm -f "$2"'\'' EXIT'
         payload+=$'\n''SECONDS=0'
         payload+=$'\n'"runner_maintenance_transaction \"\$1\" ${drain_wait} /run/aads-runner-maintenance runner_drain_apply \"\$@\"; rc=\$?"
@@ -547,6 +561,9 @@ sync_one_target() {
         acquired=$(sed -n 's/^DRAIN_ACQUIRED elapsed=\([0-9]*\)$/\1/p' "$drain_out" | head -1)
         applied=$(sed -n 's/^DRAIN_APPLIED elapsed=\([0-9]*\)$/\1/p' "$drain_out" | head -1)
         result_elapsed=$(sed -n 's/^DRAIN_RESULT rc=[0-9]* elapsed=\([0-9]*\)$/\1/p' "$drain_out" | head -1)
+        if [[ "$rc" == 4 ]] && grep -Eq '^MAINTENANCE_APPLIED changed=[01] restart=deferred_stopped$' "$drain_out"; then
+            deferred_stopped=1
+        fi
         rm -f "$drain_out"
         [[ -n "$acquired" ]] && log "${name}: DRAIN acquired elapsed=${acquired}s"
         [[ -n "$applied" ]] && log "${name}: DRAIN applied elapsed=${applied}s total=$(( $(date +%s) - drain_start_ts ))s"
@@ -559,12 +576,23 @@ sync_one_target() {
             log "${name}: DRAIN ssh hard timeout (${drain_ssh_timeout}s) — local ssh killed; remote bash exits and closes its lock fds"
         fi
     else
-        payload+="$(declare -f runner_maintenance_metadata runner_maintenance_transaction runner_apply_bundle)"
+        payload+="$(declare -f runner_maintenance_metadata runner_maintenance_transaction runner_hold_gate runner_hold_blocks_start runner_apply_bundle)"
         payload+=$'\n''trap '\''rm -f "$2"'\'' EXIT'
         payload+=$'\n''runner_maintenance_transaction "$1" 30 /run/aads-runner-maintenance runner_apply_bundle "$@"'
         # A single SSH process owns admission EX, lifetime EX, installation and
         # restart. Losing this connection cannot release leases held by apply children.
-        ssh "${SSH_OPTS[@]}" "$host" "bash -s" <<< "$payload" || rc=$?
+        local apply_out
+        apply_out=$(mktemp) || return 1
+        ssh "${SSH_OPTS[@]}" "$host" "bash -s" <<< "$payload" >"$apply_out" || rc=$?
+        cat -- "$apply_out"
+        if [[ "$rc" == 4 ]] && grep -Eq '^MAINTENANCE_APPLIED changed=[01] restart=deferred_stopped$' "$apply_out"; then
+            deferred_stopped=1
+        fi
+        rm -f "$apply_out"
+    fi
+    if [[ "$deferred_stopped" == 1 ]]; then
+        [[ -n "$TARGET_STATE_FILE" ]] && printf deferred_stopped > "$TARGET_STATE_FILE"
+        rc=0
     fi
     if [[ "$rc" == 3 ]]; then
         log "${name}: sync deferred — maintenance lease/capability could not be verified"
@@ -620,6 +648,9 @@ main() {
         if [[ "$rc" == "0" && "$state" == "drain_timeout" ]]; then
             DRAIN_TIMEOUTS=$((DRAIN_TIMEOUTS + 1))
             summary+=" ${name}=drain_timeout"
+        elif [[ "$rc" == "0" && "$state" == "deferred_stopped" ]]; then
+            DEFERRED=$((DEFERRED + 1))
+            summary+=" ${name}=deferred_stopped"
         elif [[ "$rc" == "0" && "$state" == "deferred" ]]; then
             DEFERRED=$((DEFERRED + 1))
             summary+=" ${name}=deferred"
