@@ -1042,6 +1042,35 @@ def _copy_server_cfg(cfg):
     }
 
 
+def _turn_env(env, execution_id):
+    """Replace any inherited turn ID, including when the request has none."""
+    updated = dict(env)
+    updated["AADS_EXECUTION_ID"] = str(execution_id or "").strip()
+    return updated
+
+
+def _inject_execution_into_cfg(cfg, execution_id):
+    updated = _copy_server_cfg(cfg)
+    value = str(execution_id or "").strip()
+    updated["env"]["AADS_EXECUTION_ID"] = value
+    if Path(str(updated.get("command", ""))).name == "docker":
+        args = updated["args"]
+        filtered = []
+        i = 0
+        while i < len(args):
+            if args[i] in ("-e", "--env") and i + 1 < len(args) and str(args[i + 1]).split("=", 1)[0] == "AADS_EXECUTION_ID":
+                i += 2
+            elif str(args[i]).startswith(("--env=AADS_EXECUTION_ID", "-eAADS_EXECUTION_ID")):
+                i += 1
+            else:
+                filtered.append(args[i])
+                i += 1
+        if filtered and filtered[0] == "exec":
+            filtered[1:1] = ["-e", "AADS_EXECUTION_ID=" + value]
+        updated["args"] = filtered
+    return updated
+
+
 def _inject_session_into_cfg(cfg, session_id):
     safe_sid = session_id or "default"
     updated = _copy_server_cfg(cfg)
@@ -1372,7 +1401,7 @@ def _build_mcp_config(session_id, template=None):
     return path
 
 
-def _load_mcp_template(session_id):
+def _load_mcp_template(session_id, execution_id=""):
     # session_id 빈값 방지: MCP bridge가 세션 컨텍스트를 잃지 않도록 'default' 기본값 주입
     safe_sid = session_id or "default"
     if MCP_TEMPLATE.exists():
@@ -1385,6 +1414,8 @@ def _load_mcp_template(session_id):
     servers = template.get("mcpServers", {})
     for name, cfg in servers.items():
         injected = _inject_session_into_cfg(cfg, safe_sid)
+        if name == "aads-tools":
+            injected = _inject_execution_into_cfg(injected, execution_id)
         cfg["args"] = injected.get("args", [])
         cfg["env"] = injected.get("env", {})
     return template
@@ -1955,6 +1986,7 @@ async def handle_stream(request):
                     "detail": failure_text,
                 }, status=503)
             servers["aads-tools"] = selected_cfg
+            servers["aads-tools"] = _inject_execution_into_cfg(servers["aads-tools"], body.get("execution_id"))
             mcp_config_path = _build_mcp_config(aads_session_id, template=mcp_template)
 
             response = web.StreamResponse(status=200, reason="OK", headers={
@@ -2029,7 +2061,7 @@ async def handle_stream(request):
                         claude_meta.get("mode", "unknown"),
                         (mcp_diag or {}).get("path_mode", "unknown"))
 
-            cli_env = _build_claude_env(token, slot, claude_meta.get("mode", ""))
+            cli_env = _turn_env(_build_claude_env(token, slot, claude_meta.get("mode", "")), body.get("execution_id"))
             if force_oauth_refresh:
                 cli_env["CLAUDE_SLOT_FORCE_EXCLUSIVE_LOCK"] = "1"
             # AADS-191B-8B: coreutils timeout으로 cmd 감싸기 — OS 레벨 hard kill 안전망
@@ -2660,6 +2692,7 @@ async def handle_codex_stream(request):
                     (session_id or "default")[:8],
                 )
                 return response
+            servers["aads-tools"] = _inject_execution_into_cfg(servers["aads-tools"], body.get("execution_id"))
             codex_home = _build_codex_home(
                 session_id, mcp_cfg=mcp_template, account_order=account_order,
                 sandbox_mode=codex_sandbox_mode,
@@ -2696,7 +2729,7 @@ async def handle_codex_stream(request):
                 _CODEX_APPROVAL_POLICY,
                 ",".join(_CODEX_ADD_DIRS) or "-",
             )
-            proc_env = dict(os.environ)
+            proc_env = _turn_env(os.environ, body.get("execution_id"))
             # Genspark 프록시 리다이렉트 차단 — ChatGPT Plus OAuth(auth.json) 직접 사용
             proc_env.pop("OPENAI_BASE_URL", None)
             proc_env.pop("OPENAI_API_KEY", None)
@@ -3393,7 +3426,7 @@ async def handle_antigravity_stream(request):
                 if agy_mode == "tools":
                     try:
                         server_names = _write_antigravity_tools_workspace(
-                            workdir, _load_mcp_template(session_id))
+                            workdir, _load_mcp_template(session_id, body.get("execution_id")))
                         hard_timeout = _ANTIGRAVITY_TOOLS_HARD_TIMEOUT_SEC
                         cmd = _build_antigravity_command(
                             agy_bin, agy_model, agent=_ANTIGRAVITY_TOOLS_AGENT,
@@ -3430,7 +3463,7 @@ async def handle_antigravity_stream(request):
                     model, agy_model, agy_mode, len(prompt), sid,
                 )
                 proc = await asyncio.create_subprocess_exec(
-                    *cmd, cwd=workdir, env=_antigravity_clean_env(),
+                    *cmd, cwd=workdir, env=_turn_env(_antigravity_clean_env(), body.get("execution_id")),
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,

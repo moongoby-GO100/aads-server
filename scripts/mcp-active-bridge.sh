@@ -18,6 +18,7 @@ fi
 # 설계: aads-docs/docs/PRD-TOOL-RESIDENT-SET-v1.0.md
 exec docker exec -i \
     -e "AADS_SESSION_ID=${AADS_SESSION_ID:-default}" \
+    -e "AADS_EXECUTION_ID=${AADS_EXECUTION_ID:-}" \
     -e "AADS_TOOL_RESIDENT_MODE=${AADS_TOOL_RESIDENT_MODE:-0}" \
     -e "AADS_TOOL_RESIDENT_LIST=${AADS_TOOL_RESIDENT_LIST:-}" \
     "$CONTAINER_NAME" \

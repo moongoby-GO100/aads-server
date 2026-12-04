@@ -180,6 +180,39 @@ current_tenant_id: contextvars.ContextVar[str] = contextvars.ContextVar(
 )
 
 
+# The bridge supplies the launching turn ID; DB lease checks remain authoritative.
+current_relay_execution_id: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "current_relay_execution_id", default=""
+)
+
+
+async def resolve_relay_turn_lease(
+    conn: Any, session_id: str, execution_id: str,
+) -> Optional[tuple[str, int, str]]:
+    """중계 경로의 execution_id 를 살아 있는 턴 lease 로 해석한다.
+
+    통과 조건(모두 DB 에서 확인): 행의 session_id 가 호출 세션과 같고,
+    status IN ('running','retrying') 이며 lease_expires_at > now.
+    통과하면 (owner_instance, owner_epoch, execution_id) 를, 아니면 None 을 돌려준다.
+    None 이면 호출자는 어떤 lease 와도 맞지 않는 값으로 execute_change_set 을 불러
+    execution_owner_lease_invalid 가 그대로 나게 한다(거부 유지).
+    """
+    try:
+        exec_uuid = str(uuid.UUID(str(execution_id or "")))
+        sess_uuid = str(uuid.UUID(str(session_id or "")))
+    except (ValueError, AttributeError):
+        return None
+    row = await conn.fetchrow(
+        """SELECT id::text AS id, owner_instance, owner_epoch FROM chat_turn_executions
+            WHERE id=$1::uuid AND session_id=$2::uuid
+              AND status IN ('running','retrying') AND lease_expires_at > clock_timestamp()""",
+        exec_uuid, sess_uuid,
+    )
+    if not row or row["owner_instance"] is None or row["owner_epoch"] is None:
+        return None
+    return str(row["owner_instance"]), int(row["owner_epoch"]), str(row["id"])
+
+
 _KST = timezone(timedelta(hours=9))
 
 
@@ -5819,6 +5852,12 @@ class ToolExecutor:
                 if not session_user_id:
                     return _fail("execute_session_owner_required")
                 tenant_id = str(session["tenant_id"])
+                if execution_id is None:
+                    relay_id = current_relay_execution_id.get("")
+                    if relay_id:
+                        relay_lease = await resolve_relay_turn_lease(conn, sid, relay_id)
+                        if relay_lease:
+                            owner_instance, owner_epoch, execution_id = relay_lease
                 change_set = await conn.fetchrow(
                     "SELECT tenant_id::text AS tenant_id, state FROM work_item_change_sets WHERE id = $1::uuid",
                     change_set_id,

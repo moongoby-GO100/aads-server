@@ -3985,6 +3985,12 @@ def _slot_label(slot: Optional[str]) -> str:
     return ""
 
 
+def _relay_turn_execution_id() -> str:
+    # Only the server-side turn context supplies this value, never model arguments.
+    from app.services.chat_service import _current_execution_id
+    return str(_current_execution_id.get(None) or "")
+
+
 async def _stream_cli_relay_once(
     model: str,
     system_prompt: str,
@@ -4024,6 +4030,7 @@ async def _stream_cli_relay_once(
         "model_contract_version": CONTRACT_VERSION,
         "system_prompt": system_prompt,
         "session_id": session_id or "",
+        "execution_id": _relay_turn_execution_id(),
         "temperature": _ctx_temperature.get(0.2),
     }
     if oauth_slot:
@@ -5164,6 +5171,7 @@ async def _stream_codex_relay_once(
         "system_prompt": system_prompt,
         "messages_text": formatted,
         "session_id": session_id or "",
+        "execution_id": _relay_turn_execution_id(),
         "project": relay_project,
         "tool_names": [t.get("name", "") for t in (tools or []) if t.get("name")],
         "tool_schemas": [
@@ -5540,6 +5548,7 @@ async def _stream_antigravity_relay_once(
         "system_prompt": system_prompt,
         "messages_text": formatted,
         "session_id": session_id or "",
+        "execution_id": _relay_turn_execution_id(),
         "allow_tools": bool(tools),
     }
     if image_attachments:

@@ -242,7 +242,7 @@ PY
 done
 
 CALL_ID="$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
-docker_args=(exec -i -e "AADS_CLAUDE_CALL_ID=${CALL_ID}")
+docker_args=(exec -i -e "AADS_CLAUDE_CALL_ID=${CALL_ID}" -e "AADS_EXECUTION_ID=${AADS_EXECUTION_ID:-}")
 if [[ -n "$CONTAINER_CREDENTIAL_HOME" ]]; then
     docker_args+=(
         -e "CLAUDE_SLOT_CREDENTIAL_MODE=1"
