@@ -304,7 +304,14 @@ async def test_other_employee_does_not_wait_for_busy_employee(stateful, monkeypa
 
 @pytest.mark.asyncio
 async def test_postgres_concurrent_pattern_replacement(client, monkeypatch):
-    """Use independent real connections and observe the blocked advisory lock."""
+    """Use independent real connections and observe the blocked advisory lock.
+
+    The fixture schema must be committed so two independent connections see it,
+    and this test never drops it with SQL (CEO rule: no DROP). It therefore runs
+    only on a disposable database whose whole container is removed afterwards
+    (scripts/run_disposable_pg_schedule_tests.sh). An ordinary DSN without the
+    explicit AADS_TEST_POSTGRES_DISPOSABLE=1 marker is refused before connecting.
+    """
     import os
     from pathlib import Path
     from uuid import uuid4
@@ -314,6 +321,9 @@ async def test_postgres_concurrent_pattern_replacement(client, monkeypatch):
     dsn = os.getenv('AADS_TEST_POSTGRES_DSN')
     if not dsn:
         pytest.skip('AADS_TEST_POSTGRES_DSN not configured')
+    if os.environ.get('AADS_TEST_POSTGRES_DISPOSABLE') != '1':
+        pytest.skip('AADS_TEST_POSTGRES_DISPOSABLE=1 required: this test commits a fixture '
+                    'schema and never drops it, so it only runs on a disposable database')
     http, user, _db = client
     user['current_membership']['role'] = 'owner'
     schema = 'schedule_fixture_' + uuid4().hex
@@ -370,5 +380,5 @@ async def test_postgres_concurrent_pattern_replacement(client, monkeypatch):
         for conn in connections:
             if not conn.is_closed():
                 await conn.close()
-        await admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        # No SQL cleanup: the disposable database container is removed by its runner.
         await admin.close()

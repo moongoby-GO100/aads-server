@@ -394,10 +394,15 @@ host_gitleaks="$(readlink -f "$(command -v gitleaks 2>/dev/null)" 2>/dev/null ||
 if [ -n "$host_gitleaks" ] && [ -f "$host_gitleaks" ] && [ -x "$host_gitleaks" ]; then
     gitleaks_mount=(-v "$host_gitleaks":/usr/local/bin/gitleaks:ro)
 fi
+# AADS_TEST_POSTGRES_DSN / AADS_TEST_POSTGRES_DISPOSABLE 은 이름만 넘긴다(값이 ps 에 남지 않음).
+# 호스트에 없으면 컨테이너에도 없어 PostgreSQL 통합시험은 skip 된다. 일회용 DB 실행은
+# scripts/run_disposable_pg_schedule_tests.sh 만 이 둘을 설정한다.
 ut_docker_run \
     "${test_network_args[@]}" \
     ${gitleaks_mount[@]+"${gitleaks_mount[@]}"} \
     -e REVIEW_EVIDENCE_TEST_DB_URL \
+    -e AADS_TEST_POSTGRES_DSN \
+    -e AADS_TEST_POSTGRES_DISPOSABLE \
     -v /root/.ssh:/root/.ssh:ro \
     -v "$REPO_ROOT":/app \
     "${dashboard_mount[@]}" \
