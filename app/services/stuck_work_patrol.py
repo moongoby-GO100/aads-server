@@ -7,7 +7,6 @@ import json
 import os
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
-from zoneinfo import ZoneInfo
 
 import structlog
 
@@ -22,10 +21,8 @@ logger = structlog.get_logger(__name__)
 _FLAG = "stuck_work_patrol"
 _QUERY_SECONDS = 5
 _CYCLE_SECONDS = 30
-_DAILY_LIMIT = 3
 _MAX_PER_CYCLE = 20
 _RETRY_AFTER = timedelta(minutes=60)
-_KST = ZoneInfo("Asia/Seoul")
 _send_tasks: dict[str, asyncio.Task] = {}
 
 # requested_by 는 next_step 의 세션 키다. 다른 종류의 카드는 메시지나 브라우저
@@ -255,16 +252,21 @@ SELECT tenant_id, idempotency_key, created_at FROM chat_messages
  WHERE idempotency_key = ANY($1::text[])
    AND (intent = 'stuck_work_patrol' OR (role = 'user' AND intent = 'system_trigger'))
 UNION ALL
-SELECT s.tenant_id, k.idempotency_key,
+SELECT m.tenant_id, k.key[1], m.created_at
+  FROM chat_messages m
+ CROSS JOIN LATERAL regexp_matches(m.content, '(?:^|\n)순찰 키 ([0-9a-f]{64})', 'g') AS k(key)
+ WHERE m.created_at >= $2::timestamptz - interval '2 days'
+   AND m.role = 'user' AND m.intent = 'system_trigger'
+   AND m.content LIKE '[멈춘 일] %' AND k.key[1] = ANY($1::text[])
+UNION ALL
+SELECT s.tenant_id, k.key[1],
        CASE WHEN q.status IN ('pending', 'claimed') THEN $2::timestamptz
             ELSE COALESCE(q.completed_at, q.created_at) END
   FROM chat_deferred_reactions q
   JOIN chat_sessions s ON s.id = q.session_id
- CROSS JOIN LATERAL (
-     SELECT substring(q.system_message FROM '\n순찰 키 ([0-9a-f]{64})$') AS idempotency_key
- ) k
+ CROSS JOIN LATERAL regexp_matches(q.system_message, '(?:^|\n)순찰 키 ([0-9a-f]{64})', 'g') AS k(key)
  WHERE q.created_at >= $2::timestamptz - interval '2 days'
-   AND q.system_message LIKE '[멈춘 일] %' AND k.idempotency_key = ANY($1::text[])
+   AND q.system_message LIKE '[멈춘 일] %' AND k.key[1] = ANY($1::text[])
 """
 
 # 우회 라우팅까지 끝낸 실제 수신 세션으로 주기당 상한을 적용한다.
@@ -330,20 +332,38 @@ def _message(row, now):
             f"근거 {evidence}\n{action}")
 
 
-def _message_keys(row, day):
-    # 두 승인 분류가 같은 카드에 겹치면 만료 임박 알림 한 건만 보낸다.
+def _message_keys(row, now):
+    # 승인 분류가 바뀌어도 같은 항목으로 취급한다.
     kind = "approval" if row["kind"] == "expiring_approval" else row["kind"]
     item = f"{_FLAG}:{row['tenant_id']}:{kind}:{row['item_id']}"
-    return [
-        hashlib.sha256(f"{item}:{day}:{slot}".encode()).hexdigest()
-        for slot in range(_DAILY_LIMIT)
-    ]
+    bucket = int(now.timestamp() // _RETRY_AFTER.total_seconds())
+    return [hashlib.sha256(f"{item}:{slot}".encode()).hexdigest() for slot in (bucket, bucket - 1)]
 
 
-def _available_key(today, yesterday, history, now):
-    if any(history[key] > now - _RETRY_AFTER for key in today + yesterday if key in history):
+def _available_key(keys, history, now):
+    if keys[0] in history or any(history[key] > now - _RETRY_AFTER for key in keys if key in history):
         return None
-    return next((key for key in today if key not in history), None)
+    return keys[0]
+
+
+def _bundle_message(rows, now):
+    messages = [_message(row, now) for row in rows]
+    if len(rows) == 1:
+        return messages[0]
+    text = f"[멈춘 일] 총 {len(rows)}건\n" + "\n\n".join(messages)
+    # 키와 정책 지시문도 본문에 포함되므로 그 크기를 먼저 예약한다.
+    budget = max(0, 8192 - 1200 - len(rows) * len(("순찰 키 " + "0" * 64 + "\n").encode()))
+    if len(text.encode()) <= budget:
+        return text
+    lines = [f"[멈춘 일] 총 {len(rows)}건"]
+    per_item = max(0, (budget - len(lines[0].encode()) - len(rows)) // len(rows))
+    for row in rows:
+        label = _MESSAGES[row["kind"]][0]
+        title = " ".join((row["title"] or "").split())
+        line = f"- {row['item_id']} · {label} · {title}"
+        lines.append(line.encode()[:per_item].decode("utf-8", errors="ignore"))
+    return "\n".join(lines)
+
 
 
 def _approval_kind(row, now):
@@ -477,41 +497,41 @@ async def _prepare(conn, rows, now, *, limit, nudge_sessions):
     if not enabled:
         return [], len(skipped_disabled)
 
-    day = now.astimezone(_KST).date()
-    yesterday = day - timedelta(days=1)
-    keys = [(_message_keys(row, day), _message_keys(row, yesterday)) for row, _ in enabled]
+    keys = [_message_keys(row, now) for row, _ in enabled]
     history = {}
-    key_list = [key for pair in keys for day_keys in pair for key in day_keys]
+    key_list = [key for pair in keys for key in pair]
     for record in await conn.fetch(_HISTORY, key_list, now):
         key = record["idempotency_key"]
         seen = history.setdefault(record["tenant_id"], {})
         seen[key] = max(seen.get(key, record["created_at"]), record["created_at"])
 
-    notices = []
-    used_sessions = set()
-    for (row, session_id), (today_keys, yesterday_keys) in zip(enabled, keys):
-        if session_id in used_sessions:
-            continue
+    bundles = {}
+    for (row, session_id), item_keys in zip(enabled, keys):
         seen = history.setdefault(row["tenant_id"], {})
-        key = _available_key(today_keys, yesterday_keys, seen, now)
+        key = _available_key(item_keys, seen, now)
         if key is None:
             continue
-        used_sessions.add(session_id)
+        if session_id not in bundles:
+            if len(bundles) >= limit:
+                continue
+            bundles[session_id] = ([], [], row["tenant_id"])
+        bundle_rows, bundle_keys, _ = bundles[session_id]
+        bundle_rows.append(row)
+        bundle_keys.append(key)
         seen[key] = now
-        notices.append((session_id, _message(row, now), key, row["tenant_id"]))
-        if len(notices) == limit:
-            break
+    notices = [(sid, _bundle_message(bundle_rows, now), bundle_keys, tenant_id)
+               for sid, (bundle_rows, bundle_keys, tenant_id) in bundles.items()]
     return notices, len(skipped_disabled)
 
 
-async def _send(session_id, message, key, *, allowed_categories):
+async def _send(session_id, message, keys, *, allowed_categories):
     instructions = _REPORT_INSTRUCTIONS
     if allowed_categories is not None:
         labels = ", ".join(session_auto_approve_policy.SELECTABLE_CATEGORIES[category][0]
                            for category in allowed_categories)
         instructions = _ACT_INSTRUCTIONS.format(labels=labels or "없음")
     # 스탠바이 핸드오프와 진행 중인 지시 보호 경로는 큐에 원문만 보존한다.
-    content = f"{message}\n{instructions}\n순찰 키 {key}"
+    content = f"{message}\n{instructions}\n" + "\n".join(f"순찰 키 {key}" for key in keys)
 
     async def consume():
         async with todo_nudge._send_semaphore():
@@ -521,7 +541,7 @@ async def _send(session_id, message, key, *, allowed_categories):
                 return
             async for _chunk in cs.send_message_stream(
                 session_id=session_id, content=content, intent_override="system_trigger",
-                response_mode="quality", idempotency_key=key,
+                response_mode="quality", idempotency_key=keys[0],
             ):
                 pass
 
@@ -569,7 +589,7 @@ async def run_stuck_work_patrol_cycle() -> int:
             task.add_done_callback(lambda _, sid=session_id: _send_tasks.pop(sid, None))
         sent = len(notices)
         logger.info("stuck_work_patrol_cycle", detected=len(rows), scheduled=sent, skipped_disabled=skipped_disabled,
-                    act_mode=act_mode, report_mode=sent - act_mode)
+                    act_mode=act_mode, report_mode=sent - act_mode, bundled_items=sum(len(keys) for _, _, keys, _ in notices))
         return sent
     except Exception:
         logger.exception("stuck_work_patrol_cycle_failed")
