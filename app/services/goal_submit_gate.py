@@ -42,6 +42,12 @@ CODE_MILESTONE_GOAL_MISMATCH = "goal.milestone_goal_mismatch_on_submit"
 CODE_LINK_MISSING = "goal.link_missing_on_submit"
 CODE_ID_CONFLICT = "goal.id_conflict_on_submit"
 CODE_LOOKUP_FAILED = "goal.milestone_lookup_failed_on_submit"
+CODE_RETRY_MILESTONE_MISSING = "runner.retry_of_link_without_milestone"
+
+MSG_RETRY_MILESTONE_MISSING = (
+    "RETRY_OF_LINK 는 목표·마일스톤에 연결된 작업에만 씁니다. "
+    "연결이 없으면 REWORK_OF 만 쓰십시오 (오류 사전: runner.retry_of_link_without_milestone)"
+)
 
 MSG_MILESTONE_MISSING = (
     "MILESTONE_ID 가 없습니다. my_milestones 로 id 를 확인해 지시서에 넣으십시오"
@@ -159,6 +165,8 @@ async def evaluate_submit_goal_pair(
     project: str,
 ) -> PairVerdict:
     """제출 한 건의 목표 짝을 판정한다. 허용이면 해석된 (goal_id, milestone_id) 를 담는다."""
+    from app.services.goal_failure_retry import parse_retry_link
+
     declared = resolve_declared_ids(instruction, goal_id=goal_id, milestone_id=milestone_id)
     if declared.conflict:
         arg_value, line_value = declared.conflict_values or ("", "")
@@ -169,6 +177,8 @@ async def evaluate_submit_goal_pair(
             f"제출 인자 {label}({arg_value}) 와 지시서 {directive}({line_value}) 가 서로 다릅니다. "
             "하나로 통일해 다시 제출하십시오",
         )
+    if parse_retry_link(instruction) and not declared.milestone_id:
+        return _reject(CODE_RETRY_MILESTONE_MISSING, MSG_RETRY_MILESTONE_MISSING)
     if not declared.goal_id and not declared.milestone_id:
         return await _check_declared_missing(
             tenant_id=tenant_id, session_id=session_id, project=project,
