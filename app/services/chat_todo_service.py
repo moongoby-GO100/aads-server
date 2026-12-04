@@ -728,8 +728,10 @@ async def list_todo_items(
         WHERE {' AND '.join(conditions)}
         ORDER BY
             CASE WHEN status IN ('pending', 'in_progress') THEN 0 ELSE 1 END,
-            sort_order ASC,
-            created_at ASC,
+            CASE WHEN status IN ('pending', 'in_progress') THEN sort_order END ASC,
+            CASE WHEN status IN ('pending', 'in_progress') THEN created_at END ASC,
+            CASE WHEN status NOT IN ('pending', 'in_progress')
+                 THEN COALESCE(completed_at, updated_at, created_at) END DESC,
             id ASC
     """
     if max_items is not None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -269,6 +270,47 @@ async def test_todo_rows_decode_jsonb_metadata_strings_for_api_response():
 
     assert listed[0]["metadata"] == {"created_from": "asyncpg"}
     ChatTodoItemOut.model_validate(listed[0])
+
+
+@pytest.mark.asyncio
+async def test_list_todo_items_orders_terminal_items_by_recency_before_pagination():
+    session_id = str(uuid.uuid4())
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.execute(
+        "CREATE TABLE chat_todo_items (id TEXT, session_id TEXT, title TEXT, status TEXT, "
+        "sort_order INTEGER, created_at TEXT, updated_at TEXT, completed_at TEXT, metadata TEXT)"
+    )
+    rows = [
+        ("1", "old completed", "completed", 0, "2026-10-01", "2026-12-05", "2026-10-01"),
+        ("2", "active second", "pending", 2, "2026-09-01", "2026-09-01", None),
+        ("3", "new completed", "completed", 5, "2026-09-01", "2026-09-01", "2026-12-04"),
+        ("4", "middle completed", "completed", 1, "2026-09-01", "2026-09-01", "2026-11-15"),
+        ("5", "active first", "in_progress", 1, "2026-09-02", "2026-09-02", None),
+        ("6", "failed without completion", "failed", 9, "2026-09-01", "2026-11-20", None),
+        ("7", "skipped without timestamps", "skipped", 8, "2026-11-01", None, None),
+    ]
+    db.executemany(
+        "INSERT INTO chat_todo_items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [(id_, session_id, title, status, order, created, updated, completed, "{}")
+         for id_, title, status, order, created, updated, completed in rows],
+    )
+
+    class SqliteConn:
+        async def fetch(self, query, *args):
+            return db.execute(query, tuple(str(arg) if isinstance(arg, uuid.UUID) else arg for arg in args)).fetchall()
+
+    conn = SqliteConn()
+    try:
+        first = await svc.list_todo_items(session_id=session_id, max_items=4, conn=conn)
+        second = await svc.list_todo_items(session_id=session_id, max_items=4, offset=4, conn=conn)
+    finally:
+        db.close()
+
+    assert [item["title"] for item in first + second] == [
+        "active first", "active second", "new completed", "failed without completion",
+        "middle completed", "skipped without timestamps", "old completed",
+    ]
 
 
 @pytest.mark.asyncio
