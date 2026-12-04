@@ -101,9 +101,13 @@ def harness(monkeypatch):
     async def resolve(conn, cand, cache, attestation):
         if cand['card_decided_by'] == 'bad-actor':
             raise RuntimeError('actor unavailable')
-        return SimpleNamespace(user_id=cand['card_decided_by'], session_id=cand['route_id']), None
+        return SimpleNamespace(user_id=cand['card_decided_by'],
+                               session_id=cand.get('session_id', cand['route_id'])), None
     async def decide(conn, *, change_set_id, actor, approval_request_id, **kwargs):
         route = next(r for r in conn.routes.values() if r['approval_request_id'] == approval_request_id)
+        if any(d['change_set_id'] == change_set_id and d['actor_session_id'] == actor.session_id
+               for d in conn.decisions):
+            raise ValueError('approval_route_not_found')
         if route['id'] == conn.fail_route:
             raise RuntimeError('decision failure')
         route.update(state='approved', decided_at=NOW)
@@ -192,6 +196,28 @@ def test_g_other_run_is_not_restored(harness):
     assert restore(conn, first['backfill_run_id'])['restored'] == 1
     assert conn.sets['one']['state'] == 'pending' and conn.sets['two']['state'] == 'approved'
     assert restore(conn, second['backfill_run_id'])['restored'] == 1
+
+
+def test_h_same_session_excluded_in_dry_run_and_apply(harness):
+    conn, candidates = harness
+    conflicting = conn.add('one', 2)
+    for candidate in conflicting:
+        candidate['session_id'] = 'shared-session'
+    candidates.extend(conflicting + conn.add('two', 1))
+    before = copy.deepcopy((conn.sets, conn.routes, conn.decisions, conn.events))
+    dry = run(bf.run_backfill(conn, tenant_id='tenant'))
+    expected = {'change_set_id': 'one', 'reason': 'same_session_multi_route',
+                'route_ids': ['one-0', 'one-1']}
+    assert dry['failed'] == 1 and dry['failures'] == [expected]
+    assert next(c for c in dry['candidates'] if c['change_set_id'] == 'two')['expected_change_set_state'] == 'approved'
+    assert (conn.sets, conn.routes, conn.decisions, conn.events) == before
+    result = apply(conn)
+    assert result['failed'] == 1 and result['applied'] == 1 and result['failures'] == [expected]
+    assert conn.sets['one'] == before[0]['one']
+    assert all(conn.routes[r] == before[1][r] for r in ('one-0', 'one-1'))
+    assert not any(d['change_set_id'] == 'one' for d in conn.decisions)
+    assert not any(e['change_set_id'] == 'one' for e in conn.events)
+    assert conn.sets['two']['state'] == 'approved'
 
 
 def test_dry_run_and_restore_dry_run_do_not_write(harness):

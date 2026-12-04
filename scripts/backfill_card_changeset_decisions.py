@@ -289,6 +289,21 @@ def _failure_code(exc: Exception) -> str:
     return f'{type(exc).__name__}: {str(exc)[:160]}'
 
 
+class SameSessionMultiRoute(ValueError):
+    def __init__(self, route_ids: list[str]):
+        super().__init__('same_session_multi_route')
+        self.route_ids = route_ids
+
+
+def _check_distinct_sessions(resolved: list[tuple[Any, Any]]) -> None:
+    sessions: dict[str, list[str]] = {}
+    for candidate, actor in resolved:
+        sessions.setdefault(str(actor.session_id), []).append(str(candidate['route_id']))
+    duplicates = sorted(route for routes in sessions.values() if len(routes) > 1 for route in routes)
+    if duplicates:
+        raise SameSessionMultiRoute(duplicates)
+
+
 async def _event(conn: Any, tenant_id: str, project: str, change_set_id: str,
                  event_type: str, payload: dict) -> None:
     # Do not use the redacting event helper: a snapshot must retain every field exactly.
@@ -346,6 +361,7 @@ async def apply_change_set(conn: Any, candidates: list[Any], run_id: str,
             if reason or not actor:
                 raise ValueError(f'actor_resolution_failed: {reason}')
             resolved.append((cand, actor))
+        _check_distinct_sessions(resolved)
         payload = {'backfill_run_id': run_id, 'change_set_id': cs_id, 'before': before}
         await _event(conn, tenant, project, cs_id, SNAPSHOT_EVENT, payload)
         for cand, actor in resolved:
@@ -399,11 +415,13 @@ async def run_backfill(conn: Any, *, tenant_id: str, apply: bool = False,
             else:
                 async with conn.transaction(readonly=True):
                     await conn.execute("SELECT set_config('app.current_tenant_id',$1,true)", tenant_id)
-                    cache = {}
+                    cache, resolved = {}, []
                     for cand in candidates:
                         actor, reason = await resolve_decider_actor(conn, cand, cache, attestation)
                         if reason or not actor:
                             raise ValueError(f'actor_resolution_failed: {reason}')
+                        resolved.append((cand, actor))
+                    _check_distinct_sessions(resolved)
                     routes = await conn.fetch(PREVIEW_ROUTES_SQL, tenant_id, cs_id)
                     target_ids = {str(c['route_id']) for c in candidates}
                     predicted = 'approved' if routes and all(
@@ -415,7 +433,10 @@ async def run_backfill(conn: Any, *, tenant_id: str, apply: bool = False,
                     preview['expected_route_state'] = 'approved'
         except Exception as exc:  # noqa: BLE001 -- isolate failures to this change set
             summary['failed'] += 1
-            summary['failures'].append({'change_set_id': cs_id, 'reason': _failure_code(exc)})
+            failure = {'change_set_id': cs_id, 'reason': _failure_code(exc)}
+            if isinstance(exc, SameSessionMultiRoute):
+                failure.update(reason='same_session_multi_route', route_ids=exc.route_ids)
+            summary['failures'].append(failure)
     return summary
 
 
