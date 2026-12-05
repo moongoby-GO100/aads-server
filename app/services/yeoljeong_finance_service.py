@@ -11882,14 +11882,67 @@ def _set_settlement_warnings(statement: dict[str, Any]) -> None:
         statement.pop("settlement_warnings", None)
 
 
+class _PayrollPayConflict(HTTPException):
+    def __init__(self, row: dict[str, Any]):
+        super().__init__(status_code=409, detail="확정(confirmed)된 최신 명세만 지급 처리할 수 있습니다")
+        self.row = row
+
+
 def pay_payroll(
     statement_id: str, user: dict[str, Any], paid_amount: Any = None, paid_date: Any = None, paid_source: Any = None,
+    *, bulk: bool = False,
 ) -> dict[str, Any]:
     """confirmed → paid. 명세 금액은 건드리지 않는다. 지급 입력이 없으면 실수령 전액 지급으로 기록한다."""
     _, row = _admin_payroll_row(statement_id, user, action_label="지급 처리")
     return _payroll_locked(
-        _payroll_lock_email(row), lambda: _pay_payroll_unlocked(statement_id, user, paid_amount, paid_date, paid_source)
+        _payroll_lock_email(row),
+        lambda: _pay_payroll_unlocked(statement_id, user, paid_amount, paid_date, paid_source, bulk=bulk),
     )
+
+
+def bulk_pay_payroll(
+    statement_ids: list[str], user: dict[str, Any], paid_date: Any = None, paid_source: Any = None,
+) -> dict[str, Any]:
+    _tenant_id(user)
+    if not _is_admin(user):
+        raise HTTPException(status_code=403, detail="급여내역서 지급 처리 권한이 없습니다")
+    if not isinstance(statement_ids, list) or not 1 <= len(statement_ids) <= 100:
+        raise HTTPException(status_code=400, detail="급여내역서를 1건 이상 100건 이하로 선택하세요")
+    if any(not isinstance(item, str) or not item.strip() for item in statement_ids):
+        raise HTTPException(status_code=400, detail="올바른 급여내역서 ID를 입력하세요")
+
+    names = {row.get("id"): row.get("employee_name") for row in _read_hr("payroll_statements", user)}
+    results = []
+    counts = {"paid": 0, "skipped": 0, "failed": 0}
+    paid_total = 0
+    for statement_id in dict.fromkeys(item.strip() for item in statement_ids):
+        name = names.get(statement_id)
+        try:
+            paid = pay_payroll(statement_id, user, paid_date=paid_date, paid_source=paid_source, bulk=True)
+        except _PayrollPayConflict as exc:
+            name = exc.row.get("employee_name")
+            status = _payroll_state(exc.row)
+            if exc.row.get("superseded_by") or status == "superseded":
+                outcome, code, message = "failed", "superseded", "새 버전으로 대체된 급여내역서입니다"
+            elif status == "paid":
+                outcome, code, message = "skipped", "already_paid", "이미 지급 완료"
+            else:
+                outcome, code, message = "failed", "not_confirmed", exc.detail
+        except HTTPException as exc:
+            code = {400: "invalid_payment", 403: "forbidden", 404: "not_found", 409: "payment_conflict"}.get(exc.status_code)
+            outcome, code, message = "failed", code or "payment_failed", exc.detail if code else "지급 처리에 실패했습니다"
+        except Exception:
+            logger.exception("Bulk payroll payment failed for statement %r", statement_id)
+            outcome, code, message = "failed", "payment_failed", "지급 결과를 확인할 수 없습니다. 목록에서 상태를 확인하세요"
+        else:
+            name = paid.get("employee_name")
+            paid_total += paid["payout"]["amount"]
+            outcome, code, message = "paid", "paid", "지급 완료"
+        counts[outcome] += 1
+        results.append({"statement_id": statement_id, "employee_name": name, "outcome": outcome,
+                        "code": code, "message": message})
+    return {"results": results, "paid_total": paid_total,
+            **{f"{outcome}_count": count for outcome, count in counts.items()}}
 
 
 def _build_payout(row: dict[str, Any], user: dict[str, Any], amount: Any, paid_date: Any, source: Any, *, default_amount: int) -> dict[str, Any]:
@@ -11904,20 +11957,23 @@ def _build_payout(row: dict[str, Any], user: dict[str, Any], amount: Any, paid_d
     }
 
 
-def _pay_payroll_unlocked(statement_id: str, user: dict[str, Any], paid_amount: Any = None, paid_date: Any = None, paid_source: Any = None) -> dict[str, Any]:
+def _pay_payroll_unlocked(
+    statement_id: str, user: dict[str, Any], paid_amount: Any = None, paid_date: Any = None, paid_source: Any = None,
+    *, bulk: bool = False,
+) -> dict[str, Any]:
     _, row = _admin_payroll_row(statement_id, user, action_label="지급 처리")
     if _payroll_state(row) != "confirmed" or row.get("superseded_by"):
-        raise HTTPException(status_code=409, detail="확정(confirmed)된 최신 명세만 지급 처리할 수 있습니다")
+        raise _PayrollPayConflict(row)
     inherited = row.get("payout") if isinstance(row.get("payout"), dict) else None
     blank = paid_amount is None or (isinstance(paid_amount, str) and not paid_amount.strip())
-    # 정정 버전은 이전 버전의 실제 지급 기록을 이어받았다. 입력이 없으면 그 사실을 실수령 전액으로 덮어쓰지 않는다.
+    # 입력이 없으면(단건·일괄 공통) 정정 버전이 이어받은 기존 지급 기록을 유지한다.
     payout = inherited if inherited and blank else _build_payout(row, user, paid_amount, paid_date, paid_source, default_amount=int(row.get("net_pay") or 0))
     now = _now()
     paid = {**row, "status": "paid", "paid_by": _email(user), "paid_at": now, "updated_at": now, "payout": payout}
     _assert_resolution_compatible(paid)
     _write_hr_record("payroll_statements", paid, user)
     _audit_payroll(user, paid, "payroll.paid", {"payout": payout})
-    return _statement_with_settlement(paid, user)
+    return paid if bulk else _statement_with_settlement(paid, user)
 
 
 def record_payroll_payout(statement_id: str, user: dict[str, Any], paid_amount: Any, paid_date: Any = None, paid_source: Any = None) -> dict[str, Any]:

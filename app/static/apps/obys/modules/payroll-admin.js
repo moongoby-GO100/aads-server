@@ -116,6 +116,114 @@
     dialog.showModal ? dialog.showModal() : dialog.setAttribute("open", "");
   });
 
+  function askBulkPay(statements, total) {
+    const dialog = document.createElement("dialog");
+    dialog.setAttribute("aria-labelledby", "payrollBulkPayTitle");
+    dialog.style.cssText = "width:min(420px,calc(100vw - 28px));padding:16px;border:1px solid var(--line);border-radius:12px";
+    dialog.innerHTML = `<form method="dialog">
+      <h3 id="payrollBulkPayTitle">선택 지급완료 처리</h3>
+      <p>${statements.length}건 · 실수령 합계 ${money(total)}</p>
+      <ul>${statements.map(row => `<li>${esc(row.name)}</li>`).join("")}</ul>
+      <label>지급일<input type="date" name="paid_date" class="field" style="min-height:44px" value="${isoToday()}" required></label>
+      <div class="toolbar">
+        <button type="button" class="btn" style="min-height:44px;min-width:44px">취소</button>
+        <button type="submit" class="btn primary" style="min-height:44px" value="pay">지급완료 처리</button>
+      </div>
+    </form>`;
+    return new Promise(resolve => {
+      dialog.querySelector('[type="button"]').onclick = () => dialog.close();
+      dialog.addEventListener("close", () => {
+        const date = dialog.returnValue === "pay" ? dialog.querySelector('[name="paid_date"]').value : "";
+        dialog.remove();
+        resolve(date);
+      }, {once:true});
+      document.body.appendChild(dialog);
+      dialog.showModal();
+    });
+  }
+
+  function bindBulkPay(host, {state, scope, api, unavailable, isCurrent, refresh}) {
+    if (state.scope !== scope) {
+      state.scope = scope;
+      state.ids = new Set();
+      state.result = null;
+    }
+    const button = host.querySelector("[data-payroll-bulk-pay]");
+    const notice = host.querySelector("[data-payroll-bulk-result]");
+    const checks = [...host.querySelectorAll("[data-payroll-bulk-id]")];
+    const masters = [...host.querySelectorAll("[data-payroll-bulk-all]")];
+    const eligible = new Map(checks.map(input => [input.dataset.payrollBulkId, {
+      id: input.dataset.payrollBulkId, name: input.dataset.name, net: Number(input.dataset.net) || 0,
+    }]));
+    const ids = state.ids;
+    if (!unavailable) {
+      for (const id of ids) if (!eligible.has(id)) ids.delete(id);
+    }
+    const selected = () => [...eligible.values()].filter(row => ids.has(row.id));
+    const totalOf = rows => rows.reduce((sum, row) => sum + row.net, 0);
+    const sync = () => {
+      const rows = selected(), count = rows.length;
+      const blocked = unavailable || state.busy;
+      for (const input of checks) {
+        input.checked = ids.has(input.dataset.payrollBulkId);
+        input.disabled = Boolean(blocked);
+      }
+      for (const input of masters) {
+        input.checked = count > 0 && count === eligible.size;
+        input.indeterminate = count > 0 && count < eligible.size;
+        input.disabled = Boolean(blocked) || !eligible.size;
+      }
+      button.disabled = Boolean(blocked) || !count || count > 100;
+      button.textContent = `선택 지급완료 처리 (${count}건 · 실수령 합계 ${money(totalOf(rows))})`;
+      const result = state.result;
+      notice.innerHTML = count > 100 ? "<p>한 번에 100건까지 처리할 수 있습니다.</p>" :
+        result?.error ? `<p>${esc(result.error)}</p>` :
+        result ? `<p>${result.paid_count}건 지급완료${result.paid_count ? `(지급 기록 합계 ${money(result.paid_total)})` : ""}, ${result.skipped_count}건 건너뜀, ${result.failed_count}건 실패</p>${
+          result.failed_count ? `<ul>${result.results.filter(row => row.outcome === "failed").map(row =>
+            `<li>${esc(row.employee_name || eligible.get(row.statement_id)?.name || row.statement_id)} · ${esc(row.message)}</li>`).join("")}</ul>` : ""
+        }` : "";
+    };
+    state.sync = sync;
+    for (const input of checks) input.onchange = () => {
+      if (input.checked) ids.add(input.dataset.payrollBulkId);
+      else ids.delete(input.dataset.payrollBulkId);
+      sync();
+    };
+    for (const input of masters) input.onchange = () => {
+      ids.clear();
+      if (input.checked) for (const id of eligible.keys()) ids.add(id);
+      sync();
+    };
+    button.onclick = async () => {
+      if (button.disabled || state.busy) return;
+      const rows = selected();
+      state.busy = true;
+      sync();
+      try {
+        const paidDate = await askBulkPay(rows, totalOf(rows));
+        if (!paidDate || !isCurrent()) return;
+        const result = await api("/payroll/bulk-pay", {
+          method:"POST", headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({statement_ids:rows.map(row => row.id), paid_date:paidDate}),
+        });
+        ids.clear();
+        if (state.scope === scope) state.result = {
+          ...result,
+          results:result.results.map(row => ({
+            ...row, employee_name:row.employee_name || eligible.get(row.statement_id)?.name,
+          })),
+        };
+        await refresh();
+      } catch (error) {
+        if (state.scope === scope) state.result = {error:error.message};
+      } finally {
+        state.busy = false;
+        state.sync();
+      }
+    };
+    sync();
+  }
+
   const canUnconfirm = statement => Boolean(statement?.id && statement.status === "confirmed" && !statement.superseded_by
     && !["payout", "payout_diff_resolution", "payout_diff_completions"].some(key => {
       const value = statement[key];
@@ -867,6 +975,6 @@
     selectEmployee();
     return active?.id;
   }
-  window.ObysPayrollAdmin = {mount, canUnconfirm, requestUnconfirmation, payoutDialogHtml, parsePayoutInput, settlementRowHtml, resolvePayrollEmployee, UNREPORTED_WARNING, isHeldLine, heldRowHtml, statementOwnership, ownsStatement, employeeKeyFor, sha256Hex};
+  window.ObysPayrollAdmin = {mount, bindBulkPay, canUnconfirm, requestUnconfirmation, payoutDialogHtml, parsePayoutInput, settlementRowHtml, resolvePayrollEmployee, UNREPORTED_WARNING, isHeldLine, heldRowHtml, statementOwnership, ownsStatement, employeeKeyFor, sha256Hex};
   if (typeof module !== "undefined" && module.exports) module.exports = window.ObysPayrollAdmin;
 })();

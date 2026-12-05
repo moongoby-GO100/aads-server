@@ -139,6 +139,7 @@ _PAYROLL_WHITELIST: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("GET", re.compile(re.escape(_PAYROLL_PATH) + "/bulk-transfer")),
     ("GET", re.compile(re.escape(_PAYROLL_PATH) + "/bulk-transfer/preview")),
     ("POST", re.compile(re.escape(_PAYROLL_PATH))),
+    ("POST", re.compile(re.escape(_PAYROLL_PATH) + "/bulk-pay")),
     ("GET", re.compile(re.escape(_PAYROLL_PATH) + "/defaults")),
     ("POST", re.compile(re.escape(_PAYROLL_PATH) + "/draft-from-attendance")),
     ("POST", re.compile(re.escape(_PAYROLL_PATH) + "/draft-from-contract")),

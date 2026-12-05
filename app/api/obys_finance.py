@@ -76,6 +76,13 @@ class GenericPayload(BaseModel):
     model_config = {"extra": "allow"}
 
 
+class PayrollBulkPayPayload(BaseModel):
+    model_config = {"extra": "forbid"}
+    statement_ids: list[str] = Field(default_factory=list)
+    paid_date: str | None = None
+    paid_source: str | None = None
+
+
 class ManualLedgerPayload(BaseModel):
     model_config = {"extra": "forbid"}
     business_id: str = Field(min_length=3, max_length=64)
@@ -1112,6 +1119,13 @@ async def payroll_draft_from_contract(payload: GenericPayload, current_user: dic
 @router.post("/payroll/delivery-consent")
 async def payroll_delivery_consent(payload: GenericPayload, current_user: dict = Depends(get_current_user)) -> dict[str, Any]:
     return {"consent": await run_in_threadpool(svc.record_payroll_delivery_consent, payload.model_dump(), current_user)}
+
+
+@router.post("/payroll/bulk-pay")
+async def bulk_pay_payroll(payload: PayrollBulkPayPayload, current_user: dict = Depends(get_current_user)) -> dict[str, Any]:
+    return await run_in_threadpool(
+        svc.bulk_pay_payroll, payload.statement_ids, current_user, payload.paid_date, payload.paid_source,
+    )
 
 
 @router.post("/payroll/{statement_id}/confirm")
