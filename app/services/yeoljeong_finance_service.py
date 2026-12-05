@@ -685,6 +685,9 @@ def _run_db(coro: Any) -> Any:
         return None
     try:
         return asyncio.run(coro)
+    except HTTPException:
+        # 급여명세 무결성 위반처럼 사용자에게 알려야 하는 오류는 삼키지 않는다(404 둔갑 방지).
+        raise
     except Exception:
         close = getattr(coro, "close", None)
         if callable(close):
@@ -1206,68 +1209,74 @@ async def _db_upsert_ledger(name: str, record: dict[str, Any]) -> bool:
             )
             return result != "INSERT 0 0"
         if name == "payroll_statements":
-            result = await conn.execute(
-                """
-                INSERT INTO yeoljeong_payroll_statements
-                    (id, employee_email, employee_email_masked, employee_name, business_id, branch, payroll_month,
-                     gross_pay, tax_withholding, insurance_deduction, other_deduction, net_pay, status, created_by,
-                     confirmed_by, confirmed_at, tenant_id, statement_payload, updated_at, deleted_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::timestamptz,
-                        $17::uuid, $18::jsonb, $19::timestamptz, NULL)
-                ON CONFLICT (id) DO UPDATE SET
-                    employee_email = EXCLUDED.employee_email,
-                    employee_email_masked = EXCLUDED.employee_email_masked,
-                    employee_name = EXCLUDED.employee_name,
-                    business_id = EXCLUDED.business_id,
-                    branch = EXCLUDED.branch,
-                    payroll_month = EXCLUDED.payroll_month,
-                    gross_pay = EXCLUDED.gross_pay,
-                    tax_withholding = EXCLUDED.tax_withholding,
-                    insurance_deduction = EXCLUDED.insurance_deduction,
-                    other_deduction = EXCLUDED.other_deduction,
-                    net_pay = EXCLUDED.net_pay,
-                    status = EXCLUDED.status,
-                    created_by = EXCLUDED.created_by,
-                    confirmed_by = EXCLUDED.confirmed_by,
-                    confirmed_at = EXCLUDED.confirmed_at,
-                    statement_payload = EXCLUDED.statement_payload,
-                    updated_at = EXCLUDED.updated_at,
-                    deleted_at = NULL
-                WHERE yeoljeong_payroll_statements.tenant_id = EXCLUDED.tenant_id
-                  AND (
-                    yeoljeong_payroll_statements.status NOT IN ('confirmed', 'paid')
-                    OR (
-                        EXCLUDED.status IN ('confirmed', 'paid')
-                        AND (yeoljeong_payroll_statements.status <> 'paid' OR EXCLUDED.status = 'paid')
-                        AND yeoljeong_payroll_statements.payroll_month = EXCLUDED.payroll_month
-                        AND yeoljeong_payroll_statements.gross_pay = EXCLUDED.gross_pay
-                        AND yeoljeong_payroll_statements.tax_withholding = EXCLUDED.tax_withholding
-                        AND yeoljeong_payroll_statements.insurance_deduction = EXCLUDED.insurance_deduction
-                        AND yeoljeong_payroll_statements.other_deduction = EXCLUDED.other_deduction
-                        AND yeoljeong_payroll_statements.net_pay = EXCLUDED.net_pay
-                    )
-                  )
-                """,
-                record_id,
-                str(record.get("employee_email") or "").strip().lower() or None,
-                str(record.get("employee_email_masked") or ""),
-                str(record.get("employee_name") or ""),
-                str(record.get("business_id") or ""),
-                str(record.get("branch") or ""),
-                str(record.get("payroll_month") or ""),
-                int(record.get("gross_pay") or 0),
-                int(record.get("tax_withholding") or 0),
-                int(record.get("insurance_deduction") or 0),
-                int(record.get("other_deduction") or 0),
-                int(record.get("net_pay") or 0),
-                str(record.get("status") or "draft"),
-                str(record.get("created_by") or ""),
-                str(record.get("confirmed_by") or ""),
-                _pg_ts(record.get("confirmed_at")),
-                _record_tenant_uuid(record),
-                payload,
-                _pg_ts(record.get("updated_at") or now),
-            )
+            try:
+                result = await conn.execute(
+                    """
+                    INSERT INTO yeoljeong_payroll_statements
+                        (id, employee_email, employee_email_masked, employee_name, business_id, branch, payroll_month,
+                         gross_pay, tax_withholding, insurance_deduction, other_deduction, net_pay, status, created_by,
+                         confirmed_by, confirmed_at, tenant_id, statement_payload, updated_at, deleted_at)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::timestamptz,
+                            $17::uuid, $18::jsonb, $19::timestamptz, NULL)
+                    ON CONFLICT (id) DO UPDATE SET
+                        employee_email = EXCLUDED.employee_email,
+                        employee_email_masked = EXCLUDED.employee_email_masked,
+                        employee_name = EXCLUDED.employee_name,
+                        business_id = EXCLUDED.business_id,
+                        branch = EXCLUDED.branch,
+                        payroll_month = EXCLUDED.payroll_month,
+                        gross_pay = EXCLUDED.gross_pay,
+                        tax_withholding = EXCLUDED.tax_withholding,
+                        insurance_deduction = EXCLUDED.insurance_deduction,
+                        other_deduction = EXCLUDED.other_deduction,
+                        net_pay = EXCLUDED.net_pay,
+                        status = EXCLUDED.status,
+                        created_by = EXCLUDED.created_by,
+                        confirmed_by = EXCLUDED.confirmed_by,
+                        confirmed_at = EXCLUDED.confirmed_at,
+                        statement_payload = EXCLUDED.statement_payload,
+                        updated_at = EXCLUDED.updated_at,
+                        deleted_at = NULL
+                    WHERE yeoljeong_payroll_statements.tenant_id = EXCLUDED.tenant_id
+                      AND (
+                        yeoljeong_payroll_statements.status NOT IN ('confirmed', 'paid')
+                        OR (
+                            EXCLUDED.status IN ('confirmed', 'paid')
+                            AND (yeoljeong_payroll_statements.status <> 'paid' OR EXCLUDED.status = 'paid')
+                            AND yeoljeong_payroll_statements.payroll_month = EXCLUDED.payroll_month
+                            AND yeoljeong_payroll_statements.gross_pay = EXCLUDED.gross_pay
+                            AND yeoljeong_payroll_statements.tax_withholding = EXCLUDED.tax_withholding
+                            AND yeoljeong_payroll_statements.insurance_deduction = EXCLUDED.insurance_deduction
+                            AND yeoljeong_payroll_statements.other_deduction = EXCLUDED.other_deduction
+                            AND yeoljeong_payroll_statements.net_pay = EXCLUDED.net_pay
+                        )
+                      )
+                    """,
+                    record_id,
+                    str(record.get("employee_email") or "").strip().lower() or None,
+                    str(record.get("employee_email_masked") or ""),
+                    str(record.get("employee_name") or ""),
+                    str(record.get("business_id") or ""),
+                    str(record.get("branch") or ""),
+                    str(record.get("payroll_month") or ""),
+                    int(record.get("gross_pay") or 0),
+                    int(record.get("tax_withholding") or 0),
+                    int(record.get("insurance_deduction") or 0),
+                    int(record.get("other_deduction") or 0),
+                    int(record.get("net_pay") or 0),
+                    str(record.get("status") or "draft"),
+                    str(record.get("created_by") or ""),
+                    str(record.get("confirmed_by") or ""),
+                    _pg_ts(record.get("confirmed_at")),
+                    _record_tenant_uuid(record),
+                    payload,
+                    _pg_ts(record.get("updated_at") or now),
+                )
+            except asyncpg.IntegrityConstraintViolationError as exc:
+                logger.warning("payroll_statements 저장 무결성 위반 id=%s: %s", record_id, exc)
+                raise HTTPException(
+                    status_code=409, detail="급여명세를 저장할 수 없습니다. 직원 이메일 등 필수 항목을 확인하십시오",
+                ) from None
             return result != "INSERT 0 0"
         return False
     finally:
@@ -10938,6 +10947,7 @@ def _save_payroll_record(
     )
 
     _set_settlement_warnings(statement)
+    _fill_four_insurance_pay_items(statement)
     _write_hr_record("payroll_statements", statement, user)
     action = {"create": "payroll.created", "update_draft": "payroll.updated", "new_version": "payroll.version_created"}[mode]
     details: dict[str, Any] = {"changes": _payroll_changes(target or {}, statement) if target else {}}
@@ -11727,6 +11737,19 @@ def _settlement_opt_out(payload: dict[str, Any], target: dict[str, Any] | None) 
     if not isinstance(value, list) or len(value) > SETTLEMENT_OPT_OUT_LIMIT:
         raise HTTPException(status_code=400, detail="settlement_opt_out 은 명세 root_id 목록이어야 합니다")
     return {str(root).strip() for root in value if str(root).strip()}
+
+
+def _fill_four_insurance_pay_items(statement: dict[str, Any]) -> None:
+    """4대보험 근로자 명세에 지급 항목이 비어 있으면 간편입력 규칙으로 채운다(금액 불변). 프리랜서·과거 일괄 등록 제외."""
+    from app.services.yeoljeong_payroll_pdf import is_freelancer, is_legacy_import_statement
+
+    if str(statement.get("employment_tax_type") or "").strip() != "four_insurance":
+        return
+    if is_freelancer(statement) or is_legacy_import_statement(statement) or statement.get("pay_items"):
+        return
+    if int(statement.get("gross_pay") or 0) <= 0:
+        return
+    statement["pay_items"] = _simple_pay_items(statement)
 
 
 def _simple_pay_items(statement: dict[str, Any]) -> list[dict[str, Any]]:

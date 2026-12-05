@@ -123,6 +123,9 @@ def confirmed_import(payload, **marker):
     """과거 일괄 등록 명세: 초안 저장 뒤 서버 쪽에서 import 표식을 붙여 확정한다(클라이언트는 표식을 못 붙인다)."""
     draft = svc.save_payroll(payload, ADMIN)
     stored = next(row for row in svc._read_hr("payroll_statements", ADMIN) if row["id"] == draft["id"])
+    if not payload.get("pay_items"):
+        # 저장 시 4대보험 지급항목이 자동으로 채워진다 — 항목 없는 과거 등록 명세는 그 이전 행이므로 항목을 비운다.
+        stored = {k: v for k, v in stored.items() if k != "pay_items"}
     svc._write_hr_record("payroll_statements", {**stored, **(marker or {"source_kind": "legacy_import"})}, ADMIN)
     return svc.confirm_payroll(draft["id"], ADMIN)
 
@@ -527,6 +530,10 @@ def _bare_wage(**overrides):
 def test_new_wage_statement_without_pay_items_cannot_be_confirmed_but_draft_is_allowed():
     draft = svc.save_payroll(_bare_wage(), ADMIN)
     assert draft["status"] == "draft"
+    # 저장 시 4대보험 지급항목이 자동으로 채워진다. 항목이 비어 있는 기존 초안(자동 채움 이전 행)은 확정이 막힌다.
+    assert draft["pay_items"]
+    stored = next(row for row in svc._read_hr("payroll_statements", ADMIN) if row["id"] == draft["id"])
+    svc._write_hr_record("payroll_statements", {k: v for k, v in stored.items() if k != "pay_items"}, ADMIN)
     with pytest.raises(HTTPException) as exc:
         svc.confirm_payroll(draft["id"], ADMIN)
     assert exc.value.status_code == 409 and "임금명세서 필수 기재사항(구성항목별 금액)이 비어 있습니다" in exc.value.detail
