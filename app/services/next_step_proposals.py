@@ -595,18 +595,20 @@ def _runner_policy_metadata(inp: Any) -> Dict[str, Any]:
     inp = inp if isinstance(inp, dict) else {}
     instruction = inp.get("instruction")
     instruction = instruction if isinstance(instruction, str) else ""
-    push_only, deploy_policy = False, None
+    push_only, deploy_policy, deploy_policy_raw = False, None, None
     for line in instruction.splitlines():
         name, separator, value = line.strip().partition(":")
         if not separator:
             continue
         if name == "PUSH_ONLY" and value.strip() == "true":
             push_only = True
-        if name == "DEPLOY_POLICY" and deploy_policy is None:
-            deploy_policy = value.strip()
+        if name == "DEPLOY_POLICY" and deploy_policy_raw is None:
+            deploy_policy_raw = value.strip()
+            deploy_policy = re.split(r"[\s(—]", deploy_policy_raw, maxsplit=1)[0].lower()
     return {
         "push_only": push_only,
         "deploy_policy": deploy_policy,
+        "deploy_policy_raw": deploy_policy_raw,
         "mentions_migration": "migrations/" in instruction,
         "project": inp.get("project"),
     }

@@ -142,6 +142,7 @@ def test_runner_card_persists_structured_policy(monkeypatch, instruction, push_o
         'policy_tool_raw': 'pipeline_runner_submit',
         'policy_class_reason': 'tool=pipeline_runner_submit',
         'runner_policy': {'push_only': push_only, 'deploy_policy': deploy_policy,
+                          'deploy_policy_raw': deploy_policy,
                           'mentions_migration': mentions_migration, 'project': 'GO100'},
         'estimated_cost_usd': '5.01',
     }

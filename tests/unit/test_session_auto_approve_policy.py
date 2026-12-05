@@ -633,6 +633,31 @@ def write_opt_in_policy(db, *allowed, excluded=()):
                                  excluded_categories=excluded, allowed_opt_in=allowed))
 
 
+@pytest.mark.parametrize('value,token,approved', [
+    ('push_only (설명)', 'push_only', True),
+    ('PUSH_ONLY—설명', 'push_only', True),
+    ('push_only_then_deploy', 'push_only_then_deploy', False),
+    ('bluegreen (push_only)', 'bluegreen', False),
+])
+def test_runner_submit_deploy_policy_token_controls_autoapproval(value, token, approved):
+    from app.services import next_step_proposals as proposals
+
+    db = DB()
+    grant = write_opt_in_policy(db, 'runner_push_only')
+    step = proposals._normalize({
+        'title': '러너 작업', 'tool': 'pipeline_runner_submit',
+        'tool_input': {'project': 'AADS', 'instruction': f'PUSH_ONLY:true\nDEPLOY_POLICY: {value}'},
+    }, 0)
+    scope = proposals._card_policy_metadata(step)
+    assert scope['runner_policy']['deploy_policy'] == token
+    assert scope['runner_policy']['deploy_policy_raw'] == value
+    card = db.card(action='next_step', gate='next_step', scope=scope)
+    result = run(policy.apply_policy(db, card, TENANT, SESSION))
+    assert (result is not None) is approved
+    assert db.state(card)['decision'] == ('approved' if approved else 'pending')
+    assert db.grant_state(grant['id'])['used_count'] == int(approved)
+
+
 @pytest.mark.parametrize('allowed', [(), ('runner_push_only',)])
 def test_runner_push_only_requires_opt_in(allowed):
     db = DB()
