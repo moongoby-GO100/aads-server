@@ -36,6 +36,7 @@ class Connection:
         self.link_queries = 0
         self.link_args = []
         self.link_sqls = []
+        self.approval_cards = {}
 
     @asynccontextmanager
     async def transaction(self):
@@ -70,6 +71,8 @@ class Connection:
         return True
 
     async def fetchrow(self, sql, *args):
+        if 'FROM agent_permission_requests a' in sql:
+            return copy.deepcopy(self.approval_cards.get((args[0], args[1])))
         sid = args[0]
         key, value = args[1:] if len(args) == 3 else ('card_id', args[1])
         return next((copy.deepcopy(t) for t in self.todos if str(t['session_id']) == str(sid)
@@ -299,6 +302,35 @@ async def test_card_submitted_after_decision(db):
     assert db.todos[0]['metadata']['reason'] == '제출됨: runner-abcdef12'
     await sync.ensure_approved_card_todos(db, SID, rows)
     assert db.todos[0]['status'] == 'completed'
+
+
+@pytest.mark.parametrize('tool,expected', [
+    ('pipeline_runner_submit', 'completed'),
+    ('pipeline_runner_approve', 'completed'),
+    ('canonical_document_register', 'completed'),
+    ('db_safe_write', 'skipped'),
+])
+@run_async
+async def test_replaced_card_uses_tool_specific_completion_path(db, tool, expected):
+    row = card()
+    row['approval_scope'] = {'policy_tool_raw': tool}
+    db.jobs = []
+    await sync.ensure_approved_card_todos(db, SID, [row])
+    db.approval_cards[row['id'], SID] = {
+        **row, 'replacement': 'new-card', 'replacement_at': NOW,
+        'expires_at': NOW - timedelta(minutes=1),
+    }
+    successor = job()
+    successor.update(job_id='runner-abcdef12', instruction='RETRY_OF_LINK: runner-1234abcd',
+                     created_at=NOW + timedelta(seconds=1))
+    db.jobs.append(successor)
+
+    await sync.sync_runner_todos()
+
+    assert db.todos[0]['status'] == expected
+    assert db.todos[0]['metadata']['reason'] == (
+        '제출됨: runner-abcdef12' if expected == 'completed' else '새 카드로 대체됨: new-card'
+    )
 
 
 @pytest.mark.parametrize('instruction,phase,session,offset,expected', [

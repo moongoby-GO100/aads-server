@@ -1537,6 +1537,7 @@ async def _notify_chat_of_approval_decision(
                         FROM agent_permission_requests WHERE id = $2::uuid
                     )
                     SELECT r.id::text AS id, r.action_summary, r.decision, r.decided_at,
+                           r.approval_scope,
                            r.expires_at > NOW() AS active,
                            r.source_message_id::text AS source_message_id
                     FROM agent_permission_requests r, anchor a

@@ -4,6 +4,8 @@ import json
 import logging
 from typing import Any, Optional
 
+from app.services.approval_evidence import db_write_committed, db_write_fingerprint
+
 logger = logging.getLogger(__name__)
 
 _TRUNC_MARK = "…[truncated]"
@@ -99,6 +101,11 @@ def pair_tool_calls(tools_called: Optional[list]) -> Optional[list]:
             if tc.get("is_error"):
                 target["status"] = "error"
                 target["error"] = str(tc.get("error_type") or tc.get("content") or "tool_error")[:500]
+            elif target["tool_name"] == "db_safe_write" and target["status"] == "success":
+                fingerprint = target.pop("_db_write_fingerprint", None)
+                if (fingerprint and isinstance(started, (int, float)) and started > 0
+                        and (tc.get("db_write_committed") is True or db_write_committed(tc.get("content")))):
+                    target.setdefault("metadata", {})["confirmed_db_write"] = fingerprint
             continue
         row = {
             "tool_name": (tc.get("name") or tc.get("tool_name") or "unknown"),
@@ -114,6 +121,10 @@ def pair_tool_calls(tools_called: Optional[list]) -> Optional[list]:
             )
             if summary is not None:
                 row["input_summary"] = summary
+            if row["tool_name"] == "db_safe_write":
+                row["_db_write_fingerprint"] = tc.get("db_write_fingerprint") or db_write_fingerprint(
+                    tc.get("tool_input") or tc.get("input")
+                )
         rows.append(row)
         if use_id:
             by_id[use_id] = row
@@ -122,6 +133,7 @@ def pair_tool_calls(tools_called: Optional[list]) -> Optional[list]:
         row.setdefault("metadata", {})["latency_missing"] = "no_tool_result"
     for row in rows:
         row.pop("_at", None)
+        row.pop("_db_write_fingerprint", None)
     return rows[:20]
 
 

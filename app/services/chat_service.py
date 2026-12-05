@@ -2049,6 +2049,11 @@ def _tool_result_event_snapshot(event: Dict[str, Any], content_limit: int = 500)
         "content": str(event.get("content", ""))[:content_limit],
     }
     payload.update(canonical_metadata)
+    if event.get("tool_name") == "db_safe_write" and not event.get("is_error"):
+        from app.services.approval_evidence import db_write_committed
+
+        if db_write_committed(event.get("content")):
+            payload["db_write_committed"] = True
     if event.get("is_error"):
         payload["is_error"] = True
     if event.get("error_type"):
@@ -2179,13 +2184,19 @@ async def _deliver_long_turn_notice(
 
 def _tool_use_event_snapshot(event: Dict[str, Any]) -> Dict[str, Any]:
     """tool_use 이벤트를 저장/전달용으로 정규화. at 은 호출 시각(epoch)이다."""
-    return {
+    payload = {
         "type": "tool_use",
         "tool_name": event.get("tool_name", ""),
         "tool_use_id": event.get("tool_use_id", ""),
         "tool_input": _mask_tool_input_for_storage(event.get("tool_name", ""), event.get("tool_input", {})),
         "at": _bg_time.time(),
     }
+    if event.get("tool_name") == "db_safe_write":
+        from app.services.approval_evidence import db_write_fingerprint
+
+        if fingerprint := db_write_fingerprint(event.get("tool_input")):
+            payload["db_write_fingerprint"] = fingerprint
+    return payload
 
 
 async def _retry_background_finalize_step(
@@ -16752,20 +16763,9 @@ async def send_message_stream(
                         if _etype == "complete":
                             full_response = _data.get("content", full_response)
                     elif _etype == "tool_use":
-                        tools_called.append({
-                            "type": "tool_use",
-                            "tool_name": _data.get("tool_name", ""),
-                            "tool_use_id": _data.get("tool_use_id", ""),
-                            "tool_input": _data.get("tool_input", {}),
-                        })
+                        tools_called.append(_tool_use_event_snapshot(_data))
                     elif _etype == "tool_result":
-                        tools_called.append({
-                            "type": "tool_result",
-                            "tool_name": _data.get("tool_name", ""),
-                            "tool_use_id": _data.get("tool_use_id", ""),
-                            "content": str(_data.get("content", ""))[:500],
-                            "is_error": bool(_data.get("is_error")),
-                        })
+                        tools_called.append(_tool_result_event_snapshot(_data))
                     elif _etype == "done":
                         _done_model = _data.get("model")
                         if _done_model:

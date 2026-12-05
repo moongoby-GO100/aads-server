@@ -620,12 +620,33 @@ def _policy_class_reason(reason: str) -> str:
 
 
 def _card_policy_metadata(step: Dict[str, Any]) -> Dict[str, Any]:
+    from app.services.approval_card_execution import _DIRECT_TOOLS
+    from app.services.approval_evidence import db_write_fingerprint
+
     tool = str(step.get("original_tool", step["tool"])).strip().lower()
     metadata: Dict[str, Any] = {
         "policy_tool_raw": tool,
         "policy_class_reason": _policy_class_reason(step.get("reason") or approval_class(step)[1]),
     }
     inp = step.get("tool_input")
+    if tool == "db_safe_write":
+        if fingerprint := db_write_fingerprint(inp):
+            metadata["db_write_fingerprint"] = fingerprint
+    elif tool == "deploy_safe":
+        if not isinstance(inp, dict) or (inp.get("mode", "bluegreen") == "bluegreen"
+                                         and inp.get("dry_run", False) is False):
+            target_text = step.get("source_text") or f"{step.get('title', '')}\n{step.get('detail', '')}"
+            jobs = set(re.findall(r'\brunner-[0-9a-f]{8}\b', target_text))
+            commits = set(re.findall(r'\b[0-9a-f]{40}\b', target_text.lower()))
+            if len(jobs) <= 1 and len(commits) <= 1 and (jobs or commits):
+                metadata["handoff_deploy_target"] = {
+                    "job_id": next(iter(jobs), None), "commit": next(iter(commits), None),
+                }
+    elif tool and tool not in _DIRECT_TOOLS and isinstance(inp, dict):
+        project, instruction = inp.get("project"), inp.get("instruction")
+        if (isinstance(project, str) and project and isinstance(instruction, str)
+                and re.search(rf'(?<!\w){re.escape(tool)}(?!\w)', instruction)):
+            metadata["handoff_pipeline_target"] = {"project": project, "instruction": instruction}
     if tool == "pipeline_runner_submit":
         metadata["runner_policy"] = _runner_policy_metadata(inp)
     elif tool == "canonical_document_register":

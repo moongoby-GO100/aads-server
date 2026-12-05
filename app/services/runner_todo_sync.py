@@ -8,7 +8,9 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from app.core.db_pool import get_pool
+from app.services.approval_card_execution import _DIRECT_TOOLS
 from app.services.chat_todo_service import _append_audit, _normalize_metadata, more_urgent, todo_priority
+from app.services.document_refs import with_rdoc_block
 
 ACTIVE = ('queued', 'running', 'awaiting_approval', 'claude_code_work', 'ai_review',
           'revision', 'deploying', 'verifying')
@@ -140,6 +142,109 @@ async def _card_successor(conn, session_id, ids, decided_at, *, existing, card_i
     return None
 
 
+def _handoff_tool(scope):
+    scope = _normalize_metadata(scope)
+    tool = scope.get('policy_tool_raw')
+    execution = _normalize_metadata(scope.get('approval_execution'))
+    return tool if isinstance(tool, str) and tool not in _DIRECT_TOOLS and not execution.get('direct_allowed') else None
+
+
+async def _handoff_evidence(conn, session_id, tool, scope, decided_at, evidence_end):
+    if tool == 'db_safe_write':
+        fingerprint = scope.get('db_write_fingerprint')
+        if not isinstance(fingerprint, str) or not fingerprint:
+            return None
+        evidence = await conn.fetchrow("""
+            SELECT c.id::text AS id FROM llmops_tool_calls c
+            JOIN llmops_traces t ON c.trace_id=t.id::text
+            WHERE t.session_id=$1::uuid AND c.created_at > $2 AND c.created_at < $3
+              AND c.tool_name='db_safe_write' AND c.status='success'
+              AND c.metadata->>'confirmed_db_write'=$4
+            ORDER BY c.created_at,c.id LIMIT 1
+        """, session_id, decided_at, evidence_end, fingerprint)
+        if evidence:
+            return f"실행 근거 · db_safe_write 감사 {evidence['id']} · 지문 {fingerprint}"
+        return None
+
+    if tool == 'deploy_safe':
+        target = _normalize_metadata(scope.get('handoff_deploy_target'))
+        job_id, sha = target.get('job_id'), target.get('commit')
+        if not (job_id or sha):
+            return None
+        evidence = await conn.fetchrow("""
+            SELECT id, runner_job_id, release_sha FROM deploy_runs
+            WHERE chat_session_id=$1::uuid AND created_at > $2 AND created_at < $3
+              AND project='AADS' AND deploy_type='api_bluegreen'
+              AND ($4::text IS NULL OR runner_job_id=$4)
+              AND ($5::text IS NULL OR release_sha=$5)
+              AND status IN ('queued','awaiting_approval','running','verifying','syncing_standby',
+                             'completed','success','success_partial')
+            ORDER BY created_at,id LIMIT 1
+        """, session_id, decided_at, evidence_end, job_id, sha)
+        if evidence:
+            return (f"실행 근거 · 배포 {evidence['id']} · 작업 {evidence['runner_job_id'] or '-'}"
+                    f" · 커밋 {evidence['release_sha']}")
+        return None
+
+    target = _normalize_metadata(scope.get('handoff_pipeline_target'))
+    project, instruction = target.get('project'), target.get('instruction')
+    if not isinstance(project, str) or not isinstance(instruction, str):
+        return None
+    if not re.search(rf'(?<!\w){re.escape(tool)}(?!\w)', instruction):
+        return None
+    from app.api.pipeline_runner import _compute_instruction_hash
+
+    # The column is text. Bind the same UUID as for the other evidence tables
+    # and cast the parameter, leaving the indexed session column untouched.
+    rows = await conn.fetch("""
+        SELECT job_id, instruction FROM pipeline_jobs
+        WHERE chat_session_id=$1::uuid::text AND created_at > $2 AND created_at < $3
+          AND project=$4 AND (instruction=$5 OR instruction_hash=$6)
+          AND status NOT IN ('cancelled','error','review_failed')
+          AND COALESCE(phase, '') NOT IN ('cancelled','rejected_done','error','review_failed')
+        ORDER BY created_at,job_id
+    """, session_id, decided_at, evidence_end, project, instruction, _compute_instruction_hash(project, instruction))
+    for row in rows:
+        # Runner's DB fallback stores the raw instruction. The API appends a known R-DOC block.
+        if row['instruction'] in (instruction, with_rdoc_block(instruction, row['job_id'])):
+            return f"실행 근거 · 작업 {row['job_id']}"
+    return None
+
+
+async def _handoff_outcome(conn, card, meta, now):
+    """Return None for cards whose TODOs still use the existing successor path."""
+    session_id = uuid.UUID(str(card['session_id']))
+    row = await conn.fetchrow("""
+        SELECT a.decision, a.decided_at, a.expires_at, a.approval_scope,
+               successor.id::text AS replacement, successor.created_at AS replacement_at
+        FROM agent_permission_requests a
+        LEFT JOIN LATERAL (
+            SELECT n.id, n.created_at FROM agent_permission_requests n
+            WHERE n.tenant_id=a.tenant_id AND n.requested_by=a.requested_by
+              AND n.gate_source=a.gate_source AND n.work_key=a.work_key AND n.work_key <> ''
+              AND (n.created_at,n.id) > (a.created_at,a.id)
+              AND n.created_at <= $3
+            ORDER BY n.created_at,n.id LIMIT 1
+        ) successor ON true
+        WHERE a.id=$1::uuid AND a.requested_by=$2 AND a.gate_source='next_step'
+    """, meta['card_id'], str(session_id), now)
+    if not row or not (tool := _handoff_tool(row['approval_scope'])):
+        return None
+    decided_at = row['decided_at']
+    expires_at = row['expires_at']
+    evidence_end = min(end for end in (now, expires_at, row['replacement_at']) if end is not None)
+    if row['decision'] == 'approved' and decided_at and decided_at < evidence_end:
+        reason = await _handoff_evidence(conn, session_id, tool, _normalize_metadata(row['approval_scope']),
+                                         decided_at, evidence_end)
+        if reason:
+            return 'completed', reason
+    if row['replacement']:
+        return 'skipped', f"새 카드로 대체됨: {row['replacement']}"
+    if row['decision'] == 'expired' or (expires_at and expires_at <= now):
+        return 'skipped', '승인 카드 만료'
+    return card['status'], meta.get('reason', '')
+
+
 async def ensure_approved_card_todos(conn, session_id, rows):
     """Called inside the approval path; annotate rows for the decision prompt."""
     if not enabled():
@@ -154,7 +259,9 @@ async def ensure_approved_card_todos(conn, session_id, rows):
             text = str(row['action_summary'])
             decided_at = row.get('decided_at') or now
             ids = set(RUNNER_ID.findall(text))
-            successor = await _card_successor(conn, session_id, ids, decided_at, existing=True, card_id=row['id'])
+            successor = None
+            if not _handoff_tool(row.get('approval_scope')):
+                successor = await _card_successor(conn, session_id, ids, decided_at, existing=True, card_id=row['id'])
             if successor:
                 row['already_submitted_job_id'] = successor
             # Preserve a model-completed card on repeated approval callbacks.
@@ -309,12 +416,19 @@ async def sync_runner_todos(*, lookback_hours=48) -> dict:
             for card in cards:
                 meta = _normalize_metadata(card['metadata'])
                 decided_at = datetime.fromisoformat(meta['decided_at'])
-                successor = await _card_successor(conn, card['session_id'], set(meta.get('runner_ids') or ()),
-                                                  decided_at, existing=False, card_id=meta['card_id'])
                 label = '승인됨·미제출 2h+' if now - decided_at >= timedelta(hours=2) else '승인됨·미제출'
-                if successor:
-                    meta['reason'] = f'제출됨: {successor}'
+                status = card['status']
+                outcome = await _handoff_outcome(conn, card, meta, now)
+                if outcome is not None:
+                    status, meta['reason'] = outcome
+                    label = {'completed': '완료', 'skipped': '건너뜀'}.get(status, label)
+                else:
+                    successor = await _card_successor(conn, card['session_id'], set(meta.get('runner_ids') or ()),
+                                                      decided_at, existing=False, card_id=meta['card_id'])
+                    if successor:
+                        status = 'completed'
+                        meta['reason'] = f'제출됨: {successor}'
                 await _save(conn, session_id=card['session_id'], key='card_id', value=meta['card_id'],
-                            title=f"[{label}] {meta['card_title']}", status='completed' if successor else card['status'],
+                            title=f"[{label}] {meta['card_title']}", status=status,
                             source='approved_card', metadata=meta, now=now, preserve_terminal=True)
     return {'enabled': True, 'jobs': len(jobs), 'cards': len(cards)}
