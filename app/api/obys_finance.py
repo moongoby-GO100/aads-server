@@ -23,12 +23,13 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from app.auth import get_current_user
 from app.core.access_log_redact import install_access_log_redaction
 from app.core.obys_tenant import is_legacy_obys_tenant, require_legacy_obys_access
+from app.services import obys_payroll_bulk_transfer as bulk_transfer
 from app.services import obys_registration_ocr as registration_ocr
 from app.services import obys_upload_service as upload_svc
 from app.services import yeoljeong_finance_service as svc
@@ -1046,6 +1047,34 @@ async def payroll_list_people(
     business_id: str, payroll_month: str, current_user: dict = Depends(get_current_user)
 ) -> dict[str, Any]:
     return await run_in_threadpool(svc.payroll_list_people, current_user, business_id, payroll_month)
+
+
+@router.get("/payroll/bulk-transfer/preview")
+async def payroll_bulk_transfer_preview(
+    business_id: str, month: str, include_draft: bool = False,
+    current_user: dict = Depends(get_current_user),
+) -> JSONResponse:
+    result = await run_in_threadpool(bulk_transfer.load, current_user, business_id, month, include_draft)
+    return JSONResponse(result.preview(), headers={"Cache-Control": "no-store"})
+
+
+@router.get("/payroll/bulk-transfer")
+async def payroll_bulk_transfer_download(
+    business_id: str, month: str, include_draft: bool = False,
+    recipient_memo: str | None = None, sender_memo: str | None = None,
+    current_user: dict = Depends(get_current_user),
+) -> Response:
+    data, filename = await run_in_threadpool(
+        bulk_transfer.export, current_user, business_id, month, include_draft, recipient_memo, sender_memo,
+    )
+    return Response(
+        data,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename, safe='')}",
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @router.get("/payroll/defaults")

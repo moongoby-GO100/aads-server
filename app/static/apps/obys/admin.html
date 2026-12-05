@@ -315,6 +315,92 @@
     function authHeaders(){const cookieToken=name=>{const hit=document.cookie.split("; ").find(row=>row.startsWith(name+"="));return hit?decodeURIComponent(hit.slice(name.length+1)):""};const token=localStorage.getItem("aads_token")||localStorage.getItem("fb_access_token")||cookieToken("aads_token")||cookieToken("fb_access_token");return token?{Authorization:`Bearer ${token}`}:{}}
     async function workspaceApi(path,options={}){const response=await fetch(`/api/v1/workspaces${path}`,{credentials:"same-origin",...options,headers:{...authHeaders(),...(options.headers||{})}});let body={};try{body=(await response.json())||{}}catch(_error){}if(!response.ok){if(response.status===401){clearAuthAndOpenLogin();throw Object.assign(new Error("다시 로그인해 주세요."),{status:401})}const error=new Error(typeof body.detail==="string"?body.detail:body.detail?.reason||body.detail?.message||`HTTP ${response.status}`);error.status=response.status;throw error}return body}
     function payrollLatestMonthV41(rows){return (rows||[]).map(r=>String(r?.__live?.raw?.payroll_month||"")).filter(m=>/^\d{4}-\d{2}$/.test(m)).sort().at(-1)||""}
+    function openPayrollBulkTransferV41(month){
+      const dialog=document.createElement("dialog"),esc=escapeHtml,path="/payroll/bulk-transfer";
+      dialog.className="payroll-screen";
+      dialog.setAttribute("aria-labelledby","payrollBulkTransferTitle");
+      dialog.innerHTML=`
+        <header class="modal-head"><h2 id="payrollBulkTransferTitle">대량이체 파일</h2>
+          <button type="button" class="close" aria-label="닫기">×</button>
+        </header>
+        <div class="modal-body">
+          <fieldset class="toolbar" aria-label="대량이체 조회 조건" style="min-width:0;margin:0;border:0">
+            <label>사업장 <select class="field" name="business">${state.businesses.map(b=>`<option value="${esc(b.id)}" ${b.id===state.businessId?"selected":""}>${esc(b.name||b.id)}</option>`).join("")}</select></label>
+            <label>급여월 <input class="field" name="month" type="month" value="${esc(month)}" required></label>
+            <label><input name="draft" type="checkbox"> 초안도 포함(검토용)</label>
+          </fieldset>
+          <p role="status"></p>
+          <div data-transfer-preview></div>
+        </div>
+        <footer class="modal-foot">
+          <button type="button" class="btn" data-transfer-refresh>미리보기 새로고침</button>
+          <button type="button" class="btn primary" data-transfer-download disabled>엑셀 내려받기</button>
+        </footer>`;
+      const fields=dialog.querySelector("fieldset"),business=fields.querySelector("[name=business]");
+      const payMonth=fields.querySelector("[name=month]"),draft=fields.querySelector("[name=draft]");
+      const status=dialog.querySelector("[role=status]"),preview=dialog.querySelector("[data-transfer-preview]");
+      const download=dialog.querySelector("[data-transfer-download]"),refresh=dialog.querySelector("[data-transfer-refresh]");
+      let previewRequest=0, previewQuery="";
+      const query=()=>new URLSearchParams({business_id:business.value,month:payMonth.value,include_draft:String(draft.checked)}).toString();
+      const table=(headers,rows)=>`<div class="table-wrap"><table><thead><tr>${headers.map(label=>`<th scope="col">${esc(label)}</th>`).join("")}</tr></thead><tbody>${rows.map(row=>`<tr>${row.map(value=>`<td>${esc(value)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+      async function loadPreview(){
+        const request=++previewRequest,params=query();
+        previewQuery="";
+        preview.replaceChildren();
+        download.disabled=true;
+        download.textContent=draft.checked?"초안 포함 내려받기(검토용)":"엑셀 내려받기";
+        if(!business.value||!payMonth.value){status.textContent="사업장과 급여월을 선택하세요.";return;}
+        status.textContent="미리보기를 불러오는 중입니다.";
+        try{
+          const result=await financeApiV41(`${path}/preview?${params}`,{cache:"no-store"});
+          if(request!==previewRequest||!dialog.open)return;
+          preview.innerHTML=`<p><strong>${esc(result.template_bank)} 양식</strong> · ${result.count}건 · ${payrollMoneyV41(result.total_amount)}</p>
+            ${result.verified?"":`<p class="badge warn">${esc(result.warning)}</p>`}
+            <h3>포함 직원</h3>
+            ${result.included.length?table(["직원","은행","계좌 뒤 4자리","금액"],result.included.map(row=>[row.employee_name,row.bank_name,row.account_last4,payrollMoneyV41(row.amount)])):"<p>포함된 직원이 없습니다.</p>"}
+            <h3>제외 직원</h3>
+            ${result.excluded.length?'<p>계좌 미등록 직원은 계약서에 계좌를 등록해야 포함됩니다.</p>'+table(["직원","사유"],result.excluded.map(row=>[row.employee_name,row.reason])):"<p>제외된 직원이 없습니다.</p>"}`;
+          status.textContent="";
+          previewQuery=params;
+          download.disabled=false;
+        }catch(error){
+          if(request===previewRequest&&dialog.open)status.textContent=error.message;
+        }
+      }
+      download.onclick=async()=>{
+        if(!previewQuery||previewQuery!==query())return;
+        fields.disabled=refresh.disabled=download.disabled=true;
+        status.textContent="엑셀 파일을 생성하는 중입니다.";
+        try{
+          const response=await fetch(`${BIZDOC_API_V41}${path}?${previewQuery}`,{credentials:"same-origin",headers:authHeaders(),cache:"no-store"});
+          if(!response.ok){
+            if(response.status===401)clearAuthAndOpenLogin();
+            const error=await response.json().catch(()=>({}));
+            throw new Error(typeof error.detail==="string"?error.detail:`엑셀 다운로드 실패 (HTTP ${response.status})`);
+          }
+          const encoded=response.headers.get("Content-Disposition")?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+          const filename=encoded?decodeURIComponent(encoded):"급여대량이체.xlsx";
+          const blob=await response.blob();
+          if(!dialog.open)return;
+          const url=URL.createObjectURL(blob),link=document.createElement("a");
+          link.href=url;
+          link.download=filename;
+          link.click();
+          setTimeout(()=>URL.revokeObjectURL(url),1000);
+          status.textContent="엑셀 파일을 내려받았습니다.";
+        }catch(error){
+          status.textContent=error.message;
+        }finally{
+          fields.disabled=refresh.disabled=download.disabled=false;
+        }
+      };
+      fields.onchange=refresh.onclick=loadPreview;
+      dialog.querySelector(".close").onclick=()=>dialog.close();
+      dialog.addEventListener("close",()=>dialog.remove(),{once:true});
+      document.body.append(dialog);
+      dialog.showModal();
+      loadPreview();
+    }
     function payrollMonthRowsV41(rows,month){return (rows||[]).filter(r=>String(r?.__live?.raw?.payroll_month||"").startsWith(month))}
     function payrollDetailRowV41(rows,openKey,identity){if(!openKey)return null;const raw=r=>r?.__live?.raw||{},rank={paid:3,confirmed:2,draft:1},time=r=>Date.parse(raw(r).updated_at)||0;return (rows||[]).filter(r=>identity(r)===openKey).sort((a,b)=>Number(Boolean(raw(a).superseded_by))-Number(Boolean(raw(b).superseded_by))||(rank[raw(b).status]||0)-(rank[raw(a).status]||0)||(Number(raw(b).version)||0)-(Number(raw(a).version)||0)||time(b)-time(a)||String(raw(a).id||a?.__live?.id||"").localeCompare(String(raw(b).id||b?.__live?.id||"")))[0]||null}
     function payrollSetEmployeeV41(id,requireSelection){state.payrollClickSeq=(state.payrollClickSeq||0)+1;state.payrollLinking=false;state.payrollEmployeeId=String(id||"");state.payrollRequireSelection=requireSelection===true;state.payrollLinkStatus=""}
@@ -745,7 +831,7 @@
         const statements=[...statementMap.values()].map(i=>i.row);
         const editor=adminEdit?'<section class="section" id="payrollEditor"></section>':"";
         body=payrollSummaryHtmlV41(statements,month,listItems.length)+`<div class="payroll-workspace${showDetail?" has-detail":""}">
-          <div class="payroll-list-pane">${section("직원별 급여",payrollListHtmlV41(listItems,{tab:state.payrollTab||"all",admin:adminEdit,employeesFailed:state.peopleEmployeesFailed===state.businessId})+(adminEdit?'<p><button type="button" class="btn" id="payrollNewStatement">새 급여명세 직접 작성</button></p>':""))}</div>
+          <div class="payroll-list-pane">${section("직원별 급여",(adminEdit?'<div class="toolbar"><button type="button" class="btn" id="payrollBulkTransfer">대량이체 파일</button></div>':"")+payrollListHtmlV41(listItems,{tab:state.payrollTab||"all",admin:adminEdit,employeesFailed:state.peopleEmployeesFailed===state.businessId})+(adminEdit?'<p><button type="button" class="btn" id="payrollNewStatement">새 급여명세 직접 작성</button></p>':""))}</div>
           <aside id="payrollDetail" class="payroll-detail${calendar?" payroll-attendance-sheet":""}" aria-label="직원별 급여 상세">
             ${showDetail?`<header class="payroll-detail-header"><div><strong>${esc(payrollSelected?.name||"새 급여명세")}</strong><p>${esc(month)} · ${esc(payrollSelected?.branch||state.businessName)}</p></div><button type="button" class="btn" id="payrollBack">목록으로</button></header>
             ${payrollSelected?`<nav class="work-tabs" aria-label="직원별 상세"><button type="button" class="work-tab ${calendar?"":"active"}" data-payroll-pane="statement" aria-pressed="${!calendar}">명세</button><button type="button" class="work-tab ${calendar?"active":""}" data-payroll-pane="calendar" aria-pressed="${!!calendar}">근태</button></nav>`:""}
@@ -874,6 +960,8 @@
         page.querySelectorAll("[data-payroll-tab]").forEach(b=>b.onclick=()=>{state.payrollTab=b.dataset.payrollTab;renderPageV41()});
         page.querySelectorAll("tr[data-row-person]").forEach(tr=>tr.onclick=e=>{if(e.target?.closest?.("button,a,input,select"))return;tr.querySelector("[data-person]")?.click()});
         const again=document.getElementById("payrollEmployeesRetry");if(again)again.onclick=()=>{state.peopleEmployeesFailed="";renderPageV41()};
+        const bulkTransfer=document.getElementById("payrollBulkTransfer");
+        if(bulkTransfer)bulkTransfer.onclick=()=>openPayrollBulkTransferV41(month);
         const fresh=document.getElementById("payrollNewStatement");if(fresh)fresh.onclick=()=>{payrollSetEmployeeV41("",true);state.payrollDetailKey="__new__";state.payrollDetailTab="statement";state.payrollPanelAction="";renderPageV41();document.getElementById("payrollEditor")?.scrollIntoView?.({block:"start"})};
       }
     }

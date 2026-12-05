@@ -136,6 +136,8 @@ _PAYROLL_PATH = "/api/v1/yeoljeong-finance/payroll"
 _PAYROLL_ID_PATTERN = r"(?!(?:defaults|draft-from-attendance|draft-from-contract|delivery-consent)(?:/|$))[A-Za-z0-9_-]{8,64}"
 _PAYROLL_WHITELIST: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("GET", re.compile(re.escape(_PAYROLL_PATH))),
+    ("GET", re.compile(re.escape(_PAYROLL_PATH) + "/bulk-transfer")),
+    ("GET", re.compile(re.escape(_PAYROLL_PATH) + "/bulk-transfer/preview")),
     ("POST", re.compile(re.escape(_PAYROLL_PATH))),
     ("GET", re.compile(re.escape(_PAYROLL_PATH) + "/defaults")),
     ("POST", re.compile(re.escape(_PAYROLL_PATH) + "/draft-from-attendance")),
