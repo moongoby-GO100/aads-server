@@ -6297,7 +6297,11 @@ class ToolExecutor:
 
         from app.core.db_pool import get_pool
 
-        from app.api.pipeline_runner import _validate_reasoning_effort
+        from app.api.pipeline_runner import (
+            _validate_reasoning_effort,
+            _with_worktree_archive_guidance,
+            _worktree_instruction_warning,
+        )
         from app.services import runner_repeat_guard
         from app.services.runner_title_dedup import acquire_title_locks
         _validate_reasoning_effort(payload.get("reasoning_effort"))
@@ -6312,6 +6316,8 @@ class ToolExecutor:
                 return denial
 
         job_id = f"runner-{uuid.uuid4().hex[:8]}"
+        warning = _worktree_instruction_warning(instruction, project=project, job_id=job_id)
+        warning_fields = {"instruction_warning": warning} if warning else {}
         instruction_hash = hashlib.sha256(f"{project}:{instruction}".encode()).hexdigest()[:16]
         pool = get_pool()
         repeat_enabled = runner_repeat_guard.repeat_guard_enabled()
@@ -6350,7 +6356,7 @@ class ToolExecutor:
                     conn, tenant_id=tenant_id, project=project, instruction=instruction, session_id=session_id,
                     context={"source_execution_id": runner_repeat_guard.source_execution_id()},
                 ):
-                    return {**outcome, "fallback_reason": reason}
+                    return {**outcome, **warning_fields, "fallback_reason": reason}
             from app.services.goal_failure_retry import check_resubmit_cap, record_resubmit_override
             try:
                 _, override_reason = await check_resubmit_cap(conn, tenant_id, instruction)
@@ -6386,6 +6392,7 @@ class ToolExecutor:
                     "status": "dedup_blocked",
                     "message": f"기존 작업을 계속 진행합니다: {existing['job_id']}",
                     "fallback_reason": reason,
+                    **warning_fields,
                 }
             await conn.execute(
                 """
@@ -6406,7 +6413,7 @@ class ToolExecutor:
                 """,
                 job_id,
                 project,
-                instruction,
+                _with_worktree_archive_guidance(instruction, warning),
                 instruction_hash,
                 session_id,
                 int(payload.get("max_cycles", 3)),
@@ -6434,6 +6441,7 @@ class ToolExecutor:
             "status": "queued",
             "message": "Pipeline Runner API 인증 실패로 DB fallback enqueue를 수행했습니다.",
             "fallback_reason": reason,
+            **warning_fields,
         }
 
     async def _pipeline_runner_submit_batch_db_fallback(self, payload: Dict[str, Any], reason: str) -> Any:

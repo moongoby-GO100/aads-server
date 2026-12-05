@@ -1019,6 +1019,12 @@ def _build_worker_scope_notice(
             lines.append(f"- {label}: 면제 ({exempt[key]}) — 누락을 반려 사유로 쓰지 않는다")
         else:
             lines.append(f"- {label}: 면제 아님 — 지시서가 요구했다면 기존대로 검수한다")
+    lines.append(
+        "- 필수 규칙 2에 따라 러너 워커는 `git worktree`를 실행할 수 없다. "
+        "지시서가 `git worktree add`로 기준본이나 비교본을 만들라고 해도 `git archive` 또는 "
+        "`git show <sha>:<path>`로 같은 비교 목적을 달성했다면 지시 이행으로 인정하고 "
+        "대체 명령을 반려·감점 사유로 삼지 않는다. 비교 결과가 틀렸거나 누락됐으면 지적한다."
+    )
     return "\n".join(lines) + "\n"
 
 

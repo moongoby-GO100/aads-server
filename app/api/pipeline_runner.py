@@ -1423,6 +1423,58 @@ def _work_item_binding_needs_warning(binding: Optional[dict]) -> bool:
                 or reason.startswith("bind_error") or reason == "directive_ids_not_found")
 
 
+_WORKTREE_ARCHIVE_GUIDANCE = (
+    "RUNNER_RULE_2: 규칙 2에 따라 git worktree 대신 git archive를 사용하라."
+)
+_WORKTREE_ADD_RE = re.compile(r"(?<![\w./-])git[ \t]+worktree[ \t]+add\b(?![./-])", re.IGNORECASE)
+_WORKTREE_LIST_PREFIX_RE = re.compile(r"^(?:[-*+]|\d+[.)])[ \t]+")
+_WORKTREE_REQUEST_PREFIX_RE = re.compile(
+    r"\b(?:run|execute|use)$|(?:명령|실행|사용)\s*[:：]$",
+    re.IGNORECASE,
+)
+_WORKTREE_REQUEST_SUFFIX_RE = re.compile(
+    r"(?:실행|사용|생성|비교|준비|확인|수행)\s*(?:하라|하세요|할\s*것|해\s*주|해야|해라|한다)"
+    r"|(?:실행|사용)\s*[.!]?$|만들(?:어\s*(?:주세요|주십시오|$)|라)",
+)
+_WORKTREE_NON_REQUEST_RE = re.compile(
+    r"^(?:[>#]|(?:참고|예시?|과거\s*사례|금지|(?:for\s+)?example)\s*[:：])"
+    r"|\b(?:do\s+not|don't|must\s+not|never)\s+(?:run|execute|use)\b"
+    r"|(?:실행|사용)\s*(?:금지|하지\s*(?:않|말))|(?:명령|은|는)\s*금지",
+    re.IGNORECASE,
+)
+
+
+def _worktree_instruction_warning(instruction: str, *, project: str, job_id: str) -> dict[str, str] | None:
+    """Warn on command lines and explicit requests, leaving ordinary prose references alone."""
+    for line in re.sub(r"\\\r?\n[ \t]*", " ", instruction).splitlines():
+        line = _WORKTREE_LIST_PREFIX_RE.sub("", line.strip())
+        match = _WORKTREE_ADD_RE.search(line)
+        if not match or _WORKTREE_NON_REQUEST_RE.search(line):
+            continue
+        prefix = line[:match.start()]
+        command_line = not prefix.strip("`$ \t")
+        if not (
+            command_line
+            or _WORKTREE_REQUEST_PREFIX_RE.search(prefix.rstrip("`'\" \t"))
+            or _WORKTREE_REQUEST_SUFFIX_RE.search(line[match.end():])
+        ):
+            continue
+        code = "runner.instruction_requires_forbidden_git_worktree"
+        logger.warning(code, project=project, job_id=job_id)
+        return {
+            "code": code,
+            "message": "지시서에 git worktree add 실행 요구가 있습니다. 규칙 2에 따라 git archive를 사용하세요.",
+        }
+    return None
+
+
+def _with_worktree_archive_guidance(instruction: str, warning: dict[str, str] | None) -> str:
+    prefix = _WORKTREE_ARCHIVE_GUIDANCE + "\n"
+    if warning and not instruction.startswith(prefix):
+        return prefix + instruction
+    return instruction
+
+
 class JobSubmitResponse(BaseModel):
     job_id: Optional[str] = None
     status: str
@@ -1434,12 +1486,14 @@ class JobSubmitResponse(BaseModel):
     canonical_gate: Optional[dict] = Field(None, description="정본 미등록 경고(그림자 모드, 선택)")
     work_item_binding: Optional[dict] = Field(
         None, description="목표에 연결된 제출의 업무 카드 연결 결과(bound/source/reason/candidates)")
+    instruction_warning: Optional[dict[str, str]] = None
 
     @model_serializer(mode="wrap")
     def _omit_empty_canonical_gate(self, handler):
         # 데코레이터를 건드리지 않고 기존 응답 shape 를 유지한다: 경고가 없으면 키 자체를 뺀다.
         data = handler(self)
-        for key in ("job_id", "canonical_gate", "work_item_binding", "reused", "blocked", "reason", "evidence_job_ids"):
+        for key in ("job_id", "canonical_gate", "work_item_binding", "reused", "blocked", "reason",
+                    "evidence_job_ids", "instruction_warning"):
             if data.get(key) is None:
                 data.pop(key, None)
         return data
@@ -2618,6 +2672,7 @@ async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
         goal_id=goal_pair.goal_id or _mockup_rules.declared_goal_id(req.instruction))
     if not mockup_gate["allowed"]:
         raise _mockup_denial(mockup_gate)
+    instruction_warning = _worktree_instruction_warning(req.instruction, project=req.project, job_id=job_id)
     instruction_hash = _compute_instruction_hash(req.project, req.instruction)
     write_scope = _parse_write_scope(req.instruction)
     target_files = set(write_scope.write)
@@ -2652,7 +2707,7 @@ async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
                 ):
                     if card and outcome.get("reused") and outcome.get("job_id"):
                         await record_receipt(conn, card, job_id=outcome["job_id"], submission_status="reused")
-                    return JobSubmitResponse(**outcome)
+                    return JobSubmitResponse(**outcome, instruction_warning=instruction_warning)
                 from app.services.goal_failure_retry import check_resubmit_cap, record_resubmit_override
                 _, override_reason = await check_resubmit_cap(conn, tenant_id, req.instruction)
                 try:
@@ -2676,6 +2731,7 @@ async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
                         return JobSubmitResponse(
                             job_id=existing["job_id"], status=existing["status"], reused=True,
                             message="진행 중인 기존 러너 작업을 사용합니다.",
+                            instruction_warning=instruction_warning,
                         )
                     detail = await _record_dedup_blocked(
                         conn,
@@ -2690,6 +2746,7 @@ async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
                         job_id=job_id,
                         status="dedup_blocked",
                         message=f"{detail}. 기존 작업을 계속 진행합니다.",
+                        instruction_warning=instruction_warning,
                     )
                 # Step 1b: 다른 세션이 같은 제목으로 진행 중인 작업이 있으면 차단 (지시서 해시가 달라도).
                 # 후보 조회만 한다 — 잠금은 위에서 이미 잡았다.
@@ -2716,12 +2773,13 @@ async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
                         reason=title_dedup_block_reason(title_conflict),
                     )
                     await _store_runner_effort(conn, job_id, req.reasoning_effort, session_id, req.instruction, tenant_id)
-                    return JobSubmitResponse(job_id=job_id, status="dedup_blocked", message=detail)
+                    return JobSubmitResponse(job_id=job_id, status="dedup_blocked", message=detail,
+                                             instruction_warning=instruction_warning)
                 # Step 2: 동일 hash + error + 2시간 내 → 기존 작업 queued로 리셋하여 재시도
                 # Keep each keyed attempt's result available to the repeat guard.
                 failed = None if _retain_repeat_attempt(req.instruction) else await conn.fetchrow(
                     """
-                    SELECT job_id FROM pipeline_jobs
+                    SELECT job_id, instruction FROM pipeline_jobs
                     WHERE instruction_hash = $1
                       AND tenant_id = $2::uuid
                       AND status = 'error'
@@ -2733,13 +2791,19 @@ async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
                     tenant_id,
                 )
                 if failed:
+                    retry_instruction = with_rdoc_block(gated_instruction, failed["job_id"]) if _design_handoff else None
+                    if instruction_warning:
+                        retry_instruction = _with_worktree_archive_guidance(
+                            retry_instruction if retry_instruction is not None else failed["instruction"],
+                            instruction_warning,
+                        )
                     await conn.execute(
                         "UPDATE pipeline_jobs SET status = 'queued', phase = 'queued', "
                         "error_detail = NULL, runner_pid = NULL, updated_at = NOW(), instruction = COALESCE($3, instruction) "
                         "WHERE job_id = $1 AND tenant_id = $2::uuid",
                         failed["job_id"],
                         tenant_id,
-                        with_rdoc_block(gated_instruction, failed["job_id"]) if _design_handoff else None,
+                        retry_instruction,
                     )
                     await _store_runner_effort(conn, failed["job_id"], req.reasoning_effort, session_id, req.instruction, tenant_id)
                     await conn.execute("SELECT pg_notify('pipeline_new_job', $1)", failed["job_id"])
@@ -2749,6 +2813,7 @@ async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
                         job_id=failed["job_id"],
                         status="retrying",
                         message=f"이전 실패 작업을 재시도합니다: {failed['job_id']}",
+                        instruction_warning=instruction_warning,
                     )
                 locked = await check_project_lock(conn, req.project, parallel_group=req.parallel_group, tenant_id=tenant_id)
                 worker_model, worker_model_reason = _normalize_worker_model_override(
@@ -2788,6 +2853,7 @@ async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
                             job_id=job_id,
                             status="blocked_dependency",
                             message=detail,
+                            instruction_warning=instruction_warning,
                         )
                     # P1-B: 의존 작업이 이미 실패 상태이면 즉시 거부
                     if dep_row["status"] in _TERMINAL_BLOCKING_STATUSES:
@@ -2805,6 +2871,7 @@ async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
                             job_id=job_id,
                             status="blocked_dependency",
                             message=detail,
+                            instruction_warning=instruction_warning,
                         )
                     child_order = await _resolve_milestone_order(
                         conn,
@@ -2892,7 +2959,9 @@ async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
                             )) END,
                             NOW(), NOW(), $14::uuid)
                     """,
-                    job_id, req.project, with_rdoc_block(gated_instruction, job_id), instruction_hash,
+                    job_id, req.project,
+                    _with_worktree_archive_guidance(with_rdoc_block(gated_instruction, job_id), instruction_warning),
+                    instruction_hash,
                     session_id, req.max_cycles, model, size,
                     worker_model or None, worker_model_reason or None,
                     req.parallel_group or None, effective_depends_on,
@@ -2983,7 +3052,7 @@ async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
         )
     gate = merge_spec_warning(gate, spec_warning)
     return JobSubmitResponse(job_id=job_id, status="queued", message=msg, canonical_gate=gate,
-                             work_item_binding=work_item_binding)
+                             work_item_binding=work_item_binding, instruction_warning=instruction_warning)
 
 
 # ── 끝난 작업은 큐 테이블에 남지 않는다 (AADS-RUNNER-ARCHIVE-VISIBILITY) ──
@@ -5173,6 +5242,10 @@ async def submit_batch(
         context, project=req.project, jobs=req.jobs, key_to_job_id=key_to_job_id,
         goal_ids={key: pair.goal_id for key, pair in goal_pairs.items()},
     )
+    instruction_warnings = {
+        item.key: _worktree_instruction_warning(item.instruction, project=req.project, job_id=key_to_job_id[item.key])
+        for item in req.jobs
+    }
 
     results = []
     repeat_enabled = runner_repeat_guard.repeat_guard_enabled()
@@ -5380,7 +5453,7 @@ async def submit_batch(
                     # Step 2: 동일 hash + error + 2시간 내 → queued 리셋 후 재시도
                     failed = None if _retain_repeat_attempt(item.instruction) else await conn.fetchrow(
                         """
-                        SELECT job_id FROM pipeline_jobs
+                        SELECT job_id, instruction FROM pipeline_jobs
                         WHERE instruction_hash = $1
                           AND status = 'error'
                           AND tenant_id = $2::uuid
@@ -5392,12 +5465,14 @@ async def submit_batch(
                         tenant_id,
                     )
                     if failed:
+                        warning = instruction_warnings[item.key]
                         await conn.execute(
                             "UPDATE pipeline_jobs SET status = 'queued', phase = 'queued', "
-                            "error_detail = NULL, runner_pid = NULL, updated_at = NOW() "
+                            "error_detail = NULL, runner_pid = NULL, updated_at = NOW(), instruction = COALESCE($3, instruction) "
                             "WHERE job_id = $1 AND tenant_id = $2::uuid",
                             failed["job_id"],
                             tenant_id,
+                            _with_worktree_archive_guidance(failed["instruction"], warning) if warning else None,
                         )
                         key_to_job_id[item.key] = failed["job_id"]
                         await _store_runner_effort(conn, failed["job_id"], item.reasoning_effort, req.session_id, item.instruction, tenant_id)
@@ -5480,7 +5555,11 @@ async def submit_batch(
                                 )) END,
                                 NOW(), NOW(), $14::uuid)
                         """,
-                        job_id, req.project, with_rdoc_block(gated_instructions[item.key], job_id), instruction_hash,
+                        job_id, req.project,
+                        _with_worktree_archive_guidance(
+                            with_rdoc_block(gated_instructions[item.key], job_id), instruction_warnings[item.key],
+                        ),
+                        instruction_hash,
                         req.session_id, req.max_cycles, model, size,
                         worker_model or None, worker_model_reason or None, pg, depends_on,
                         auto_dependency_reason,
@@ -5581,6 +5660,10 @@ async def submit_batch(
         combined = merge_spec_warning(result.get("canonical_gate"), warning)
         if combined:
             result["canonical_gate"] = combined
+
+    for result in results:
+        if warning := instruction_warnings[result["key"]]:
+            result["instruction_warning"] = warning
 
     submitted_count = sum(not result.get("skipped") for result in results) if repeat_enabled else len(results)
     return {
