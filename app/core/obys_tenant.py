@@ -145,6 +145,7 @@ _PAYROLL_WHITELIST: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("GET", re.compile(re.escape(_PAYROLL_PATH) + "/" + _PAYROLL_ID_PATTERN + "/versions")),
     ("GET", re.compile(re.escape(_PAYROLL_PATH) + "/" + _PAYROLL_ID_PATTERN + "/pdf")),
     ("POST", re.compile(re.escape(_PAYROLL_PATH) + "/" + _PAYROLL_ID_PATTERN + "/confirm")),
+    ("POST", re.compile(re.escape(_PAYROLL_PATH) + "/" + _PAYROLL_ID_PATTERN + "/unconfirm")),
     ("POST", re.compile(re.escape(_PAYROLL_PATH) + "/" + _PAYROLL_ID_PATTERN + "/pay")),
     ("POST", re.compile(re.escape(_PAYROLL_PATH) + "/" + _PAYROLL_ID_PATTERN + "/deliver")),
 )

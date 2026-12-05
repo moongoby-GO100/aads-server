@@ -1119,6 +1119,16 @@ async def confirm_payroll(statement_id: str, current_user: dict = Depends(get_cu
     return {"statement": await run_in_threadpool(svc.confirm_payroll, statement_id, current_user)}
 
 
+@router.post("/payroll/{statement_id}/unconfirm")
+async def unconfirm_payroll(
+    statement_id: str, payload: GenericPayload | None = None, current_user: dict = Depends(get_current_user),
+) -> dict[str, Any]:
+    result = await run_in_threadpool(svc.unconfirm_payroll, statement_id, payload.model_dump() if payload else {}, current_user)
+    delivered_warning = result.pop("delivered_warning", False)
+    warning = result.pop("warning", "")
+    return {"statement": result, "delivered_warning": delivered_warning, **({"warning": warning} if warning else {})}
+
+
 @router.post("/payroll/{statement_id}/pay")
 async def pay_payroll(
     statement_id: str, payload: GenericPayload | None = None, current_user: dict = Depends(get_current_user)

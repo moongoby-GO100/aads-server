@@ -160,7 +160,7 @@
   <script src="modules/contract-schedule.js?v=20261015-r1"></script>
   <script src="modules/contract-autofill.js?v=20261015-r1"></script>
   <script src="modules/contract-editor-v41.js?v=20261130-r2"></script>
-  <script src="/static/apps/obys/modules/payroll-admin.js?v=20261204"></script>
+  <script src="/static/apps/obys/modules/payroll-admin.js?v=20261205"></script>
   <script src="/static/apps/obys/modules/attendance-corrections.js?v=20261105-r1"></script>
   <script src="/static/apps/obys/modules/attendance-month-close.js?v=20261205"></script>
   <script src="/static/apps/obys/modules/work-pattern.js?v=20261106-r1"></script>
@@ -404,7 +404,7 @@
     function payrollMonthRowsV41(rows,month){return (rows||[]).filter(r=>String(r?.__live?.raw?.payroll_month||"").startsWith(month))}
     function payrollDetailRowV41(rows,openKey,identity){if(!openKey)return null;const raw=r=>r?.__live?.raw||{},rank={paid:3,confirmed:2,draft:1},time=r=>Date.parse(raw(r).updated_at)||0;return (rows||[]).filter(r=>identity(r)===openKey).sort((a,b)=>Number(Boolean(raw(a).superseded_by))-Number(Boolean(raw(b).superseded_by))||(rank[raw(b).status]||0)-(rank[raw(a).status]||0)||(Number(raw(b).version)||0)-(Number(raw(a).version)||0)||time(b)-time(a)||String(raw(a).id||a?.__live?.id||"").localeCompare(String(raw(b).id||b?.__live?.id||"")))[0]||null}
     function payrollSetEmployeeV41(id,requireSelection){state.payrollClickSeq=(state.payrollClickSeq||0)+1;state.payrollLinking=false;state.payrollEmployeeId=String(id||"");state.payrollRequireSelection=requireSelection===true;state.payrollLinkStatus=""}
-    function payrollResetSelectionV41(){payrollSetEmployeeV41("",false);state.payrollLinkCache=null;state.payrollDetailKey="";state.payrollDetailTab="statement";state.payrollPanelAction=""}
+    function payrollResetSelectionV41(){payrollSetEmployeeV41("",false);state.payrollLinkCache=null;state.payrollDetailKey="";state.payrollDetailStatementId="";state.payrollDetailTab="statement";state.payrollPanelAction=""}
     function payrollLinkCacheV41(){const c=state.payrollLinkCache;if(c&&c.bid===state.businessId&&c.name===state.businessName&&Date.now()-c.at<60000)return c;const hashes=new Map();return state.payrollLinkCache={bid:state.businessId,name:state.businessName,at:Date.now(),approved:null,batch:null,links:{},failed:"",sha:async text=>{if(!hashes.has(text))hashes.set(text,await window.ObysPayrollAdmin.sha256Hex(text));return hashes.get(text)}}}
     function payrollApprovedV41(c){if(!c.approved){const p=financeApiV41(`/employees/approved?business_id=${encodeURIComponent(c.bid)}`).then(r=>r?.employees||[]);c.approved=p;p.catch(()=>{if(c.approved===p)c.approved=null})}return c.approved}
     async function payrollResolveV41(c,keys){const employees=await payrollApprovedV41(c);for(const k of keys)c.links[k]=await window.ObysPayrollAdmin.resolvePayrollEmployee({employeeKey:k,employees,businessName:c.name,sha256:c.sha})}
@@ -796,8 +796,15 @@
         const statementMap=new Map();for(const i of stmtItems){const key=i.roster_key||i.key,previous=statementMap.get(key);if(payrollDetailRowV41(previous?[previous.row,i.row]:[i.row],key,()=>key)===i.row)statementMap.set(key,i)}const listItems=[...statementMap.values(),...noneItems];
         payrollItems=listItems;
         payrollSelected=listItems.find(i=>i.key===state.payrollDetailKey)||null;
+        if(payrollSelected&&state.payrollDetailStatementId){
+          const selectedVersion=inMonth.find(row=>raw(row).id===state.payrollDetailStatementId&&!raw(row).superseded_by);
+          if(selectedVersion)payrollSelected={...payrollSelected,row:selectedVersion};
+        }
         const detailRow=payrollSelected?.row;
         const adminEdit=["owner","admin"].includes(state.readRole);
+        const unconfirmStatement=detailRow&&{...payrollPayloadV41(detailRow),...raw(detailRow)};
+        const unconfirmAction=adminEdit&&!state.liveLoading&&window.ObysPayrollAdmin?.canUnconfirm?.(unconfirmStatement)
+          ?'<div class="toolbar"><button type="button" class="btn" id="payrollUnconfirm" style="min-height:44px;min-width:44px">확정 취소</button></div>':"";
         function payrollDeductionRowsV41(row){
           const statement=raw(row),payload=payrollPayloadV41(row);
           const items=Array.isArray(payload.deduction_items)?payload.deduction_items.filter(item=>item&&typeof item==="object"):[];
@@ -825,7 +832,7 @@
           return rows;
         }
         const pay=detailRow?payrollPayBreakdownV41(raw(detailRow)):null;
-        const detailBody=detailRow?section(`${esc(person(detailRow))} · 급여명세 상세`,`<div class="detail-grid">${[...c.columns.filter(k=>!["기본급","수당","공제","원천세","보험 공제","기타 공제"].includes(k)).map(k=>[k,payrollDashV41(detailRow[k])]),...(pay.freelancer?[["용역비",pay.serviceFee]]:[["기본급",pay.base],["수당",pay.allowance],["비과세 식대",pay.meal]]),...payrollDeductionRowsV41(detailRow)].map(([k,v])=>`<div class="detail-cell"><small>${esc(k)}</small><b>${esc(v)}</b></div>`).join("")}</div>${payrollPayItemsHtmlV41(pay.items)}${payrollBasisHtmlV41(detailRow)}${payrollPayoutPanelV41(detailRow)}`):"";
+        const detailBody=detailRow?section(`${esc(person(detailRow))} · 급여명세 상세`,`<div class="detail-grid">${[...c.columns.filter(k=>!["기본급","수당","공제","원천세","보험 공제","기타 공제"].includes(k)).map(k=>[k,payrollDashV41(detailRow[k])]),...(pay.freelancer?[["용역비",pay.serviceFee]]:[["기본급",pay.base],["수당",pay.allowance],["비과세 식대",pay.meal]]),...payrollDeductionRowsV41(detailRow)].map(([k,v])=>`<div class="detail-cell"><small>${esc(k)}</small><b>${esc(v)}</b></div>`).join("")}</div>${payrollPayItemsHtmlV41(pay.items)}${payrollBasisHtmlV41(detailRow)}${payrollPayoutPanelV41(detailRow)}${unconfirmAction}`):"";
         const showDetail=Boolean(payrollSelected||state.payrollDetailKey==="__new__");
         const calendar=payrollSelected&&state.payrollDetailTab==="calendar";
         const statements=[...statementMap.values()].map(i=>i.row);
@@ -921,6 +928,7 @@
         const item=payrollItems.find(i=>i.key===b.dataset.person);
         if(!item)return;
         state.payrollDetailKey=item.key;
+        state.payrollDetailStatementId="";
         state.payrollDetailTab=b.dataset.action==="calendar"?"calendar":"statement";
         state.payrollPanelAction=b.dataset.action==="calendar"?"":b.dataset.action||"";
         if(!item.row&&item.emp?.id){payrollSetEmployeeV41(item.emp.id,false);state.payrollLinkStatus="matched"}
@@ -960,9 +968,28 @@
         page.querySelectorAll("[data-payroll-tab]").forEach(b=>b.onclick=()=>{state.payrollTab=b.dataset.payrollTab;renderPageV41()});
         page.querySelectorAll("tr[data-row-person]").forEach(tr=>tr.onclick=e=>{if(e.target?.closest?.("button,a,input,select"))return;tr.querySelector("[data-person]")?.click()});
         const again=document.getElementById("payrollEmployeesRetry");if(again)again.onclick=()=>{state.peopleEmployeesFailed="";renderPageV41()};
+        const unconfirm=document.getElementById("payrollUnconfirm");
+        if(unconfirm)unconfirm.onclick=async()=>{
+          const id=raw(payrollSelected.row).id, business=state.businessId, selectedKey=state.payrollDetailKey;
+          unconfirm.disabled=true;
+          try{
+            const result=await window.ObysPayrollAdmin.requestUnconfirmation(financeApiV41,id);
+            if(!result)return;
+            if(state.route==="payroll"&&state.businessId===business&&state.payrollMonth===month){
+              if(state.payrollDetailKey===selectedKey)state.payrollDetailStatementId=id;
+              await loadLiveRoute();
+            }
+            if(result.delivered_warning&&result.warning)window.alert(result.warning);
+            else showToast("급여명세 확정을 취소했습니다.");
+          }catch(error){
+            if(error.status!==401)showToast(error.message||"급여명세 확정을 취소하지 못했습니다.");
+          }finally{
+            unconfirm.disabled=false;
+          }
+        };
         const bulkTransfer=document.getElementById("payrollBulkTransfer");
         if(bulkTransfer)bulkTransfer.onclick=()=>openPayrollBulkTransferV41(month);
-        const fresh=document.getElementById("payrollNewStatement");if(fresh)fresh.onclick=()=>{payrollSetEmployeeV41("",true);state.payrollDetailKey="__new__";state.payrollDetailTab="statement";state.payrollPanelAction="";renderPageV41();document.getElementById("payrollEditor")?.scrollIntoView?.({block:"start"})};
+        const fresh=document.getElementById("payrollNewStatement");if(fresh)fresh.onclick=()=>{payrollSetEmployeeV41("",true);state.payrollDetailKey="__new__";state.payrollDetailStatementId="";state.payrollDetailTab="statement";state.payrollPanelAction="";renderPageV41();document.getElementById("payrollEditor")?.scrollIntoView?.({block:"start"})};
       }
     }
     // 기존 관리화면에서 옮겨 온 업무 화면(modules/admin-extras-v41.js). 데이터 조회는 각 화면이 기존 API 로 한다.

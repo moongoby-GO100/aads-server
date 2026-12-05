@@ -10296,6 +10296,7 @@ def ensure_payroll_deliverable(statement: dict[str, Any]) -> None:
 PAYROLL_EMPLOYEE_VISIBLE_STATUSES = frozenset({"confirmed", "paid"})
 PAYROLL_LOCKED_STATUSES = PAYROLL_EMPLOYEE_VISIBLE_STATUSES
 PAYROLL_EDITABLE_STATUSES = frozenset({"", "draft"})
+PAYROLL_UNCONFIRM_FIELDS = ("unconfirmed_by", "unconfirmed_at", "unconfirm_reason")
 # 서버만 정하는 필드. 클라이언트가 보내도 버린다 — 상태·확정 주체·버전 체인·발송 이력을 위조할 수 없어야 한다.
 PAYROLL_SERVER_FIELDS = frozenset({
     "status", "confirmed_by", "confirmed_at", "paid_by", "paid_at", "version", "root_id", "supersedes_id",
@@ -10307,6 +10308,7 @@ PAYROLL_SERVER_FIELDS = frozenset({
     "payout", "payout_diff_resolution", "payout_diff_completions", "settlement_warnings",
     "pending_amount", "settled_amount", "settled_in", "claimed_amount", "claimed_in", "resolution_invalid",
     "held_amount", "held_applied", "held_balance", "held_origin_unreported", "held_balance_total", "held_employee_key",
+    *PAYROLL_UNCONFIRM_FIELDS,
 })
 PAYROLL_CONTENT_FIELDS = (
     "employee_name", "business_id", "branch", "payroll_month", "pay_date", "employment_tax_type", "meal_provision",
@@ -10425,7 +10427,8 @@ def list_payroll(user: dict[str, Any], payroll_month: str = "", include_history:
         rows = _with_freelancer_labor_risk(rows, user)
     else:
         # 차액 처리 메모·경고는 관리자 내부 기록이다 — 직원 응답에는 싣지 않는다.
-        hidden = {"payout_diff_resolution", "payout_diff_completions", "settlement_warnings", "settlement_opt_out"}
+        hidden = {"payout_diff_resolution", "payout_diff_completions", "settlement_warnings", "settlement_opt_out",
+                  *PAYROLL_UNCONFIRM_FIELDS}
         rows = [
             {key: value for key, value in row.items() if key not in hidden}
             for row in rows if _payroll_state(row) in PAYROLL_EMPLOYEE_VISIBLE_STATUSES
@@ -10640,9 +10643,9 @@ def save_payroll(payload: dict[str, Any], user: dict[str, Any]) -> dict[str, Any
 def _payroll_locked(email: str, operation):
     """급여 명세 쓰기를 직원 쓰기 잠금 안에서 수행한다. 계약 연결 백필·초안 생성과 같은 잠금이다.
 
-    이메일이 없으면(이름만으로 저장) 잠글 직원 키가 없어 그대로 실행한다. 중첩 호출 금지(같은 잠금을 두 번 잡지 않는다).
+    이메일 연결 전 명세들은 빈 이메일 키를 공유한다. 중첩 호출 금지(같은 잠금을 두 번 잡지 않는다).
     """
-    return _serialized_employee_write(email, operation) if email else operation()
+    return _serialized_employee_write(email, operation)
 
 
 def _payroll_lock_email(row: dict[str, Any]) -> str:
@@ -10888,6 +10891,10 @@ def _save_payroll_record(
             statement["supersedes_id"] = target["supersedes_id"]
         if target.get("attendance_basis"):
             statement["attendance_basis"] = target["attendance_basis"]
+        if target.get("unconfirmed_at"):
+            for field in (*PAYROLL_UNCONFIRM_FIELDS, "deliveries"):
+                if field in target:
+                    statement[field] = copy.deepcopy(target[field])
     else:
         statement.update(
             id=str(uuid4()), version=int(existing.get("version") or 1) + 1, root_id=existing.get("root_id") or existing["id"],
@@ -11003,6 +11010,134 @@ def _confirm_payroll_unlocked(statement_id: str, user: dict[str, Any]) -> dict[s
         _write_hr_record("payroll_statements", marked, user)
         _audit_payroll(user, marked, "payroll.superseded", {"superseded_by": confirmed["id"]})
     return confirmed
+
+
+def unconfirm_payroll(statement_id: str, payload: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
+    """지급 기록이 없는 최신 확정 명세를 초안으로 되돌린다."""
+    _, row = _admin_payroll_row(statement_id, user, action_label="확정 취소")
+    return _payroll_locked(_payroll_lock_email(row), lambda: _unconfirm_payroll_unlocked(statement_id, payload, user))
+
+
+def _validate_payroll_unconfirmation(row: dict[str, Any]) -> None:
+    state = _payroll_state(row)
+    if state == "paid" or any(row.get(field) for field in PAYROLL_CHAIN_FIELDS):
+        raise HTTPException(409, "지급 기록이 있어 확정 취소할 수 없습니다. 정정 명세로 처리하십시오")
+    if row.get("superseded_by"):
+        raise HTTPException(409, "이미 새 버전으로 대체된 명세는 확정 취소할 수 없습니다")
+    if state != "confirmed":
+        raise HTTPException(409, "확정된 명세만 확정 취소할 수 있습니다")
+
+
+def _unconfirm_payroll_unlocked(statement_id: str, payload: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
+    _, row = _admin_payroll_row(statement_id, user, action_label="확정 취소")
+    allowed = _admin_business_ids(user)
+    if allowed is not None and row.get("business_id") not in allowed:
+        raise HTTPException(403, "해당 사업장의 급여에 접근할 수 없습니다")
+    reason = (payload or {}).get("reason")
+    if not isinstance(reason, str) or len("".join(reason.split())) < 2:
+        raise HTTPException(400, "확정 취소 사유를 공백 제외 2자 이상 입력하십시오")
+
+    now = _now()
+    changes = {"status": "draft", "updated_at": now, "unconfirmed_at": now,
+               "unconfirmed_by": _email(user), "unconfirm_reason": reason.strip()}
+    previous_id = str(row.get("supersedes_id") or "")
+    if _db_available():
+        row, restored = asyncio.run(_db_unconfirm_payroll(row, previous_id, changes))
+    else:
+        records = _read_file_rows("payroll_statements")
+        scoped = [item for item in records if item.get("tenant_id") == row.get("tenant_id")
+                  and item.get("business_id") == row.get("business_id") and not item.get("deleted_at")]
+        target = _find(scoped, statement_id)
+        if target is None:
+            raise HTTPException(404, "급여내역서를 찾을 수 없습니다")
+        row = dict(target)
+        _validate_payroll_unconfirmation(row)
+        previous_id = str(row.get("supersedes_id") or "")
+        previous = _find(scoped, previous_id) if previous_id else None
+        restored = None
+        if previous and previous.get("superseded_by") == statement_id:
+            restored = {**previous, "updated_at": now}
+            restored.pop("superseded_by")
+            restored.pop("superseded_at", None)
+            previous.clear()
+            previous.update(restored)
+        target.clear()
+        target.update(_unconfirmed_payroll_row(row, changes))
+        _write_file_rows("payroll_statements", records)
+
+    draft = _unconfirmed_payroll_row(row, changes)
+    details = {"reason": changes["unconfirm_reason"], "net_pay": row.get("net_pay"),
+               "previous_confirmed_at": row.get("confirmed_at")}
+    delivered = any(isinstance(item, dict) and item.get("status") == "sent" for item in row.get("deliveries") or [])
+    warning = {}
+    if delivered:
+        warning = {
+            "delivered_warning": True,
+            "warning": "이미 직원에게 발송된 명세입니다. 직원에게 확정 취소를 안내하고 재확정 후 명세를 다시 발송하십시오.",
+        }
+        details.update(warning)
+    _audit_payroll(user, draft, "payroll.unconfirmed", details)
+    if restored:
+        _audit_payroll(user, restored, "payroll.supersede_reverted", {"previous_superseded_by": statement_id})
+    return {**draft, **warning}
+
+
+def _unconfirmed_payroll_row(row: dict[str, Any], changes: dict[str, Any]) -> dict[str, Any]:
+    draft = {**row, **changes}
+    draft.pop("confirmed_by", None)
+    draft.pop("confirmed_at", None)
+    return draft
+
+
+async def _db_unconfirm_payroll(
+    row: dict[str, Any], previous_id: str, changes: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    import asyncpg
+
+    statement_id, tenant_id, business_id = str(row["id"]), UUID(row["tenant_id"]), row["business_id"]
+    now = _pg_ts(changes["updated_at"])
+    conn = await asyncpg.connect(_db_url(), timeout=5)
+    try:
+        async with conn.transaction():
+            records = await conn.fetch(
+                """SELECT p.* FROM yeoljeong_payroll_statements p
+                   WHERE p.tenant_id=$1 AND p.business_id=$2 AND p.id=ANY($3::text[]) AND p.deleted_at IS NULL
+                     AND EXISTS (SELECT 1 FROM yeoljeong_business_tenant_mapping m
+                                 WHERE m.tenant_id=p.tenant_id AND m.business_id=p.business_id)
+                   ORDER BY p.id FOR UPDATE""",
+                tenant_id, business_id, [statement_id, previous_id] if previous_id else [statement_id],
+            )
+            by_id = {record["id"]: record for record in records}
+            current = by_id.get(statement_id)
+            if current is None:
+                raise HTTPException(404, "급여내역서를 찾을 수 없습니다")
+            confirmed = _db_row_to_record("payroll_statements", current)
+            _validate_payroll_unconfirmation(confirmed)
+            if str(confirmed.get("supersedes_id") or "") != previous_id:
+                raise HTTPException(409, "급여명세 버전이 변경되었습니다. 다시 조회하십시오")
+            confirmed["confirmed_at"] = confirmed.get("confirmed_at") or _iso(current["confirmed_at"])
+            await conn.execute(
+                """UPDATE yeoljeong_payroll_statements
+                   SET status='draft', confirmed_by='', confirmed_at=NULL, updated_at=$2,
+                       statement_payload=(statement_payload - 'confirmed_by' - 'confirmed_at') || $3::jsonb
+                   WHERE id=$1""",
+                statement_id, now, json.dumps(changes, ensure_ascii=False),
+            )
+            restored = None
+            if previous_id in by_id:
+                previous = await conn.fetchrow(
+                    """UPDATE yeoljeong_payroll_statements
+                       SET updated_at=$3, statement_payload=(statement_payload - 'superseded_by' - 'superseded_at')
+                           || jsonb_build_object('updated_at', $4::text)
+                       WHERE id=$1 AND statement_payload->>'superseded_by'=$2
+                       RETURNING *""",
+                    previous_id, statement_id, now, changes["updated_at"],
+                )
+                if previous is not None:
+                    restored = _db_row_to_record("payroll_statements", previous)
+            return confirmed, restored
+    finally:
+        await conn.close()
 
 
 PAYOUT_SOURCES = ("bank", "sheet", "manual")
@@ -12462,14 +12597,15 @@ def _send_payroll_notice(statement: dict[str, Any], pdf_sha256: str) -> dict[str
 
 def deliver_payroll(statement_id: str, user: dict[str, Any], *, resend: bool = False) -> dict[str, Any]:
     """확정 이상 명세를 직원에게 교부한다. 직원 수신 동의가 있어야 하고, 명세 버전당 최초 발송은 1회만 나간다."""
+    _, row = _admin_payroll_row(statement_id, user, action_label="발송")
+    return _payroll_locked(_payroll_lock_email(row), lambda: _deliver_payroll_unlocked(statement_id, user, resend=resend))
+
+
+def _deliver_payroll_unlocked(statement_id: str, user: dict[str, Any], *, resend: bool) -> dict[str, Any]:
     from app.services.yeoljeong_payroll_pdf import PayrollPdfError, payroll_totals, render_payroll_statement_pdf
 
-    _tenant_id(user)
-    if not _is_admin(user):
-        raise HTTPException(status_code=403, detail="급여명세 발송 권한이 없습니다")
     with _PAYROLL_DELIVERY_LOCK:
-        rows = _read_hr("payroll_statements", user)
-        row = _require_hr_record(_find(rows, statement_id), user, detail="급여내역서를 찾을 수 없습니다")
+        _, row = _admin_payroll_row(statement_id, user, action_label="발송")
         if _payroll_state(row) not in PAYROLL_LOCKED_STATUSES:
             raise HTTPException(status_code=409, detail="확정된 급여명세만 발송할 수 있습니다")
         if row.get("superseded_by"):

@@ -116,6 +116,51 @@
     dialog.showModal ? dialog.showModal() : dialog.setAttribute("open", "");
   });
 
+  const canUnconfirm = statement => Boolean(statement?.id && statement.status === "confirmed" && !statement.superseded_by
+    && !["payout", "payout_diff_resolution", "payout_diff_completions"].some(key => {
+      const value = statement[key];
+      return value && (typeof value !== "object" || Object.keys(value).length > 0);
+    }));
+
+  async function requestUnconfirmation(api, statementId) {
+    const dialog = document.createElement("dialog");
+    dialog.setAttribute("aria-labelledby", "payrollUnconfirmTitle");
+    dialog.style.cssText = "width:min(420px,calc(100vw - 28px));padding:16px;border:1px solid var(--line);border-radius:12px";
+    dialog.innerHTML = `<form method="dialog">
+      <h3 id="payrollUnconfirmTitle">급여명세 확정 취소</h3>
+      <p>확정을 취소하면 명세가 초안으로 돌아갑니다.</p>
+      <label>취소 사유<textarea class="field" name="reason" style="display:block;width:100%;min-height:44px" required autofocus></textarea></label>
+      <p role="alert"></p>
+      <div class="toolbar">
+        <button type="button" class="btn" style="min-height:44px;min-width:44px">닫기</button>
+        <button type="submit" class="btn" style="min-height:44px;min-width:44px">확정 취소</button>
+      </div>
+    </form>`;
+    const reason = await new Promise(resolve => {
+      const input = dialog.querySelector('[name="reason"]');
+      dialog.querySelector('[type="button"]').onclick = () => dialog.close();
+      dialog.querySelector("form").onsubmit = event => {
+        event.preventDefault();
+        if ([...input.value.replace(/\s/gu, "")].length < 2) {
+          dialog.querySelector('[role="alert"]').textContent = "취소 사유를 공백 제외 2자 이상 입력하세요.";
+          input.focus();
+          return;
+        }
+        dialog.close(input.value.trim());
+      };
+      dialog.addEventListener("close", () => {
+        dialog.remove();
+        resolve(dialog.returnValue);
+      }, {once:true});
+      document.body.appendChild(dialog);
+      dialog.showModal();
+    });
+    if (!reason) return null;
+    return api(`/payroll/${encodeURIComponent(statementId)}/unconfirm`, {
+      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({reason})
+    });
+  }
+
   async function mount(host, options) {
     const {api, businessId, month, onSaved, downloadPdf} = options;
     if (options.canManage !== true) { host.innerHTML = '<p role="alert">급여 관리 권한이 없습니다.</p>'; return; }
@@ -822,6 +867,6 @@
     selectEmployee();
     return active?.id;
   }
-  window.ObysPayrollAdmin = {mount, payoutDialogHtml, parsePayoutInput, settlementRowHtml, resolvePayrollEmployee, UNREPORTED_WARNING, isHeldLine, heldRowHtml, statementOwnership, ownsStatement, employeeKeyFor, sha256Hex};
+  window.ObysPayrollAdmin = {mount, canUnconfirm, requestUnconfirmation, payoutDialogHtml, parsePayoutInput, settlementRowHtml, resolvePayrollEmployee, UNREPORTED_WARNING, isHeldLine, heldRowHtml, statementOwnership, ownsStatement, employeeKeyFor, sha256Hex};
   if (typeof module !== "undefined" && module.exports) module.exports = window.ObysPayrollAdmin;
 })();
