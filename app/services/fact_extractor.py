@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from itertools import islice
 from typing import Any, Dict, List, Optional
 
 import structlog
@@ -23,18 +24,27 @@ def _normalize_project(raw: str | None) -> str | None:
     return normalize_project_label(raw)
 
 _HAIKU_MODEL = os.getenv("FACT_EXTRACTOR_MODEL", "qwen-flash")
-_MAX_FACTS_PER_TURN = int(os.getenv("FACT_EXTRACTOR_MAX_FACTS", "5"))
+_MAX_FACTS_PER_TURN = int(os.getenv("FACT_EXTRACTOR_MAX_FACTS", "2"))
+_SKIP_CATEGORIES = frozenset(
+    category.strip() for category in os.getenv(
+        "FACT_EXTRACTOR_SKIP_CATEGORIES", "file_change,config_change,timeline_event"
+    ).split(",") if category.strip()
+)
+
+_CATEGORIES = {
+    "decision": "CEO가 내린 결정/지시",
+    "file_change": "코드/파일 변경 사항",
+    "config_change": "설정/환경 변경",
+    "error_resolution": "에러 해결 방법",
+    "ceo_instruction": "CEO의 운영 지침",
+    "error_pattern": "실패→성공 패턴 (무엇이 안 됐고, 어떻게 해결했는지)",
+    "timeline_event": "프로젝트 마일스톤/이벤트",
+}
 
 _EXTRACTION_PROMPT = """다음 대화 턴에서 핵심 사실을 최대 {max_facts}건 추출하세요.
 
 카테고리:
-- decision: CEO가 내린 결정/지시
-- file_change: 코드/파일 변경 사항
-- config_change: 설정/환경 변경
-- error_resolution: 에러 해결 방법
-- ceo_instruction: CEO의 운영 지침
-- error_pattern: 실패→성공 패턴 (무엇이 안 됐고, 어떻게 해결했는지)
-- timeline_event: 프로젝트 마일스톤/이벤트
+{categories}
 
 JSON 배열로 반환. 각 항목:
 {{"category": "...", "subject": "50자 이내 요약", "detail": "상세 설명 100자 이내", "tags": ["태그1"], "depends_on_subject": "의존하는 이전 결정 subject (없으면 null)"}}
@@ -45,6 +55,13 @@ AI: {ai_msg}
 
 중요하지 않은 인사/잡담은 건너뛰고 빈 배열 [] 반환.
 JSON만 반환하세요. 마크다운 코드블록 없이."""
+
+
+def _log_extraction_complete(session_id: str, returned: int, skipped: int, saved: int) -> None:
+    logger.info(
+        "fact_extraction_complete", count=saved, session=session_id[:8],
+        returned_count=returned, skipped_count=skipped, saved_count=saved,
+    )
 
 
 async def extract_facts(
@@ -63,6 +80,10 @@ async def extract_facts(
 
         prompt = _EXTRACTION_PROMPT.format(
             max_facts=_MAX_FACTS_PER_TURN,
+            categories="\n".join(
+                f"- {category}: {description}" for category, description in _CATEGORIES.items()
+                if category not in _SKIP_CATEGORIES
+            ),
             user_msg=user_message[:500],
             ai_msg=ai_response[:2000],
         )
@@ -82,13 +103,12 @@ async def extract_facts(
             text = text.strip()
 
         facts = json.loads(text)
-        if not isinstance(facts, list) or not facts:
+        if not isinstance(facts, list):
             return []
 
-        saved = await _save_facts(
-            facts, session_id, workspace_id, project,
-        )
-        logger.info("fact_extraction_complete", count=len(saved), session=session_id[:8])
+        eligible = [fact for fact in facts if fact.get("category", "") not in _SKIP_CATEGORIES]
+        saved = await _save_facts(eligible, session_id, workspace_id, project) if eligible else []
+        _log_extraction_complete(session_id, len(facts), len(facts) - len(eligible), len(saved))
         return saved
 
     except json.JSONDecodeError as e:
@@ -112,7 +132,8 @@ async def _save_facts(
     pool = get_pool()
 
     async with pool.acquire() as conn:
-        for fact in facts[:_MAX_FACTS_PER_TURN]:
+        eligible = (fact for fact in facts if fact.get("category", "") not in _SKIP_CATEGORIES)
+        for fact in islice(eligible, max(0, _MAX_FACTS_PER_TURN)):
             category = fact.get("category", "")
             subject = fact.get("subject", "")
             detail = fact.get("detail", "")
