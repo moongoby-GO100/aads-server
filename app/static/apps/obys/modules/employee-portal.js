@@ -360,9 +360,11 @@
     const category = contractCategory(model.contract);
     const sum = contractSummary(model.contract);
     const state = model.state;
+    const rrnNote = model.contract.resident_number_hidden_reason === "audit_unavailable"
+      ? '<p class="ep-note" role="status" data-ep-rrn-hidden>주민번호는 잠시 표시되지 않습니다(서명은 가능).</p>' : "";
     const status = state.loading
       ? '<p class="ep-note">계약서를 불러오는 중입니다.</p>'
-      : (state.openError ? `<p class="ep-error" role="alert">${esc(state.openError)}</p>` : "");
+      : (state.openError ? `<p class="ep-error" role="alert">${esc(state.openError)}</p>` : rrnNote);
     let side;
     let sticky = "";
     if (category === "pending") {

@@ -9929,7 +9929,8 @@
       pendingContractSignToken = token;
       pendingContractToSign = contract;
       els.contractSignPaper.innerHTML = contractPreviewHtml(contract);
-      els.contractSignMeta.textContent = `${contractValue(contract, "employeeName", "employee_name") || "직원"} · ${contractValue(contract, "branch") || "지점 미입력"}`;
+      const rrnNote = contract.resident_number_hidden_reason === "audit_unavailable" ? " · 주민번호는 잠시 표시되지 않습니다(서명은 가능)" : "";
+      els.contractSignMeta.textContent = `${contractValue(contract, "employeeName", "employee_name") || "직원"} · ${contractValue(contract, "branch") || "지점 미입력"}${rrnNote}`;
       els.contractSignForm.reset();
       renderContractSignBundle(contract, bundle);
       els.contractSignModal.classList.remove("hidden");

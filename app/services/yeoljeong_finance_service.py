@@ -7339,13 +7339,54 @@ def contract_resident_number_preview(payload: dict[str, Any], user: dict[str, An
     return {"contract_show_full_rrn": full, "resident_no": number}
 
 
+RESIDENT_NUMBER_PREVIEW_ACTION = "contract.resident_number_previewed"
+RESIDENT_NUMBER_AUDIT_UNAVAILABLE = "audit_unavailable"
+
+
 def _contract_preview_resident_number(contract: dict[str, Any], user: dict[str, Any]) -> str:
     ciphertext = contract.get("resident_no_enc")
     if contract.get("contract_show_full_rrn") is not True or not ciphertext:
         return ""
     number = resident_number.decrypt(ciphertext)
-    _audit_resident_number_access(contract, user, "contract.resident_number_previewed", "contract")
+    _audit_resident_number_access(contract, user, RESIDENT_NUMBER_PREVIEW_ACTION, "contract")
     return number
+
+
+def _signing_view_resident_row(row: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
+    """서명 화면 응답용 행. 감사를 남기지 못하면 원문 없이(마스킹값만) 내보내고 서명은 막지 않는다."""
+    try:
+        number = _contract_preview_resident_number(row, user)
+    except Exception as exc:  # noqa: BLE001
+        # 복호화 실패(키 오류 등)는 종전대로 올린다. 감사 실패만 숨김으로 바꾼다.
+        if not getattr(exc, "resident_audit_failed", False):
+            raise
+        _alert_resident_number_audit_unavailable(row, RESIDENT_NUMBER_PREVIEW_ACTION)
+        return {**row, "resident_number_hidden_reason": RESIDENT_NUMBER_AUDIT_UNAVAILABLE}
+    return {**row, "contract_resident_no": number} if number else row
+
+
+def _alert_resident_number_audit_unavailable(record: dict[str, Any], action: str) -> None:
+    """경고 로그와 오비스 알림(기존 창구). 번호·마스킹값·암호문은 싣지 않는다. 알림 실패는 서명 화면을 막지 않는다."""
+    detail = f"contract_id={record.get('id')} business_id={_record_business_id(record)} action={action}"
+    logger.warning("resident_number_audit_unavailable %s", detail)
+    try:
+        from anyio import from_thread
+
+        from app.services import ohvis_alert
+
+        async def schedule() -> None:
+            # 알림 저장을 기다리지 않는다 — DB 장애 중에도 화면 응답이 늦어지지 않게.
+            task = asyncio.ensure_future(ohvis_alert.notify(
+                "오비서 주민번호 열람 감사 기록 실패",
+                f"서명 화면에서 주민번호를 숨기고 서명은 계속 허용했습니다. {detail}",
+                severity=ohvis_alert.WARNING, category="obys_privacy", dedupe_minutes=60,
+            ))
+            _BACKGROUND_TASKS.add(task)
+            task.add_done_callback(_BACKGROUND_TASKS.discard)
+
+        from_thread.run(schedule)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("resident_number_audit_alert_not_sent %s err=%s", detail, type(exc).__name__)
 
 
 def _revoke_contract_signature_request(contract: dict[str, Any]) -> None:
@@ -7455,7 +7496,7 @@ def save_contract(payload: dict[str, Any], user: dict[str, Any]) -> dict[str, An
     camel_number = clean.pop("employeeResidentNo", None)
     raw_number = clean.pop("employee_resident_no", camel_number)
     for key in ("resident_no", "resident_no_enc", "resident_no_masked", "residentNoMasked",
-                "contract_resident_no", "contractResidentNo",
+                "contract_resident_no", "contractResidentNo", "resident_number_hidden_reason",
                 "contract_show_full_rrn", "signed_snapshot", "signed_snapshot_sha256"):
         clean.pop(key, None)
     reference = _fill_contract_reference_data(clean, user)
@@ -7993,10 +8034,7 @@ def _signing_view(contract: dict[str, Any], user: dict[str, Any] | None) -> dict
     members = [contract, *_requested_siblings(contract, _read_hr("contracts", user), only_alive=True)]
     if user is not None:
         # Attach the value only to this authenticated rendering response. The ledger rows stay untouched.
-        members = [
-            {**row, "contract_resident_no": number} if (number := _contract_preview_resident_number(row, user)) else row
-            for row in members
-        ]
+        members = [_signing_view_resident_row(row, user) for row in members]
     members.sort(key=_contract_bundle_sort_key)
     current_id = str(contract.get("id") or "")
     contract = next(row for row in members if str(row.get("id") or "") == current_id)
@@ -10033,9 +10071,16 @@ def _audit_resident_number_access(
             details={}, log_name="resident_number_audit_logs",
         )
 
-    recorded = audit() if _db_available() else _serialized_employee_write("resident-number-audit", audit)
+    try:
+        recorded = audit() if _db_available() else _serialized_employee_write("resident-number-audit", audit)
+    except Exception as exc:
+        # 예외 종류·응답은 그대로 두고 '감사 저장 단계의 실패'라는 표시만 붙인다.
+        exc.resident_audit_failed = True
+        raise
     if not recorded:
-        raise HTTPException(503, "주민등록번호 조회 감사 기록을 저장할 수 없습니다")
+        denied = HTTPException(503, "주민등록번호 조회 감사 기록을 저장할 수 없습니다")
+        denied.resident_audit_failed = True
+        raise denied
 
 
 def update_employee_resident_number(
