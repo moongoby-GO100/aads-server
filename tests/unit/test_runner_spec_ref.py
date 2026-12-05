@@ -112,7 +112,7 @@ def test_both_submission_entrypoints_call_binder():
     import ast
     source = Path('app/api/pipeline_runner.py').read_text()
     tree = ast.parse(source)
-    for name in ('submit_job', 'submit_batch'):
+    for name in ('submit_runner_job', 'submit_batch'):
         node = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == name)
         assert any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == 'bind_runner_specs'
                    for n in ast.walk(node))

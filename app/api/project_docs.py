@@ -1415,6 +1415,7 @@ async def _notify_chat_of_approval_decision(
     owner_result: Optional[Dict[str, Any]] = None,
     vault_result: Optional[Dict[str, Any]] = None,
     recipe_result: Optional[Dict[str, Any]] = None,
+    card_execution: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """결정을 그 대화에 남기고, 남은 대기 건이 없으면 막힌 작업을 이어서 돌린다.
 
@@ -1484,12 +1485,22 @@ async def _notify_chat_of_approval_decision(
             "scheduled_job": "예약 작업 전체 기간 (카드에 명시된 주기·종료 조건)",
         }.get(scope, f"같은 대상 작업 (최대 {grant_executions}회)")
         validity = "" if scope == "scheduled_job" else f" · 유효 {hours}시간"
+        next_step_note = "같은 응답의 승인 결정을 모아 실행 큐에 등록합니다."
+        if card_execution:
+            execution_status = card_execution["status"]
+            if execution_status == "succeeded":
+                from app.services.approval_card_execution import evidence_reason
+
+                next_step_note = evidence_reason(card_execution)
+            elif execution_status == "failed":
+                next_step_note = f"승인 카드 실행 실패 · {card_execution['reason']}"
+            else:
+                next_step_note = "승인을 기록했습니다. 직접 실행 처리를 기다립니다."
         note = (
             f"**{head}** — {label}\n\n"
             f"- 범위: {scope_label}{validity}\n"
             f"- 요청: {(summary or '')[:300]}\n\n" +
-            ("같은 응답의 승인 결정을 모아 실행 큐에 등록합니다."
-             if tool == "next_step" else "이어서 진행합니다.")
+            (next_step_note if tool == "next_step" else "이어서 진행합니다.")
         )
     else:
         note = (
@@ -1530,6 +1541,7 @@ async def _notify_chat_of_approval_decision(
                            r.source_message_id::text AS source_message_id
                     FROM agent_permission_requests r, anchor a
                     WHERE r.requested_by = $1 AND r.gate_source = 'next_step'
+                      AND NOT COALESCE(r.approval_scope->'approval_execution'->>'direct_allowed' = 'true', false)
                       AND (r.id = $2::uuid OR
                            (a.source_message_id IS NOT NULL AND
                             r.source_message_id = a.source_message_id))
@@ -1559,14 +1571,14 @@ async def _notify_chat_of_approval_decision(
         logger.warning(
             "approval_decision_note_failed request=%s error=%s", request_id[:8], str(exc)
         )
-        return {"status": "enqueue_failed", "error": "decision_note_failed"}
+        return card_execution or {"status": "enqueue_failed", "error": "decision_note_failed"}
 
     if is_login_save or is_recipe_card:
         # 막혀서 멈춘 작업이 없다 — 서버가 이미 끝냈으므로 에이전트를 깨우지 않는다.
         return {"status": "note_only"}
 
     if remaining:
-        return {"status": "waiting_for_decisions"}
+        return card_execution or {"status": "waiting_for_decisions"}
 
     try:
         # 제안 카드(next_step)는 "막혀서 멈춘 것" 이 아니라 "이걸 할까요" 다.
@@ -1575,6 +1587,9 @@ async def _notify_chat_of_approval_decision(
         if is_proposal:
             from app.services.chat_service import enqueue_next_step_reaction
 
+            if card_execution is not None and not any(r["decision"] == "approved" and r["active"]
+                                                      for r in proposal_rows):
+                return card_execution
             if not proposal_rows:
                 logger.warning("next_step_approval_missing request=%s", request_id[:8])
                 return {"status": "enqueue_failed", "error": "approval_rows_missing"}
@@ -1587,7 +1602,7 @@ async def _notify_chat_of_approval_decision(
                 "next_step_approval_queued request=%s queue=%s created=%s",
                 request_id[:8], queued["queue_id"], queued["created"],
             )
-            return {"status": queued["queue_status"],
+            return card_execution or {"status": queued["queue_status"],
                     "queue_id": queued["queue_id"], "created": queued["created"]}
         from app.services.chat_service import trigger_ai_reaction
 
@@ -1640,7 +1655,7 @@ async def _notify_chat_of_approval_decision(
             "approval_decision_reaction_failed request=%s error=%s",
             request_id[:8], str(exc),
         )
-        return {"status": "enqueue_failed", "error": str(exc)[:160]}
+        return card_execution or {"status": "enqueue_failed", "error": str(exc)[:160]}
 
 
 async def _decide_recipe_registration_card(
@@ -1946,6 +1961,14 @@ async def approvals_decide(
                                      THEN split_part(a.work_key, ':', 1) || ':'
                                           || split_part(a.work_key, ':', 2)
                                      ELSE '' END)
+                             || CASE WHEN a.gate_source = 'next_step' AND a.action_type = 'next_step'
+                                          AND a.approval_scope ? 'exec_tool'
+                                     THEN jsonb_build_object(
+                                         'exec_tool', a.approval_scope->'exec_tool',
+                                         'exec_input', a.approval_scope->'exec_input',
+                                         'approval_execution', jsonb_build_object(
+                                             'status', 'pending', 'direct_allowed', true, 'attempt_count', 0))
+                                     ELSE '{}'::jsonb END
                              || CASE WHEN a.gate_source = 'scheduled_job'
                                      THEN jsonb_build_object('schedule_guard', a.approval_scope->'schedule_guard')
                                      ELSE '{}'::jsonb END
@@ -1991,7 +2014,7 @@ async def approvals_decide(
                                                ELSE now() + make_interval(hours => $7) END
                                      ELSE now() END
               FROM eff
-             WHERE a.id = eff.id AND a.tenant_id = $8::uuid
+             WHERE a.id = eff.id AND a.tenant_id = $8::uuid AND a.decision = 'pending'
             RETURNING a.id::text, a.action_type, a.decision, a.max_executions,
                       a.approval_scope->>'scope' AS scope,
                       a.requested_by, a.action_summary, a.gate_source, a.tenant_id::text AS tenant_id,
@@ -2115,6 +2138,18 @@ async def approvals_decide(
         except Exception as exc:  # noqa: BLE001
             logger.warning("doc_auto_resolve_card_submit_failed request=%s error=%s", request_id[:8], str(exc)[:200])
 
+    execution_kwargs = {}
+    if decision == "approved" and row["action_type"] == "next_step" and row["gate_source"] == "next_step":
+        card_state = json.loads(row["scope_json"] or "{}").get("approval_execution") or {}
+        if card_state.get("direct_allowed"):
+            from app.services.approval_card_execution import execute_approved_card
+
+            try:
+                execution_kwargs["card_execution"] = await execute_approved_card(request_id, _tenant_id(context))
+            except Exception as exc:
+                logger.warning("approval_card_dispatch_deferred", request_id=request_id, error_type=type(exc).__name__)
+                execution_kwargs["card_execution"] = {"status": "pending"}
+
     # 결정은 대화로 돌아간다 — 누른 결과가 화면에 보이고, 막힌 작업이 이어진다.
     reaction_dispatch = await _notify_chat_of_approval_decision(
         session_id=row["requested_by"],
@@ -2128,6 +2163,7 @@ async def approvals_decide(
         owner_scope=owner_scope,
         owner_result=owner_result,
         vault_result=vault_result,
+        **execution_kwargs,
     )
     # 예약 승인은 명령·주기에 묶인 전체 기간 범위다. 일반 호출의 시간/횟수
     # 상한을 예약 승인 응답에 표시하지 않는다.

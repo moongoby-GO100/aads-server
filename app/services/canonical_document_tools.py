@@ -76,6 +76,9 @@ def _jsonable(row: Any) -> Optional[dict[str, Any]]:
 async def register_document(
     *, tenant_id: str, session_id: str, inp: dict[str, Any], pool: Any = None,
 ) -> dict[str, Any]:
+    from app.services.approval_card_execution import current_direct_execution, lock_direct_execution, record_receipt
+
+    card = current_direct_execution.get()
     try:
         project = docs._project(str(inp.get("project") or ""))
     except HTTPException:
@@ -103,6 +106,8 @@ async def register_document(
     pool = pool or get_pool()
     try:
         async with pool.acquire() as conn, conn.transaction():
+            if card:
+                await lock_direct_execution(conn, card)
             head = await docs._head(conn, tenant_id, project, key, lock=True)
             is_new_document = head is None
             if is_new_document:
@@ -118,6 +123,9 @@ async def register_document(
             generation = int(inp["expected_generation"]) if inp.get("expected_generation") is not None else (
                 int(head["generation"]) if head else 0
             )
+            idempotency_key = str(inp.get("idempotency_key") or "") or None
+            if card and idempotency_key is None:
+                idempotency_key = f"approval:{card.card_id}"
             try:
                 body = docs.RevisionInput(
                     document_key=key,
@@ -130,10 +138,12 @@ async def register_document(
                     source_session_id=source_session_id,
                     goal_id=str(inp.get("goal_id") or "") or None,
                     change_summary=change_summary,
-                    idempotency_key=str(inp.get("idempotency_key") or "") or None,
+                    idempotency_key=idempotency_key,
                     expected_generation=generation,
                 )
             except ValidationError as exc:
+                if card:
+                    raise
                 return _invalid("; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors()))
             result = await docs.create_revision_in_tx(
                 conn, tenant_id, actor, project, body, session_any_project=True,
@@ -146,9 +156,13 @@ async def register_document(
             if result.get("matched_by"):
                 matched_status = "approved" if result.get("approved") else (
                     await conn.fetchval(_STATUS_SQL, result["revision_id"]) or "draft")
+            if card:
+                await record_receipt(conn, card, document_key=key, revision_id=str(result["revision_id"]))
     except _InvalidDocumentKey as exc:
         return _invalid(str(exc))
     except HTTPException as exc:
+        if card:
+            raise
         detail = exc.detail
         code = str(detail.get("code")) if isinstance(detail, dict) else str(detail)
         reason = str(detail.get("message")) if isinstance(detail, dict) else str(detail)

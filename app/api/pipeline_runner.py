@@ -2585,10 +2585,17 @@ async def submit_job(
     context: TenantContext = Depends(require_tenant_member),
 ):
     """작업 제출 — 같은 프로젝트에 running 작업이 있으면 queued 대기, 없으면 즉시 running."""
+    return await submit_runner_job(req, context)
+
+
+async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
+    """Shared submission operation for the API and registered approval-card tool."""
     _validate_reasoning_effort(req.reasoning_effort)
     _enforce_owner_resolved_gate(req.instruction, req.project)
     from app.core.db_pool import get_pool
+    from app.services.approval_card_execution import current_direct_execution, lock_direct_execution, record_receipt
     pool = get_pool()
+    card = current_direct_execution.get()
 
     job_id = f"runner-{uuid.uuid4().hex[:8]}"
     session_id = req.session_id  # 필수 필드 — validator에서 이미 검증됨
@@ -2624,6 +2631,8 @@ async def submit_job(
             # 트랜잭션으로 lock 체크 + INSERT 원자성 보장
             async with conn.transaction():
                 tenant_id = _tenant_id(context)
+                if card:
+                    await lock_direct_execution(conn, card)
                 session_tenant = await conn.fetchval(
                     "SELECT tenant_id::text FROM chat_sessions WHERE id = $1::uuid AND tenant_id = $2::uuid",
                     session_id,
@@ -2641,6 +2650,8 @@ async def submit_job(
                     conn, tenant_id=tenant_id, project=req.project, instruction=req.instruction,
                     session_id=session_id, context=context,
                 ):
+                    if card and outcome.get("reused") and outcome.get("job_id"):
+                        await record_receipt(conn, card, job_id=outcome["job_id"], submission_status="reused")
                     return JobSubmitResponse(**outcome)
                 from app.services.goal_failure_retry import check_resubmit_cap, record_resubmit_override
                 _, override_reason = await check_resubmit_cap(conn, tenant_id, req.instruction)
@@ -2660,6 +2671,12 @@ async def submit_job(
                     tenant_id=tenant_id,
                 )
                 if existing:
+                    if card:
+                        await record_receipt(conn, card, job_id=existing["job_id"], submission_status="reused")
+                        return JobSubmitResponse(
+                            job_id=existing["job_id"], status=existing["status"], reused=True,
+                            message="진행 중인 기존 러너 작업을 사용합니다.",
+                        )
                     detail = await _record_dedup_blocked(
                         conn,
                         job_id=job_id,
@@ -2687,6 +2704,8 @@ async def submit_job(
                 if title_conflict and not (
                     runner_repeat_guard.repeat_guard_enabled() and runner_repeat_guard.rework_parent(req.instruction)
                 ):
+                    if card:
+                        raise HTTPException(409, "approval_card_submit_title_conflict")
                     detail = await _record_dedup_blocked(
                         conn,
                         job_id=job_id,
@@ -2724,6 +2743,8 @@ async def submit_job(
                     )
                     await _store_runner_effort(conn, failed["job_id"], req.reasoning_effort, session_id, req.instruction, tenant_id)
                     await conn.execute("SELECT pg_notify('pipeline_new_job', $1)", failed["job_id"])
+                    if card:
+                        await record_receipt(conn, card, job_id=failed["job_id"], submission_status="retrying")
                     return JobSubmitResponse(
                         job_id=failed["job_id"],
                         status="retrying",
@@ -2753,6 +2774,8 @@ async def submit_job(
                         tenant_id,
                     )
                     if not dep_row:
+                        if card:
+                            raise HTTPException(409, "approval_card_submit_dependency_missing")
                         detail = await _record_blocked_dependency(
                             conn,
                             job_id=job_id,
@@ -2768,6 +2791,8 @@ async def submit_job(
                         )
                     # P1-B: 의존 작업이 이미 실패 상태이면 즉시 거부
                     if dep_row["status"] in _TERMINAL_BLOCKING_STATUSES:
+                        if card:
+                            raise HTTPException(409, "approval_card_submit_dependency_blocked")
                         detail = await _record_blocked_dependency(
                             conn,
                             job_id=job_id,
@@ -2885,11 +2910,15 @@ async def submit_job(
                     instruction=req.instruction,
                     tenant_id=tenant_id,
                 )
+                if card:
+                    await record_receipt(conn, card, job_id=job_id)
     except HTTPException:
         raise
     except TitleDedupLockError as exc:
         raise _title_dedup_lock_failed(exc) from exc
     except Exception as e:
+        if card:
+            raise
         logger.error("pipeline_runner.submit_fail", error=str(e))
         raise HTTPException(status_code=500, detail="작업 저장 실패")
 
@@ -4382,15 +4411,26 @@ async def approve_or_reject(
     context: TenantContext = Depends(require_tenant_member),
 ):
     """작업 승인/거부 — Runner가 감지하여 배포 또는 롤백."""
+    return await decide_runner_job(job_id, req, context)
+
+
+async def decide_runner_job(job_id: str, req: JobApproveRequest, context: TenantContext):
+    """Shared job decision operation for the API and registered approval-card tool."""
     if not _JOB_ID_RE.match(job_id) and not job_id.startswith("pc-"):
         raise HTTPException(status_code=400, detail="유효하지 않은 job_id 형식")
 
     from app.core.db_pool import get_pool
+    from app.services.approval_card_execution import (
+        current_direct_execution, lock_direct_execution, push_only_instruction, record_receipt,
+    )
     pool = get_pool()
     tenant_id = _tenant_id(context)
+    card = current_direct_execution.get()
 
     async with pool.acquire() as conn:
         async with conn.transaction():
+            if card:
+                await lock_direct_execution(conn, card)
             has_commit_hash = await _pipeline_column_exists(conn, "commit_hash")
             has_actual_files = await _pipeline_column_exists(conn, "actual_changed_files")
             has_approved_at = await _pipeline_column_exists(conn, "approved_at")
@@ -4404,7 +4444,7 @@ async def approve_or_reject(
                 decision_ts_clause = "rejected_at = NOW(),"
             row = await conn.fetchrow(
                 f"""
-                SELECT job_id, project, status, phase, git_diff, instruction,
+                SELECT job_id, project, status, phase, git_diff, instruction, chat_session_id,
                        {commit_hash_expr} AS commit_hash,
                        {actual_files_expr} AS actual_changed_files
                 FROM pipeline_jobs
@@ -4416,6 +4456,11 @@ async def approve_or_reject(
             )
             if not row or row["status"] != AWAITING_APPROVAL:
                 raise HTTPException(status_code=400, detail="승인 대기 상태가 아닙니다")
+            if card and (
+                req.action != "approve" or row["chat_session_id"] != card.session_id
+                or not push_only_instruction(row["instruction"] or "")
+            ):
+                raise HTTPException(409, "approval_card_job_scope_changed")
 
             latest_review = None
             if req.action == "approve":
@@ -4515,6 +4560,8 @@ async def approve_or_reject(
                     str(latest_review["score"]) if latest_review else None,
                     tenant_id,
                 )
+            if card and result == "UPDATE 1":
+                await record_receipt(conn, card, job_id=job_id, commit=(row["commit_hash"] or "").strip())
 
     affected = int(result.split()[-1]) if result else 0
     if affected == 0:

@@ -64,7 +64,10 @@ class DB:
     def query(self, sql, args):
         if self.fail_approval and "SET decision='approved'" in sql:
             raise RuntimeError('simulated card write failure')
-        sql = re.sub(r'::(?:uuid|int|text)(?:\[\])?', '', sql)
+        sql = re.sub(r'::(?:uuid|int|text|jsonb)(?:\[\])?', '', sql)
+        sql = sql.replace("jsonb_set(approval_scope, '{approval_execution}', $5)",
+                          "json_set(approval_scope, '$.approval_execution', json($5))")
+        sql = sql.replace("->>'direct_allowed' = 'true'", "->>'direct_allowed' = 1")
         sql = sql.replace(' FOR UPDATE', '')
         sql = sql.replace('make_interval(hours => $4)', '($4 * 3600)')
         sql = re.sub(r'\$(\d+)', r':p\1', sql)
@@ -1058,3 +1061,25 @@ def test_policy_metadata_distinguishes_migrations_from_force_push(title, policy_
 
     step = proposals._normalize({'title': title}, 0)
     assert proposals._card_policy_metadata(step)['policy_class_reason'] == policy_reason
+def test_last_policy_reservation_stays_enabled_while_direct_card_is_pending():
+    db = DB()
+    grant = run(policy.put_policy(
+        db, TENANT, SESSION, 'ceo', enabled=True, hours=1, max_count=1,
+        excluded_categories=[], allowed_opt_in=['doc_draft'],
+    ))
+    scope = {"policy_tool_raw": "canonical_document_register",
+             "policy_class_reason": "tool=canonical_document_register",
+             "doc_policy": {"draft": True, "approval_requested": False},
+             "exec_tool": "canonical_document_register"}
+    card = db.card(action='next_step', gate='next_step', scope=scope)
+    approved = run(policy.apply_policy(db, card, TENANT, SESSION))
+    assert approved['decided_by'] == f"policy:{grant['id']}"
+    assert json.loads(approved['approval_scope'])['approval_execution'] == {
+        'status': 'pending', 'direct_allowed': True, 'attempt_count': 0,
+    }
+    assert db.grant_state(grant['id'])['enabled']
+    assert run(policy.apply_policy(db, db.card(), TENANT, SESSION)) is None
+    db.db.execute("UPDATE agent_permission_requests SET approval_scope = json_set("
+                  "approval_scope, '$.approval_execution.status', 'done') WHERE id = ?", (card,))
+    run(policy.disable_spent(db, TENANT, SESSION))
+    assert db.grant_state(grant['id'])['disabled_reason'] == 'count_exhausted'

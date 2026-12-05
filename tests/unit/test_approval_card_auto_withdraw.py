@@ -153,6 +153,8 @@ def load_function(path, name, namespace):
 
 
 def test_f_card_creation_accepts_non_string_values():
+    from app.services import next_step_proposals
+
     inserted = []
 
     class Conn:
@@ -165,7 +167,9 @@ def test_f_card_creation_accepts_non_string_values():
     from hashlib import sha256
     ns = dict(json=json, GATE_SOURCE='next_step', ACTION_TYPE='next_step',
               _work_key=lambda session, title: sha256((session + title).encode()).hexdigest(),
-              _requires_explicit_card=lambda step: False)
+              _requires_explicit_card=lambda step: False,
+              _card_policy_metadata=next_step_proposals._card_policy_metadata,
+              _approval_min_enabled=lambda: False)
     ns['_summary_of'] = load_function('app/services/next_step_proposals.py', '_summary_of', ns)
     create = load_function('app/services/next_step_proposals.py', '_create_or_reuse_card', ns)
     card = run(create(Conn(), A, 'session', {'title': None, 'detail': 123, 'tool_input': {'x': {}}}, '', '', '', ''))
@@ -180,7 +184,7 @@ class HTTPError(Exception):
 
 def approval_api(db, monkeypatch):
     monkeypatch.setitem(sys.modules, 'app.core.db_pool', SimpleNamespace(get_pool=lambda: db))
-    ns = dict(Query=lambda *a, **k: None, Header=lambda *a, **k: None,
+    ns = dict(json=json, Query=lambda *a, **k: None, Header=lambda *a, **k: None,
               Depends=lambda *a: None, require_tenant_member=None,
               _tenant_id=lambda c: c['tenant']['id'], _RECIPE_REGISTRATION_ACTION='recipe',
               HTTPException=HTTPError, logger=SimpleNamespace(warning=lambda *a, **k: None))

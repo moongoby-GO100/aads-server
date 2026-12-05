@@ -149,7 +149,7 @@ def test_approve_endpoint_bypasses_diff_gates_for_deploy_only_jobs():
     assert "return is_deploy_only_instruction(instruction)" in api
     assert "SELECT job_id, project, status, phase, git_diff, instruction," in api
 
-    approve_fn_start = api.index("async def approve_or_reject(")
+    approve_fn_start = api.index("async def decide_runner_job(")
     body_start = api.index("\n", approve_fn_start)
     next_top_level = re.search(r"\n(?:@router\.|async def |def )", api[body_start:])
     approve_fn_end = body_start + next_top_level.start() if next_top_level else len(api)

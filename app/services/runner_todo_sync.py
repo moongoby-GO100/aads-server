@@ -179,6 +179,26 @@ async def ensure_approved_card_todos(conn, session_id, rows):
                         metadata=card_meta)
 
 
+async def finish_direct_approval_todo(conn, session_id, row, *, receipt=None, failure=None):
+    """Write the direct execution outcome in the caller's transaction."""
+    from app.services.approval_card_execution import evidence_reason
+
+    await _lock(conn)
+    now = datetime.now(timezone.utc)
+    text = str(row['action_summary'])
+    title = title_of(text, limit=60)
+    label, status = ('실패', 'failed') if failure else ('완료', 'completed')
+    metadata = {'card_id': str(row['id']), 'kind': 'approved_card',
+                'runner_ids': sorted(set(RUNNER_ID.findall(text))), 'card_title': title,
+                'decided_at': (row.get('decided_at') or now).isoformat(),
+                'reason': failure or evidence_reason(receipt)}
+    if priority := todo_priority(text):
+        metadata['priority'] = priority
+    await _save(conn, session_id=session_id, key='card_id', value=str(row['id']),
+                title=f'[{label}] {title}', status=status, source='approved_card',
+                now=now, metadata=metadata)
+
+
 FAILED = ('error', 'review_failed')
 
 

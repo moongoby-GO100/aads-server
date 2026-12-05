@@ -1345,6 +1345,9 @@ async def lifespan(app: FastAPI):
         from app.services.runner_todo_sync import sync_runner_todos
         scheduler.add_job(sync_runner_todos, "interval", seconds=60,
                           id="runner_todo_sync", max_instances=1, coalesce=True)
+        from app.services.approval_card_execution import recover_approved_cards
+        scheduler.add_job(recover_approved_cards, "interval", seconds=15,
+                          id="approval_card_recovery", max_instances=1, coalesce=True)
         # 결정 없이 만료된 승인을 요청 세션의 [P1] TODO 로 되돌린다 (feature_flags: expired_approval_todos)
         from app.services.expired_approval_todos import sync_expired_approval_todos
         scheduler.add_job(sync_expired_approval_todos, "interval", minutes=5,

@@ -246,7 +246,7 @@ def test_batch_owner_detection_uses_scope_overlap_including_directories():
 
 
 def test_single_and_batch_submit_share_the_scope_parser():
-    single = inspect.getsource(pipeline_runner.submit_job)
+    single = inspect.getsource(pipeline_runner.submit_runner_job)
     batch = inspect.getsource(pipeline_runner.submit_batch)
     assert "_parse_write_scope(req.instruction)" in single
     assert "_parse_write_scope(item.instruction)" in batch
@@ -318,7 +318,7 @@ def test_milestone_inversion_still_detected_with_explicit_scope():
 
 
 def test_explicit_depends_on_path_skips_file_conflict_lookup():
-    src = inspect.getsource(pipeline_runner.submit_job)
+    src = inspect.getsource(pipeline_runner.submit_runner_job)
     assert "if req.depends_on:" in src
     assert src.index("if req.depends_on:") < src.index("_find_active_file_conflict(")
 

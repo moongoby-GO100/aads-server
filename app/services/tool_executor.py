@@ -318,6 +318,7 @@ def _redact_and_truncate(result: Any) -> str:
         logger.warning("tool output redaction failed", exc_info=True)
         return "[ERROR] 도구 출력 비밀값 가림 실패 — 결과를 차단했습니다"
 _TOOL_TIMEOUT = 20.0  # 일반 도구 타임아웃
+_DIRECT_APPROVAL_TOOL_TIMEOUT = 300.0
 _DATABASE_TOOL_TIMEOUT = max(float(os.getenv("AADS_DATABASE_TOOL_TIMEOUT_SECONDS", "125")), 125.0)
 _LONG_TOOL_TIMEOUT = 55.0  # MCP stdio 클라이언트 타임아웃(~60s) 이내로 응답 보장
 _BROWSER_TOOL_TIMEOUT = 210.0  # Browser Bridge CDP/PC Agent 명령(최대 180s) + 여유
@@ -938,11 +939,12 @@ class ToolExecutor:
     def clear_execution_cache(self, execution_id: str) -> None:
         self._execution_cache.pop(execution_id, None)
 
-    async def execute(self, tool_name: str, tool_input: Dict[str, Any]) -> str:
-        """
-        도구 실행. 10초 타임아웃, 결과 6000자 제한.
-        실패 시 JSON error 반환.
-        """
+    async def execute(self, tool_name: str, tool_input: Dict[str, Any]) -> Any:
+        """Run the registered tool and format its result for the calling context."""
+        from app.services.approval_card_execution import current_direct_execution
+
+        card = current_direct_execution.get()
+        direct = card is not None and card.tool == tool_name
         try:
             tool_input = dict(tool_input or {})
             # 계획만 모드: 프로젝트 포괄 승인·자동 승인보다 먼저 판정한다.
@@ -1139,11 +1141,13 @@ class ToolExecutor:
                         )
                         return _redact_and_truncate(decorated_result)
 
-            _timeout = _timeout_for_tool(tool_name)
+            _timeout = _DIRECT_APPROVAL_TOOL_TIMEOUT if direct else _timeout_for_tool(tool_name)
             result = await asyncio.wait_for(
                 self._dispatch(tool_name, tool_input),
                 timeout=_timeout,
             )
+            if direct:
+                return result
             result_str = _redact_and_truncate(result)
             if cache_key and execution_id and self._should_cache_result(result_str):
                 self._store_cached_tool_result(execution_id, cache_key, result_str)
@@ -1155,6 +1159,8 @@ class ToolExecutor:
                 )
             return result_str
         except asyncio.TimeoutError:
+            if direct:
+                raise
             timeout = _timeout_for_tool(tool_name)
             logger.warning("tool_executor timeout: tool=%s timeout_seconds=%.1f", tool_name, timeout)
             return json.dumps(
@@ -1168,6 +1174,8 @@ class ToolExecutor:
                 ensure_ascii=False,
             )
         except Exception as e:
+            if direct:
+                raise
             logger.error(f"tool_executor error: tool={tool_name} error={e}")
             return json.dumps({"error": str(e), "tool": tool_name})
 
@@ -6496,6 +6504,14 @@ class ToolExecutor:
 
     async def _pipeline_runner_submit(self, inp: Dict[str, Any]) -> Any:
         """Pipeline Runner로 작업 제출."""
+        from app.services.approval_card_execution import current_direct_execution
+
+        card = current_direct_execution.get()
+        if card and card.tool == "pipeline_runner_submit":
+            from app.api.pipeline_runner import JobSubmitRequest, submit_runner_job
+
+            request = JobSubmitRequest.model_validate({**inp, "session_id": card.session_id})
+            return (await submit_runner_job(request, card.context)).model_dump()
         # 1순위: 현재 채팅 ContextVar
         # 2순위: 도구 호출 시 명시적으로 전달된 session_id (외부 직접 호출 fallback)
         # 3순위: Agent SDK active chat binding (SDK callback 경로 보강)
@@ -6601,6 +6617,14 @@ class ToolExecutor:
 
     async def _pipeline_runner_approve(self, inp: Dict[str, Any]) -> Any:
         """Pipeline Runner 작업 승인/거부."""
+        from app.services.approval_card_execution import current_direct_execution
+
+        card = current_direct_execution.get()
+        if card and card.tool == "pipeline_runner_approve":
+            from app.api.pipeline_runner import JobApproveRequest, decide_runner_job
+
+            request = JobApproveRequest.model_validate(inp)
+            return await decide_runner_job(inp["job_id"], request, card.context)
         import httpx
         from app.services.pipeline_runner_client import (
             INTERNAL_PIPELINE_HEADERS,

@@ -151,16 +151,18 @@ def test_runner_card_persists_structured_policy(monkeypatch, instruction, push_o
 @pytest.mark.parametrize('extras,approval_requested', [({}, False), ({'request_approval': True}, True)])
 def test_document_card_persists_draft_policy(monkeypatch, extras, approval_requested):
     conn = setup(monkeypatch)
-    result = propose(dict(title='운영 안내서 초안 등록', tool='canonical_document_register', tool_input={
+    tool_input = {
         'project': 'AADS', 'document_key': 'operations-guide', 'title': '운영 안내서', 'kind': 'reference',
         'change_summary': '운영 안내서의 초안을 등록합니다', 'content': '안내서', **extras,
-    }))
+    }
+    result = propose(dict(title='운영 안내서 초안 등록', tool='canonical_document_register', tool_input=tool_input))
     assert len(result['cards']) == 1
     metadata = json.loads(conn.inserts[0][1][8])
     assert metadata == {
         'policy_tool_raw': 'canonical_document_register',
         'policy_class_reason': 'tool=canonical_document_register',
         'doc_policy': {'draft': not approval_requested, 'approval_requested': approval_requested},
+        **({} if approval_requested else {'exec_tool': 'canonical_document_register', 'exec_input': tool_input}),
     }
 
 
@@ -177,6 +179,22 @@ def test_approved_structured_proposal_passes_input_to_reaction(monkeypatch):
     assert '[session_policy_approval] new-id' in message
     assert json.dumps({'tool': 'pipeline_runner_submit', 'tool_input': tool_input}) in message
     assert nsp.reinjected_message_reason(message) is None
+
+
+def test_policy_approved_direct_card_uses_durable_dispatch_without_chat_reaction(monkeypatch):
+    from app.services import chat_service, session_auto_approve_policy
+
+    setup(monkeypatch)
+    monkeypatch.setattr(session_auto_approve_policy, 'try_apply_policy', AsyncMock(return_value={
+        'decided_by': 'policy:grant',
+        'approval_scope': {'approval_execution': {'status': 'pending', 'direct_allowed': True}},
+    }))
+    tool_input = {'project': 'AADS', 'instruction': 'PUSH_ONLY:true\nDEPLOY_POLICY: push_only'}
+    result = propose(dict(title='러너 작업', tool='pipeline_runner_submit', tool_input=tool_input))
+    assert result['auto'][0]['approval_request_id'] == 'new-id'
+    assert result['auto'][0]['execution_status'] == 'pending'
+    assert result['auto_fired'] == 0
+    chat_service.enqueue_next_step_reaction.assert_not_awaited()
 
 
 def test_structured_runner_cannot_use_worktree_cleanup_bypass():

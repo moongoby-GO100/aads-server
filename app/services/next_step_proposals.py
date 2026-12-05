@@ -673,8 +673,9 @@ async def _create_or_reuse_card(
     bubble_id: str, project: str, reason: str = "", *, apply_session_policy: bool = True,
 ) -> Dict[str, str]:
     """승인 카드를 만들거나, 같은 제안의 대기 카드를 재사용한다."""
+    from app.services.approval_card_execution import direct_payload
     from app.services.approval_card_withdraw import extract_target
-    from app.services.session_auto_approve_policy import policy_tool_for_step, try_apply_policy
+    from app.services.session_auto_approve_policy import _approval_scope, policy_tool_for_step, try_apply_policy
 
     step = dict(step)
     for field in ("title", "detail", "tool", "rollback", "index", "risk"):
@@ -704,6 +705,8 @@ async def _create_or_reuse_card(
         job_id = inp.get("job_id") if isinstance(inp, dict) else None
         if await _runner_approval_is_push_only(conn, tid, job_id):
             metadata["runner_approval"] = {"job_id": job_id, "push_only": True}
+    execution_payload = direct_payload(step, metadata)
+    metadata.update(execution_payload)
     new_id = await conn.fetchval(
         """
         INSERT INTO agent_permission_requests
@@ -735,6 +738,8 @@ async def _create_or_reuse_card(
         if approved:
             card["decision"] = "approved"
             card["decided_by"] = approved["decided_by"]
+            if ((_approval_scope(approved) or {}).get("approval_execution") or {}).get("direct_allowed"):
+                card["direct_execution"] = "1"
     if reason:
         card["reason"] = reason
     return card
@@ -937,7 +942,8 @@ async def propose(
                     "require_card" if require_card else reason,
                 )
                 if card.get("decision") == "approved":
-                    auto.append({**step, "reason": "session_policy", "approval_request_id": card["id"]})
+                    auto.append({**step, "reason": "session_policy", "approval_request_id": card["id"],
+                                 **({"execution_status": "pending"} if card.get("direct_execution") else {})})
                 else:
                     cards.append(card)
             except Exception as exc:  # noqa: BLE001
@@ -950,6 +956,8 @@ async def propose(
     if auto:
         for item in auto:
             tool_input = item.pop("tool_input", None)
+            if item.get("execution_status") == "pending":
+                continue  # The policy transaction registered it for direct execution by the active slot.
             prompt = (
                 "[시스템] 사전 승인 범위에 포함된 다음 단계입니다. 지금 수행하세요.\n\n"
                 f"{_summary_of(item, context)}\n\n"
@@ -1009,7 +1017,8 @@ async def propose(
         "auto_enqueue_failed": auto_enqueue_failed,
         "note": (
             "duplicates 는 기존 작업 중복이며 auto_class 는 notify 알림 행을 남긴다. "
-            "cards 는 대표님이 누르면 승인 프롬프트가 세션에 재주입된다. "
+            "직접 실행 대상 카드는 승인 후 서버에서 처리한다. 그 외에는 승인 프롬프트가 세션에 재주입된다. "
+            "execution_status=pending 은 승인 기록이 저장됐으며 서버 실행 대기 중이라는 뜻이다. "
             "auto 는 queue_id 가 있는 항목만 실행 예약이 완료됐다. "
             "queue_status 는 실행 결과가 아니라 전달 큐 상태다. "
             "queued=false 항목을 '🟢자동'이라고 보고하지 마라. "

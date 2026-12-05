@@ -206,14 +206,23 @@ def is_excluded(card, exclusions):
 
 
 async def disable_spent(conn, tenant_id, session_id):
+    # A reserved direct card can use the final approval while the grant remains
+    # enabled. consume_policy still refuses any new reservation at the cap.
     await conn.execute(
-        """UPDATE session_auto_approve_policies
+        """UPDATE session_auto_approve_policies AS p
            SET enabled=false, disabled_at=now(),
                disabled_reason=CASE WHEN expires_at IS NOT NULL AND expires_at <= now()
                                     THEN 'expired' ELSE 'count_exhausted' END
            WHERE tenant_id=$1::uuid AND session_id=$2::uuid AND enabled
              AND ((expires_at IS NOT NULL AND expires_at <= now())
-                  OR (max_count IS NOT NULL AND used_count >= max_count))""",
+                  OR (max_count IS NOT NULL AND used_count >= max_count AND NOT EXISTS (
+                      SELECT 1 FROM agent_permission_requests a
+                      WHERE a.tenant_id = p.tenant_id AND a.requested_by = p.session_id::text
+                        AND a.decided_by = 'policy:' || p.id::text AND a.decision = 'approved'
+                        AND a.expires_at > now()
+                        AND a.approval_scope->'approval_execution'->>'direct_allowed' = 'true'
+                        AND a.approval_scope->'approval_execution'->>'status' IN ('pending', 'claimed', 'retry')
+                  )))""",
         tenant_id, session_id,
     )
 
@@ -263,10 +272,15 @@ async def apply_policy(conn, request_id, tenant_id, session_id):
         row = await conn.fetchrow(
             """UPDATE agent_permission_requests
                SET decision='approved', decided_by=$3, decided_at=now(), updated_at=now(),
-                   reason=COALESCE(reason,'') || $4::text
+                   reason=COALESCE(reason,'') || $4::text,
+                   approval_scope=CASE WHEN gate_source = 'next_step' AND action_type = 'next_step'
+                                           AND approval_scope->>'exec_tool' IS NOT NULL
+                       THEN jsonb_set(approval_scope, '{approval_execution}', $5::jsonb)
+                       ELSE approval_scope END
                WHERE id=$1::uuid AND tenant_id=$2::uuid AND decision='pending'
                RETURNING *""", request_id, tenant_id, "policy:" + str(policy["id"]),
             f" 자동승인(정책:{category})",
+            json.dumps({"status": "pending", "direct_allowed": True, "attempt_count": 0}),
         )
         if not row:
             # A trigger or a future writer must not leave a charged, unapproved card.
