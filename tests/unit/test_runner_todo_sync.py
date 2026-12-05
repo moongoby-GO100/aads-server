@@ -37,6 +37,7 @@ class Connection:
         self.link_args = []
         self.link_sqls = []
         self.approval_cards = {}
+        self.archived_jobs = []
 
     @asynccontextmanager
     async def transaction(self):
@@ -66,6 +67,8 @@ class Connection:
             raise AssertionError(sql)
 
     async def fetchval(self, sql, *args):
+        if 'to_regclass' in sql:
+            return True
         assert 'pg_try_advisory_xact_lock' in sql
         self.locked = True
         return True
@@ -79,6 +82,14 @@ class Connection:
                      and t['metadata'].get(key) == value), None)
 
     async def fetch(self, sql, *args):
+        if 'FROM pipeline_jobs_archive' in sql:
+            ids, sid = args
+            return [copy.deepcopy(j) for j in self.archived_jobs
+                    if j['job_id'] in ids and str(j['chat_session_id']) == sid]
+        if 'job_id=ANY($2::text[])' in sql:
+            sid, ids = args
+            return [copy.deepcopy(j) for j in self.jobs
+                    if j['job_id'] in ids and str(j['chat_session_id']) == sid]
         if 'FROM goals' in sql:
             self.goal_queries += 1
             return [{'id': g, 'priority': p} for g, p in self.goals.items() if g in args[0]]
@@ -285,6 +296,52 @@ async def test_active_job_resynchronizes_manual_terminal(db, active, terminal):
 def card():
     return dict(id=str(uuid4()), decision='approved', active=True,
                 action_summary='TITLE: 재작업 승인\nrunner-1234abcd', decided_at=NOW)
+
+
+@pytest.mark.parametrize('case', ['completed', 'expired', 'failed', 'unexpired', 'missing', 'new_tool'])
+@run_async
+async def test_legacy_card_cleanup_and_new_card_isolation(db, case):
+    row = card()
+    await sync.ensure_approved_card_todos(db, SID, [row])
+    todo = db.todos[0]
+    permission = {**row, 'approval_scope': {}, 'replacement': None, 'replacement_at': None,
+                  'expires_at': NOW - timedelta(minutes=1)}
+    db.jobs = []
+    if case == 'completed':
+        # Archived jobs are no longer in the normal lookback query.
+        archived = job('done')
+        archived['commit_hash'] = 'abc123'
+        db.archived_jobs = [archived]
+    elif case == 'failed':
+        first = job('error')
+        last = job('rejected_done')
+        last.update(job_id='runner-abcdef12', created_at=NOW + timedelta(seconds=1))
+        db.jobs = [first, last]
+        todo['metadata']['runner_ids'].append(last['job_id'])
+    elif case == 'unexpired':
+        permission['expires_at'] = NOW + timedelta(hours=1)
+    elif case == 'missing':
+        db.jobs = [job('done')]
+        todo['metadata']['runner_ids'].append('runner-abcdef12')
+    elif case == 'new_tool':
+        permission['approval_scope'] = {'policy_tool_raw': 'db_safe_write'}
+    db.approval_cards[row['id'], SID] = permission
+
+    await sync.sync_runner_todos()
+
+    reason = todo['metadata']['reason']
+    if case == 'completed':
+        assert todo['status'] == 'completed' and 'runner-1234abcd' in reason and 'abc123' in reason
+    elif case == 'failed':
+        assert todo['status'] == 'skipped' and 'runner-abcdef12' in reason and 'rejected_done' in reason
+    elif case in ('expired', 'missing'):
+        assert todo['status'] == 'skipped' and reason == '카드 만료·실행 근거 없음 — 필요하면 재상정'
+    elif case == 'new_tool':
+        assert todo['status'] == 'skipped' and reason == '승인 카드 만료'
+    else:
+        assert todo['status'] == 'pending' and reason == ''
+    if case != 'unexpired':
+        assert todo['metadata']['audit'][-1]['source'] == 'runner_todo_sync'
 
 
 @run_async

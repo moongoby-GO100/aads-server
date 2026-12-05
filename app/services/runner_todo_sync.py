@@ -228,7 +228,12 @@ async def _handoff_outcome(conn, card, meta, now):
         ) successor ON true
         WHERE a.id=$1::uuid AND a.requested_by=$2 AND a.gate_source='next_step'
     """, meta['card_id'], str(session_id), now)
-    if not row or not (tool := _handoff_tool(row['approval_scope'])):
+    if not row:
+        return None
+    scope = _normalize_metadata(row['approval_scope'])
+    if not scope.get('policy_tool_raw'):
+        return await _legacy_card_outcome(conn, card, meta, row, now)
+    if not (tool := _handoff_tool(scope)):
         return None
     decided_at = row['decided_at']
     expires_at = row['expires_at']
@@ -242,6 +247,39 @@ async def _handoff_outcome(conn, card, meta, now):
         return 'skipped', f"새 카드로 대체됨: {row['replacement']}"
     if row['decision'] == 'expired' or (expires_at and expires_at <= now):
         return 'skipped', '승인 카드 만료'
+    return card['status'], meta.get('reason', '')
+
+
+async def _legacy_card_outcome(conn, card, meta, permission, now):
+    """Resolve old cards from their explicitly linked jobs, including archived jobs."""
+    raw_ids = meta.get('runner_ids')
+    valid_ids = isinstance(raw_ids, list) and all(
+        isinstance(value, str) and RUNNER_ID.fullmatch(value) for value in raw_ids)
+    ids = set(raw_ids) if valid_ids else set()
+    jobs = []
+    if ids:
+        jobs = [dict(row) for row in await conn.fetch(
+            "SELECT job_id,status,phase,commit_hash,created_at FROM pipeline_jobs "
+            "WHERE chat_session_id=$1 AND job_id=ANY($2::text[])", str(card['session_id']), sorted(ids))]
+        missing = ids - {job['job_id'] for job in jobs}
+        if missing and await conn.fetchval("SELECT to_regclass('public.pipeline_jobs_archive') IS NOT NULL"):
+            jobs.extend(dict(row) for row in await conn.fetch(
+                "SELECT job_id,row_data->>'status' AS status,row_data->>'phase' AS phase, "
+                "row_data->>'commit_hash' AS commit_hash,row_data->>'created_at' AS created_at "
+                "FROM pipeline_jobs_archive WHERE job_id=ANY($1::text[]) "
+                "AND row_data->>'chat_session_id'=$2", sorted(missing), str(card['session_id'])))
+    complete = valid_ids and len(jobs) == len(ids) and bool(ids)
+    if complete and all(_job_state(job) in ('done', 'push_only_by_directive')
+                        and job.get('phase') not in ('error', 'review_failed') for job in jobs):
+        evidence = ', '.join(f"{job['job_id']} (commit_hash: {job.get('commit_hash') or '없음'})"
+                             for job in sorted(jobs, key=lambda item: item['job_id']))
+        return 'completed', f'실행 근거 · {evidence}'
+    if permission['decision'] == 'expired' or (permission['expires_at'] and permission['expires_at'] <= now):
+        if complete and all(_job_state(job) in ('error', 'review_failed', 'rejected', 'rejected_done')
+                            for job in jobs):
+            last = max(jobs, key=lambda job: (str(job.get('created_at') or ''), job['job_id']))
+            return 'skipped', f"카드 만료 · 마지막 작업 {last['job_id']} · 상태 {_job_state(last)}"
+        return 'skipped', '카드 만료·실행 근거 없음 — 필요하면 재상정'
     return card['status'], meta.get('reason', '')
 
 
