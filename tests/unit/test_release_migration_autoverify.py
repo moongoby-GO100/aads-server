@@ -1,6 +1,7 @@
-"""release_migration_autoverify: 추가형만 자동 적용 대상으로 보고, 데이터 변경은 막는다."""
+"""release_migration_autoverify: 추가형 변경과 제약 완화를 허용하고 데이터 변경을 막는다."""
 import importlib.util
 from pathlib import Path
+from subprocess import CompletedProcess
 
 import pytest
 
@@ -93,6 +94,8 @@ def test_current_pending_migrations_are_additive():
     "ALTER COLUMN model SET DEFAULT 'it''s, (fine)'::text",
     "ALTER COLUMN model DROP DEFAULT",
     'ALTER COLUMN "model" DROP DEFAULT',
+    "ALTER COLUMN model DROP NOT NULL",
+    'ALTER COLUMN "model name" DROP NOT NULL',
     "ALTER COLUMN model SET DEFAULT NULL, ALTER COLUMN b DROP DEFAULT",
     "ADD COLUMN b text, ALTER COLUMN model SET DEFAULT NULL",
 ])
@@ -107,7 +110,7 @@ def test_default_only_changes_are_safe(tmp_path, action):
     "ALTER COLUMN model SET NOT NULL",
     "ALTER COLUMN model TYPE text",
     "ALTER COLUMN model SET DATA TYPE text",
-    "ALTER COLUMN model DROP NOT NULL",
+    "ALTER COLUMN model DROP NOT NULL, DROP COLUMN b",
     "ALTER COLUMN model TYPE text USING model::text",
     "ALTER COLUMN model SET DEFAULT (SELECT 1)",
     "ALTER COLUMN model SET DEFAULT gen_x()",
@@ -130,6 +133,87 @@ def test_unsafe_default_or_column_changes_are_blocked(tmp_path, action):
 
 def test_model_default_null_migration_is_safe():
     assert av.classify_files([ROOT / "migrations/20261106_pipeline_jobs_model_default_null.sql"]) == []
+
+
+@pytest.mark.parametrize("suffix", ["count", "time"])
+def test_session_auto_approve_constraint_relaxations_are_candidates(suffix):
+    path = ROOT / f"migrations/20261205_session_auto_approve_unlimited_{suffix}.sql"
+    assert av.classify_files([path]) == []
+    if suffix == "count":
+        sql = av.trial_sql([path])
+        lock = "LOCK TABLE public.session_auto_approve_policies IN ACCESS EXCLUSIVE MODE;"
+        assert sql.index(lock) < sql.index("INTO STRICT max_count_check") < sql.index("DROP CONSTRAINT")
+        assert sql.count("AND contype = 'c'") == 2
+
+
+@pytest.mark.parametrize("sql", [
+    "ALTER TABLE t DROP CONSTRAINT c, ADD CONSTRAINT c CHECK (x > 0);",
+    "ALTER TABLE t DROP CONSTRAINT IF EXISTS c; ALTER TABLE T ADD CONSTRAINT c CHECK (x > 0);",
+    'ALTER TABLE s."T" DROP CONSTRAINT "C"; ALTER TABLE s."T" ADD CONSTRAINT "C" CHECK (x > 0);',
+    "DO $d1$ BEGIN ALTER TABLE t DROP CONSTRAINT c; ALTER TABLE t ADD CONSTRAINT c CHECK (x > 0); END $d1$;",
+])
+def test_same_name_check_replacement_is_a_candidate(tmp_path, sql):
+    assert _classify(tmp_path, sql) == []
+
+
+@pytest.mark.parametrize("sql", [
+    "ALTER TABLE t DROP CONSTRAINT fk_x;",
+    "ALTER TABLE t DROP CONSTRAINT c; ALTER TABLE t ADD CONSTRAINT other CHECK (x > 0);",
+    "ALTER TABLE t DROP CONSTRAINT c; ALTER TABLE u ADD CONSTRAINT c CHECK (x > 0);",
+    'ALTER TABLE t DROP CONSTRAINT "C"; ALTER TABLE t ADD CONSTRAINT c CHECK (x > 0);',
+    "ALTER TABLE t DROP CONSTRAINT c CASCADE, ADD CONSTRAINT c CHECK (x > 0);",
+    "ALTER TABLE t DROP CONSTRAINT c, DROP CONSTRAINT IF EXISTS c, ADD CONSTRAINT c CHECK (x > 0);",
+    "ALTER TABLE t DROP CONSTRAINT c, ADD CONSTRAINT c UNIQUE (x);",
+    "ALTER TABLE t ADD CONSTRAINT c CHECK (x > 0) NOT VALID;",
+    "ALTER TABLE t DROP CONSTRAINT c, ADD CONSTRAINT c CHECK (x > 0) NOT /* comment */ VALID;",
+    "ALTER TABLE t DROP CONSTRAINT c, ADD CONSTRAINT c CHECK (x > 0) NOT ENFORCED;",
+    "DO $$ BEGIN ALTER TABLE t DROP CONSTRAINT c, ADD CONSTRAINT c CHECK (x > 0); DELETE FROM t; END $$;",
+    "DO $d1$ BEGIN ALTER TABLE t DROP CONSTRAINT c, ADD CONSTRAINT c CHECK (x > 0); DELETE FROM t; END $d1$;",
+    "DO 'BEGIN ALTER TABLE t DROP CONSTRAINT c; END';",
+    "DO $$ BEGIN ALTER TABLE t DROP CONSTRAINT c; END $$;",
+    "DO $$ BEGIN ALTER TABLE t DROP CONSTRAINT c, ADD CONSTRAINT c CHECK (x > 0) NOT VALID; END $$;",
+    "ALTER TABLE t DROP CONSTRAINT c; SET search_path TO other; ALTER TABLE t ADD CONSTRAINT c CHECK (x > 0);",
+])
+def test_unpaired_or_unvalidated_check_replacement_is_blocked(tmp_path, sql):
+    assert _classify(tmp_path, sql)
+
+
+def test_check_replacement_cannot_pair_across_files(tmp_path):
+    drop = tmp_path / "drop.sql"
+    add = tmp_path / "add.sql"
+    drop.write_text("ALTER TABLE t DROP CONSTRAINT c;")
+    add.write_text("ALTER TABLE t ADD CONSTRAINT c CHECK (x > 0);")
+    assert av.classify_files([drop, add])
+
+
+@pytest.mark.parametrize("old, new", [
+    ("contype = 'c'", "contype = 'f'"),
+    ("ADD CONSTRAINT %1$I", "ADD CONSTRAINT %2$I"),
+    ("public.session_auto_approve_policies'::regclass", "public.other_policies'::regclass"),
+    ("max_count_check, used_count_check);", "max_count_check, used_count_check); DELETE FROM public.session_auto_approve_policies;"),
+])
+def test_dynamic_check_requires_catalog_bound_names_and_only_check_replacements(tmp_path, old, new):
+    sql = (ROOT / "migrations/20261205_session_auto_approve_unlimited_count.sql").read_text()
+    assert _classify(tmp_path, sql.replace(old, new, 1))
+
+
+@pytest.mark.parametrize("error", [None, "CHECK replacement target is missing or not a CHECK", "check constraint violated by some row"])
+def test_trial_checks_constraint_type_before_drop_and_propagates_validation_failure(tmp_path, monkeypatch, error):
+    path = tmp_path / "replace.sql"
+    path.write_text("ALTER TABLE public.t DROP CONSTRAINT IF EXISTS fk_x;\n"
+                    "ALTER TABLE public.t ADD CONSTRAINT fk_x CHECK (x > 0);")
+    assert av.classify_files([path]) == []  # The catalog determines the constraint type.
+
+    def psql(sql):
+        assert sql.startswith("BEGIN;\n") and sql.endswith("ROLLBACK;\n")
+        assert sql.index("LOCK TABLE public.t IN ACCESS EXCLUSIVE MODE") < sql.index("pg_catalog.pg_constraint")
+        assert sql.index("contype = 'c'") < sql.index("DROP CONSTRAINT") < sql.index("ADD CONSTRAINT")
+        assert "7075626c69632e74" in sql and "666b5f78" in sql  # public.t and fk_x literals
+        stderr = f"ERROR:  {error}\nCONTEXT:  SQL statement\n" if error else ""
+        return CompletedProcess([], int(bool(error)), stdout="", stderr=stderr)
+
+    monkeypatch.setattr(av, "_psql", psql)
+    assert av.trial([path]) == (f"ERROR:  {error}" if error else None)
 
 
 @pytest.mark.parametrize("prefix", ["E", "e"])
@@ -199,6 +283,8 @@ def test_review_content_deterministic_checks_pass(tmp_path):
     down.write_text("DROP TABLE IF EXISTS sample_tbl;\n")
 
     content = av.review_content([p], release_sha="abcdef123456")
+    assert "DROP NOT NULL, 같은 파일·테이블의 같은 이름 CHECK 교체" in content
+    assert "pg_constraint.contype='c'" in content
 
     empty_root = tmp_path / "empty_root"
     empty_root.mkdir()
@@ -252,32 +338,31 @@ def test_review_content_release_tree_existence_table(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.name", "test-runner"], check=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.email", "runner@test.local"], check=True)
-
-    # 1) 커밋된 마이그레이션 파일 생성 및 커밋
+    # Create a real Git tree so the test only needs object reads and writes.
     mig_dir = repo / "migrations"
     mig_dir.mkdir(parents=True)
     committed_mig = mig_dir / "20990101_committed.sql"
     committed_mig.write_text("CREATE TABLE IF NOT EXISTS committed_tbl (id int);\n")
-    subprocess.run(["git", "-C", str(repo), "add", "migrations/20990101_committed.sql"], check=True)
-    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "add committed migration"], check=True)
-
-    head_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"]).decode().strip()
+    git = ["git", "-C", str(repo)]
+    blob = subprocess.check_output([*git, "hash-object", "-w", str(committed_mig)], text=True).strip()
+    subtree = subprocess.check_output([*git, "mktree"], text=True,
+                                      input=f"100644 blob {blob}\t{committed_mig.name}\n").strip()
+    tree_sha = subprocess.check_output([*git, "mktree"], text=True,
+                                       input=f"040000 tree {subtree}\tmigrations\n").strip()
     committed_sha256 = hashlib.sha256(committed_mig.read_bytes()).hexdigest()
 
     # 2) 커밋되지 않은 마이그레이션 파일 (워킹 트리에만 생성)
     uncommitted_mig = mig_dir / "20990102_uncommitted.sql"
     uncommitted_mig.write_text("CREATE TABLE IF NOT EXISTS uncommitted_tbl (id int);\n")
 
-    content = av.review_content([committed_mig, uncommitted_mig], release_sha=head_sha)
+    content = av.review_content([committed_mig, uncommitted_mig], release_sha=tree_sha)
 
     # 커밋된 파일: '있음'과 sha256 확인
     assert f"`{committed_sha256}`" in content
-    assert f"release:{head_sha[:12]}/migrations/20990101_committed.sql` | 있음" in content
+    assert f"release:{tree_sha[:12]}/migrations/20990101_committed.sql` | 있음" in content
 
     # 커밋되지 않은 파일: '없음' 확인
-    assert f"release:{head_sha[:12]}/migrations/20990102_uncommitted.sql` | 없음" in content
+    assert f"release:{tree_sha[:12]}/migrations/20990102_uncommitted.sql` | 없음" in content
 
 
 

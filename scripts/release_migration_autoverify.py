@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""릴리스 마이그레이션 자동 검증 — 사람 승인 대신 다섯 단계 검증을 통과한 추가형 변경만 적용한다.
+"""릴리스 마이그레이션 자동 검증 — 다섯 단계 검증을 통과한 추가형 변경과 제약 완화를 적용한다.
 
 대표님 결정(2026-11-05 KST): "검증하고 또 검증해서 이상 없으면 배포". 10/29 에 넣은 사람 승인
 게이트(release_migration_approval.py)는 대표님이 SQL 을 직접 판단해야 해 배포가 계속 막혔다.
@@ -11,7 +11,7 @@
   4. backup    적용 직전 DB 스키마 전체 백업(pg_dump --schema-only)
   5. postcheck 적용 후 SQL 이 만든다고 한 표·열·함수·색인·트리거가 실제로 있는지 확인
 
-데이터를 지우거나 바꾸는 문장(DROP·DELETE·UPDATE·TRUNCATE·기본값 외 ALTER COLUMN·RENAME 등)이 하나라도 있으면
+데이터를 지우거나 바꾸는 문장(DROP TABLE·DELETE·UPDATE·TRUNCATE·컬럼 타입 변경·RENAME 등)이 하나라도 있으면
 자동 적용하지 않고 사람 승인을 요구한다. 판정 불가·검토 미응답은 모두 차단(fail-closed)이다.
 """
 from __future__ import annotations
@@ -28,15 +28,17 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 KST = timezone(timedelta(hours=9))
 PG_CONTAINER = os.environ.get("PG_CONTAINER", "aads-postgres")
 PGUSER = os.environ.get("PGUSER", "aads")
 PGDATABASE = os.environ.get("PGDATABASE", "aads")
+_DOLLAR_TAG = r"\$(?:[a-zA-Z_\x80-\U0010ffff][a-zA-Z_0-9\x80-\U0010ffff]*)?\$"
 
 # ── 1. SQL 분해 ────────────────────────────────────────────────────────────
 
-def split_statements(sql: str) -> list[dict]:
+def split_statements(sql: str, *, delimiter: str = ";") -> list[dict]:
     """주석·문자열·$태그$ 본문을 존중해 최상위 문장으로 나눈다(선형 스캔).
 
     반환: [{"text": 원문, "shape": 본문을 $BODY$ 로 가린 대문자 정규화 문장, "bodies": [본문...]}]
@@ -51,8 +53,18 @@ def split_statements(sql: str) -> list[dict]:
             i = n if j < 0 else j
             continue
         if c == "/" and sql.startswith("/*", i):
-            j = sql.find("*/", i + 2)
-            i = n if j < 0 else j + 2
+            depth = 1
+            i += 2
+            while i < n and depth:
+                if sql.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif sql.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            buf.append(" ")
             shape.append(" ")
             continue
         escape_string = (c in "Ee" and sql.startswith("'", i + 1)
@@ -77,13 +89,15 @@ def split_statements(sql: str) -> list[dict]:
             continue
         if c == '"':
             j = sql.find('"', i + 1)
+            while j >= 0 and sql.startswith('"', j + 1):
+                j = sql.find('"', j + 2)
             j = n - 1 if j < 0 else j
             buf.append(sql[i:j + 1])
             shape.append(sql[i:j + 1].upper())
             i = j + 1
             continue
-        if c == "$":
-            m = re.match(r"\$[A-Za-z_]*\$", sql[i:])
+        if c == "$" and (i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] in "_$")):
+            m = re.match(_DOLLAR_TAG, sql[i:])
             if m:
                 tag = m.group(0)
                 j = sql.find(tag, i + len(tag))
@@ -97,7 +111,7 @@ def split_statements(sql: str) -> list[dict]:
             paren += 1
         elif c == ")":
             paren = max(0, paren - 1)
-        if c == ";" and paren == 0:
+        if c == delimiter and paren == 0:
             text = "".join(buf).strip()
             if text:
                 out.append({"text": text, "shape": _norm("".join(shape)), "bodies": bodies})
@@ -161,6 +175,50 @@ SAFE_PREFIX = [
 BANNED_WORDS = re.compile(
     r"\b(DELETE|UPDATE|TRUNCATE|DROP (TABLE|COLUMN|INDEX|SCHEMA|VIEW|FUNCTION|TYPE|SEQUENCE|CONSTRAINT)|"
     r"ALTER COLUMN|RENAME|SET NOT NULL|SET DATA TYPE|ALTER TYPE)\b")
+_SKIP_VALIDATION = re.compile(r"\bNOT (VALID|ENFORCED)\b")
+
+_IDENT = r'(?:[a-z_][a-z0-9_]*|"(?:[^"\\\r\n]|"")+")'
+_TABLE = rf"{_IDENT}(?:\s*\.\s*{_IDENT})?"
+_SQL_FLAGS = re.IGNORECASE | re.ASCII | re.DOTALL
+_CHECK_ALTER = re.compile(
+    rf"ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?P<only>ONLY\s+)?(?P<table>{_TABLE})\s+(?P<actions>.+)",
+    _SQL_FLAGS,
+)
+_DROP_CHECK = re.compile(rf"DROP\s+CONSTRAINT\s+(?:IF\s+EXISTS\s+)?({_IDENT})", _SQL_FLAGS)
+_ADD_CHECK = re.compile(rf"ADD\s+CONSTRAINT\s+({_IDENT})\s+CHECK\s*\(.+\)", _SQL_FLAGS)
+
+
+def _identifier(raw: str) -> str:
+    return raw[1:-1].replace('""', '"') if raw.startswith('"') else raw.lower()
+
+
+class _CheckAlter(NamedTuple):
+    table: str
+    key: tuple[str, ...]
+    actions: list[tuple[bool, str]]  # (is_drop, constraint_name)
+    check_only: bool
+
+
+def _check_actions(st: dict) -> _CheckAlter | None:
+    m = _CHECK_ALTER.fullmatch(st["text"])
+    if not m:
+        return None
+    table = m["table"]
+    names = tuple(_identifier(name) for name in re.findall(_IDENT, table, _SQL_FLAGS))
+    actions = split_statements(m["actions"], delimiter=",")
+    checks = []
+    for action in actions:
+        drop = _DROP_CHECK.fullmatch(action["text"])
+        add = _ADD_CHECK.fullmatch(action["text"])
+        if drop:
+            checks.append((True, _identifier(drop[1])))
+        elif add and not (BANNED_WORDS.search(_norm(action["text"])) or _SKIP_VALIDATION.search(action["shape"])):
+            checks.append((False, _identifier(add[1])))
+    # PostgreSQL truncates overlong identifiers. Do not match them as distinct names.
+    if not checks or any(len(name.encode()) > 63 for name in (*names, *(name for _, name in checks))):
+        return None
+    only = "ONLY " if m["only"] else ""
+    return _CheckAlter(only + table, (only, *names), checks, len(checks) == len(actions))
 
 # DO 블록 면제(좁은 권한 부여 문법). 범용 분할기·문자열 가리기는 두지 않는다:
 # 본문 전체가 아래 문법에 fullmatch 할 때만 안전하다. 허용 리터럴은 GUARD 의 롤 이름 한 곳뿐이다.
@@ -195,7 +253,116 @@ def _is_grant_only_do(st: dict) -> bool:
     return _GRANT_DO_BODY.fullmatch(re.sub(r"\s+", " ", body, flags=re.ASCII).strip()) is not None
 
 
-def classify_statement(st: dict) -> str | None:
+_SQL_LITERAL = r"'(?:[^'\\]|'')*'"
+_DO_BLOCK = re.compile(rf"(?:DECLARE\s+(?P<decls>(?:{_IDENT}\s+name\s*;\s*)+))?"
+                       r"BEGIN\s+(?P<body>.+)\s+END\s*;?", _SQL_FLAGS)
+_CHECK_LOOKUP = re.compile(
+    rf"SELECT\s+conname\s+INTO\s+STRICT\s+({_IDENT})\s+FROM\s+pg_catalog\.pg_constraint\s+"
+    rf"WHERE\s+conrelid\s*=\s*'({_TABLE})'\s*::\s*regclass\s+AND\s+contype\s*=\s*'c'\s+"
+    rf"AND\s+pg_get_constraintdef\s*\(\s*oid\s*,\s*true\s*\)\s+IN\s*"
+    rf"\(\s*{_SQL_LITERAL}(?:\s*,\s*{_SQL_LITERAL})*\s*\)", _SQL_FLAGS,
+)
+_CHECK_EXECUTE = re.compile(rf"EXECUTE\s+format\s*\(\s*({_SQL_LITERAL})\s*,\s*"
+                            rf"({_IDENT}(?:\s*,\s*{_IDENT})*)\s*\)", _SQL_FLAGS)
+
+
+def _dynamic_check_table(decls: str, statements: list[dict]) -> str | None:
+    """Accept STRICT CHECK lookups followed by one ALTER with positional %I names."""
+    execute = _CHECK_EXECUTE.fullmatch(statements[-1]["text"])
+    if not execute or "%" in re.sub(r"%[1-9][0-9]*\$I", "", execute[1]):
+        return None
+    arguments = [_identifier(arg.strip()) for arg in execute[2].split(",")]
+    variables = [_identifier(name) for name in re.findall(rf"({_IDENT})\s+name\s*;", decls, _SQL_FLAGS)]
+    if sorted(arguments) != sorted(variables) or len(set(arguments)) != len(arguments):
+        return None
+    template = execute[1][1:-1].replace("''", "'")
+    # The format directives must occur only in the DROP/ADD constraint name slots.
+    if re.search(r"aads_check_arg_", template, re.IGNORECASE):
+        return None
+    sql, directives = re.subn(r"%([1-9][0-9]*)\$I", r'"aads_check_arg_\1"', template)
+    parsed = split_statements(sql)
+    alter = _check_actions(parsed[0]) if len(parsed) == 1 else None
+    if not alter or not alter.check_only or "%" in sql:
+        return None
+    table, key, checks, _ = alter
+    names = {f"aads_check_arg_{i}" for i in range(1, len(arguments) + 1)}
+    pending = set()
+    replaced = set()
+    for drop, name in checks:
+        if name not in names:
+            return None
+        if drop and name not in pending and name not in replaced:
+            pending.add(name)
+        elif not drop and name in pending:
+            pending.remove(name)
+            replaced.add(name)
+        else:
+            return None
+    if replaced != names or directives != len(checks):
+        return None
+    lookups = [_CHECK_LOOKUP.fullmatch(st["text"]) for st in statements[:-1]]
+    if (any(m is None or BANNED_WORDS.search(_norm(m[0])) or m[2] != table for m in lookups)
+            or sorted(_identifier(m[1]) for m in lookups) != sorted(arguments)
+            or key[0]):
+        return None
+    return table
+
+
+def _check_do(st: dict) -> tuple[str | None, list[_CheckAlter]]:
+    if st["shape"] != "DO $BODY$" or len(st["bodies"]) != 1:
+        return None, []
+    raw = re.fullmatch(rf"DO\s+({_DOLLAR_TAG})(.*)\1", st["text"], _SQL_FLAGS)
+    if not raw or raw[2] != st["bodies"][0] or len(raw[2]) > 8192:
+        return None, []
+    block = _DO_BLOCK.fullmatch(raw[2].strip())
+    if not block:
+        return None, []
+    statements = split_statements(block["body"])
+    if not statements:
+        return None, []
+    if block["decls"]:
+        return _dynamic_check_table(block["decls"], statements), []
+    alters = []
+    for inner in statements:
+        alter = _check_actions(inner)
+        if not alter or not alter.check_only:
+            return None, []
+        alters.append(alter)
+    return None, alters
+
+
+def _check_plan(statements: list[dict]) -> list[tuple[set[str], dict[str, set[str]], bool]]:
+    """Pair ordered DROP/ADD actions within one file and locate the trial guards."""
+    plan = []
+    additions = set()
+    for st in reversed(statements):
+        direct = _check_actions(st)
+        dynamic_table, block = _check_do(st)
+        alters = [direct] if direct else block
+        drops = set()
+        guards = {dynamic_table: set()} if dynamic_table else {}
+        complete = True
+        if not alters:
+            # An intervening statement can change how unqualified relation names resolve.
+            additions = {pair for pair in additions if len(pair[0]) == 3}
+        for table, key, checks, _ in reversed(alters):
+            for drop, name in reversed(checks):
+                pair = (key, name)
+                if not drop:
+                    additions.add(pair)
+                elif pair in additions:
+                    additions.remove(pair)
+                    drops.add(name)
+                    guards.setdefault(table, set()).add(name)
+                else:
+                    complete = False
+        if not complete:
+            drops, guards = set(), {}
+        plan.append((drops, guards, bool(dynamic_table or (block and drops))))
+    return list(reversed(plan))
+
+
+def classify_statement(st: dict, *, check_drops: set[str] | None = None, check_do: bool = False) -> str | None:
     """None 이면 안전, 아니면 사유."""
     s = st["shape"]
     if "$UNTERMINATED_ESCAPE_STRING$" in s:
@@ -204,29 +371,42 @@ def classify_statement(st: dict) -> str | None:
         return None
     if "CONCURRENTLY" in s:
         return "CONCURRENTLY (트랜잭션 시험 불가)"
+    if _SKIP_VALIDATION.search(s):
+        return "NOT VALID / NOT ENFORCED (기존 행 검증 생략)"
+    if check_drops is None:
+        check_drops, _, check_do = _check_plan([st])[0]
     for p in SAFE_PREFIX:
         if p.match(s):
             return None
+    raw = _CHECK_ALTER.fullmatch(st["text"])
     m = re.match(r"^ALTER TABLE (IF EXISTS )?(ONLY )?(\S+) (.*)$", s)
-    if m:
-        # shape 는 문자열을 가리므로 기본값 허용 목록은 반드시 원문에 fullmatch 한다.
-        raw = re.match(r"^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?\S+\s+(.*)$",
-                       st["text"], re.IGNORECASE | re.DOTALL)
-        raw_actions = _top_level_commas(raw.group(1)) if raw else []
+    if raw or m:
+        # shape 는 문자열을 가리므로 컬럼·제약 예외는 원문에도 fullmatch 한다.
+        if raw:
+            action_parts = split_statements(raw["actions"], delimiter=",")
+            raw_actions = [part["text"] for part in action_parts]
+            actions = [part["shape"] for part in action_parts]
+        else:
+            legacy_raw = re.match(r"^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?\S+\s+(.*)$",
+                                  st["text"], re.IGNORECASE | re.DOTALL)
+            raw_actions = _top_level_commas(legacy_raw.group(1)) if legacy_raw else []
+            actions = _top_level_commas(m.group(4))
         ident = r'(?:[A-Z_][A-Z0-9_$]*|"(?:[^"\\]|"")+")'
         literal = r"'(?:[^'\\;]|'')*'"
         cast = rf"(?:\s*::\s*(?!USING\b){ident}(?:\s*\.\s*(?!USING\b){ident})?(?:\s+(?:VARYING|PRECISION))?)?"
         value = rf"(?:NULL|TRUE|FALSE|[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:E[+-]?[0-9]+)?|NOW\(\)|CURRENT_TIMESTAMP|{literal}{cast})"
-        default_change = rf"ALTER\s+COLUMN\s+{ident}\s+(?:DROP\s+DEFAULT|SET\s+DEFAULT\s+{value})"
-        actions = _top_level_commas(m.group(4))
-        # 원문과 shape 의 분할이 다르면 기본값 예외를 전부 차단한다.
-        # dollar-quoted 본문은 원문 분할기가 보호하지 않으므로 예외에서 제외한다.
-        defaults_aligned = "$" not in st["text"] and len(raw_actions) == len(actions)
+        column_change = rf"ALTER\s+COLUMN\s+{ident}\s+(?:DROP\s+(?:DEFAULT|NOT\s+NULL)|SET\s+DEFAULT\s+{value})"
+        # 원문과 shape 의 분할이 다르면 컬럼 예외를 전부 차단한다.
+        columns_aligned = "$" not in st["text"] and len(raw_actions) == len(actions)
         for i, action in enumerate(actions):
-            if (defaults_aligned
-                    and re.fullmatch(default_change, raw_actions[i], re.IGNORECASE)
-                    and re.match(r"^ALTER COLUMN \S+ (DROP DEFAULT|SET DEFAULT )", action)):
+            if (columns_aligned
+                    and re.fullmatch(column_change, raw_actions[i], re.IGNORECASE)
+                    and re.match(rf"^ALTER COLUMN (?:\S+ (?:DROP DEFAULT$|SET DEFAULT )|{ident} DROP NOT NULL$)", action)):
                 continue
+            if raw and check_drops:
+                drop = _DROP_CHECK.fullmatch(raw_actions[i])
+                if drop and _DROP_CHECK.fullmatch(action) and _identifier(drop[1]) in check_drops:
+                    continue
             if not re.match(r"^ADD (COLUMN |CONSTRAINT )?", action) or BANNED_WORDS.search(action):
                 return f"ALTER TABLE 동작 '{action[:60]}'"
             if action.startswith("ADD CONSTRAINT") or re.match(r"^ADD (PRIMARY KEY|UNIQUE|CHECK|FOREIGN KEY)", action):
@@ -239,10 +419,15 @@ def classify_statement(st: dict) -> str | None:
             return "INSERT 안의 변경문"
         return None
     if s.startswith("DO "):
+        if check_do:
+            return None
         if _is_grant_only_do(st):
             return None
-        for body in st["bodies"]:
-            hit = BANNED_WORDS.search(_norm(re.sub(r"--[^\n]*", " ", body)))
+        for body in st["bodies"] or [st["text"]]:
+            body_text = _norm(" ".join(part["text"] for part in split_statements(body)))
+            if _SKIP_VALIDATION.search(body_text):
+                return "DO 블록 안 NOT VALID / NOT ENFORCED (기존 행 검증 생략)"
+            hit = BANNED_WORDS.search(body_text)
             if hit:
                 return f"DO 블록 안 '{hit.group(0)}'"
         return None
@@ -252,8 +437,9 @@ def classify_statement(st: dict) -> str | None:
 def classify_files(paths: list[Path]) -> list[str]:
     problems = []
     for p in paths:
-        for st in split_statements(p.read_text(encoding="utf-8")):
-            reason = classify_statement(st)
+        statements = split_statements(p.read_text(encoding="utf-8"))
+        for st, (drops, _, check_do) in zip(statements, _check_plan(statements)):
+            reason = classify_statement(st, check_drops=drops, check_do=check_do)
             if reason:
                 problems.append(f"migrations/{p.name}: {reason}")
     return problems
@@ -272,9 +458,24 @@ def _psql(sql: str, *, timeout: int = 180, read_only: bool = False) -> subproces
 def trial_sql(paths: list[Path]) -> str:
     parts = ["BEGIN;", "SET LOCAL lock_timeout = '5s';", "SET LOCAL statement_timeout = '120s';"]
     for p in paths:
-        for st in split_statements(p.read_text(encoding="utf-8")):
+        statements = split_statements(p.read_text(encoding="utf-8"))
+        for st, (_, guards, _) in zip(statements, _check_plan(statements)):
             if TXN.match(st["shape"]):
                 continue  # 시험은 하나의 트랜잭션 안에서만 — 파일 자체의 COMMIT 은 빼고 돌린다
+            for table, names in guards.items():
+                parts.append(f"LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE;")
+                # Dynamic names are already selected from pg_constraint by the DO block.
+                for name in sorted(names):
+                    relation = table.removeprefix("ONLY ")
+                    rel_hex, name_hex = relation.encode().hex(), name.encode().hex()
+                    parts.append(
+                        "DO $aads_check$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint "
+                        f"WHERE conrelid = pg_catalog.convert_from(pg_catalog.decode('{rel_hex}', 'hex'), 'UTF8')::pg_catalog.regclass "
+                        f"AND conname = pg_catalog.convert_from(pg_catalog.decode('{name_hex}', 'hex'), 'UTF8')::pg_catalog.name "
+                        "AND contype = 'c') THEN RAISE EXCEPTION 'CHECK replacement target is missing or not a CHECK'; "
+                        "END IF; END $aads_check$;"
+                    )
+            # ADD CONSTRAINT CHECK validates existing rows. Classification rejects NOT VALID.
             parts.append(st["text"] + ";")
     parts.append("ROLLBACK;")
     return "\n".join(parts) + "\n"
@@ -283,7 +484,8 @@ def trial_sql(paths: list[Path]) -> str:
 def trial(paths: list[Path]) -> str | None:
     r = _psql(trial_sql(paths))
     if r.returncode != 0:
-        return (r.stderr or r.stdout).strip().splitlines()[-1][:300] if (r.stderr or r.stdout).strip() else f"rc={r.returncode}"
+        lines = (r.stderr or r.stdout).strip().splitlines()
+        return next((line for line in lines if line.startswith("ERROR:")), lines[-1] if lines else f"rc={r.returncode}")[:300]
     return None
 
 
@@ -474,10 +676,11 @@ def review_content(paths: list[Path] | Path | str, items: list[dict] | None = No
         "",
         f"- release_sha: `{release_sha}`",
         f"- manifest_sha256: `{manifest_sha(items)}`",
-        "- 자동 판정: 모든 문장이 추가형(표·열·색인·함수·트리거·주석·권한)이며 기존 데이터를 지우거나 바꾸지 않음",
+        "- 자동 판정: 추가형 변경, 허용된 기본값 변경, DROP NOT NULL, 같은 이름 CHECK 교체는 기존 행을 변경하지 않음",
         "- 시험 실행: 운영 DB 에서 BEGIN … ROLLBACK 으로 오류 없이 실행됨(적용 안 함)",
         "- 롤백 영향: API 를 이전 판으로 되돌려도 추가된 표·열·함수는 남는다. 이전 코드는 새 객체를 참조하지 않으므로"
         " 남아도 동작에 영향이 없어야 한다 — 검토자는 이 전제가 SQL 상 성립하는지 판단하라.",
+        "- 제약 완화 후 저장될 수 있는 값도 이전 API가 처리할 수 있는지 검토한다.",
         "- 적용 직전 스키마 전체 백업, 적용 후 객체 존재 재확인을 자동으로 한다.",
         "",
         "검토 기준: 기존 데이터 손실·변경 가능성, 잠금·성능 위험, 롤백 시 잔존 객체의 무해성, 시크릿·개인정보 저장 위험.",
@@ -527,8 +730,8 @@ def review_content(paths: list[Path] | Path | str, items: list[dict] | None = No
         "## 조건",
         "",
         "### 1. 자동 적용 조건",
-        "- classify ok: 모든 문장이 추가형(표·열·색인·함수·트리거·주석·권한)이며 기존 데이터를 지우거나 바꾸지 않음 (DROP, DELETE, UPDATE, TRUNCATE, 기본값 외 ALTER COLUMN, RENAME 등 금지)",
-        "- trial ok: 운영 DB 에서 BEGIN … ROLLBACK 으로 오류 없이 실행됨(적용 안 함)",
+        "- classify ok: 추가형 변경, 허용된 기본값 변경, DROP NOT NULL, 같은 파일·테이블의 같은 이름 CHECK 교체를 허용함",
+        "- trial ok: BEGIN … ROLLBACK에서 삭제 대상의 pg_constraint.contype='c'를 확인하고 새 CHECK로 기존 행을 검증함. NOT VALID는 차단함",
         "- review ok: 다른 회사 AI 교차 검토 — 정본 문서 체계의 검토 결과가 모두 pass 이고 타사 pass 1건 이상",
         "- backup ok: 적용 직전 DB 스키마 전체 백업(pg_dump --schema-only)",
         "",
@@ -546,6 +749,7 @@ def review_content(paths: list[Path] | Path | str, items: list[dict] | None = No
         "### 1. 1차 롤백 (API 이전 판 복귀)",
         "- API 컨테이너를 이전 판으로 되돌림(추가된 객체는 남김).",
         "- 이전 코드는 새 객체를 참조하지 않으므로 잔존 객체는 API 동작에 영향을 주지 않는다.",
+        "- 완화된 제약은 API 롤백 뒤에도 남는다. 기존 제약을 복원하려면 현재 행이 해당 제약을 만족하는지 먼저 확인한다.",
         "",
         "### 2. 수동 되돌림 (down SQL)",
     ]
@@ -720,7 +924,7 @@ def review(paths: list[Path], release_sha: str) -> str | None:
             "content": content,
             "expected_generation": exp_gen,
             "source_task_id": task,
-            "change_summary": "자동 검증(추가형·시험 실행 통과) 마이그레이션의 AI 교차 검토",
+            "change_summary": "자동 검증에서 분류와 시험 실행을 통과한 마이그레이션의 AI 교차 검토",
         }
         req = urllib.request.Request(
             _api_base() + "/api/v1/projects/AADS/documents",
