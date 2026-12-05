@@ -17,6 +17,8 @@ ACTIVE = ('queued', 'running', 'awaiting_approval', 'claude_code_work', 'ai_revi
 LINK = re.compile(r'^\s*(?:RETRY_OF_LINK|REWORK_OF|AUTO_REWORK_OF)\s*:\s*(runner-[0-9a-f]{8})\b', re.M)
 RUNNER_ID = re.compile(r'\brunner-[0-9a-f]{8}\b')
 GOAL = re.compile(r'^\s*GOAL_ID:\s*([0-9a-fA-F-]{36})\s*$', re.M)
+POLICY_BROADCAST_EXPIRY_HOURS = float(os.getenv('AADS_POLICY_BROADCAST_EXPIRY_HOURS', '72'))
+EXPIRED_APPROVAL_EXPIRY_HOURS = float(os.getenv('AADS_EXPIRED_APPROVAL_EXPIRY_HOURS', '24'))
 TASK_ID = re.compile(r'^[ \t]*TASK_ID[ \t]*:[ \t]*([^\s]+)[ \t]*\r?$', re.M)
 
 
@@ -412,6 +414,76 @@ async def _link_index(conn, jobs):
     return index, completed
 
 
+async def _expire_stale_todos(conn, now):
+    """Close only the two expiring sources, locking each exact TODO row."""
+    rows = await conn.fetch("""
+        SELECT t.* FROM chat_todo_items t
+        WHERE t.source IN ('policy_broadcast','expired_approval')
+          AND t.status IN ('pending','in_progress')
+        FOR UPDATE OF t
+    """)
+    if not rows:
+        return 0
+    # entry_key is unique only within tenant and project. Resolve the project's
+    # workspace using the same mapping as the broadcast producer.
+    from app.services.chat_service import _workspace_project_key_from_context
+
+    handovers = await conn.fetch("""
+        SELECT t.id AS todo_id, h.status, h.project_key, w.name, w.settings
+        FROM chat_todo_items t
+        JOIN chat_sessions s ON s.id=t.session_id
+        JOIN chat_workspaces w ON w.id=s.workspace_id AND w.tenant_id=s.tenant_id
+        JOIN project_handover_entries h ON h.tenant_id=s.tenant_id
+          AND ((COALESCE(t.metadata->>'handover_entry_id', t.metadata->>'entry_id') IS NOT NULL
+                AND h.id::text=COALESCE(t.metadata->>'handover_entry_id', t.metadata->>'entry_id'))
+               OR (COALESCE(t.metadata->>'handover_entry_id', t.metadata->>'entry_id') IS NULL
+                   AND h.entry_key=COALESCE(t.metadata->>'handover_entry_key', t.metadata->>'entry_key')))
+        WHERE t.id=ANY($1::uuid[]) AND t.source='policy_broadcast'
+    """, [r['id'] for r in rows])
+    handover_status = {r['todo_id']: r['status'] for r in handovers
+                       if r['project_key'] == _workspace_project_key_from_context(
+                           r['name'], _normalize_metadata(r['settings']))}
+    approvals = await conn.fetch("""
+        SELECT t.id AS todo_id, a.id::text AS approval_id, a.decision, a.decided_at, a.expires_at
+        FROM chat_todo_items t
+        JOIN chat_sessions s ON s.id=t.session_id
+        JOIN agent_permission_requests a ON a.id::text=t.metadata->>'approval_id'
+          AND a.tenant_id=s.tenant_id AND lower(a.requested_by)=lower(s.id::text)
+        WHERE t.id=ANY($1::uuid[]) AND t.source='expired_approval'
+    """, [r['id'] for r in rows])
+    approval_by_todo = {r['todo_id']: r for r in approvals}
+    closed = 0
+    for row in rows:
+        reason = None
+        if row['source'] == 'policy_broadcast':
+            status = handover_status.get(row['id'])
+            if status in ('resolved', 'superseded'):
+                reason = f'핸드오버 상태: {status}'
+            elif now - row['created_at'] >= timedelta(hours=POLICY_BROADCAST_EXPIRY_HOURS):
+                reason = f'정책 영향 확인 기한({POLICY_BROADCAST_EXPIRY_HOURS:g}h) 경과 — 세션 미확인, 필요하면 handover 재확인'
+        else:
+            approval = approval_by_todo.get(row['id'])
+            if approval:
+                decision = approval['decision']
+                ended_at = (approval['decided_at'] if decision not in ('pending', 'expired')
+                            else approval['decided_at'] or approval['expires_at'])
+                if ended_at and ended_at <= now - timedelta(hours=EXPIRED_APPROVAL_EXPIRY_HOURS):
+                    status = decision if decision != 'pending' else 'expired'
+                    reason = f"승인 요청 {approval['approval_id']} 상태 {status} — 기한 경과"
+        if reason:
+            meta = _normalize_metadata(row['metadata'])
+            meta['reason'] = reason
+            meta = _append_audit(meta, action='status_change', source='runner_todo_sync',
+                                 detail={'from': row['status'], 'to': 'skipped', 'reason': reason})
+            await conn.execute("""
+                UPDATE chat_todo_items SET status='skipped', metadata=$2::jsonb,
+                    updated_at=NOW(), completed_at=COALESCE(completed_at,NOW())
+                WHERE id=$1 AND status IN ('pending','in_progress')
+            """, row['id'], json.dumps(meta, ensure_ascii=False))
+            closed += 1
+    return closed
+
+
 async def sync_runner_todos(*, lookback_hours=48) -> dict:
     if not enabled():
         return {'enabled': False}
@@ -419,6 +491,7 @@ async def sync_runner_todos(*, lookback_hours=48) -> dict:
     async with get_pool().acquire() as conn:
         async with conn.transaction():
             await _lock(conn)
+            await _expire_stale_todos(conn, now)
             jobs = [dict(r) for r in await conn.fetch(
                 "SELECT job_id,chat_session_id,instruction,status,phase,updated_at,created_at FROM pipeline_jobs "
                 "WHERE chat_session_id IS NOT NULL AND (status=ANY($1::text[]) OR updated_at >= $2)",

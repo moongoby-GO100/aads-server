@@ -82,6 +82,8 @@ class Connection:
                      and t['metadata'].get(key) == value), None)
 
     async def fetch(self, sql, *args):
+        if "t.source IN ('policy_broadcast','expired_approval')" in sql:
+            return []
         if 'FROM pipeline_jobs_archive' in sql:
             ids, sid = args
             return [copy.deepcopy(j) for j in self.archived_jobs
@@ -830,3 +832,56 @@ async def test_failed_job_falls_back_to_completed_task_id(db, status, phase, ses
     todo = runner_todos(db)[parent['job_id']]
     assert todo['status'] == expected
     assert todo['metadata']['reason'] == ('후속 완료: runner-dd73a129' if expected == 'completed' else '')
+
+
+@run_async
+async def test_expiring_sources_boundaries_and_audit(monkeypatch):
+    from app.services import chat_service
+    monkeypatch.setattr(chat_service, '_workspace_project_key_from_context', lambda name, settings: name)
+    monkeypatch.setattr(sync, 'POLICY_BROADCAST_EXPIRY_HOURS', 72)
+    monkeypatch.setattr(sync, 'EXPIRED_APPROVAL_EXPIRY_HOURS', 24)
+    def todo(source, age, status='pending'):
+        return dict(id=uuid4(), source=source, status=status, created_at=NOW-timedelta(hours=age),
+                    metadata={'original': True})
+    policy_old, policy_new, resolved, superseded, other = [
+        todo('policy_broadcast', 72), todo('policy_broadcast', 71.999),
+        todo('policy_broadcast', 1), todo('policy_broadcast', 1, 'in_progress'), todo('runner_job', 100)]
+    approval_old, approval_new, missing, pending, decided = [todo('expired_approval', 1) for _ in range(5)]
+    rows = [policy_old, policy_new, resolved, superseded, approval_old, approval_new, missing, pending, decided]
+    approval_id = str(uuid4())
+    class ExpiryConnection:
+        def __init__(self):
+            self.updates = {}
+        async def fetch(self, sql, *args):
+            if 'SELECT t.*' in sql:
+                assert "t.source IN ('policy_broadcast','expired_approval')" in sql
+                assert 'FOR UPDATE OF t' in sql
+                return rows
+            if 'project_handover_entries' in sql:
+                return [dict(todo_id=row['id'], status=state, project_key='AADS', name='AADS', settings={})
+                        for row, state in ((resolved, 'resolved'), (superseded, 'superseded'))]
+            assert 'agent_permission_requests' in sql
+            return [dict(todo_id=row['id'], approval_id=approval_id, decision=state,
+                         decided_at=when, expires_at=expires)
+                    for row, state, when, expires in (
+                        (approval_old, 'expired', NOW-timedelta(hours=24), None),
+                        (approval_new, 'expired', NOW-timedelta(hours=23, minutes=59), None),
+                        (pending, 'pending', None, NOW+timedelta(hours=1)),
+                        (decided, 'approved', NOW-timedelta(hours=24), None))]
+        async def execute(self, sql, row_id, metadata):
+            assert "status='skipped'" in sql
+            self.updates[row_id] = json.loads(metadata)
+    conn = ExpiryConnection()
+    assert await sync._expire_stale_todos(conn, NOW) == 5
+    assert set(conn.updates) == {r['id'] for r in (policy_old, resolved, superseded, approval_old, decided)}
+    assert other['id'] not in conn.updates
+    assert conn.updates[policy_old['id']]['reason'] == '정책 영향 확인 기한(72h) 경과 — 세션 미확인, 필요하면 handover 재확인'
+    assert 'resolved' in conn.updates[resolved['id']]['reason']
+    assert 'superseded' in conn.updates[superseded['id']]['reason']
+    for row, state in ((approval_old, 'expired'), (decided, 'approved')):
+        reason = conn.updates[row['id']]['reason']
+        assert approval_id in reason and state in reason
+    for metadata in conn.updates.values():
+        assert metadata['original'] is True
+        assert metadata['audit'][-1]['source'] == 'runner_todo_sync'
+        assert metadata['audit'][-1]['to'] == 'skipped'
