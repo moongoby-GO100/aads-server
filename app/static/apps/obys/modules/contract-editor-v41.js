@@ -1001,6 +1001,7 @@
     render();
     if (!dialog.open) dialog.showModal();
     if (!contract && employee) refreshBankReference();
+    if (E.step === 3) loadSavedResidentPreview();
   }
   const bankFields = { bank_name: "bankName", bank_account_holder: "bankAccountHolder", bank_account_number: "bankAccountNumber" };
   function bankReferenceHtml() {
@@ -1059,6 +1060,7 @@
     E = null;
     setUrl({});
     dialog?.close();
+    dialog?.replaceChildren();
   }
   function setUrl(params) {
     const url = new URL(location.href);
@@ -1218,7 +1220,7 @@
   }
   function currentDraft() { return draftFromValues(E.values, E.target || {}); }
   function stepPreview() {
-    const html = C.contractPreviewHtml(currentDraft());
+    const html = C.contractPreviewHtml({ ...currentDraft(), ...E.residentPreview });
     return `<p class="notice">아래는 입력한 조건 그대로의 계약서입니다. 사용자 정보가 비어 있으면 저장할 때 사업자 등록정보로 채워지고, 저장 후 화면에 서버 기준 계약서가 다시 표시됩니다.</p><div class="cv41-guidance">${C.contractDraftGuidanceHtml(currentDraft())}</div><article class="cv41-paper">${html}</article>`;
   }
   function dupWarningHtml() {
@@ -1245,7 +1247,7 @@
       <div class="detail-grid">${rows.map(([k, v]) => `<div class="detail-cell"><small>${esc(k)}</small><b>${esc(v || "-")}</b></div>`).join("")}</div>
       <p class="notice"><b>${esc(next)}</b></p>${notifyHtml()}
       ${key === "signed" ? "" : `<div class="cv41-guidance">${C.contractDraftGuidanceHtml(contract)}</div>`}
-      <article class="cv41-paper">${C.contractPreviewHtml(contract)}</article>`;
+      <article class="cv41-paper">${C.contractPreviewHtml({ ...contract, ...E.residentPreview })}</article>`;
   }
   function footer(statusKey) {
     const busy = E.busy;
@@ -1375,7 +1377,13 @@
     wireWageFit(dialog.querySelector("#cv41WageNote"));
     dialog.querySelectorAll("[data-cv41-docs-open]").forEach(button => button.addEventListener("click", () => { if (E.employee) openDocs(E.employee); }));
     dialog.querySelector("[data-cv41-defaults]")?.addEventListener("click", () => { applyDefaults(false); E.dirty = true; render(); });
-    dialog.querySelectorAll("[data-cv41-go]").forEach(button => button.addEventListener("click", () => { E.step = Number(button.dataset.cv41Go); E.error = ""; render(); }));
+    dialog.querySelectorAll("[data-cv41-go]").forEach(button => button.addEventListener("click", () => {
+      E.step = Number(button.dataset.cv41Go);
+      E.error = "";
+      E.residentPreview = null;
+      render();
+      if (E.step === 3) loadSavedResidentPreview();
+    }));
     dialog.querySelector("[data-cv41-preview]")?.addEventListener("click", previewStep);
     dialog.querySelector("[data-cv41-save]")?.addEventListener("click", save);
     dialog.querySelector("[data-cv41-request]")?.addEventListener("click", requestSignature);
@@ -1593,7 +1601,34 @@
       if (overwrite || !current) E.values[key] = String(value);
     });
   }
-  function previewStep() {
+  async function fetchResidentPreview(editor, editing, entered = "") {
+    const result = await api("/contracts/resident-number-preview", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ...editor.target, contract_id: editor.contract?.id, editing, use_entered_number: Boolean(entered)
+      })
+    });
+    return {
+      contract_show_full_rrn: result.contract_show_full_rrn,
+      contract_resident_no: result.contract_show_full_rrn ? entered || result.resident_no : ""
+    };
+  }
+  async function loadSavedResidentPreview() {
+    const editor = E;
+    const contract = editor?.contract;
+    if (!contract || contract.status === "signed" || !contract.contract_show_full_rrn) return;
+    try {
+      const preview = await fetchResidentPreview(editor, false);
+      if (E !== editor || E.contract !== contract || E.step !== 3) return;
+      E.residentPreview = preview;
+    } catch (_error) {
+      if (E !== editor || E.contract !== contract || E.step !== 3) return;
+      E.error = "계약서 미리보기의 전체 주민등록번호를 불러오지 못했습니다.";
+    }
+    render();
+  }
+  async function previewStep() {
+    if (E.busy) return;
     const result = checkLocally(currentDraft());
     const gate = result.ok ? autoBlockMessage() : "";
     if (!result.ok || gate) {
@@ -1605,9 +1640,22 @@
     }
     E.error = "";
     E.missing = [];
-    E.previewed = true;
-    E.step = 2;
+    const editor = E;
+    const target = editor.target;
+    const entered = editor.values.employeeResidentNo || "";
+    editor.busy = "preview";
     render();
+    try {
+      const preview = await fetchResidentPreview(editor, true, entered);
+      if (E !== editor || E.target !== target || (E.values.employeeResidentNo || "") !== entered || E.step !== 1) return;
+      E.residentPreview = preview;
+      E.previewed = true;
+      E.step = 2;
+    } catch (_error) {
+      if (E === editor) E.error = "계약서 미리보기의 주민등록번호 표시 설정을 불러오지 못했습니다.";
+    } finally {
+      if (E === editor) { E.busy = ""; render(); }
+    }
   }
   async function save() {
     if (E.busy) return;
@@ -1635,11 +1683,13 @@
       if (Number(error.status) === 400) { E.missing = missingFromMessage(error.message); E.step = E.missing.length ? 1 : E.step; }
     } finally {
       E.busy = ""; render(); rerenderSection();
+      if (E.step === 3) loadSavedResidentPreview();
     }
   }
   function adopt(contract) {
     if (!contract) return;
     E.contract = contract;
+    E.residentPreview = null;
     E.values = valuesFromContract(contract);
     E.target = { employee_request_id: pick(contract, "employeeRequestId"), business_id: pick(contract, "businessId"), branch: pick(contract, "branch") };
     S.contracts = [contract, ...S.contracts.filter(item => item.id !== contract.id)];
@@ -1668,6 +1718,7 @@
       await handleError(error, "서명 요청");
     } finally {
       E.busy = ""; render(); rerenderSection();
+      if (E.step === 3 && !E.residentPreview) loadSavedResidentPreview();
     }
   }
   async function resendNotice() {

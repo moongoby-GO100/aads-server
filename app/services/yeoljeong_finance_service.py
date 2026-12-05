@@ -23,6 +23,7 @@ import os
 import re
 import secrets
 import shutil
+import tempfile
 import threading
 import time
 import urllib.error
@@ -6040,6 +6041,37 @@ async def reextract_identity_document(document_id: str, user: dict[str, Any]) ->
     return _onboarding_document_view(record)
 
 
+async def suggest_employee_resident_number(request_id: str, document_id: str, user: dict[str, Any]) -> str:
+    employee = await asyncio.to_thread(_resident_number_employee, request_id, user)
+    record, path = await asyncio.to_thread(get_onboarding_document, document_id, user)
+    document_request_id = str(record.get("employee_request_id") or "")
+    employee_email = str(employee.get("email") or "").strip().lower()
+    belongs_to_employee = document_request_id == request_id if document_request_id else (
+        bool(employee_email) and str(record.get("employee_email") or "").strip().lower() == employee_email
+    )
+    if not belongs_to_employee or _record_business_id(record) != _record_business_id(employee):
+        raise HTTPException(403, "해당 직원의 서류에 접근할 수 없습니다")
+    if record.get("document_type") not in identity_extract.RESIDENT_NUMBER_DOCUMENT_TYPES:
+        raise HTTPException(400, "신분증·등본·외국인등록증만 판독할 수 있습니다")
+    if record.get("deleted_at") or str(record.get("status") or "").strip().lower() in {
+        "superseded", "deleted", "rejected", "missing",
+    }:
+        raise HTTPException(409, "현재 서류만 판독할 수 있습니다")
+    try:
+        data = await asyncio.to_thread(path.read_bytes)
+    except OSError:
+        return ""
+    number = await identity_extract.suggest_resident_number(
+        data, document_type=record["document_type"], employee_name=str(employee.get("name") or ""),
+    )
+    if number:
+        await asyncio.to_thread(
+            _audit_resident_number_access, employee, user,
+            "employee.resident_number_suggested", "employee",
+        )
+    return number
+
+
 def review_onboarding_document(document_id: str, status: str, memo: str, user: dict[str, Any]) -> dict[str, Any]:
     _tenant_id(user)
     if not _is_admin(user):
@@ -7269,6 +7301,53 @@ def list_contracts(user: dict[str, Any]) -> list[dict[str, Any]]:
     return sorted(marked, key=lambda row: row.get("updated_at", ""), reverse=True)
 
 
+def contract_resident_number_preview(payload: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
+    """Return the resident number for a single unsigned contract preview."""
+    detail = "계약서 미리보기 권한이 없습니다"
+    _require_owner_path_admin(user, detail)
+    if not _is_admin(user):
+        raise HTTPException(403, detail)
+    request_id = str(payload.get("employee_request_id") or "")
+    business_id = str(payload.get("business_id") or "")
+    employee = _resident_number_employee(request_id, user)
+    if _record_business_id(employee) != business_id:
+        raise HTTPException(403, detail)
+    _require_business_for_tenant(business_id, user)
+    contract_id = str(payload.get("contract_id") or "")
+    contract = None
+    if contract_id:
+        contract = _require_hr_record(_find(_read_hr("contracts", user), contract_id), user, detail=detail)
+        if (
+            str(_contract_payload_value(contract, "employee_request_id", "employeeRequestId") or "") != request_id
+            or _record_business_id(contract) != business_id
+            or contract.get("status") == "signed"
+        ):
+            raise HTTPException(403, detail)
+    editing = payload.get("editing") is True
+    if not contract and not editing:
+        raise HTTPException(400, "미리볼 계약을 선택하십시오")
+    full = (
+        _contract_show_full_rrn(business_id, user) if editing
+        else contract.get("contract_show_full_rrn") is True
+    )
+    number = ""
+    if full and not (editing and payload.get("use_entered_number") is True):
+        if contract and contract.get("resident_no_enc"):
+            number = _contract_preview_resident_number({**contract, "contract_show_full_rrn": True}, user)
+        elif editing and employee.get("resident_no_enc"):
+            number = reveal_employee_resident_number(request_id, user)
+    return {"contract_show_full_rrn": full, "resident_no": number}
+
+
+def _contract_preview_resident_number(contract: dict[str, Any], user: dict[str, Any]) -> str:
+    ciphertext = contract.get("resident_no_enc")
+    if contract.get("contract_show_full_rrn") is not True or not ciphertext:
+        return ""
+    number = resident_number.decrypt(ciphertext)
+    _audit_resident_number_access(contract, user, "contract.resident_number_previewed", "contract")
+    return number
+
+
 def _revoke_contract_signature_request(contract: dict[str, Any]) -> None:
     """내용이 바뀐 미서명 계약의 기존 서명 링크를 죽인다. 다시 보내려면 request_contract_signature 로 새 토큰을 받는다."""
     for key in ("sign_token", "sign_token_hash", "requested_at"):
@@ -7376,6 +7455,7 @@ def save_contract(payload: dict[str, Any], user: dict[str, Any]) -> dict[str, An
     camel_number = clean.pop("employeeResidentNo", None)
     raw_number = clean.pop("employee_resident_no", camel_number)
     for key in ("resident_no", "resident_no_enc", "resident_no_masked", "residentNoMasked",
+                "contract_resident_no", "contractResidentNo",
                 "contract_show_full_rrn", "signed_snapshot", "signed_snapshot_sha256"):
         clean.pop(key, None)
     reference = _fill_contract_reference_data(clean, user)
@@ -7445,6 +7525,9 @@ def request_contract_signature(contract_id: str, user: dict[str, Any]) -> dict[s
         raise HTTPException(status_code=409, detail="서명 완료 계약서는 다시 서명 요청할 수 없습니다")
     _validate_contract_payload(contract)
     previous_status = str(contract.get("status") or "")
+    if previous_status != "requested" and contract.get("resident_no_enc"):
+        # Freeze the display setting before the signer can see or accept the contract.
+        contract["contract_show_full_rrn"] = _contract_show_full_rrn(_record_business_id(contract), user)
     contract["status"] = "requested"
     contract["sign_token"] = contract.get("sign_token") or secrets.token_urlsafe(24)
     contract["requested_at"] = _now()
@@ -7908,8 +7991,15 @@ def _bundle_item(contract: dict[str, Any], current_id: str) -> dict[str, Any]:
 
 def _signing_view(contract: dict[str, Any], user: dict[str, Any] | None) -> dict[str, Any]:
     members = [contract, *_requested_siblings(contract, _read_hr("contracts", user), only_alive=True)]
+    if user is not None:
+        # Attach the value only to this authenticated rendering response. The ledger rows stay untouched.
+        members = [
+            {**row, "contract_resident_no": number} if (number := _contract_preview_resident_number(row, user)) else row
+            for row in members
+        ]
     members.sort(key=_contract_bundle_sort_key)
     current_id = str(contract.get("id") or "")
+    contract = next(row for row in members if str(row.get("id") or "") == current_id)
     return {"contract": contract, "bundle": [_bundle_item(member, current_id) for member in members]}
 
 
@@ -8846,6 +8936,17 @@ def _enforce_contract_integrity(contract: dict[str, Any], user: dict[str, Any] |
     )
 
 
+def _write_private_contract_pdf(path: Path, data: bytes) -> None:
+    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            file.write(data)
+            file.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
 def _archive_prior_signed_pdf(contract: dict[str, Any]) -> dict[str, Any] | None:
     """덮어쓰기 직전 PDF 를 sha 이름의 사본으로 보존하고 이력 항목을 만든다. 직전 PDF 가 없으면 None."""
     prior_sha = str(contract.get("signed_pdf_sha256") or "")
@@ -8869,10 +8970,7 @@ def _archive_prior_signed_pdf(contract: dict[str, Any]) -> dict[str, Any] | None
             archive_rel = relative.with_name(f"{relative.stem}.{actual[:16]}.prev.pdf")
             archive = root / archive_rel
             if not archive.exists():
-                tmp = archive.with_name(f"{archive.name}.{secrets.token_hex(4)}.tmp")
-                tmp.write_bytes(data)
-                os.chmod(tmp, 0o600)
-                tmp.replace(archive)
+                _write_private_contract_pdf(archive, data)
             entry["path"] = str(archive_rel)
             entry["archived"] = True
             if actual != prior_sha:
@@ -8988,10 +9086,7 @@ def _store_signed_contract_pdf(
             prior.update({"replaced_at": _now(), "replaced_by_sha256": digest, "reason": reason})
             new_history.append(prior)
             contract["signed_pdf_history"] = list(contract.get("signed_pdf_history") or []) + [prior]
-        tmp = path.with_name(f"{path.name}.{secrets.token_hex(4)}.tmp")
-        tmp.write_bytes(data)
-        os.chmod(tmp, 0o600)
-        tmp.replace(path)
+        _write_private_contract_pdf(path, data)
         contract["signed_pdf_path"] = str(relative)
         contract["signed_pdf_sha256"] = digest
         contract["signed_pdf_bytes"] = len(data)
@@ -9000,7 +9095,9 @@ def _store_signed_contract_pdf(
         result = {"status": "stored", "sha256": digest, "bytes": len(data)}
     except Exception as exc:  # noqa: BLE001 — 서명은 유지하고 실패만 기록한다
         error = type(exc).__name__
-        if contract.get("contract_show_full_rrn") is not True:
+        snapshot = contract.get("signed_snapshot")
+        full = isinstance(snapshot, dict) and snapshot.get("contract_show_full_rrn") is True
+        if not full and contract.get("contract_show_full_rrn") is not True:
             error = f"{error}: {exc}"
         logger.error("signed contract pdf failed: contract=%s err=%s", contract.get("id"), error)
         contract["signed_pdf_error"] = f"{_now()} {error}"[:500]
@@ -9922,20 +10019,28 @@ def reveal_employee_resident_number(request_id: str, user: dict[str, Any]) -> st
     if not ciphertext:
         raise HTTPException(404, "등록된 주민등록번호가 없습니다")
     number = resident_number.decrypt(ciphertext)
-    def audit():
-        return _append_employment_audit(
-            tenant_id=_tenant_id(user), business_id=_record_business_id(employee), actor=_email(user),
-            action="employee.resident_number_viewed", resource_type="employee", resource_id=request_id,
-            details={}, log_name="resident_number_audit_logs",
-        )
-
-    recorded = audit() if _db_available() else _serialized_employee_write(str(employee["email"]), audit)
-    if not recorded:
-        raise HTTPException(503, "주민등록번호 조회 감사 기록을 저장할 수 없습니다")
+    _audit_resident_number_access(employee, user, "employee.resident_number_viewed", "employee")
     return number
 
 
-def update_employee_resident_number(request_id: str, value: Any, user: dict[str, Any]) -> dict[str, str]:
+def _audit_resident_number_access(
+    record: dict[str, Any], user: dict[str, Any], action: str, resource_type: str,
+) -> None:
+    def audit():
+        return _append_employment_audit(
+            tenant_id=_tenant_id(user), business_id=_record_business_id(record), actor=_email(user),
+            action=action, resource_type=resource_type, resource_id=str(record["id"]),
+            details={}, log_name="resident_number_audit_logs",
+        )
+
+    recorded = audit() if _db_available() else _serialized_employee_write("resident-number-audit", audit)
+    if not recorded:
+        raise HTTPException(503, "주민등록번호 조회 감사 기록을 저장할 수 없습니다")
+
+
+def update_employee_resident_number(
+    request_id: str, value: Any, user: dict[str, Any], *, confirmed_birth_date: Any = None,
+) -> dict[str, str]:
     employee = _resident_number_employee(request_id, user)
     number, birth = resident_number.parse(value)
     if birth > datetime.now(KST).date():
@@ -9944,6 +10049,9 @@ def update_employee_resident_number(request_id: str, value: Any, user: dict[str,
 
     def write():
         current = _resident_number_employee(request_id, user)
+        previous_birth = str(current.get("birth_date") or "")[:10]
+        if previous_birth and previous_birth != birth.isoformat() and confirmed_birth_date != previous_birth:
+            raise HTTPException(409, "기존 생년월일과 다릅니다. 직원 정보를 다시 불러와 확인하십시오")
         _write_hr_record("employee_join_requests", {
             **current, **identity, "birth_date": birth.isoformat(), "updated_at": _now(),
         }, user)
@@ -13156,7 +13264,7 @@ async def _db_contract_show_full_rrn(business_id: str) -> bool:
 
     conn = await asyncpg.connect(_db_url(), timeout=5)
     try:
-        return (await _db_contract_rrn_settings(conn)).get(business_id) is True
+        return (await _db_contract_rrn_settings(conn)).get(business_id, True) is True
     finally:
         await conn.close()
 
@@ -13164,7 +13272,7 @@ async def _db_contract_show_full_rrn(business_id: str) -> bool:
 def _contract_show_full_rrn(business_id: str, user: dict[str, Any]) -> bool:
     if _db_available():
         return _run_db(_db_contract_show_full_rrn(business_id)) is True
-    return _read_json_object("contract_rrn_settings").get(f"{_tenant_id(user)}:{business_id}") is True
+    return _read_json_object("contract_rrn_settings").get(f"{_tenant_id(user)}:{business_id}", True) is True
 
 
 async def _db_set_contract_rrn_setting(business_id: str, enabled: bool, actor: str) -> bool:
@@ -13214,7 +13322,7 @@ def get_settings(user: dict[str, Any]) -> dict[str, Any]:
     ui_settings = _canonicalize_ui_settings(ui_settings)
     rrn_settings = _read_json_object("contract_rrn_settings")
     for item in ui_settings["businesses"]:
-        item["contract_show_full_rrn"] = rrn_settings.get(f"{user.get('tenant_id', '')}:{item['id']}") is True
+        item["contract_show_full_rrn"] = rrn_settings.get(f"{user.get('tenant_id', '')}:{item['id']}", True) is True
     return {
         "settings": ui_settings,
         "meta": {
@@ -13284,7 +13392,7 @@ async def get_settings_persisted(user: dict[str, Any]) -> dict[str, Any]:
         settings = {
             "businesses": [
                 {
-                    "contract_show_full_rrn": rrn_flags.get(row["id"]) is True,
+                    "contract_show_full_rrn": rrn_flags.get(row["id"], True) is True,
                     "workplaceMode": _clean_workplace_mode(stored_modes.get(row["id"])),
                     "id": row["id"],
                     "entityType": row["entity_type"],

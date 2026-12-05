@@ -202,6 +202,13 @@
         || (/^[0-9]{6}-[0-9]\*{6}$/.test(stored) ? stored : "");
     }
 
+    function contractResidentForPreview(contract) {
+      const full = contract?.contract_show_full_rrn === true && contract.contract_resident_no;
+      if (!residentNumberIdentity(full)) return contractResidentMask(contract);
+      const digits = String(full).trim().replace("-", "");
+      return digits.slice(0, 6) + "-" + digits.slice(6);
+    }
+
     function validateContractDraft(draft) {
       const missing = [];
       const requireValue = (label, value) => {
@@ -391,7 +398,7 @@
       const signedAt = contractValue(contract, "signedAt", "signed_at");
       const signerName = contractValue(contract, "signerName", "signer_name") || employeeName;
       const employeeBirthDate = contractValue(contract, "employeeBirthDate", "employee_birth_date");
-      const residentMask = contractResidentMask(contract);
+      const residentId = contractResidentForPreview(contract);
       const employeePhone = contractValue(contract, "employeePhone", "employee_phone");
       const employeeNationality = contractValue(contract, "employeeNationality", "employee_nationality") || "대한민국";
       const bankName = contractValue(contract, "bankName", "bank_name");
@@ -415,7 +422,7 @@
             <tr>
               <th class="section-head" rowspan="4">${partyLabel}</th>
               <th>성명</th><td>${previewText(employeeName)}</td>
-              <th>${residentMask ? "주민등록번호·국적" : "생년월일·국적"}</th><td>${previewText(residentMask || employeeBirthDate)} / ${previewText(employeeNationality)}</td>
+              <th>${residentId ? "주민등록번호·국적" : "생년월일·국적"}</th><td>${previewText(residentId || employeeBirthDate)} / ${previewText(employeeNationality)}</td>
             </tr>
             <tr>
               <th>주소</th><td colspan="3">${previewText(contractValue(contract, "employeeAddress", "employee_address"))}</td>
@@ -614,7 +621,7 @@
       contractTypeLabels, employmentTaxTypeLabels, wageTypeLabels, standardContractDefaults,
       MINIMUM_HOURLY_WAGE_2026, FREELANCER_FEE_BASES, feeBasisLabels, feeRateLabels, FREELANCER_LABOR_RISK_NOTICE, feeBasisOf, feeFormula, feeWarnings, laborRiskNotice, CONTRACT_STATUS, EMPLOYMENT_TYPES,
       DELIVERY_RESTAURANT_BUSINESS_IDS, DELIVERY_RESTAURANT_PRESET, isDeliveryRestaurant, deliveryRestaurantDefaults, defaultsFor, classificationFor, FREELANCER_WAGE_TYPES, splitMonthlyWage, NON_TAX_MEAL_LIMIT, validateContractDraft, checkDraft, contractPreviewHtml, contractDraftGuidanceHtml, setBusinessResolver,
-      escapeHtml, formatMoney, today, residentNumberIdentity, contractResidentMask
+      escapeHtml, formatMoney, today, residentNumberIdentity, contractResidentMask, contractResidentForPreview
     };
     root.ObysContractCore = api;
     if (typeof module !== "undefined" && module.exports) module.exports = api;

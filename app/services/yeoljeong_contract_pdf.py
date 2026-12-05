@@ -539,6 +539,7 @@ def render_signed_contract_pdf(contract: dict[str, Any], seal: dict[str, Any] | 
 
     resident_id = obys_resident_number.masked(snapshot.get("resident_no_masked"))
     if resident_id and snapshot.get("contract_show_full_rrn") is True:
+        # Read the signed snapshot only. Keep the decrypted value local to the rendered PDF.
         resident_id = obys_resident_number.decrypt(snapshot.get("resident_no_enc"))
     identity_label = "주민등록번호·국적" if resident_id else "생년월일·국적"
     identity_value = resident_id or korean_date(snapshot.get("employee_birth_date")) or "-"

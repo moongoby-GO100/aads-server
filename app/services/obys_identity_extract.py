@@ -2,15 +2,23 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import re
+from threading import Lock
 from datetime import date, datetime
 from typing import Any
 
+from fastapi import HTTPException
+
 from app.services import obys_bankbook_extract as bb
+from app.services import obys_resident_number as resident_number
 
 DOCUMENT_TYPES = {"id_card", "resident_register"}
+RESIDENT_NUMBER_DOCUMENT_TYPES = DOCUMENT_TYPES | {"foreign_registration"}
+_PDF_RENDER_LOCK = Lock()
 # OCR 은 주민번호 구분자 "-" 를 "." "·" "," 로 읽기도 한다(운영 서류 실측 2026-11-06).
 _RRN = re.compile(r"(?<!\d)(\d{6})\s*[-–.·,]?\s*([1-8])[\d*]{6}(?!\d)")
+_NUMBER_IN_ROW = re.compile(r"(?<![0-9*Xx•●])[0-9*Xx•●]{6}[ \t]*[-–.·,]?[ \t]*[0-9*Xx•●]{7}(?![0-9*Xx•●])")
 _ADDRESS = re.compile(r"(?:(?:서울|부산|대구|인천|광주|대전|울산|세종|경기|강원|충청|전라|경상|전북|제주)[가-힣]*"
                       r"|[가-힣]{1,3}\s?(?:특별시|광역시|특별자치시|특별자치도))(?:\s+[^\n]+)")
 # 특별시는 서울 하나뿐이다. OCR 이 "서울"을 다른 글자로 읽어도(예: 서올특별시) 서울특별시로 바로잡는다.
@@ -128,3 +136,72 @@ def apply_to_record(record: dict[str, Any], result: dict[str, Any]) -> None:
     for key in ("extract_status", "extract_reason", "extract_confidence", "extracted_at", "extract_attempts", "extract_rotation"):
         record[key] = result[key]
     record["extracted_fields"] = {k: result[k] for k in ("birth_date", "address") if result.get(k)}
+
+
+def resident_number_suggestion(text: str, document_type: str, employee_name: str = "") -> str:
+    if document_type not in RESIDENT_NUMBER_DOCUMENT_TYPES:
+        return ""
+    lines = text.splitlines()
+    if document_type == "resident_register":
+        name = re.sub(r"\s+", "", employee_name)
+        if not name:
+            return ""
+        pattern = r"(?<![가-힣])" + r"\s*".join(map(re.escape, name)) + r"(?![가-힣])"
+        # A different household member can be on the next OCR line.
+        lines = [line for line in lines if re.search(pattern, line)]
+        if len(lines) != 1:
+            return ""
+    matches = {match.group() for line in lines for match in _NUMBER_IN_ROW.finditer(line)}
+    if len(matches) != 1:
+        return ""
+    digits = re.sub(r"[ \t\-–.·,]", "", matches.pop())
+    try:
+        number, birth = resident_number.parse(digits)
+    except HTTPException:
+        return ""
+    return number if birth <= datetime.now(bb.KST).date() else ""
+
+
+def _suggestion_images(data: bytes) -> tuple[bytes, bytes | None]:
+    if data.startswith(b"%PDF"):
+        # Rasterize locally using the packaged runtime dependency.
+        from pypdfium2 import PdfDocument
+
+        with _PDF_RENDER_LOCK, PdfDocument(data) as document:
+            page = document[0]
+            try:
+                bitmap = page.render(scale=min(4, 3000 / max(page.get_size())))
+                try:
+                    png = io.BytesIO()
+                    bitmap.to_pil().save(png, format="PNG")
+                    data = png.getvalue()
+                finally:
+                    bitmap.close()
+            finally:
+                page.close()
+    return bb.prepare_images(data)
+
+
+async def suggest_resident_number(data: bytes, *, document_type: str, employee_name: str = "", ocr=None) -> str:
+    """Return the suggestion only to the caller; the ordinary extraction result stays unchanged."""
+    if document_type not in RESIDENT_NUMBER_DOCUMENT_TYPES:
+        return ""
+
+    async def read() -> str:
+        images = await asyncio.to_thread(_suggestion_images, data)
+        limit = bb._env_float("OBYS_IDENTITY_MIN_CONFIDENCE", 0.5)
+        for image in images:
+            if image is None:
+                continue
+            # Keep the sensitive read on the API host, including when the ordinary OCR uses a PC agent.
+            raw = await ocr(image) if ocr else await asyncio.to_thread(bb.local_ocr_bridge.tesseract_extract, image)
+            if bb._confidence((raw or {}).get("confidence")) >= limit:
+                suggestion = resident_number_suggestion(str((raw or {}).get("text") or ""), document_type, employee_name)
+                if suggestion:
+                    return suggestion
+        return ""
+
+    try:
+        return await asyncio.wait_for(read(), timeout=bb._env_float("OBYS_IDENTITY_OCR_TIMEOUT_SEC", 45.0))
+    except Exception:
+        return ""

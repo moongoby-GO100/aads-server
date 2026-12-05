@@ -715,7 +715,10 @@ async def update_employee_resident_number(
     request_id: str, request: Request, current_user: dict = Depends(get_current_user),
 ) -> dict[str, str]:
     payload = await _private_json_object(request)
-    return await run_in_threadpool(svc.update_employee_resident_number, request_id, payload.get("resident_no"), current_user)
+    return await run_in_threadpool(
+        svc.update_employee_resident_number, request_id, payload.get("resident_no"), current_user,
+        confirmed_birth_date=payload.get("confirmed_birth_date"),
+    )
 
 
 @router.post("/employees/approved/{request_id}/resident-number/reveal")
@@ -724,6 +727,15 @@ async def reveal_employee_resident_number(
 ) -> dict[str, str]:
     number = await run_in_threadpool(svc.reveal_employee_resident_number, request_id, current_user)
     response.headers["Cache-Control"] = "private, no-store"
+    return {"resident_no": number}
+
+
+@router.post("/employees/approved/{request_id}/resident-number/suggest/{document_id}")
+async def suggest_employee_resident_number(
+    request_id: str, document_id: str, response: Response, current_user: dict = Depends(get_current_user),
+) -> dict[str, str]:
+    response.headers["Cache-Control"] = "private, no-store"
+    number = await svc.suggest_employee_resident_number(request_id, document_id, current_user)
     return {"resident_no": number}
 
 
@@ -988,6 +1000,15 @@ async def save_contract(request: Request, current_user: dict = Depends(get_curre
     return {"contract": await run_in_threadpool(svc.save_contract, payload, current_user)}
 
 
+@router.post("/contracts/resident-number-preview")
+async def contract_resident_number_preview(
+    request: Request, response: Response, current_user: dict = Depends(get_current_user),
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "private, no-store"
+    payload = await _private_json_object(request)
+    return await run_in_threadpool(svc.contract_resident_number_preview, payload, current_user)
+
+
 @router.post("/contracts/{contract_id}/request-signature")
 async def request_contract_signature(contract_id: str, current_user: dict = Depends(get_current_user)) -> dict[str, Any]:
     # 알림 실패는 200 을 유지하고 notify.status 로만 알린다.
@@ -1063,12 +1084,18 @@ async def request_contract_signature_renewal(payload: GenericPayload, current_us
 
 
 @router.get("/contracts/{contract_id}/signing-view")
-async def get_contract_signing_view_by_id(contract_id: str, current_user: dict = Depends(get_current_user)) -> dict[str, Any]:
+async def get_contract_signing_view_by_id(
+    contract_id: str, response: Response, current_user: dict = Depends(get_current_user),
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "private, no-store"
     return await run_in_threadpool(svc.get_contract_signing_view_by_id, contract_id, current_user)
 
 
 @router.get("/contracts/signing/{token}")
-async def get_contract_signing(token: str, current_user: dict = Depends(get_current_user)) -> dict[str, Any]:
+async def get_contract_signing(
+    token: str, response: Response, current_user: dict = Depends(get_current_user),
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "private, no-store"
     return await run_in_threadpool(svc.get_contract_signing_view, token, current_user)
 
 

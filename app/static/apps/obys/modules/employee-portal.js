@@ -722,8 +722,9 @@
       syncControls();
       try {
         const payload = await bridge.financeApi("/contracts/signing", { method: "POST", body: JSON.stringify(signPayload(token, sign)) });
-        const signed = payload?.contract || { ...state.contract, status: "signed" };
-        bridge?.onSigned?.(payload || { contract: signed });
+        const signed = { ...(payload?.contract || { ...state.contract, status: "signed" }) };
+        delete signed.contract_resident_no;
+        bridge?.onSigned?.({ ...payload, contract: signed });
         const notifyStatus = String(payload?.notify?.status || "");
         state.done = {
           contract: signed,
@@ -732,6 +733,7 @@
           notified: Boolean(notifyStatus) && !["failed", "skipped", "none", "disabled"].includes(notifyStatus)
         };
         state.contract = signed;
+        state.bundle = [];
         state.token = "";
         state.sign = emptySign(sign.name);
         state.screen = "done";

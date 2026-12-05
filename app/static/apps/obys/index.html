@@ -5680,9 +5680,9 @@
 
   <script src="/static/apps/obys/modules/app-config.js"></script>
   <script src="/static/apps/obys/modules/company-seal.js"></script>
-  <script src="/static/apps/obys/modules/contract-core.js?v=20261205-r1"></script>
+  <script src="/static/apps/obys/modules/contract-core.js?v=20261205-r2"></script>
   <script src="/static/apps/obys/modules/attendance-corrections.js?v=20261105-r1"></script>
-  <script src="/static/apps/obys/modules/employee-portal.js?v=20261015-r1"></script>
+  <script src="/static/apps/obys/modules/employee-portal.js?v=20261205-r2"></script>
   <script src="/static/apps/obys/modules/app-install-ping.js?v=20261105-r1" data-business-keys="yeoljeong-finance-settings-business,obys_v41_business_id"></script>
   <script>
     const STORE_KEY = "yeoljeong-finance-v1";
@@ -9559,7 +9559,7 @@
       const signedAt = contractValue(contract, "signedAt", "signed_at");
       const signerName = contractValue(contract, "signerName", "signer_name") || employeeName;
       const employeeBirthDate = contractValue(contract, "employeeBirthDate", "employee_birth_date");
-      const residentMask = window.ObysContractCore.contractResidentMask(contract);
+      const residentMask = window.ObysContractCore.contractResidentForPreview(contract);
       const employeePhone = contractValue(contract, "employeePhone", "employee_phone");
       const employeeNationality = contractValue(contract, "employeeNationality", "employee_nationality") || "대한민국";
       const bankName = contractValue(contract, "bankName", "bank_name");
@@ -9752,7 +9752,9 @@
       if (els.contractPreviewBadge) els.contractPreviewBadge.textContent = badgeText;
     }
 
-    function openContractPreviewModal(contract = null, badgeText = "입력값 기준") {
+    let contractPreviewSequence = 0;
+    async function openContractPreviewModal(contract = null, badgeText = "입력값 기준") {
+      const sequence = ++contractPreviewSequence;
       const source = contract ? contractPreviewWithCurrentReferences(contract) : contractDraftFromForm();
       const status = String(source.status || "draft");
       const resolvedBadge = contract
@@ -9764,11 +9766,35 @@
       if (els.contractPreviewModalPaper) els.contractPreviewModalPaper.innerHTML = contractPreviewHtml(source);
       if (els.contractPreviewModalBadge) els.contractPreviewModalBadge.textContent = resolvedBadge;
       els.contractPreviewModal?.classList.remove("hidden");
+      const requestId = contractValue(source, "employeeRequestId", "employee_request_id");
+      const businessId = contractValue(source, "businessId", "business_id");
+      if (!canManageOnboarding() || !requestId || !businessId || status === "signed") return;
+      const entered = contract ? "" : source.employeeResidentNo;
+      try {
+        const result = await financeApi("/contracts/resident-number-preview", {
+          method: "POST", body: JSON.stringify({
+            employee_request_id: requestId, business_id: businessId,
+            contract_id: contract?.id || els.contractForm?.dataset.editId,
+            editing: !contract, use_entered_number: Boolean(entered)
+          })
+        });
+        if (sequence !== contractPreviewSequence) return;
+        if (els.contractPreviewModalPaper) els.contractPreviewModalPaper.innerHTML = contractPreviewHtml({
+          ...source, contract_show_full_rrn: result.contract_show_full_rrn,
+          contract_resident_no: result.contract_show_full_rrn ? entered || result.resident_no : ""
+        });
+      } catch (_error) {
+        if (sequence === contractPreviewSequence && els.contractPreviewModalBadge) {
+          els.contractPreviewModalBadge.textContent = resolvedBadge + " · 전체 주민등록번호 조회 실패";
+        }
+      }
     }
 
     function closeContractPreviewModal() {
+      contractPreviewSequence++;
       document.body.classList.remove("contract-preview-printing");
       els.contractPreviewModal?.classList.add("hidden");
+      els.contractPreviewModalPaper?.replaceChildren();
     }
 
     function printContractPreview() {
@@ -9912,6 +9938,8 @@
 
     function closeContractSignModal() {
       els.contractSignModal?.classList.add("hidden");
+      els.contractSignPaper?.replaceChildren();
+      els.contractSignBundleList?.replaceChildren();
       pendingContractToSign = null;
       pendingContractBundle = [];
       contractSignatureDrawing = false;

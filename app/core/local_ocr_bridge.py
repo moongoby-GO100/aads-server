@@ -153,7 +153,7 @@ def _to_grayscale_png(data: bytes) -> bytes | None:
             image.convert("L").save(buffer, format="PNG")
             return buffer.getvalue()
     except Exception as exc:  # noqa: BLE001 — 전처리 실패는 원본으로 계속한다
-        logger.info("OCR 전처리 건너뜀 — 이미지를 열지 못했습니다: %s", exc)
+        logger.info("OCR 전처리 건너뜀 — 이미지를 열지 못했습니다: %s", type(exc).__name__)
         return None
 
 

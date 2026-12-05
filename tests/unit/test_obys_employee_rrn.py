@@ -97,7 +97,7 @@ async def test_contract_and_employee_storage_redact_plaintext(store, caplog):
     contract = saved.json()["contract"]
     assert contract["employee_birth_date"] == "1990-01-01"
     assert contract["resident_no_masked"] == MASK
-    assert contract["contract_show_full_rrn"] is False
+    assert contract["contract_show_full_rrn"] is True
     profile = (await request(OWNER, "GET", f"{BASE}/employees/approved")).json()["employees"][0]
     assert profile["birth_date"] == "1990-01-01" and profile["resident_no_masked"] == MASK
     assert "resident_no_enc" not in saved.text and "resident_no_enc" not in profile
@@ -151,7 +151,7 @@ async def test_lawful_age_checks_use_derived_birth_date(store):
 @pytest.mark.asyncio
 async def test_reveal_requires_admin_tenant_and_durable_audit(store, monkeypatch):
     monkeypatch.setenv("OBYS_LEGACY_TENANT_IDS", OTHER_TENANT)
-    assert (await request(OWNER, "PUT", DETAIL, json={"resident_no": RRN})).json()["resident_no_masked"] == MASK
+    assert (await request(OWNER, "PUT", DETAIL, json={"resident_no": RRN, "confirmed_birth_date": "1980-01-01"})).json()["resident_no_masked"] == MASK
     assert (await request(EMPLOYEE, "POST", DETAIL + "/reveal")).status_code == 403
     assert (await request(user("other@example.com", "owner", OTHER_TENANT), "POST", DETAIL + "/reveal")).status_code == 403
     for _ in range(2):
@@ -181,7 +181,7 @@ async def test_legacy_signed_snapshot_and_pdf_are_preserved(store):
                   signed_pdf_path=str(pdf), signed_pdf_sha256=pdf_hash)
     svc._write_hr_record("contracts", legacy, OWNER)
     assert (await request(OWNER, "POST", f"{BASE}/contracts", json=contract_payload(id=legacy["id"]))).status_code == 409
-    assert (await request(OWNER, "PUT", DETAIL, json={"resident_no": RRN})).status_code == 200
+    assert (await request(OWNER, "PUT", DETAIL, json={"resident_no": RRN, "confirmed_birth_date": "1980-01-01"})).status_code == 200
     assert (await request(OWNER, "POST", f"{BASE}/contracts", json=contract_payload(employee_resident_no=""))).status_code == 200
     assert svc._find(svc._read_file_rows("contracts"), legacy["id"]) == legacy
     assert hashlib.sha256(pdf.read_bytes()).hexdigest() == pdf_hash
