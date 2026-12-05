@@ -3191,14 +3191,14 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
     # ── 미디어/생성 ──────────────────────────────────────────────────────────
     "generate_image": {
         "name": "generate_image",
-        "description": "이미지 생성. gpt-image-2, imagen-4.0-*, gemini-3.1-flash-image-preview, genspark-image-ui 라우팅 문자열을 인식한다. genspark_ui는 로그인된 Browser Bridge/PC Agent 세션으로 생성·다운로드·서버저장 큐를 만든다.",
+        "description": "이미지 생성. gpt-image-2, imagen-4.0-*, gemini-3.1-flash-image-preview, genspark-image-ui 라우팅 문자열을 인식한다. 구독 경로는 codex-gpt-image-2 또는 agy-nano-banana-2를 model_id에 지정한다. genspark_ui는 로그인된 Browser Bridge/PC Agent 세션으로 생성·다운로드·서버저장 큐를 만든다.",
         "input_schema": {
             "type": "object",
             "properties": {
                 "prompt": {"type": "string", "description": "이미지 생성 프롬프트"},
-                "size": {"type": "string", "default": "1024x1024"},
-                "model_id": {"type": "string", "description": "선택 모델 (예: gpt-image-2, imagen-4.0-generate-001)"},
-                "provider": {"type": "string", "description": "선택 provider (openai/google/gemini/genspark_ui)"},
+                "size": {"type": "string", "default": "1024x1024", "description": "구독 모델은 auto 또는 정사각형 구도(1024x1024)를 지원하며 실제 픽셀 크기는 생성 결과를 따릅니다."},
+                "model_id": {"type": "string", "description": "선택 모델 (예: gpt-image-2, codex-gpt-image-2, agy-nano-banana-2)"},
+                "provider": {"type": "string", "description": "선택 provider (openai/google/gemini/genspark_ui/codex/antigravity)"},
                 "session_id": {"type": "string", "description": "요청 채팅 세션 ID"},
                 "browser_work_key": {"type": "string", "description": "Genspark UI 자동화용 Browser Bridge 업무 키"},
                 "target_url": {"type": "string", "description": "Genspark agent/chat URL"},

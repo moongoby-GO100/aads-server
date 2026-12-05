@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from app.core.db_pool import get_pool
+from app.core.subscription_image import SUBSCRIPTION_IMAGE_MODELS
 from app.services import cli_model_autoreg
 from app.services.model_registry import (
     DEFAULT_HIDDEN_PROVIDERS,
@@ -157,6 +158,8 @@ async def _seed_media_models(conn) -> None:
           ('stability','stable-diffusion-xl','Stable Diffusion XL','stable-diffusion','media_image','stable-diffusion-xl',false,'manual'),
           ('gemini','gemini-2.5-flash-image','Nano Banana','gemini-image','media_image','gemini-2.5-flash-image',true,'manual'),
           ('gemini','gemini-3.1-flash-image-preview','Nano Banana 2','gemini-image','media_image','gemini-3.1-flash-image-preview',true,'manual'),
+          ('codex','codex-gpt-image-2','Codex GPT Image 2 (구독)','gpt-image','media_image','codex-gpt-image-2',true,'manual'),
+          ('antigravity','agy-nano-banana-2','Antigravity Nano Banana 2 (구독)','nano-banana','media_image','agy-nano-banana-2',true,'manual'),
           ('gemini','gemini-3-pro-image-preview','Nano Banana Pro','gemini-image','media_image','gemini-3-pro-image-preview',true,'manual'),
           ('google','imagen-4.0-generate-001','Imagen 4.0','imagen','media_image','imagen-4.0-generate-001',true,'manual'),
           ('google','imagen-4.0-fast-generate-001','Imagen 4 Fast','imagen','media_image','imagen-4.0-fast-generate-001',true,'manual'),
@@ -212,6 +215,8 @@ async def _seed_media_models(conn) -> None:
           ('image','kling','kling-v2',70,true,false,'Kling v2 text-to-image','system'),
           ('image','kling','kling-v2-1',71,true,false,'Kling v2.1 text-to-image','system'),
           ('image','kling','kling-v2-new',72,true,false,'Kling v2 image-to-image','system'),
+          ('image','codex','codex-gpt-image-2',90,true,false,'Codex 구독 로그인 필요. 텍스트 기반 이미지 생성','system'),
+          ('image','antigravity','agy-nano-banana-2',91,true,false,'Antigravity 구독 로그인 필요. 텍스트 기반 이미지 생성','system'),
           ('video','runway','gen-4-turbo',10,true,false,'Gen-4 Turbo','system'),
           ('video','kling','kling-2.0',20,true,false,'Kling 2.0','system'),
           ('video','kling','kling-v2',21,true,false,'Kling v2 text/image-to-video','system'),
@@ -483,7 +488,9 @@ async def list_llm_models(
     models = [row for row in models if row["provider"] not in DEFAULT_HIDDEN_PROVIDERS]
     # 기본값은 full 이다. 관리 화면 등 기존 호출부의 응답을 바꾸지 않는다.
     if str(view or "").strip().lower() == "selector":
-        models = _slim_for_selector(models)
+        models = _slim_for_selector([
+            row for row in models if row["model_id"] not in SUBSCRIPTION_IMAGE_MODELS
+        ])
     return {"models": models, "total": len(models)}
 
 

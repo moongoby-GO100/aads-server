@@ -119,6 +119,7 @@ _STDERR_READ_TIMEOUT_SEC = float(os.getenv("CLAUDE_RELAY_STDERR_READ_TIMEOUT_SEC
 
 # AADS-191B: lease registry — 세션별 슬롯 점유 현황 추적 (운영 가시성)
 _DRAINING = False
+_SUBSCRIPTION_IMAGE_PATH = "/subscription-image"
 _PROCESS_STARTED_AT = time.time()
 _LEASE_REGISTRY = {}  # lease_id -> {relay, session_id, started_at, proc_pid, cli_model}
 _LEASE_ID_COUNTER = 0
@@ -358,7 +359,7 @@ class _SemaphoreLease:
             acquire_task = asyncio.ensure_future(self._semaphore.acquire())
             try:
                 await asyncio.wait_for(asyncio.shield(acquire_task), timeout=min(1.0, remaining))
-            except asyncio.TimeoutError:
+            except (TimeoutError, asyncio.CancelledError) as exc:
                 # wait_for가 timeout 시 acquire_task는 shield로 살아있음.
                 # 이미 acquire 성공 직후일 수 있으므로 callback에서 release 보장.
                 def _release_if_acquired(task):
@@ -369,6 +370,8 @@ class _SemaphoreLease:
                             pass
                 acquire_task.add_done_callback(_release_if_acquired)
                 acquire_task.cancel()
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
                 await asyncio.sleep(0.05)
                 continue
             if _DRAINING:
@@ -3656,6 +3659,71 @@ def _reject_if_draining():
         )
 
 
+async def handle_subscription_image(request):
+    # Host runtime sync may install this entry point ahead of the full checkout.
+    try:
+        from app.core.subscription_image import (
+            IMAGE_LEASE_WAIT,
+            IMAGE_PROMPT_MAX_BYTES,
+            SUBSCRIPTION_IMAGE_MODELS,
+            SubscriptionImageError,
+        )
+        from scripts import subscription_image_relay
+    except ImportError as exc:
+        logger.warning("subscription_image_module_unavailable module=%s", exc.name)
+        return web.json_response({"error": "NOT_CONFIGURED"}, status=503)
+
+    if request.content_length is not None and request.content_length > 8 * IMAGE_PROMPT_MAX_BYTES:
+        return web.json_response({"error": "INVALID_INPUT"}, status=413)
+    try:
+        model_id, prompt, square = subscription_image_relay.validate_request(await request.json())
+    except ValueError:
+        return web.json_response({"error": "INVALID_INPUT"}, status=400)
+    provider = SUBSCRIPTION_IMAGE_MODELS[model_id]
+    agy_sem = _get_antigravity_semaphore() if provider == "antigravity" else None
+    agy_held = False
+
+    def is_connected():
+        transport = request.transport
+        return transport is not None and not transport.is_closing()
+
+    try:
+        deadline = asyncio.get_running_loop().time() + IMAGE_LEASE_WAIT
+        if agy_sem is not None:
+            await asyncio.wait_for(agy_sem.acquire(), timeout=IMAGE_LEASE_WAIT)
+            agy_held = True
+        async with _SemaphoreLease(
+            _semaphore, deadline - asyncio.get_running_loop().time(), provider, "",
+        ) as lease:
+            if not is_connected():
+                return web.Response(status=499)
+            binary = CODEX_BIN if provider == "codex" else _resolve_antigravity_binary()
+            data, mime, width, height = await subscription_image_relay.generate(
+                model_id, binary, prompt, square, lease, is_connected,
+            )
+            return web.Response(body=data, content_type=mime, headers={
+                "X-Image-Width": str(width), "X-Image-Height": str(height),
+                "Cache-Control": "no-store",
+            })
+    except TimeoutError:
+        return web.json_response({"error": "RELAY_BUSY"}, status=503)
+    except ConnectionResetError:
+        return web.Response(status=499)
+    except SubscriptionImageError as exc:
+        status = {
+            "NOT_CONFIGURED": 503, "SUBSCRIPTION_AUTH_REQUIRED": 401,
+            "SUBSCRIPTION_LIMIT": 429, "SUBSCRIPTION_TIMEOUT": 504,
+        }.get(exc.code, 502)
+        logger.info("subscription_image_failed provider=%s code=%s", provider, exc.code)
+        return web.json_response({"error": exc.code}, status=status)
+    except OSError as exc:
+        logger.warning("subscription_image_io_failed provider=%s type=%s", provider, type(exc).__name__)
+        return web.json_response({"error": "PROVIDER_UNAVAILABLE"}, status=502)
+    finally:
+        if agy_held:
+            agy_sem.release()
+
+
 async def handle_drain(request):
     global _DRAINING
     _DRAINING = request.path == "/admin/drain"
@@ -3960,7 +4028,7 @@ def _relay_secret_ok(request):
 async def relay_secret_middleware(request, handler):
     if request.path != "/health" and not _relay_secret_ok(request):
         return web.json_response({"error": "invalid relay secret"}, status=403)
-    if request.path in {"/stream", "/codex-stream", "/antigravity-stream"}:
+    if request.path in {"/stream", "/codex-stream", "/antigravity-stream", _SUBSCRIPTION_IMAGE_PATH}:
         _reject_if_draining()
     return await handler(request)
 
@@ -4244,6 +4312,7 @@ def create_app():
     app.router.add_post("/stream", handle_stream)
     app.router.add_post("/codex-stream", handle_codex_stream)
     app.router.add_post("/antigravity-stream", handle_antigravity_stream)
+    app.router.add_post(_SUBSCRIPTION_IMAGE_PATH, handle_subscription_image)
     app.router.add_get("/antigravity-models", handle_antigravity_models)
     app.router.add_get("/codex-models", handle_codex_models)
     app.router.add_get("/health", handle_health)

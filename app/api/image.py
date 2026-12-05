@@ -86,7 +86,7 @@ class GalleryDeleteRequest(BaseModel):
 @router.post("/generate", dependencies=[Depends(require_internal_admin)])
 async def generate_image(req: ImageRequest):
     """채팅창에서 이미지 생성"""
-    logger.info("image_generate_request reference_images=%s model_id=%s aspect_ratio=%s image_size=%s", req.reference_images, req.model_id, req.aspect_ratio, req.image_size)
+    logger.info("image_generate_request reference_count=%s", len(req.reference_images or []))
     if not req.prompt.strip():
         raise HTTPException(status_code=400, detail="프롬프트를 입력하세요")
     try:

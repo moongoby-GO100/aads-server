@@ -32,6 +32,19 @@ from urllib.parse import urlparse
 import httpx
 import logging
 
+from app.core.subscription_image import (
+    IMAGE_CLI_TIMEOUT,
+    IMAGE_LEASE_WAIT,
+    IMAGE_MAX_BYTES,
+    IMAGE_MAX_EDGE,
+    IMAGE_MAX_PIXELS,
+    IMAGE_PROMPT_MAX_BYTES,
+    IMAGE_RELAY_ERRORS,
+    SUBSCRIPTION_IMAGE_MODELS,
+    SUBSCRIPTION_IMAGE_PATH,
+    SubscriptionImageError,
+)
+
 try:
     from app.config import settings as app_settings
 except Exception:
@@ -58,6 +71,7 @@ IMAGE_MODELS = (
     "kling-v2-1",
     "kling-v2-new",
     "genspark-image-ui",
+    *SUBSCRIPTION_IMAGE_MODELS,
 )
 VIDEO_MODELS = (
     "sora-2",
@@ -134,6 +148,8 @@ def _canonical_media_model_id(model_id: str) -> str:
         "genspark-video": "genspark-video-ui",
         "genspark_video_ui": "genspark-video-ui",
     }
+    if normalized in SUBSCRIPTION_IMAGE_MODELS:
+        return normalized
     return aliases.get(normalized, str(model_id or "").strip())
 
 
@@ -259,6 +275,8 @@ def _classify_provider_exception(exc: BaseException) -> tuple[str, dict[str, Any
         if exc.reason:
             extra_gemini["moderation_categories"] = [exc.reason[:40]]
         return "MODERATION_BLOCKED", extra_gemini
+    if isinstance(exc, SubscriptionImageError):
+        return exc.code, {}
     body = getattr(exc, "body", None)
     err: Mapping[str, Any] = {}
     if isinstance(body, Mapping):
@@ -457,6 +475,8 @@ class MediaGenerationService:
         lowered = model.lower()
         if _is_openai_image_model(lowered):
             return {"kind": "image", "provider": "openai", "model_id": model}
+        if lowered in SUBSCRIPTION_IMAGE_MODELS:
+            return {"kind": "image", "provider": SUBSCRIPTION_IMAGE_MODELS[lowered], "model_id": lowered}
         if _is_imagen_4_model(lowered):
             return {"kind": "image", "provider": "google", "model_id": model}
         if lowered in {"gemini-3.1-flash-image-preview", "gemini-3-pro-image-preview", "gemini-2.5-flash-image"}:
@@ -562,11 +582,13 @@ class MediaGenerationService:
                       ON models.provider = pref.provider
                      AND (models.model_id = pref.model_id OR models.execution_model_id = pref.model_id)
                     WHERE pref.route_key = $1
+                      AND ($1 <> 'image' OR pref.is_default OR pref.model_id <> ALL($2::text[]))
                     ORDER BY pref.is_default DESC, pref.is_enabled DESC,
                              pref.display_order ASC, pref.updated_at DESC NULLS LAST
                     LIMIT 1
                     """,
                     route_key,
+                    list(SUBSCRIPTION_IMAGE_MODELS),
                 )
                 return _normalize_job_row(row) if row else None
         except Exception:
@@ -624,6 +646,10 @@ class MediaGenerationService:
             return True
         if normalized in {"genspark_ui", "genspark", "genspark_web"}:
             return True
+        if normalized in SUBSCRIPTION_IMAGE_MODELS.values():
+            from app.services.model_selector import _load_relay_shared_secret
+
+            return bool(_load_relay_shared_secret())
         if normalized == "openai":
             return bool(_secret_value(self.settings, "OPENAI_API_KEY"))
         if normalized == "google":
@@ -736,6 +762,21 @@ class MediaGenerationService:
         normalized_kind = "image" if kind == "edit_image" else str(kind or "").strip()
         requested_model = _canonical_media_model_id(model_id or "")
         requested_provider = str(provider or "").strip().lower()
+        if requested_model in SUBSCRIPTION_IMAGE_MODELS:
+            subscription_provider = SUBSCRIPTION_IMAGE_MODELS[requested_model]
+            route_pref = await self._fetch_route_preference(kind, subscription_provider, requested_model)
+            enabled = self._db_route_enabled(route_pref)
+            supported = kind == "image" and requested_provider in {"", subscription_provider}
+            configured = self._provider_configured(subscription_provider)
+            availability, reason = "available", ""
+            if not enabled:
+                availability, reason = "disabled", "이미지 라우팅 설정에서 이 구독 모델이 비활성화되어 있습니다."
+            elif not supported:
+                availability, reason = "adapter_unavailable", "이 구독 모델은 지정된 공급자의 이미지 생성 전용입니다."
+            elif not configured:
+                availability, reason = "not_configured", IMAGE_RELAY_ERRORS["NOT_CONFIGURED"]
+            return MediaRoute(kind, subscription_provider, requested_model, configured, supported,
+                              enabled, availability, "explicit", reason)
         explicit_request = bool(requested_model or requested_provider)
         source = "explicit" if explicit_request else "fallback"
         enabled = True
@@ -851,7 +892,8 @@ class MediaGenerationService:
             availability = "adapter_unavailable"
         else:
             availability = "available"
-        if not explicit_request and kind == "image" and availability != "available" and availability != "disabled":
+        if (not explicit_request and kind == "image" and requested_model not in SUBSCRIPTION_IMAGE_MODELS
+                and availability not in {"available", "disabled"}):
             for fallback_provider, fallback_model in (
                 ("google", "imagen-4.0-generate-001"),
                 ("google", "imagen-4.0-fast-generate-001"),
@@ -886,6 +928,8 @@ class MediaGenerationService:
 
     def _route_supported(self, kind: str, provider: str, model_id: str) -> bool:
         model_id = _canonical_media_model_id(model_id)
+        if model_id in SUBSCRIPTION_IMAGE_MODELS:
+            return kind == "image" and provider == SUBSCRIPTION_IMAGE_MODELS[model_id]
         if kind == "image":
             if provider == "pc_local":
                 return True
@@ -2285,6 +2329,8 @@ class MediaGenerationService:
                 )
         try:
             if route.source in {"explicit", "db_default"}:
+                if route.model_id in SUBSCRIPTION_IMAGE_MODELS and (browser_work_key or target_url):
+                    raise SubscriptionImageError("INVALID_INPUT")
                 result = await self._generate_image_with_route(prompt, size, route, aspect_ratio=aspect_ratio, image_size=image_size, reference_images=reference_images)
             else:
                 from app.services.image_service import image_service
@@ -2298,6 +2344,8 @@ class MediaGenerationService:
                 "model_id": route.model_id,
                 "size": size,
             }
+            if route.model_id in SUBSCRIPTION_IMAGE_MODELS:
+                metadata.update(width=result["width"], height=result["height"])
             result, metadata, result_path = self._externalize_media_result(
                 job_id=str(job.get("job_id") or ""),
                 kind="image",
@@ -2340,6 +2388,20 @@ class MediaGenerationService:
         image_size: str | None = None,
         reference_images: list[str] | None = None,
     ) -> dict[str, Any]:
+        if route.model_id in SUBSCRIPTION_IMAGE_MODELS:
+            if (reference_images or image_size or size not in {"auto", "1024x1024"}
+                    or aspect_ratio not in {None, "", "1:1"}):
+                raise SubscriptionImageError(
+                    "INVALID_INPUT", "구독 모델은 텍스트만 받으며 크기는 auto 또는 정사각형 구도만 선택할 수 있습니다.",
+                )
+            try:
+                if len(prompt.encode()) > IMAGE_PROMPT_MAX_BYTES:
+                    raise SubscriptionImageError("INVALID_INPUT", "구독 이미지 프롬프트는 12,000바이트까지 지원합니다.")
+            except UnicodeEncodeError:
+                raise SubscriptionImageError("INVALID_INPUT") from None
+            return await self._generate_subscription_image(
+                route.model_id, prompt, square=(size == "1024x1024" or aspect_ratio == "1:1"),
+            )
         sanitized = _sanitize_prompt(prompt)
         if route.provider == "openai":
             return await self._generate_openai_image(
@@ -2355,6 +2417,66 @@ class MediaGenerationService:
         if route.provider == "gemini":
             return await self._generate_gemini_native_image(sanitized, prompt, route.model_id, aspect_ratio=aspect_ratio, image_size=image_size, reference_images=reference_images)
         raise ValueError(route.reason or "provider unavailable")
+
+    async def _generate_subscription_image(self, model_id: str, prompt: str, *, square: bool) -> dict[str, Any]:
+        from app.services.model_selector import _CLAUDE_RELAY_URL, _load_relay_shared_secret
+
+        secret = _load_relay_shared_secret()
+        if not secret:
+            raise SubscriptionImageError("NOT_CONFIGURED")
+        timeout = IMAGE_LEASE_WAIT + IMAGE_CLI_TIMEOUT + 10
+        expected_types = {".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp"}
+        try:
+            async with (
+                asyncio.timeout(timeout),
+                httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=5), trust_env=False) as client,
+                client.stream(
+                    "POST", _CLAUDE_RELAY_URL.rstrip("/") + SUBSCRIPTION_IMAGE_PATH,
+                    headers={"X-Claude-Relay-Secret": secret, "Accept-Encoding": "identity"},
+                    json={"model_id": model_id, "prompt": prompt, "square": square},
+                ) as response,
+            ):
+                if response.headers.get("content-encoding", "identity").lower() != "identity":
+                    raise SubscriptionImageError("PROVIDER_UNAVAILABLE")
+                if response.status_code != 200:
+                    if response.status_code == 403:
+                        raise SubscriptionImageError("RELAY_AUTH_FAILED")
+                    if response.status_code in {404, 405}:
+                        raise SubscriptionImageError("NOT_CONFIGURED")
+                    error_body = bytearray()
+                    async for chunk in response.aiter_bytes(4096):
+                        if len(error_body) + len(chunk) > 4096:
+                            break
+                        error_body.extend(chunk)
+                    error = _as_dict(error_body.decode(errors="replace")).get("error")
+                    if isinstance(error, str) and error in IMAGE_RELAY_ERRORS:
+                        raise SubscriptionImageError(error)
+                    default = {503: "RELAY_BUSY", 504: "SUBSCRIPTION_TIMEOUT"}
+                    raise SubscriptionImageError(default.get(response.status_code, "PROVIDER_UNAVAILABLE"))
+                data = bytearray()
+                async for chunk in response.aiter_bytes(64 * 1024):
+                    if len(data) + len(chunk) > IMAGE_MAX_BYTES:
+                        raise SubscriptionImageError("SUBSCRIPTION_ARTIFACT_INVALID")
+                    data.extend(chunk)
+                mime = response.headers.get("content-type", "")
+                if expected_types.get(_sniff_image_ext(data)) != mime:
+                    raise SubscriptionImageError("SUBSCRIPTION_ARTIFACT_INVALID")
+                try:
+                    width = int(response.headers.get("X-Image-Width", "0"))
+                    height = int(response.headers.get("X-Image-Height", "0"))
+                except ValueError:
+                    raise SubscriptionImageError("SUBSCRIPTION_ARTIFACT_INVALID") from None
+                if (min(width, height) <= 0 or max(width, height) > IMAGE_MAX_EDGE
+                        or width * height > IMAGE_MAX_PIXELS or (square and width != height)):
+                    raise SubscriptionImageError("SUBSCRIPTION_ARTIFACT_INVALID")
+        except (TimeoutError, httpx.TimeoutException):
+            raise SubscriptionImageError("SUBSCRIPTION_TIMEOUT") from None
+        except httpx.HTTPError:
+            raise SubscriptionImageError("PROVIDER_UNAVAILABLE") from None
+        return {
+            "url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}",
+            "width": width, "height": height,
+        }
 
     @staticmethod
     def _openai_image_size(size: str | None, aspect_ratio: str | None) -> str:

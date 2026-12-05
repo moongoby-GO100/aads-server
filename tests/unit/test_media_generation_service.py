@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
+import sqlite3
 import sys
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
+from PIL import Image
 
 from app.services.media_generation_service import MediaGenerationService, _is_public_http_url
 
@@ -94,6 +99,190 @@ class _Conn:
 
 def _settings(openai_key: str = "", google_key: str = ""):
     return SimpleNamespace(OPENAI_API_KEY=openai_key, GOOGLE_API_KEY=google_key)
+
+
+def _mock_subscription_http(monkeypatch, handler):
+    from app.services import media_generation_service as media
+
+    monkeypatch.setattr(media, "httpx", SimpleNamespace(
+        AsyncClient=partial(httpx.AsyncClient, transport=httpx.MockTransport(handler)),
+        Timeout=httpx.Timeout,
+        TimeoutException=httpx.TimeoutException,
+        HTTPError=httpx.HTTPError,
+    ))
+
+
+@pytest.mark.parametrize("entrypoint", ["api", "tool"])
+@pytest.mark.parametrize("model_id,provider,mime,fmt", [
+    ("codex-gpt-image-2", "codex", "image/png", "PNG"),
+    ("agy-nano-banana-2", "antigravity", "image/jpeg", "JPEG"),
+])
+async def test_subscription_image_request_saves_native_artifact(
+    model_id, provider, mime, fmt, entrypoint, monkeypatch, tmp_path,
+):
+    from app.api import image
+    from app.services import media_generation_service as media
+    from app.services.tool_executor import ToolExecutor
+
+    conn = _Conn()
+    # An alias or another handler's provider must never take over these model IDs.
+    conn.model_routes[model_id] = {"provider": "openai", "execution_model_id": "gpt-image-2"}
+    svc = MediaGenerationService(settings_obj=_settings("paid-key"), pool_provider=lambda: _Pool(conn))
+    monkeypatch.setenv("CLAUDE_RELAY_SHARED_SECRET", "fixture-secret")
+    monkeypatch.setenv("AADS_MEDIA_STATIC_DIR", str(tmp_path))
+    monkeypatch.setattr(image, "media_generation_service", svc)
+    monkeypatch.setattr(media, "media_generation_service", svc)
+    fixture = io.BytesIO()
+    Image.new("RGB", (16, 16), "red").save(fixture, format=fmt)
+
+    def relay(request):
+        assert request.url.path == "/subscription-image"
+        assert request.headers["X-Claude-Relay-Secret"] == "fixture-secret"
+        assert json.loads(request.content) == {"model_id": model_id, "prompt": "A red square", "square": True}
+        return httpx.Response(200, content=fixture.getvalue(), headers={
+            "content-type": mime, "X-Image-Width": "16", "X-Image-Height": "16",
+        })
+
+    _mock_subscription_http(monkeypatch, relay)
+    fields = {"prompt": "A red square", "model_id": model_id}
+    if entrypoint == "tool":
+        result = await ToolExecutor._generate_image(None, {**fields, "session_id": "test-session"})
+    else:
+        result = await image.generate_image(image.ImageRequest(**fields))
+    assert result["model_id"] == model_id and result["provider"] == provider
+    assert result["status"] == "succeeded" and result["width"] == result["height"] == 16
+    assert result["url"] == f"/api/v1/image/gallery/{result['job_id']}/image"
+    job = conn.rows[result["job_id"]]
+    assert job["status"] == "succeeded" and job["result_metadata"]["width"] == 16
+    assert Path(job["result_path"]).read_bytes() == fixture.getvalue()
+
+
+@pytest.mark.parametrize("model_id", ["codex-gpt-image-2", "agy-nano-banana-2"])
+@pytest.mark.parametrize("status,error", [
+    (401, "SUBSCRIPTION_AUTH_REQUIRED"), (429, "SUBSCRIPTION_LIMIT"),
+    (504, "SUBSCRIPTION_TIMEOUT"), (403, "RELAY_AUTH_FAILED"),
+    (503, "RELAY_BUSY"), (502, "SUBSCRIPTION_ARTIFACT_INVALID"),
+    (404, "NOT_CONFIGURED"), (503, "NOT_CONFIGURED"),
+])
+async def test_explicit_subscription_relay_failure_never_falls_back(model_id, status, error, monkeypatch):
+    conn = _Conn()
+    conn.default_routes["image"] = {"provider": "openai", "model_id": "gpt-image-2"}
+    svc = MediaGenerationService(settings_obj=_settings("paid-key"), pool_provider=lambda: _Pool(conn))
+    monkeypatch.setenv("CLAUDE_RELAY_SHARED_SECRET", "fixture-secret")
+    called = []
+
+    def relay(request):
+        called.append(json.loads(request.content)["model_id"])
+        if status == 404:
+            return httpx.Response(status, text="404: Not Found")
+        return httpx.Response(status, json={"error": error})
+
+    async def paid(*args, **kwargs):
+        pytest.fail("subscription failure invoked a paid image API")
+
+    monkeypatch.setattr(svc, "_generate_openai_image", paid)
+    _mock_subscription_http(monkeypatch, relay)
+    result = await svc.generate_image("text", model_id=model_id)
+    assert called == [model_id]
+    assert result["status"] == "failed" and result["error_code"] == error
+    assert conn.rows[result["job_id"]]["model_id"] == model_id
+
+
+@pytest.mark.parametrize("kwargs,error", [
+    ({"size": "1536x1024"}, "INVALID_INPUT"),
+    ({"aspect_ratio": "16:9"}, "INVALID_INPUT"),
+    ({"image_size": "2K"}, "INVALID_INPUT"),
+    ({"reference_images": ["data:image/png;base64,invalid"]}, "INVALID_INPUT"),
+    ({"target_url": "https://example.com"}, "INVALID_INPUT"),
+    ({"provider": "openai"}, "PROVIDER_UNAVAILABLE"),
+])
+async def test_subscription_rejects_unsupported_options_before_relay(kwargs, error, monkeypatch):
+    svc = MediaGenerationService(settings_obj=_settings("paid-key"), pool_provider=lambda: _Pool(_Conn()))
+    monkeypatch.setenv("CLAUDE_RELAY_SHARED_SECRET", "fixture-secret")
+
+    async def unexpected(*args, **kwargs):
+        pytest.fail("unsupported input reached a provider")
+
+    monkeypatch.setattr(svc, "_generate_subscription_image", unexpected)
+    monkeypatch.setattr(svc, "_generate_openai_image", unexpected)
+    result = await svc.generate_image("text", model_id="codex-gpt-image-2", **kwargs)
+    assert result["status"] == "failed" and result["error_code"] == error
+
+
+async def test_subscription_respects_disabled_route_and_stays_out_of_edit(monkeypatch):
+    conn = _Conn()
+    conn.route_preferences[("image", "antigravity", "agy-nano-banana-2")] = {"is_enabled": False}
+    svc = MediaGenerationService(settings_obj=_settings("paid-key"), pool_provider=lambda: _Pool(conn))
+    monkeypatch.setenv("CLAUDE_RELAY_SHARED_SECRET", "fixture-secret")
+    result = await svc.generate_image("text", model_id="agy-nano-banana-2")
+    assert result["error_code"] == "MODEL_DISABLED"
+    edit = await svc.resolve_route("edit_image", model_id="agy-nano-banana-2")
+    assert not edit.supported
+
+
+async def test_subscription_seeds_only_image_and_preserves_admin_settings():
+    from app.api.llm_models import _seed_media_models
+
+    with sqlite3.connect(":memory:") as db:
+        db.executescript("""
+            CREATE TABLE llm_models (
+                provider, model_id, display_name, family, category, execution_model_id, is_active,
+                discovery_source, PRIMARY KEY (provider, model_id)
+            );
+            CREATE TABLE model_routing_preferences (
+                route_key, provider, model_id, display_order, is_enabled, is_default, notes, updated_by,
+                PRIMARY KEY (route_key, provider, model_id)
+            );
+            INSERT INTO model_routing_preferences VALUES
+                ('image', 'openai', 'gpt-image-2', 1, true, true, 'admin default', 'settings_ui');
+        """)
+
+        class Connection:
+            async def execute(self, query):
+                if "AS seed(" in query:
+                    # SQLite uses a CTE to name the columns of a VALUES table.
+                    head, values_and_conflict = query.split("FROM (", 1)
+                    values, alias = values_and_conflict.split(") AS seed(", 1)
+                    columns, conflict = alias.split(")", 1)
+                    query = f"WITH seed({columns}) AS ({values}) {head} FROM seed WHERE TRUE {conflict}"
+                db.execute(query)
+
+        await _seed_media_models(Connection())
+        models = ("codex-gpt-image-2", "agy-nano-banana-2")
+        assert db.execute(
+            "SELECT route_key, is_enabled, is_default FROM model_routing_preferences WHERE model_id IN (?, ?)",
+            models,
+        ).fetchall() == [("image", 1, 0), ("image", 1, 0)]
+        assert db.execute(
+            "SELECT category FROM llm_models WHERE model_id IN (?, ?)", models,
+        ).fetchall() == [("media_image",), ("media_image",)]
+        db.execute("""
+            UPDATE model_routing_preferences SET display_order=2, is_enabled=false, updated_by='settings_ui'
+            WHERE model_id = 'codex-gpt-image-2'
+        """)
+        await _seed_media_models(Connection())
+        assert db.execute("""
+            SELECT model_id, display_order, is_enabled, updated_by FROM model_routing_preferences
+            WHERE model_id = 'codex-gpt-image-2' OR (route_key = 'image' AND is_default)
+            ORDER BY model_id
+        """).fetchall() == [
+            ("codex-gpt-image-2", 2, 0, "settings_ui"), ("gpt-image-2", 1, 1, "settings_ui"),
+        ]
+
+
+async def test_chat_selector_omits_subscription_image_models(monkeypatch):
+    from app.api import llm_models
+
+    async def registered(**kwargs):
+        return [
+            {"provider": "codex", "model_id": "codex-gpt-image-2", "is_active": True},
+            {"provider": "antigravity", "model_id": "agy-nano-banana-2", "is_active": True},
+            {"provider": "codex", "model_id": "gpt-5.6-sol", "is_active": True},
+        ]
+
+    monkeypatch.setattr(llm_models, "list_registered_models", registered)
+    response = await llm_models.list_llm_models(view="selector")
+    assert [row["model_id"] for row in response["models"]] == ["gpt-5.6-sol"]
 
 
 def test_ceo_model_strings_are_recognized():
@@ -1171,8 +1360,6 @@ def _coro(value):
 
 
 # ── edit_image: image_data / image_url / quality ──────────────────────────────
-
-import httpx  # noqa: E402
 
 import app.services.media_generation_service as mgs  # noqa: E402
 
