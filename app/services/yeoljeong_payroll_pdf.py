@@ -52,7 +52,7 @@ _MINUTE_FIELDS = WORK_SUMMARY_FIELDS[1:]
 _ITEM_AMOUNT_LIMIT = 10**12
 _MAX_ITEMS = 30
 _MAX_MONTH_MINUTES = 31 * 24 * 60
-_RRN_PATTERN = re.compile(r"\d{6}\s*[-–]?\s*[1-8]\d{6}")
+_RRN_PATTERN = re.compile(r"\d{6}\s*[-–]?\s*\d{7}")
 
 
 class PayrollPdfError(RuntimeError):
@@ -386,6 +386,8 @@ def payroll_items_errors(statement: dict[str, Any]) -> list[str]:
     except PayrollItemError as exc:
         return [str(exc)]
     errors: list[str] = []
+    if _RRN_PATTERN.search(str(statement.get("memo") or "")):
+        errors.append("메모에 주민등록번호 형식의 값을 입력할 수 없습니다")
     gross = _int(statement.get("gross_pay"))
     pay = items.get("pay_items")
     if pay:
@@ -539,6 +541,11 @@ def _wage_sections(statement: dict[str, Any]) -> list[dict[str, Any]]:
         ("성명", _text(statement.get("employee_name"))),
         ("사원번호", _text(statement.get("employee_no") or statement.get("employee_request_id"))),
     ]
+    from app.services import obys_resident_number
+
+    resident_id = obys_resident_number.masked(statement.get("resident_no_masked"))
+    if resident_id:
+        identity.append(("주민등록번호", resident_id))
     if _birth_date(statement):
         identity.append(("생년월일", _birth_date(statement)))
     identity += [("지점", _text(statement.get("branch"))), ("임금지급일", _text(statement.get("pay_date")))]

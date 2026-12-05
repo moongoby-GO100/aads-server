@@ -3870,8 +3870,8 @@
                 <label>연락처
                   <input name="phone" placeholder="010-0000-0000">
                 </label>
-                <label>생년월일
-                  <input name="birthDate" type="date">
+                <label>주민등록번호
+                  <input name="residentNo" type="password" inputmode="numeric" maxlength="14" autocomplete="off" placeholder="000000-0000000">
                 </label>
                 <label class="span-2">주소
                   <input name="address" placeholder="근로계약서에 자동 반영할 주소">
@@ -4112,8 +4112,8 @@
                 <label>근로자 연락처
                   <input name="employeePhone" inputmode="tel" placeholder="010-0000-0000" required>
                 </label>
-                <label>근로자 생년월일
-                  <input name="employeeBirthDate" type="date" required>
+                <label>근로자 주민등록번호
+                  <input name="employeeResidentNo" type="password" inputmode="numeric" maxlength="14" autocomplete="off" placeholder="000000-0000000">
                 </label>
                 <label class="span-2">근로자 주소
                   <input name="employeeAddress" placeholder="주민등록상 주소 또는 실제 거주지" required>
@@ -5680,6 +5680,7 @@
 
   <script src="/static/apps/obys/modules/app-config.js"></script>
   <script src="/static/apps/obys/modules/company-seal.js"></script>
+  <script src="/static/apps/obys/modules/contract-core.js?v=20261205-r1"></script>
   <script src="/static/apps/obys/modules/attendance-corrections.js?v=20261105-r1"></script>
   <script src="/static/apps/obys/modules/employee-portal.js?v=20261015-r1"></script>
   <script src="/static/apps/obys/modules/app-install-ping.js?v=20261105-r1" data-business-keys="yeoljeong-finance-settings-business,obys_v41_business_id"></script>
@@ -8687,7 +8688,7 @@
         return `
           <tr>
             <td>${escapeHtml(String(request.requested_at || request.updated_at || "-").slice(0, 10))}</td>
-            <td>${escapeHtml(request.name || "-")}<br><span class="muted">${escapeHtml(request.email_masked || request.email || "")}</span></td>
+            <td>${escapeHtml(request.name || "-")}<br><span class="muted">${escapeHtml(request.email_masked || request.email || "")}</span>${canManageOnboarding() && request.resident_no_masked ? `<br><span class="muted">${escapeHtml(window.ObysContractCore.contractResidentMask(request))}</span>` : ""}</td>
             <td>${escapeHtml(request.branch || "-")}</td>
             <td><span class="badge ${statusClass}">${escapeHtml(status)}</span></td>
             <td class="num" style="display:flex; gap:6px; justify-content:flex-end">
@@ -8889,7 +8890,7 @@
         return `
           <tr>
             <td>${escapeHtml(item.payroll_month || item.period || "-")}<br><span class="muted">지급 ${escapeHtml(item.pay_date || item.payDate || "-")}</span></td>
-            <td>${escapeHtml(item.employee_name || item.employeeName || "-")}<br><span class="muted">${escapeHtml(item.employee_email_masked || item.employee_email || item.employeeEmail || "")}</span></td>
+            <td>${escapeHtml(item.employee_name || item.employeeName || "-")}<br><span class="muted">${escapeHtml(item.employee_email_masked || item.employee_email || item.employeeEmail || "")}</span>${item.resident_no_masked ? `<br><span class="muted">주민등록번호 ${escapeHtml(window.ObysContractCore.contractResidentMask(item))}</span>` : ""}</td>
             <td>${escapeHtml(item.branch || "-")}<br><span class="muted">${escapeHtml(employmentTaxTypeLabels[employmentTaxType] || item.employment_tax_label || "-")}</span></td>
             <td class="num">${item.gross_pay == null && item.grossPay == null ? "미집계" : formatMoney(item.gross_pay ?? item.grossPay)}<br><span class="muted">과세 ${item.taxable_pay == null && item.taxablePay == null ? "미집계" : formatMoney(item.taxable_pay ?? item.taxablePay)} · 비과세 식대 ${item.non_tax_meal_allowance == null && item.nonTaxMealAllowance == null ? "미집계" : formatMoney(item.non_tax_meal_allowance ?? item.nonTaxMealAllowance)}</span><br><span class="muted">실지급 ${item.net_pay == null && item.netPay == null ? "미집계" : formatMoney(item.net_pay ?? item.netPay)}</span></td>
             <td><span class="badge ${status[1]}">${escapeHtml(status[0])}</span></td>
@@ -9013,7 +9014,6 @@
         employeeEmail: employee.email || "",
         employeeAddress: employee.address || "",
         employeePhone: employee.phone || "",
-        employeeBirthDate: employee.birth_date || employee.birthDate || "",
         employeeNationality: employee.nationality || "대한민국",
         bankName: employee.bank_name || employee.bankName || "",
         bankAccountHolder: employee.bank_account_holder || employee.bankAccountHolder || employee.name || "",
@@ -9023,6 +9023,12 @@
         onboardingDocumentSummary: employee.onboarding_document_summary || employee.onboardingDocumentSummary || "",
         branch: employee.branch || ""
       };
+      if (form.employeeResidentNo && (overwrite || !form.dataset.residentNoMasked)) {
+        if (overwrite) form.employeeResidentNo.value = "";
+        form.dataset.employeeBirthDate = employee.birth_date || employee.birthDate || "";
+        form.dataset.residentNoMasked = window.ObysContractCore.contractResidentMask(employee);
+        form.employeeResidentNo.placeholder = form.dataset.residentNoMasked || "000000-0000000";
+      }
       Object.entries(fields).forEach(([name, value]) => {
         const input = form[name];
         if (!input || !value) return;
@@ -9321,7 +9327,9 @@
         employeeRequestId: String(data.employeeRequestId || "").trim(),
         employeeAddress: String(data.employeeAddress || "").trim(),
         employeePhone: String(data.employeePhone || "").trim(),
-        employeeBirthDate: String(data.employeeBirthDate || "").trim(),
+        employeeResidentNo: String(data.employeeResidentNo || "").trim(),
+        employeeBirthDate: els.contractForm.dataset.employeeBirthDate || "",
+        residentNoMasked: els.contractForm.dataset.residentNoMasked || "",
         employeeNationality: String(data.employeeNationality || "").trim(),
         bankName: String(data.bankName || "").trim(),
         bankAccountHolder: String(data.bankAccountHolder || "").trim(),
@@ -9388,7 +9396,9 @@
       requireValue("직원명", draft.employeeName);
       requireValue("직원 이메일", draft.employeeEmail);
       requireValue("근로자 연락처", draft.employeePhone);
-      requireValue("근로자 생년월일", draft.employeeBirthDate);
+      const residentIdentity = window.ObysContractCore.residentNumberIdentity(draft.employeeResidentNo);
+      if (draft.employeeResidentNo && !residentIdentity) throw new Error("주민등록번호 13자리와 생년월일을 확인하십시오.");
+      requireValue("근로자 주민등록번호", residentIdentity || draft.residentNoMasked);
       requireValue("근로자 주소", draft.employeeAddress);
       requireValue("사업자/지점", draft.businessId && draft.branch);
       requireValue("계약 작성일", draft.contractDate);
@@ -9396,8 +9406,9 @@
       requireValue("사업자등록번호", draft.employerRegistrationNo);
       requireValue("대표자", draft.employerRepresentative);
       requireValue("사용자 주소", draft.employerAddress);
-      if (draft.employeeBirthDate) {
-        const birthDate = new Date(`${draft.employeeBirthDate}T00:00:00`);
+      const birth = residentIdentity?.birthDate || draft.employeeBirthDate;
+      if (birth) {
+        const birthDate = new Date(`${birth}T00:00:00`);
         const referenceDate = new Date(`${draft.startDate || draft.contractDate || today()}T00:00:00`);
         if (Number.isNaN(birthDate.getTime()) || birthDate > referenceDate) throw new Error("근로자 생년월일을 확인하십시오.");
         let age = referenceDate.getFullYear() - birthDate.getFullYear();
@@ -9548,6 +9559,7 @@
       const signedAt = contractValue(contract, "signedAt", "signed_at");
       const signerName = contractValue(contract, "signerName", "signer_name") || employeeName;
       const employeeBirthDate = contractValue(contract, "employeeBirthDate", "employee_birth_date");
+      const residentMask = window.ObysContractCore.contractResidentMask(contract);
       const employeePhone = contractValue(contract, "employeePhone", "employee_phone");
       const employeeNationality = contractValue(contract, "employeeNationality", "employee_nationality") || "대한민국";
       const bankName = contractValue(contract, "bankName", "bank_name");
@@ -9571,7 +9583,7 @@
             <tr>
               <th class="section-head" rowspan="4">${partyLabel}</th>
               <th>성명</th><td>${previewText(employeeName)}</td>
-              <th>생년월일·국적</th><td>${previewText(employeeBirthDate)} / ${previewText(employeeNationality)}</td>
+              <th>${residentMask ? "주민등록번호·국적" : "생년월일·국적"}</th><td>${previewText(residentMask || employeeBirthDate)} / ${previewText(employeeNationality)}</td>
             </tr>
             <tr>
               <th>주소</th><td colspan="3">${previewText(contractValue(contract, "employeeAddress", "employee_address"))}</td>
@@ -9709,6 +9721,7 @@
         fillBlank("employeeAddress", "employee_address", employee.address || "");
         fillBlank("employeePhone", "employee_phone", employee.phone || "");
         fillBlank("employeeBirthDate", "employee_birth_date", employee.birth_date || employee.birthDate || "");
+        fillBlank("residentNoMasked", "resident_no_masked", employee.resident_no_masked || "");
         fillBlank("employeeNationality", "employee_nationality", employee.nationality || "대한민국");
         fillBlank("bankName", "bank_name", employee.bank_name || employee.bankName || "");
         fillBlank("bankAccountHolder", "bank_account_holder", employee.bank_account_holder || employee.bankAccountHolder || employee.name || "");
@@ -10004,6 +10017,9 @@
 
     function clearContractForm() {
       delete els.contractForm.dataset.editId;
+      delete els.contractForm.dataset.employeeBirthDate;
+      delete els.contractForm.dataset.residentNoMasked;
+      els.contractForm.employeeResidentNo.placeholder = "000000-0000000";
       els.contractForm.reset();
       if (els.contractEditBadge) {
         els.contractEditBadge.textContent = "신규 작성";
@@ -10024,7 +10040,10 @@
       els.contractForm.employeeEmail.value = contract.employeeEmail || contract.employee_email || "";
       els.contractForm.employeeAddress.value = contract.employeeAddress || contract.employee_address || "";
       els.contractForm.employeePhone.value = contract.employeePhone || contract.employee_phone || "";
-      els.contractForm.employeeBirthDate.value = contract.employeeBirthDate || contract.employee_birth_date || "";
+      els.contractForm.employeeResidentNo.value = "";
+      els.contractForm.dataset.employeeBirthDate = contract.employeeBirthDate || contract.employee_birth_date || "";
+      els.contractForm.dataset.residentNoMasked = window.ObysContractCore.contractResidentMask(contract);
+      els.contractForm.employeeResidentNo.placeholder = els.contractForm.dataset.residentNoMasked || "000000-0000000";
       els.contractForm.employeeNationality.value = contract.employeeNationality || contract.employee_nationality || "대한민국";
       els.contractForm.bankName.value = contract.bankName || contract.bank_name || "";
       els.contractForm.bankAccountHolder.value = contract.bankAccountHolder || contract.bank_account_holder || "";
@@ -15132,6 +15151,11 @@
         return;
       }
       const user = authSession?.user || {};
+      const residentNo = form.residentNo.value.trim();
+      if (residentNo && !window.ObysContractCore.residentNumberIdentity(residentNo)) {
+        showToast("주민등록번호 13자리와 생년월일을 확인하십시오.");
+        return;
+      }
       const body = {
         name: form.name.value.trim(),
         email: form.email.value.trim() || user.email || "",
@@ -15139,7 +15163,7 @@
         branch: joinBranchFor(form.businessId?.value || "", form.branch.value),
         phone: form.phone.value.trim(),
         address: form.address.value.trim(),
-        birth_date: form.birthDate.value,
+        resident_no: residentNo,
         nationality: form.nationality.value.trim() || "대한민국",
         memo: form.memo.value.trim()
       };
@@ -17573,7 +17597,7 @@
               employee_email: next.employeeEmail,
               employee_address: next.employeeAddress,
               employee_phone: next.employeePhone,
-              employee_birth_date: next.employeeBirthDate,
+              employee_resident_no: next.employeeResidentNo,
               employee_nationality: next.employeeNationality,
               bank_name: next.bankName,
               bank_account_holder: next.bankAccountHolder,
@@ -17635,9 +17659,8 @@
           const saved = payload.contract;
           state.contracts = [saved, ...(state.contracts || []).filter(item => item.id !== saved.id)];
         } else {
-          if (!state.contracts) state.contracts = [];
-          if (target) Object.assign(target, next);
-          else state.contracts.push(next);
+          showToast("관리자 계정으로 로그인한 뒤 계약서를 저장하십시오.");
+          return;
         }
         saveState();
         clearContractForm();

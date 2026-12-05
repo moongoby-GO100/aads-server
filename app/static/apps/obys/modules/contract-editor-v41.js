@@ -76,7 +76,7 @@
     { g: "employee", name: "employeeName", label: "직원명", type: "text" },
     { g: "employee", name: "employeeEmail", label: "직원 이메일", type: "text", readonly: true },
     { g: "employee", name: "employeePhone", label: "근로자 연락처", type: "text" },
-    { g: "employee", name: "employeeBirthDate", label: "근로자 생년월일", type: "date" },
+    { g: "employee", name: "employeeResidentNo", label: "근로자 주민등록번호", type: "password" },
     { g: "employee", name: "employeeAddress", label: "근로자 주소", type: "text" },
     { g: "employee", name: "employeeNationality", label: "국적", type: "text" },
     { g: "employee", name: "foreignWorker", label: "외국인 근로자", type: "select", options: () => [["false", "해당 없음"], ["true", "외국인 근로자"]] },
@@ -127,10 +127,10 @@
     return pair ? pair[0] : field.label;
   }
   const EMPLOYER_MEAL_NOTE = "회사가 식사를 제공하면 현금 식대는 비과세가 안 됩니다";
-  const PASS_THROUGH = ["bankAccountMasked", "healthCertificateValidUntil", "onboardingDocumentSummary", "amendsContractId"];
+  const PASS_THROUGH = ["employeeBirthDate", "residentNoMasked", "bankAccountMasked", "healthCertificateValidUntil", "onboardingDocumentSummary", "amendsContractId"];
   // 추천값이 없는 필수값의 안내. 생년월일·주소·임금은 추정하지 않는다(시급제 최저시급만 버튼으로 제안).
   const NO_SUGGEST_HINT = {
-    employeeBirthDate: "입사서류(신분증·주민등록등본)나 직원에게 확인해 입력하십시오.",
+    employeeResidentNo: "13자리를 입력하십시오. 등록된 번호를 사용할 때는 비워 두십시오.",
     employeeAddress: "입사서류(주민등록등본)나 직원에게 확인해 입력하십시오.",
     wage: "실제 임금을 직접 입력하십시오."
   };
@@ -444,7 +444,7 @@
       workplaceSizeCategory: v.workplaceSizeCategory, startDate: v.startDate, contractDate: v.contractDate, endDate: v.endDate,
       term: E.auto.term, probation: E.auto.probation, payPeriod: E.auto.payPeriod, payDay: E.auto.payDay, payMethod: E.auto.payMethod,
       sched: E.sched && E.sched.days.length ? E.sched : null, weeklyMinutesFallback: AUTO.parseWeeklyText(v.weeklyHours) || 0,
-      jobDescription: v.jobDescription, savedPayDate: v.payDate, savedPayMethod: v.payMethod, birthDate: v.employeeBirthDate, healthCertificateValidUntil: v.healthCertificateValidUntil,
+      jobDescription: v.jobDescription, savedPayDate: v.payDate, savedPayMethod: v.payMethod, birthDate: v.employeeResidentNo ? C.residentNumberIdentity(v.employeeResidentNo)?.birthDate : v.employeeBirthDate, healthCertificateValidUntil: v.healthCertificateValidUntil,
       splitMonthlyWage: C.splitMonthlyWage
     };
   }
@@ -657,6 +657,7 @@
       employeeEmail: employee.email || "",
       employeePhone: employee.phone || "",
       employeeBirthDate: employee.birth_date || "",
+      residentNoMasked: C.contractResidentMask(employee),
       employeeAddress: employee.address || "",
       employeeNationality: employee.nationality || "대한민국",
       foreignWorker: "false",
@@ -679,7 +680,7 @@
   function valuesFromContract(contract) {
     const values = {};
     [...FIELDS.map(f => f.name), ...PASS_THROUGH].forEach(name => {
-      const value = pick(contract, name);
+      const value = name === "employeeResidentNo" ? "" : pick(contract, name);
       values[name] = name === "foreignWorker" ? String(value === true || value === "true") : String(value ?? "");
     });
     normalizeFreelancerFee(values);
@@ -723,7 +724,9 @@
   /** 서버로 보낼 본문 — 기존 화면과 같은 snake_case. 비운 사용자 정보는 서버가 사업자 등록정보로 채운다. */
   function payloadFromDraft(draft, contractId) {
     const body = { id: contractId || null };
-    Object.entries(draft).forEach(([key, value]) => { body[snake(key)] = value; });
+    Object.entries(draft).forEach(([key, value]) => {
+      if (key !== "residentNoMasked" && key !== "employeeBirthDate") body[snake(key)] = value;
+    });
     body.memo = "V4.1 현재 관리자 화면 계약 작성";
     return body;
   }
@@ -1109,7 +1112,7 @@
     const latest = employee ? contractsOf(employee)[0] : null;
     const extractionGaps = (employee?.onboarding_documents || []).filter(item => item.extract_status === "needs_review" && ["bankbook", "id_card", "resident_register"].includes(item.document_type));
     const extractionHints = extractionGaps.map(item => `${item.document_type === "bankbook" ? "통장사본 계좌 확인 필요" : "신분증 판독 실패"} — <button class="btn" type="button" data-cv41-reextract="${esc(item.id)}" data-extract-kind="${item.document_type === "bankbook" ? "bankbook" : "identity"}">재판독</button> 또는 직접 입력`).join("<br>");
-    const gaps = employee ? [["연락처", employee.phone], ["생년월일", employee.birth_date], ["주소", employee.address]].filter(([, v]) => !v).map(([k]) => k) : [];
+    const gaps = employee ? [["연락처", employee.phone], ["주민등록번호", employee.resident_no_masked], ["주소", employee.address]].filter(([, v]) => !v).map(([k]) => k) : [];
     return `
       <p class="notice">승인된 입사요청만 계약 대상이 됩니다. 한 직원이 여러 점포에서 일하면 점포(사업자)마다 따로 계약합니다.</p>
       <div class="form-field"><label for="cv41Employee">계약할 승인 직원</label><select id="cv41Employee" class="field"><option value="">직원을 고르십시오</option>${options}</select></div>
@@ -1139,7 +1142,10 @@
       control = `<textarea class="field" rows="3" ${common} ${disabled}>${esc(value)}</textarea>`;
     } else {
       const type = field.type === "number" ? 'type="number" inputmode="numeric" min="0" step="1"' : `type="${field.type}"`;
-      control = `<input class="field" ${type} ${common} value="${esc(value)}" ${disabled}>`;
+      const residentField = field.name === "employeeResidentNo";
+      const mask = residentField ? C.contractResidentMask(E.values) : "";
+      const attributes = residentField ? `inputmode="numeric" maxlength="14" autocomplete="off" placeholder="${esc(mask || "000000-0000000")}"` : "";
+      control = `<input class="field" ${type} ${common} value="${esc(residentField ? "" : value)}" ${disabled} ${attributes}>`;
     }
     const scopeButton = field.name === "freelancerScope" && scopePresetEditable()
       ? '<button class="btn primary" type="button" data-cv41-restaurant-scope>배달식당 운영관리 기본안 넣기</button>' : "";
@@ -1197,7 +1203,9 @@
       employee,
       target: { employee_request_id: pick(original, "employeeRequestId"), business_id: pick(original, "businessId"), branch: pick(original, "branch") },
       contract: null,
-      values: { ...valuesFromContract(original), amendsContractId: String(original.id), contractDate: C.today(),
+      values: { ...valuesFromContract(original),
+        residentNoMasked: C.contractResidentMask(employee), employeeBirthDate: employee?.birth_date || "",
+        amendsContractId: String(original.id), contractDate: C.today(),
         startDate: String(pick(original, "startDate")), endDate: String(pick(original, "endDate")) },
       step: 1,
       dirty: true
@@ -1272,6 +1280,8 @@
     return !readOnly() && E.values.contractType === "freelancer" && (!E.contract || E.contract.status === "draft");
   }
   function wire() {
+    const residentField = dialog.querySelector("#cv41_employeeResidentNo");
+    if (residentField && !readOnly()) residentField.value = E.values.employeeResidentNo || "";
     dialog.querySelector("[data-cv41-restaurant-scope]")?.addEventListener("click", () => {
       if (!scopePresetEditable()) return;
       if (String(E.values.freelancerScope || "").trim() && !confirm("기존 업무범위를 배달식당 운영관리 기본안으로 교체하시겠습니까?")) return;
@@ -1397,7 +1407,6 @@
       case "workplace": return E.target?.branch ? from(`${businessName(E.target.business_id)} ${E.target.branch}`, "근무 지점") : null;
       case "employeeName": return from(employee.name, "가입 정보");
       case "employeePhone": return from(employee.phone, "가입 정보");
-      case "employeeBirthDate": return from(employee.birth_date, "입사서류");
       case "employeeAddress": return from(employee.address, "입사서류");
       case "employeeNationality": return from("대한민국", "기본값");
       case "employerName": return from(business.trade_name || business.tradeName || business.name, "사업자 등록정보");
@@ -1485,7 +1494,7 @@
       const action = suggestion
         ? `<button class="btn" type="button" data-cv41-suggest="${esc(name)}">추천값 넣기</button> <small>${esc(suggestion.note)}: ${esc(shortText(suggestion.value))}</small>`
         : name
-          ? `<button class="btn" type="button" data-cv41-focus="${esc(name)}">직접 입력</button> <small>${esc(NO_SUGGEST_HINT[name] || "추천값이 없습니다. 직접 입력하십시오.")}</small>${(name === "employeeBirthDate" || name === "employeeAddress") && E?.employee ? ' <button class="btn" type="button" data-cv41-docs-open>입사서류 확인</button>' : ""}`
+          ? `<button class="btn" type="button" data-cv41-focus="${esc(name)}">직접 입력</button> <small>${esc(NO_SUGGEST_HINT[name] || "추천값이 없습니다. 직접 입력하십시오.")}</small>${(name === "employeeResidentNo" || name === "employeeAddress") && E?.employee ? ' <button class="btn" type="button" data-cv41-docs-open>입사서류 확인</button>' : ""}`
           : "";
       return `<li><b>${esc(label)}</b> ${action}</li>`;
     }).join("");

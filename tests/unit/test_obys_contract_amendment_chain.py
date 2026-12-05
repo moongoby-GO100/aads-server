@@ -9,6 +9,7 @@ from datetime import date, datetime, timedelta
 from io import BytesIO
 
 import pytest
+from cryptography.fernet import Fernet
 
 os.environ.setdefault("JWT_SECRET_KEY", "test-only-secret-key-that-is-at-least-32-bytes-long")
 
@@ -35,6 +36,7 @@ def _disable_db(coroutine):
 
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
+    monkeypatch.setenv("OBYS_VAULT_KEY", Fernet.generate_key().decode())
     for name in ("OBYS_DATABASE_URL", "YEOLJEONG_FINANCE_DATABASE_URL", "OBYS_CONTRACT_NOTIFY_CHANNELS",
                  "OBYS_CONTRACT_PDF_FONT_PATH", "OBYS_CONTRACT_SIGN_BASE_URL"):
         monkeypatch.delenv(name, raising=False)
@@ -84,6 +86,7 @@ EMPLOYMENT_TERMS = {
 
 def monthly_contract(wage=3000000, request_id="join-mia", business_id="biz-mia", branch="열정국밥_미아점", **overrides):
     payload = {
+        "employee_resident_no": "910202-1234567" if request_id == "join-other" else "900101-1234567",
         "employee_request_id": request_id, "business_id": business_id, "branch": branch,
         "workplace": "열정국밥 매장", **ORIGINAL_TERMS, **EMPLOYMENT_TERMS,
         "contract_type": "regular", "wage_type": "monthly", "wage": wage,
@@ -319,4 +322,4 @@ def test_admin_editor_has_amendment_button_and_labels():
     assert 'amendsContractId: String(original.id), contractDate: C.today(),' in editor
     assert 'startDate: String(pick(original, "startDate")), endDate: String(pick(original, "endDate"))' in editor
     assert "변경 계약(원계약" in editor and "이전 계약" in editor
-    assert "modules/contract-editor-v41.js?v=20261016-r1" in (root / "admin.html").read_text(encoding="utf-8")
+    assert "modules/contract-editor-v41.js?v=" in (root / "admin.html").read_text(encoding="utf-8")

@@ -7,6 +7,7 @@ import os
 from io import BytesIO
 
 import pytest
+from cryptography.fernet import Fernet
 
 pytest.importorskip("fastapi", reason="운영 이미지 의존 — scripts/run_unit_tests.sh 로 실행")
 
@@ -32,6 +33,7 @@ def _disable_db(coroutine):
 
 @pytest.fixture()
 def record(tmp_path, monkeypatch):
+    monkeypatch.setenv("OBYS_VAULT_KEY", Fernet.generate_key().decode())
     for name in ("OBYS_DATABASE_URL", "YEOLJEONG_FINANCE_DATABASE_URL", "OBYS_CONTRACT_NOTIFY_CHANNELS", "OBYS_CONTRACT_PDF_FONT_PATH"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("OBYS_UPLOAD_ROOT", str(tmp_path / "upload-root"))
@@ -50,6 +52,7 @@ def record(tmp_path, monkeypatch):
 
 def _payload(**overrides):
     payload = {
+        "employee_resident_no": "900101-1234567",
         "employee_request_id": "join-mia", "business_id": "biz-mia", "branch": "열정국밥_미아점",
         "contract_type": "regular", "employment_tax_type": "four_insurance",
         "start_date": "2026-07-22", "contract_date": "2026-07-22", "wage_type": "monthly",

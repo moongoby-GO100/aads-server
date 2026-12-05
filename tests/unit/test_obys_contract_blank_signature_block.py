@@ -10,6 +10,7 @@ from io import BytesIO
 from pathlib import Path
 
 import pytest
+from cryptography.fernet import Fernet
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
@@ -37,6 +38,7 @@ def _disable_db(coroutine):
 
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
+    monkeypatch.setenv("OBYS_VAULT_KEY", Fernet.generate_key().decode())
     for name in ("OBYS_DATABASE_URL", "YEOLJEONG_FINANCE_DATABASE_URL", "OBYS_CONTRACT_NOTIFY_CHANNELS",
                  "OBYS_CONTRACT_PDF_FONT_PATH", "OBYS_CONTRACT_SIGN_BASE_URL"):
         monkeypatch.delenv(name, raising=False)
@@ -180,6 +182,7 @@ def test_floor_constants_are_defined():
 # --- 2. 단건·묶음 서명 경로 -------------------------------------------------------------------
 def _contract_payload(**overrides):
     payload = {
+        "employee_resident_no": "900101-1234567",
         "employee_request_id": "join-mia", "business_id": "biz-mia", "branch": "열정국밥_미아점",
         "contract_type": "regular", "employment_tax_type": "four_insurance",
         "start_date": "2026-07-22", "contract_date": "2026-07-22", "wage_type": "monthly",

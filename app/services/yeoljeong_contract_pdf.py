@@ -535,6 +535,13 @@ def render_signed_contract_pdf(contract: dict[str, Any], seal: dict[str, Any] | 
 
     contract_type = str(snapshot.get("contract_type") or "")
     freelancer = is_freelancer_snapshot(snapshot)
+    from app.services import obys_resident_number
+
+    resident_id = obys_resident_number.masked(snapshot.get("resident_no_masked"))
+    if resident_id and snapshot.get("contract_show_full_rrn") is True:
+        resident_id = obys_resident_number.decrypt(snapshot.get("resident_no_enc"))
+    identity_label = "주민등록번호·국적" if resident_id else "생년월일·국적"
+    identity_value = resident_id or korean_date(snapshot.get("employee_birth_date")) or "-"
     party = "수급인" if freelancer else "서약자" if contract_type == "confidentiality" else "근로자"
     consent = snapshot.get("signature_consent") if isinstance(snapshot.get("signature_consent"), dict) else {}
     audit = snapshot.get("signature_audit") if isinstance(snapshot.get("signature_audit"), dict) else {}
@@ -542,7 +549,7 @@ def render_signed_contract_pdf(contract: dict[str, Any], seal: dict[str, Any] | 
         [para("사용자", label), para("상호", label), cell("employer_name", "열정국밥"), para("대표자", label), cell("employer_representative")],
         ["", para("사업자등록번호", label), cell("employer_registration_no"), para("연락처", label), cell("employer_phone")],
         ["", para("주소", label), cell("employer_address"), "", ""],
-        [para(party, label), para("성명", label), cell("employee_name"), para("생년월일·국적", label), para(f"{korean_date(snapshot.get('employee_birth_date')) or '-'} / {snapshot.get('employee_nationality') or '대한민국'}")],
+        [para(party, label), para("성명", label), cell("employee_name"), para(identity_label, label), para(f"{identity_value} / {snapshot.get('employee_nationality') or '대한민국'}")],
         ["", para("주소", label), cell("employee_address"), "", ""],
         ["", para("연락처", label), para("비공개"), para("이메일", label), para(snapshot.get("employee_email_masked") or _mask_email(snapshot.get("employee_email") or ""))],
         ["", para("정산계좌" if freelancer else "급여계좌", label), para(" / ".join(str(x) for x in [snapshot.get("bank_name"), snapshot.get("bank_account_number") or snapshot.get("bank_account_masked"), "예금주 " + str(snapshot["bank_account_holder"]) if snapshot.get("bank_account_holder") else ""] if x) or "미등록"), "", ""],

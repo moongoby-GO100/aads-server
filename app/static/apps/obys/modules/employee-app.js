@@ -165,6 +165,7 @@
       month,
       title: /^\d{4}-\d{2}$/.test(month) ? `${month.slice(0, 4)}년 ${Number(month.slice(5))}월 급여` : "급여명세",
       payDate: clean(row?.pay_date),
+      residentMask: /^[0-9]{6}-[0-9]\*{6}$/.test(row?.resident_no_masked) ? row.resident_no_masked : "",
       gross: won(pick("gross_pay")),
       deductions: won(pick("total_deductions")),
       net: won(pick("net_pay")),
@@ -656,7 +657,7 @@
       else if (app.errors.payroll) body = errorBox(app.errors.payroll);
       else if (!rows.length) body = '<div class="em-empty"><b>아직 발행된 급여명세가 없습니다.</b><p>관리자가 명세를 확정하면 여기에 표시됩니다. 지급일이 지났는데 보이지 않으면 관리자에게 문의해 주세요.</p></div>';
       else body = `<div class="em-list">${rows.map(card => `<article class="em-card"><div class="em-card-top"><b>${esc(card.title)}</b><span class="em-badge ${card.status[0]}">${esc(card.status[1])}</span></div>
-        <dl class="em-kv"><dt>총지급</dt><dd>${esc(card.gross)}</dd><dt>공제 합계</dt><dd>${esc(card.deductions)}</dd>${card.held ? `<dt>보류</dt><dd>${esc(card.held)}</dd>` : ""}<dt>실지급</dt><dd class="em-strong">${esc(card.net)}</dd><dt>지급일</dt><dd>${esc(card.payDate || "-")}</dd></dl>
+        <dl class="em-kv">${card.residentMask ? `<dt>주민등록번호</dt><dd>${esc(card.residentMask)}</dd>` : ""}<dt>총지급</dt><dd>${esc(card.gross)}</dd><dt>공제 합계</dt><dd>${esc(card.deductions)}</dd>${card.held ? `<dt>보류</dt><dd>${esc(card.held)}</dd>` : ""}<dt>실지급</dt><dd class="em-strong">${esc(card.net)}</dd><dt>지급일</dt><dd>${esc(card.payDate || "-")}</dd></dl>
         <button type="button" class="em-btn block" data-em-payroll-pdf="${esc(card.id)}" data-em-name="${esc(card.title)}">명세서 PDF 받기</button></article>`).join("")}</div>`;
       return `${sectionHead("급여명세", "확정된 급여명세만 보입니다. 금액이 다르면 관리자에게 문의해 주세요.", "payroll")}${body}`;
     }

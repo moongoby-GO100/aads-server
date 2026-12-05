@@ -24,13 +24,14 @@ from fastapi import (
 )
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 from app.auth import get_current_user
 from app.core.access_log_redact import install_access_log_redaction
 from app.core.obys_tenant import is_legacy_obys_tenant, require_legacy_obys_access
 from app.services import obys_payroll_bulk_transfer as bulk_transfer
 from app.services import obys_registration_ocr as registration_ocr
+from app.services import obys_resident_number as resident_number
 from app.services import obys_upload_service as upload_svc
 from app.services import yeoljeong_finance_service as svc
 from app.services.obys_client_summary import summarize_client
@@ -38,7 +39,14 @@ from app.services.yeoljeong_bank_collector_harness import (
     run_shinhan_windows_collector_harness,
 )
 
+
+class FinanceResponse(JSONResponse):
+    def render(self, content: Any) -> bytes:
+        return super().render(resident_number.without_ciphertext(content))
+
+
 router = APIRouter(
+    default_response_class=FinanceResponse,
     prefix="/yeoljeong-finance",
     tags=["yeoljeong-finance"],
     dependencies=[Depends(require_legacy_obys_access)],
@@ -70,6 +78,17 @@ async def public_join_email_check(payload: JoinEmailCheck) -> dict[str, str]:
 @public_router.get("/join-workplaces")
 async def public_join_workplaces() -> dict[str, Any]:
     return await svc.list_join_workplaces()
+
+
+async def _private_json_object(request: Request) -> dict[str, Any]:
+    # Validation errors for these write requests must not echo the request body or field values.
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(400, "요청 본문 형식을 확인하십시오") from None
+    if not isinstance(body, dict):
+        raise HTTPException(400, "요청 본문 형식을 확인하십시오")
+    return body
 
 
 class GenericPayload(BaseModel):
@@ -240,6 +259,7 @@ class JoinRequestCreate(BaseModel):
     phone: str = ""
     address: str = ""
     birth_date: str = ""
+    resident_no: str | None = None
     nationality: str = "대한민국"
     memo: str = ""
     email_domain_confirmed: bool = False
@@ -664,8 +684,13 @@ async def list_employee_join_requests(current_user: dict = Depends(get_current_u
 
 
 @router.post("/employees/join-requests")
-async def create_employee_join_request(payload: JoinRequestCreate, current_user: dict = Depends(get_current_user)) -> dict[str, Any]:
+async def create_employee_join_request(request: Request, current_user: dict = Depends(get_current_user)) -> dict[str, Any]:
     # 저장 직후 자동승인(스위치 on · 본인 계정 요청 · 직원 역할). 자동승인 실패는 가입 응답을 실패시키지 않는다.
+    body = await _private_json_object(request)
+    try:
+        payload = JoinRequestCreate.model_validate(body)
+    except ValueError:
+        raise HTTPException(400, "직원 정보 입력 형식을 확인하십시오") from None
     return await svc.create_join_request_with_auto_approval(payload.model_dump(), current_user)
 
 
@@ -683,6 +708,23 @@ async def list_approved_employees(
     current_user: dict = Depends(get_current_user),
 ) -> dict[str, Any]:
     return {"employees": await run_in_threadpool(svc.list_approved_employees, current_user, business_id)}
+
+
+@router.put("/employees/approved/{request_id}/resident-number")
+async def update_employee_resident_number(
+    request_id: str, request: Request, current_user: dict = Depends(get_current_user),
+) -> dict[str, str]:
+    payload = await _private_json_object(request)
+    return await run_in_threadpool(svc.update_employee_resident_number, request_id, payload.get("resident_no"), current_user)
+
+
+@router.post("/employees/approved/{request_id}/resident-number/reveal")
+async def reveal_employee_resident_number(
+    request_id: str, response: Response, current_user: dict = Depends(get_current_user),
+) -> dict[str, str]:
+    number = await run_in_threadpool(svc.reveal_employee_resident_number, request_id, current_user)
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"resident_no": number}
 
 
 @router.get("/employees/archived")
@@ -917,6 +959,17 @@ async def delete_business_document(document_id: str, current_user: dict = Depend
     return {"ok": True}
 
 
+class ContractRrnSetting(BaseModel):
+    contract_show_full_rrn: StrictBool
+
+
+@router.put("/businesses/{business_id}/contract-rrn-setting")
+async def set_contract_rrn_setting(
+    business_id: str, payload: ContractRrnSetting, current_user: dict = Depends(get_current_user),
+) -> dict[str, bool]:
+    return await run_in_threadpool(svc.set_contract_rrn_setting, business_id, payload.contract_show_full_rrn, current_user)
+
+
 @router.get("/contracts")
 async def list_contracts(current_user: dict = Depends(get_current_user)) -> dict[str, Any]:
     return {"contracts": await run_in_threadpool(svc.list_contracts, current_user)}
@@ -930,8 +983,9 @@ async def contract_creation_reference(employee_request_id: str, business_id: str
 
 
 @router.post("/contracts")
-async def save_contract(payload: GenericPayload, current_user: dict = Depends(get_current_user)) -> dict[str, Any]:
-    return {"contract": await run_in_threadpool(svc.save_contract, payload.model_dump(), current_user)}
+async def save_contract(request: Request, current_user: dict = Depends(get_current_user)) -> dict[str, Any]:
+    payload = await _private_json_object(request)
+    return {"contract": await run_in_threadpool(svc.save_contract, payload, current_user)}
 
 
 @router.post("/contracts/{contract_id}/request-signature")

@@ -42,6 +42,7 @@ from openpyxl.utils.exceptions import InvalidFileException
 from PIL import Image, ImageChops
 from app.services import obys_bankbook_extract as bankbook_extract
 from app.services import obys_identity_extract as identity_extract
+from app.services import obys_resident_number as resident_number
 from app.services import yeoljeong_company_seal
 from app.services.auth_challenge_orchestrator import approved_operator_input, classify_portal_state, make_resume_token
 from app.services.browser_collection_audit import SITE_STAGE_LOG_SCHEMA, append_site_stage_log
@@ -997,7 +998,9 @@ def _attach_local_account_secrets(
     return merged_rows
 
 
-async def _db_upsert_ledger(name: str, record: dict[str, Any]) -> bool:
+async def _db_upsert_ledger(
+    name: str, record: dict[str, Any], *, conn: Any = None, protect_signed: bool = False
+) -> bool:
     import asyncpg
 
     table = DB_LEDGER_TABLE_BY_NAME.get(name)
@@ -1005,7 +1008,9 @@ async def _db_upsert_ledger(name: str, record: dict[str, Any]) -> bool:
         return False
     if name in DELIVERY_DATA_LEDGER_NAMES and not _delivery_record_is_meaningful(name, record):
         return False
-    conn = await asyncpg.connect(_db_url(), timeout=5)
+    owns_connection = conn is None
+    if owns_connection:
+        conn = await asyncpg.connect(_db_url(), timeout=5)
     try:
         ready = await conn.fetchval("SELECT to_regclass($1) IS NOT NULL", f"public.{table}")
         if not ready:
@@ -1184,6 +1189,7 @@ async def _db_upsert_ledger(name: str, record: dict[str, Any]) -> bool:
                     updated_at = EXCLUDED.updated_at,
                     deleted_at = NULL
                 WHERE yeoljeong_contracts.tenant_id = EXCLUDED.tenant_id
+                  AND (NOT $22::boolean OR yeoljeong_contracts.status <> 'signed')
                 """,
                 record_id,
                 str(record.get("employee_email") or "").strip().lower(),
@@ -1206,6 +1212,7 @@ async def _db_upsert_ledger(name: str, record: dict[str, Any]) -> bool:
                 _record_tenant_uuid(record),
                 payload,
                 _pg_ts(record.get("updated_at") or now),
+                protect_signed,
             )
             return result != "INSERT 0 0"
         if name == "payroll_statements":
@@ -1280,7 +1287,8 @@ async def _db_upsert_ledger(name: str, record: dict[str, Any]) -> bool:
             return result != "INSERT 0 0"
         return False
     finally:
-        await conn.close()
+        if owns_connection:
+            await conn.close()
 
 
 async def _db_delete_ledger(name: str, row_id: str) -> bool:
@@ -3500,6 +3508,16 @@ def _prepare_join_request(
         # 기존 요청에서 이어받은 사업자 — 읽은 테넌트와 다르면 다른 테넌트에 쓰지 않는다.
         if _tenant_id(_join_request_scope(business_id, email, user)) != _tenant_id(scope_user):
             raise HTTPException(status_code=403, detail="다른 테넌트의 데이터는 저장할 수 없습니다")
+    legacy_birth = str(payload.get("birth_date") or "").strip()
+    if legacy_birth and not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", legacy_birth):
+        raise HTTPException(400, "생년월일 입력 형식을 확인하십시오")
+    rrn = payload.get("resident_no")
+    if rrn is not None and rrn != "":
+        number, birth = resident_number.parse(rrn)
+        resident_number.reject_duplicate({key: value for key, value in payload.items() if key != "resident_no"}, number)
+        if birth > datetime.now(KST).date():
+            raise HTTPException(400, "주민등록번호의 생년월일을 확인하십시오")
+        record.update(resident_number.encrypt(number), birth_date=birth.isoformat())
     record.update(
         {
             "name": real_name,
@@ -3508,7 +3526,8 @@ def _prepare_join_request(
             "phone": str(payload.get("phone") or record.get("phone") or "").strip(),
             "phone_masked": _mask_phone(str(payload.get("phone") or record.get("phone") or "")),
             "address": str(payload.get("address") or record.get("address") or "").strip(),
-            "birth_date": str(payload.get("birth_date") or record.get("birth_date") or "").strip(),
+            "birth_date": (record["birth_date"] if record.get("resident_no_enc") else
+                           legacy_birth or str(record.get("birth_date") or "").strip()),
             "nationality": str(payload.get("nationality") or record.get("nationality") or "대한민국").strip(),
             "business_id": business_id,
             "branch": branch,
@@ -7293,6 +7312,56 @@ def _append_contract_audit(
     )
 
 
+async def _db_save_contract_identity(contract: dict[str, Any], employee: dict[str, Any], identity: dict[str, str]) -> bool:
+    import asyncpg
+
+    conn = await asyncpg.connect(_db_url(), timeout=5)
+    try:
+        async with conn.transaction():
+            if not await _db_upsert_ledger("contracts", contract, conn=conn, protect_signed=True):
+                raise HTTPException(409, "계약서 상태가 변경되었습니다")
+            if identity:
+                result = await conn.execute(
+                    """UPDATE yeoljeong_employee_join_requests
+                          SET request_payload = COALESCE(request_payload, '{}'::jsonb) || $1::jsonb,
+                              updated_at = NOW()
+                        WHERE id = $2 AND tenant_id = $3::uuid AND business_id = $4
+                          AND status = 'approved' AND deleted_at IS NULL""",
+                    json.dumps(identity), employee["id"], UUID(contract["tenant_id"]), contract["business_id"],
+                )
+                if result != "UPDATE 1":
+                    raise HTTPException(409, "계약 대상 직원의 상태가 변경되었습니다")
+        return True
+    finally:
+        await conn.close()
+
+
+def _persist_contract_identity(contract: dict[str, Any], employee: dict[str, Any],
+                               identity: dict[str, str], user: dict[str, Any]) -> None:
+    def write():
+        current = _find_employee_record(user, employee_request_id=employee["id"])
+        if not current or _record_business_id(current) != contract["business_id"]:
+            raise HTTPException(409, "계약 대상 직원의 상태가 변경되었습니다")
+        if _db_available():
+            if not _run_db(_db_save_contract_identity(contract, current, identity)):
+                raise HTTPException(503, "계약서를 저장할 수 없습니다")
+            return
+        with _CONTRACT_SIGN_LOCK:
+            previous_contract = _find(_read_hr("contracts", user), contract["id"])
+            if previous_contract and previous_contract.get("status") == "signed":
+                raise HTTPException(409, "계약서 상태가 변경되었습니다")
+            if identity:
+                _write_hr_record("employee_join_requests", {**current, **identity, "updated_at": _now()}, user)
+            try:
+                _write_hr_record("contracts", contract, user)
+            except Exception:
+                if identity:
+                    _write_hr_record("employee_join_requests", current, user)
+                raise
+
+    _serialized_employee_write(str(employee["email"]), write)
+
+
 def save_contract(payload: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
     _tenant_id(user)
     if not _is_admin(user):
@@ -7303,8 +7372,42 @@ def save_contract(payload: dict[str, Any], user: dict[str, Any]) -> dict[str, An
     existing = _find(rows, requested_id) if requested_id else None
     if existing and str(existing.get("status") or "") == "signed":
         raise HTTPException(status_code=409, detail="서명 완료 계약서는 수정할 수 없습니다. 정정 계약서를 새로 작성하십시오")
+    clean = dict(payload)
+    camel_number = clean.pop("employeeResidentNo", None)
+    raw_number = clean.pop("employee_resident_no", camel_number)
+    for key in ("resident_no", "resident_no_enc", "resident_no_masked", "residentNoMasked",
+                "contract_show_full_rrn", "signed_snapshot", "signed_snapshot_sha256"):
+        clean.pop(key, None)
+    reference = _fill_contract_reference_data(clean, user)
+    request_id = str(_contract_payload_value(reference, "employee_request_id", "employeeRequestId") or "")
+    employee = _find_employee_record(user, employee_request_id=request_id) if request_id else None
+    identity = {}
+    if raw_number is not None and raw_number != "":
+        number, birth = resident_number.parse(raw_number)
+        resident_number.reject_duplicate(reference, number)
+        if birth > datetime.now(KST).date():
+            raise HTTPException(400, "주민등록번호의 생년월일을 확인하십시오")
+        identity = {**resident_number.encrypt(number), "birth_date": birth.isoformat()}
+        reference["employee_birth_date"] = identity["birth_date"]
+        reference.pop("employeeBirthDate", None)
+    else:
+        source = existing if (existing and existing.get("resident_no_enc") and
+                              str(_contract_payload_value(existing, "employee_request_id", "employeeRequestId")) == request_id) else employee
+        if not source or not source.get("resident_no_enc"):
+            raise HTTPException(400, "계약서 필수 입력값을 확인하십시오: 근로자 주민등록번호")
+        number, birth = resident_number.parse(resident_number.decrypt(source["resident_no_enc"]))
+        resident_number.reject_duplicate(reference, number)
+        reference.update(employee_birth_date=birth.isoformat())
+        reference.pop("employeeBirthDate", None)
+        reference.update(resident_no_enc=source["resident_no_enc"], resident_no_masked=number[:8] + "******")
+    if employee is None:
+        raise HTTPException(400, "승인된 계약 대상을 선택하십시오")
+    if identity:
+        reference.update({key: identity[key] for key in ("resident_no_enc", "resident_no_masked")})
+    _require_onboarding_business_scope(employee, user)
+    reference["contract_show_full_rrn"] = _contract_show_full_rrn(reference["business_id"], user)
     contract = _owned_hr_record(_contract_defaults(_validate_contract_payload(
-        _normalize_freelancer_fee_structure(_fill_contract_reference_data(payload, user)))), user)
+        _normalize_freelancer_fee_structure(reference))), user)
     # signed_pdf_seal 은 서명 때 서버만 만든다. 작성자가 보낸 값으로 도장 상호·대표자를 고정하지 못하게 버린다.
     contract.pop("signed_pdf_seal", None)
     contract = _normalize_contract_amendment(contract, rows, str(contract["id"]))
@@ -7329,7 +7432,7 @@ def save_contract(payload: dict[str, Any], user: dict[str, Any]) -> dict[str, An
         contract["status"] = "draft"
         rows.insert(0, contract)
         saved = contract
-    _write_hr_record("contracts", saved, user)
+    _persist_contract_identity(saved, employee, identity, user)
     return _with_freelancer_contract_marks(saved, None)
 
 
@@ -8896,8 +8999,11 @@ def _store_signed_contract_pdf(
         contract["signed_pdf_error"] = ""
         result = {"status": "stored", "sha256": digest, "bytes": len(data)}
     except Exception as exc:  # noqa: BLE001 — 서명은 유지하고 실패만 기록한다
-        logger.error("signed contract pdf failed: contract=%s err=%s", contract.get("id"), exc)
-        contract["signed_pdf_error"] = f"{_now()} {type(exc).__name__}: {exc}"[:500]
+        error = type(exc).__name__
+        if contract.get("contract_show_full_rrn") is not True:
+            error = f"{error}: {exc}"
+        logger.error("signed contract pdf failed: contract=%s err=%s", contract.get("id"), error)
+        contract["signed_pdf_error"] = f"{_now()} {error}"[:500]
         result = {"status": "failed", "error": contract["signed_pdf_error"]}
     try:
         _persist_contract_delivery(contract, user, new_history)
@@ -9799,6 +9905,53 @@ def _employee_for_admin_or_403(request_id: str, user: dict[str, Any], *, detail:
     return employee
 
 
+def _resident_number_employee(request_id: str, user: dict[str, Any]) -> dict[str, Any]:
+    detail = "직원 주민등록번호에 접근할 권한이 없습니다"
+    _require_owner_path_admin(user, detail)
+    employee = _employee_for_admin_or_403(request_id, user, detail=detail)
+    _require_onboarding_business_scope(employee, user)
+    if not _email(user):
+        raise HTTPException(403, detail)
+    return employee
+
+
+def reveal_employee_resident_number(request_id: str, user: dict[str, Any]) -> str:
+    """Scoped decryption and fail-closed audit for the employee detail and tax reporting."""
+    employee = _resident_number_employee(request_id, user)
+    ciphertext = employee.get("resident_no_enc")
+    if not ciphertext:
+        raise HTTPException(404, "등록된 주민등록번호가 없습니다")
+    number = resident_number.decrypt(ciphertext)
+    def audit():
+        return _append_employment_audit(
+            tenant_id=_tenant_id(user), business_id=_record_business_id(employee), actor=_email(user),
+            action="employee.resident_number_viewed", resource_type="employee", resource_id=request_id,
+            details={}, log_name="resident_number_audit_logs",
+        )
+
+    recorded = audit() if _db_available() else _serialized_employee_write(str(employee["email"]), audit)
+    if not recorded:
+        raise HTTPException(503, "주민등록번호 조회 감사 기록을 저장할 수 없습니다")
+    return number
+
+
+def update_employee_resident_number(request_id: str, value: Any, user: dict[str, Any]) -> dict[str, str]:
+    employee = _resident_number_employee(request_id, user)
+    number, birth = resident_number.parse(value)
+    if birth > datetime.now(KST).date():
+        raise HTTPException(400, "주민등록번호의 생년월일을 확인하십시오")
+    identity = resident_number.encrypt(number)
+
+    def write():
+        current = _resident_number_employee(request_id, user)
+        _write_hr_record("employee_join_requests", {
+            **current, **identity, "birth_date": birth.isoformat(), "updated_at": _now(),
+        }, user)
+
+    _serialized_employee_write(str(employee["email"]), write)
+    return {"resident_no_masked": identity["resident_no_masked"], "birth_date": birth.isoformat()}
+
+
 def employee_work_date_allowed(employee: dict[str, Any], work_date: date | str) -> bool:
     if employee.get("employment_status") != "separated":
         return True
@@ -10243,16 +10396,19 @@ def _payroll_payload_with_items(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _payroll_employee_identity(employee: dict[str, Any] | None) -> dict[str, str]:
-    """임금명세서에 찍을 근로자 식별. 생년월일은 기록에 YYYY-MM-DD 로 있을 때만, 주민등록번호는 어떤 경우에도 옮기지 않는다."""
+    """임금명세서 전용 식별 필드에는 생년월일과 마스킹된 주민등록번호만 옮긴다."""
     if not employee:
         return {}
     identity: dict[str, str] = {}
     number = str(employee.get("employee_no") or employee.get("id") or "").strip()
-    if number and not re.search(r"\d{6}\s*-?\s*[1-8]\d{6}", number):
+    if number and not re.search(r"\d{6}\s*-?\s*\d{7}", number):
         identity["employee_no"] = number
     birth = str(employee.get("birth_date") or "").strip()
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", birth):
         identity["employee_birth_date"] = birth
+    mask = resident_number.masked(employee.get("resident_no_masked"))
+    if mask:
+        identity["resident_no_masked"] = mask
     return identity
 
 
@@ -10313,6 +10469,8 @@ PAYROLL_SERVER_FIELDS = frozenset({
     "net_pay", "email_pending", "employee_email_masked", "source_contract_id", "contract_defaults_applied",
     "contract_deviation", "settlement_basis", "deleted_at", "tenant_id", "totals", "payroll_validation_errors",
     "employee_no", "employee_birth_date", "source_kind", "import_task", "statement_payload", "deduction_basis",
+    "resident_no_masked", "resident_no_enc", "resident_no", "residentNoMasked", "residentNoEnc", "residentNo",
+    "employee_resident_no", "employeeResidentNo",
     "contract_id", "contract_applies_from", "contract_applies_to", "contract_payroll_month", "non_tax_meal_allowance_basis",
     "payout", "payout_diff_resolution", "payout_diff_completions", "settlement_warnings",
     "pending_amount", "settled_amount", "settled_in", "claimed_amount", "claimed_in", "resolution_invalid",
@@ -12738,13 +12896,15 @@ def _deliver_payroll_unlocked(statement_id: str, user: dict[str, Any], *, resend
 
 def _payroll_for_pdf(row: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
     """저장 시점 근로자 식별이 없는 과거 명세는 직원 기록에서 사원번호·생년월일을 보충한다. 명세에 있는 값이 우선한다."""
-    if row.get("employee_no") and row.get("employee_birth_date"):
+    if row.get("employee_no") and row.get("employee_birth_date") and row.get("resident_no_masked"):
         return row
     try:
         employee = _find_employee_record(
             user, employee_email=str(row.get("employee_email") or ""), employee_request_id=str(row.get("employee_request_id") or "")
         )
     except HTTPException:
+        employee = None
+    if employee and _record_business_id(row) and _record_business_id(employee) != _record_business_id(row):
         employee = None
     supplement = _payroll_employee_identity(employee)
     return {**supplement, **{key: value for key, value in row.items() if not (key in supplement and _payroll_value_missing(value))}}
@@ -12986,12 +13146,75 @@ def list_accounts(user: dict[str, Any], business_id: str | None = None) -> list[
     return result
 
 
+async def _db_contract_rrn_settings(conn: Any) -> dict[str, Any]:
+    value = await conn.fetchval("SELECT data->'contract_show_full_rrn' FROM yeoljeong_settings WHERE scope = 'ui'")
+    return _jsonb_object(value)
+
+
+async def _db_contract_show_full_rrn(business_id: str) -> bool:
+    import asyncpg
+
+    conn = await asyncpg.connect(_db_url(), timeout=5)
+    try:
+        return (await _db_contract_rrn_settings(conn)).get(business_id) is True
+    finally:
+        await conn.close()
+
+
+def _contract_show_full_rrn(business_id: str, user: dict[str, Any]) -> bool:
+    if _db_available():
+        return _run_db(_db_contract_show_full_rrn(business_id)) is True
+    return _read_json_object("contract_rrn_settings").get(f"{_tenant_id(user)}:{business_id}") is True
+
+
+async def _db_set_contract_rrn_setting(business_id: str, enabled: bool, actor: str) -> bool:
+    import asyncpg
+
+    conn = await asyncpg.connect(_db_url(), timeout=5)
+    try:
+        await conn.execute(
+            """INSERT INTO yeoljeong_settings (scope, data, updated_by)
+               VALUES ('ui', jsonb_build_object('contract_show_full_rrn', jsonb_build_object($1::text, $2::boolean)), $3)
+               ON CONFLICT (scope) DO UPDATE
+                  SET data = jsonb_set(yeoljeong_settings.data, '{contract_show_full_rrn}',
+                                       COALESCE(yeoljeong_settings.data->'contract_show_full_rrn', '{}'::jsonb)
+                                       || jsonb_build_object($1::text, $2::boolean)),
+                      updated_by = EXCLUDED.updated_by,
+                      updated_at = NOW()""",
+            business_id, enabled, actor,
+        )
+        return True
+    finally:
+        await conn.close()
+
+
+def set_contract_rrn_setting(business_id: str, enabled: bool, user: dict[str, Any]) -> dict[str, bool]:
+    if not _is_admin(user):
+        raise HTTPException(403, "사업장의 계약서 설정에 접근할 수 없습니다")
+    business_id = _require_business_for_tenant(business_id, user)
+    _require_onboarding_business_scope({"business_id": business_id, "tenant_id": _tenant_id(user)}, user)
+    if _db_available():
+        if not _run_db(_db_set_contract_rrn_setting(business_id, enabled, _email(user))):
+            raise HTTPException(503, "사업장의 계약서 설정을 저장할 수 없습니다")
+    else:
+        def write():
+            settings = _read_json_object("contract_rrn_settings")
+            settings[f"{_tenant_id(user)}:{business_id}"] = enabled
+            _write_json_object("contract_rrn_settings", settings)
+
+        _serialized_employee_write(_email(user), write)
+    return {"contract_show_full_rrn": enabled}
+
+
 def get_settings(user: dict[str, Any]) -> dict[str, Any]:
     data = _read_json_object("settings")
     ui_settings = data.get("ui_settings")
     if not isinstance(ui_settings, dict):
         ui_settings = {}
     ui_settings = _canonicalize_ui_settings(ui_settings)
+    rrn_settings = _read_json_object("contract_rrn_settings")
+    for item in ui_settings["businesses"]:
+        item["contract_show_full_rrn"] = rrn_settings.get(f"{user.get('tenant_id', '')}:{item['id']}") is True
     return {
         "settings": ui_settings,
         "meta": {
@@ -13014,8 +13237,8 @@ def save_settings(payload: dict[str, Any], user: dict[str, Any]) -> dict[str, An
         for key, value in settings.items()
         if key in allowed and isinstance(value, list)
     }
-    cleaned = _canonicalize_ui_settings(raw)
     data = _read_json_object("settings")
+    cleaned = _canonicalize_ui_settings(raw)
     now = _now()
     data["ui_settings"] = cleaned
     data["ui_settings_updated_at"] = now
@@ -13056,9 +13279,12 @@ async def get_settings_persisted(user: dict[str, Any]) -> dict[str, Any]:
             )
         extra = _jsonb_object(extra_row["data"]) if extra_row else {}
         stored_modes = extra.get("workplace_modes") if isinstance(extra.get("workplace_modes"), dict) else {}
+        rrn_flags = extra.get("contract_show_full_rrn")
+        rrn_flags = rrn_flags if isinstance(rrn_flags, dict) else {}
         settings = {
             "businesses": [
                 {
+                    "contract_show_full_rrn": rrn_flags.get(row["id"]) is True,
                     "workplaceMode": _clean_workplace_mode(stored_modes.get(row["id"])),
                     "id": row["id"],
                     "entityType": row["entity_type"],
@@ -13212,7 +13438,10 @@ async def save_settings_persisted(payload: dict[str, Any], user: dict[str, Any])
                     INSERT INTO yeoljeong_settings (scope, data, updated_by)
                     VALUES ('ui', $1::jsonb, $2)
                     ON CONFLICT (scope) DO UPDATE
-                       SET data = EXCLUDED.data,
+                       SET data = EXCLUDED.data ||
+                                  CASE WHEN yeoljeong_settings.data ? 'contract_show_full_rrn'
+                                       THEN jsonb_build_object('contract_show_full_rrn', yeoljeong_settings.data->'contract_show_full_rrn')
+                                       ELSE '{}'::jsonb END,
                            updated_by = EXCLUDED.updated_by,
                            updated_at = NOW()
                     """,

@@ -8,6 +8,7 @@ from io import BytesIO
 from pathlib import Path
 
 import pytest
+from cryptography.fernet import Fernet
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -41,6 +42,7 @@ def _disable_db(coroutine):
 
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
+    monkeypatch.setenv("OBYS_VAULT_KEY", Fernet.generate_key().decode())
     """파일 모드로만 돈다 — 운영 DB·운영 업로드 경로·실제 알리고를 절대 건드리지 않는다."""
     for name in ("OBYS_DATABASE_URL", "YEOLJEONG_FINANCE_DATABASE_URL", "OBYS_CONTRACT_NOTIFY_CHANNELS",
                  "OBYS_CONTRACT_ALIMTALK_TEMPLATE_SIGN_REQUEST", "OBYS_CONTRACT_ALIMTALK_TEMPLATE_SIGNED",
@@ -84,6 +86,7 @@ def isolated(tmp_path, monkeypatch):
 
 def _contract_payload(**overrides):
     payload = {
+        "employee_resident_no": "900101-1234567",
         "employee_request_id": "join-mia", "business_id": "biz-mia", "branch": "열정국밥_미아점",
         "contract_type": "regular", "employment_tax_type": "four_insurance",
         "start_date": "2026-07-22", "contract_date": "2026-07-22", "wage_type": "monthly",

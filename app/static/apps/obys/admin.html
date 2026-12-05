@@ -160,10 +160,10 @@
   <dialog id="registerDialog"><div class="modal-head"><div><h2 id="registerTitle">자료 등록</h2><p>자동연동 실패 자료를 원본과 검증 이력을 보존해 등록합니다.</p></div><button class="close" data-close="registerDialog" aria-label="닫기">×</button></div><div class="modal-body"><div class="steps" id="steps"></div><div id="registerBody"></div></div><div class="modal-foot"><button class="btn" id="prevStep">이전</button><button class="btn" id="templateBtn">양식 다운로드</button><button class="btn primary" id="nextStep">다음</button></div></dialog>
   <div class="toast" id="toast"></div>
   <script src="modules/company-seal.js"></script>
-  <script src="modules/contract-core.js?v=20261016-r3"></script>
+  <script src="modules/contract-core.js?v=20261205-r1"></script>
   <script src="modules/contract-schedule.js?v=20261015-r1"></script>
   <script src="modules/contract-autofill.js?v=20261015-r1"></script>
-  <script src="modules/contract-editor-v41.js?v=20261130-r2"></script>
+  <script src="modules/contract-editor-v41.js?v=20261205-r1"></script>
   <script src="/static/apps/obys/modules/payroll-admin.js?v=20261205-bulk-pay"></script>
   <script src="/static/apps/obys/modules/attendance-corrections.js?v=20261105-r1"></script>
   <script src="/static/apps/obys/modules/attendance-month-close.js?v=20261205"></script>
@@ -836,7 +836,7 @@
           return rows;
         }
         const pay=detailRow?payrollPayBreakdownV41(raw(detailRow)):null;
-        const detailBody=detailRow?section(`${esc(person(detailRow))} · 급여명세 상세`,`<div class="detail-grid">${[...c.columns.filter(k=>!["기본급","수당","공제","원천세","보험 공제","기타 공제"].includes(k)).map(k=>[k,payrollDashV41(detailRow[k])]),...(pay.freelancer?[["용역비",pay.serviceFee]]:[["기본급",pay.base],["수당",pay.allowance],["비과세 식대",pay.meal]]),...payrollDeductionRowsV41(detailRow)].map(([k,v])=>`<div class="detail-cell"><small>${esc(k)}</small><b>${esc(v)}</b></div>`).join("")}</div>${payrollPayItemsHtmlV41(pay.items)}${payrollBasisHtmlV41(detailRow)}${payrollPayoutPanelV41(detailRow)}${unconfirmAction}`):"";
+        const detailBody=detailRow?section(`${esc(person(detailRow))} · 급여명세 상세`,`<div class="detail-grid">${raw(detailRow).resident_no_masked ? `<div class="detail-cell"><small>주민등록번호</small><b>${esc(window.ObysContractCore.contractResidentMask(raw(detailRow)))}</b></div>` : ""}${[...c.columns.filter(k=>!["기본급","수당","공제","원천세","보험 공제","기타 공제"].includes(k)).map(k=>[k,payrollDashV41(detailRow[k])]),...(pay.freelancer?[["용역비",pay.serviceFee]]:[["기본급",pay.base],["수당",pay.allowance],["비과세 식대",pay.meal]]),...payrollDeductionRowsV41(detailRow)].map(([k,v])=>`<div class="detail-cell"><small>${esc(k)}</small><b>${esc(v)}</b></div>`).join("")}</div>${payrollPayItemsHtmlV41(pay.items)}${payrollBasisHtmlV41(detailRow)}${payrollPayoutPanelV41(detailRow)}${unconfirmAction}`):"";
         const showDetail=Boolean(payrollSelected||state.payrollDetailKey==="__new__");
         const calendar=payrollSelected&&state.payrollDetailTab==="calendar";
         const statements=[...statementMap.values()].map(i=>i.row);
@@ -1078,7 +1078,85 @@
     const SEPARATION_TYPES_V41=[["resignation","자진퇴사"],["dismissal","해고"],["contract_end","계약기간 만료"],["freelancer_termination","용역계약 해지"]];
     function renderEmployeeSeparationV41(){const hero=page.querySelector(".hero");if(!hero||state.route!=="employees"||state.canManageOnboarding!==true||document.getElementById("empSeparationV41"))return;const box=document.createElement("section");box.className="section";box.id="empSeparationV41";box.innerHTML=`<div class="section-head"><h2>재직 상태·퇴사 처리</h2><p>퇴사·계약해지를 처리하면 접근 권한이 회수되고 최종정산 안내가 나옵니다. 퇴사자는 복직 처리로 되돌릴 수 있습니다.</p></div><div style="padding:14px 16px"><label style="display:inline-flex;gap:8px;align-items:center;margin-bottom:10px">재직 상태 <select class="field" id="empEmploymentFilterV41" style="min-height:44px"><option value="all">전체</option><option value="active">재직자</option><option value="separated">퇴사자</option></select></label><div id="empSeparationListV41"><div class="empty">직원 목록을 불러오는 중입니다.</div></div></div>`;hero.after(box);document.getElementById("empEmploymentFilterV41").onchange=event=>{state.employmentFilterV41=event.target.value;renderPageV41()};document.getElementById("empEmploymentFilterV41").value=state.employmentFilterV41||"all";if(state.separationBidV41===state.businessId&&state.separationEmployeesV41){paintEmployeeSeparationV41();return}return loadEmployeeSeparationV41()}
     async function loadEmployeeSeparationV41(){const el=document.getElementById("empSeparationListV41");if(!el)return;const bid=state.businessId,seq=state.separationSeqV41=(state.separationSeqV41||0)+1;state.separationEmployeesV41=null;state.separationBidV41="";try{const payload=await financeApiV41(`/employees/approved?business_id=${encodeURIComponent(bid||"")}`);if(seq!==state.separationSeqV41||bid!==state.businessId||state.route!=="employees"||!el.isConnected)return;state.separationEmployeesV41=payload.employees||[];state.separationBidV41=bid;if((state.employmentFilterV41||"all")!=="all")renderPageV41();paintEmployeeSeparationV41()}catch(error){if(seq!==state.separationSeqV41||bid!==state.businessId||!el.isConnected)return;el.innerHTML=`<div class="empty"><b>직원 목록을 불러오지 못했습니다.</b><p>${escapeHtml(error.status===403?"재직 상태 관리는 대표·운영관리자만 할 수 있습니다.":error.message)}</p></div>`}}
-    function paintEmployeeSeparationV41(){const el=document.getElementById("empSeparationListV41");if(!el)return;const filter=state.employmentFilterV41||"all",rows=(state.separationBidV41===state.businessId?state.separationEmployeesV41||[]:[]).filter(e=>filter==="all"||(e.employment_status||"active")===filter);const btn='class="btn" style="min-height:44px;min-width:44px;padding:0 14px"';el.innerHTML=rows.length?`<div class="table-wrap"><table><thead><tr><th>직원</th><th>지점</th><th>재직 상태</th><th>관리</th></tr></thead><tbody>${rows.map(e=>{const id=String(e.id||e.employee_request_id||""),gone=e.employment_status==="separated";return `<tr><td>${escapeHtml(e.name||e.employee_name||"이름 미등록")}</td><td>${escapeHtml(e.branch||"지점 미등록")}</td><td>${gone?`<span class="badge bad">퇴사 · 마지막 근무일 ${escapeHtml(String(e.last_work_date||"-").slice(0,10))}</span>`:'<span class="badge good">재직</span>'}</td><td>${id?`${gone?"":`<button type="button" ${btn} data-separate-employee-v41="${escapeHtml(id)}">퇴사·계약해지 처리</button>`}${gone?`<button type="button" ${btn} data-cancel-separation-v41="${escapeHtml(id)}">복직 처리</button>`:""}`:"-"}</td></tr>`}).join("")}</tbody></table></div>`:'<div class="empty">조건에 맞는 직원이 없습니다.</div>'}
+    function paintEmployeeSeparationV41(){const el=document.getElementById("empSeparationListV41");if(!el)return;const filter=state.employmentFilterV41||"all",rows=(state.separationBidV41===state.businessId?state.separationEmployeesV41||[]:[]).filter(e=>filter==="all"||(e.employment_status||"active")===filter);const btn='class="btn" style="min-height:44px;min-width:44px;padding:0 14px"';el.innerHTML=rows.length?`<div class="table-wrap"><table><thead><tr><th>직원</th><th>지점</th><th>주민등록번호</th><th>재직 상태</th><th>관리</th></tr></thead><tbody>${rows.map(e=>{const id=String(e.id||e.employee_request_id||""),gone=e.employment_status==="separated";return `<tr><td>${escapeHtml(e.name||e.employee_name||"이름 미등록")}</td><td>${escapeHtml(e.branch||"지점 미등록")}</td><td>${escapeHtml(e.resident_no_masked || "미등록")}</td><td>${gone?`<span class="badge bad">퇴사 · 마지막 근무일 ${escapeHtml(String(e.last_work_date||"-").slice(0,10))}</span>`:'<span class="badge good">재직</span>'}</td><td>${id ? `<button type="button" ${btn} data-resident-detail="${escapeHtml(id)}">직원 상세</button>` : ""}${id?`${gone?"":`<button type="button" ${btn} data-separate-employee-v41="${escapeHtml(id)}">퇴사·계약해지 처리</button>`}${gone?`<button type="button" ${btn} data-cancel-separation-v41="${escapeHtml(id)}">복직 처리</button>`:""}`:"-"}</td></tr>`}).join("")}</tbody></table></div>`:'<div class="empty">조건에 맞는 직원이 없습니다.</div>'}
+    function openResidentDetailV41(employee) {
+      const dialog = document.createElement("dialog");
+      dialog.innerHTML = `<form style="padding:18px;display:grid;gap:10px">
+        <h2>${escapeHtml(employee.name || "직원")} · 직원 상세</h2>
+        <p>주민등록번호 <output>${escapeHtml(employee.resident_no_masked || "미등록")}</output></p>
+        <button class="btn" type="button" data-reveal>주민번호 보기</button>
+        <label>주민등록번호 등록·변경
+          <input name="residentNo" class="field" type="password" inputmode="numeric" maxlength="14" autocomplete="off" placeholder="000000-0000000" required>
+        </label>
+        <p role="status"></p>
+        <div><button class="btn primary">저장</button> <button class="btn" type="button" data-close>닫기</button></div>
+      </form>`;
+      const form = dialog.querySelector("form");
+      const field = form.elements.residentNo;
+      const output = form.querySelector("output");
+      const status = form.querySelector("[role=status]");
+      const reveal = form.querySelector("[data-reveal]");
+      const path = `/employees/approved/${encodeURIComponent(employee.id)}/resident-number`;
+      let visible = false;
+      function hideNumber() {
+        visible = false;
+        output.textContent = employee.resident_no_masked || "미등록";
+        reveal.textContent = "주민번호 보기";
+        reveal.disabled = !employee.resident_no_masked;
+      }
+      hideNumber();
+      reveal.onclick = async () => {
+        if (visible) { hideNumber(); return; }
+        reveal.disabled = true;
+        status.textContent = "";
+        try {
+          const result = await financeApiV41(path + "/reveal", {method: "POST"});
+          if (!dialog.open) return;
+          output.textContent = result.resident_no;
+          reveal.textContent = "주민번호 숨기기";
+          visible = true;
+        } catch (error) {
+          if (dialog.open) status.textContent = error.message;
+        } finally {
+          reveal.disabled = !employee.resident_no_masked;
+        }
+      };
+      form.onsubmit = async event => {
+        event.preventDefault();
+        hideNumber();
+        if (!window.ObysContractCore.residentNumberIdentity(field.value)) {
+          status.textContent = "주민등록번호 13자리와 생년월일을 확인하십시오.";
+          return;
+        }
+        const submit = form.querySelector(".primary");
+        submit.disabled = true;
+        try {
+          const result = await financeApiV41(path, {
+            method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify({resident_no: field.value}),
+          });
+          Object.assign(employee, result);
+          paintEmployeeSeparationV41();
+          field.value = "";
+          hideNumber();
+          status.textContent = "저장했습니다.";
+        } catch (error) {
+          status.textContent = error.message;
+        } finally {
+          submit.disabled = false;
+        }
+      };
+      form.querySelector("[data-close]").onclick = () => dialog.close();
+      dialog.addEventListener("close", () => { hideNumber(); form.reset(); dialog.remove(); }, {once: true});
+      document.body.append(dialog);
+      dialog.showModal();
+    }
+
+    document.addEventListener("click", event => {
+      const button = event.target.closest?.("[data-resident-detail]");
+      if (!button || state.separationBidV41 !== state.businessId) return;
+      const employee = (state.separationEmployeesV41 || []).find(entry => String(entry.id) === button.dataset.residentDetail);
+      if (employee) openResidentDetailV41(employee);
+    });
     function openEmployeeSeparationV41(requestId,cancel=false){if(state.canManageOnboarding!==true)return;const employee=(state.separationBidV41===state.businessId?state.separationEmployeesV41||[]:[]).find(e=>String(e.id||e.employee_request_id)===requestId);if(!employee)return;const dialog=document.createElement("dialog");dialog.innerHTML=`<form style="padding:18px;display:grid;gap:10px"><h2>${escapeHtml(employee.name||employee.employee_name||"직원")} · ${cancel?"복직 처리":"퇴사·계약해지 처리"}</h2>${cancel?"<p>재직 상태와 회수한 접근 권한을 복구합니다.</p>":`<label>처리 유형 <select class="field" name="separation_type" style="min-height:44px">${SEPARATION_TYPES_V41.map(t=>`<option value="${t[0]}">${t[1]}</option>`).join("")}</select></label><label>마지막 근무일 <input class="field" type="date" name="last_work_date" required style="min-height:44px"></label><label>사유 <textarea class="field" name="reason" style="height:80px"></textarea></label>`}<p role="status" data-result></p><div style="display:flex;gap:8px"><button class="btn primary" type="submit" style="min-height:44px">${cancel?"복직 처리":"처리 저장"}</button><button class="btn" type="button" data-close style="min-height:44px">닫기</button></div></form>`;document.body.append(dialog);if(!cancel){dialog.querySelector('[name="last_work_date"]').value=String(employee.last_work_date||"").slice(0,10);dialog.querySelector('[name="separation_type"]').value=employee.separation_type||"resignation";dialog.querySelector('[name="reason"]').value=employee.reason||""}dialog.querySelector("[data-close]").onclick=()=>dialog.close();dialog.addEventListener("close",()=>dialog.remove());dialog.querySelector("form").onsubmit=async event=>{event.preventDefault();const submit=dialog.querySelector('[type="submit"]'),out=dialog.querySelector("[data-result]");submit.disabled=true;try{const body=cancel?{}:Object.fromEntries(new FormData(event.target));const result=await financeApiV41(`/employees/${encodeURIComponent(requestId)}/separation${cancel?"/cancel":""}`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});const fin=result.final_settlement;out.textContent=fin?["최종정산 안내",fin.proration_review_required?"퇴사월 일할 검토 필요":"일할 검토 대상 아님",`보류금 잔액: ${Number(fin.held_balance||0).toLocaleString()}원`,fin.warning,...(fin.checklist||[])].filter(Boolean).join(" · "):"복직 처리가 완료되었습니다.";state.separationEmployeesV41=null;state.separationBidV41="";await loadLiveRoute()}catch(error){out.textContent=error.status===403?"퇴사 처리는 대표·운영관리자만 할 수 있습니다.":error.message}finally{submit.disabled=false}};dialog.showModal()}
     document.addEventListener("click",event=>{const sep=event.target.closest?.("[data-separate-employee-v41]"),back=event.target.closest?.("[data-cancel-separation-v41]");if(sep)openEmployeeSeparationV41(sep.dataset.separateEmployeeV41,false);else if(back)openEmployeeSeparationV41(back.dataset.cancelSeparationV41,true)});
     async function loadInviteTargetsV41(){const el=document.getElementById("empInviteTargetsV41");if(!el)return;try{const payload=await financeApiV41("/tenant-registry/businesses");const businesses=payload.businesses||[];el.innerHTML=businesses.length?businesses.map(biz=>{const items=(biz.branches||[]).length?biz.branches.map(branch=>({branch:branch.name,label:`${biz.name} · ${branch.name}`})):[{branch:"",label:biz.name}];const selected=String(biz.id)===String(state.businessId),selectedBranch=state.peopleBranch||state.branch||"";return `<fieldset style="border:1px solid ${selected?'var(--primary, #2563eb)':'var(--line)'};border-radius:8px;margin:0 0 6px;padding:6px 10px"><legend style="font-size:12px;font-weight:700">${escapeHtml(biz.name)}</legend>${selected&&items.length>1&&!selectedBranch?'<p>초대할 지점을 선택해 주십시오.</p>':''}${items.map(item=>`<label style="display:inline-flex;gap:5px;align-items:center;margin-right:14px"><input type="checkbox" name="invite_target" ${selected&&(selectedBranch?item.branch===selectedBranch:items.length===1)?"checked":""} data-business-id="${escapeHtml(biz.id)}" data-branch="${escapeHtml(item.branch)}" data-label="${escapeHtml(item.label)}">${escapeHtml(item.label)}</label>`).join("")}</fieldset>`}).join(""):'<div class="empty">등록된 사업자가 없습니다.</div>'}catch(error){el.innerHTML=`<div class="empty"><b>매장 목록을 불러오지 못했습니다.</b><p>${escapeHtml(error.message)}</p></div>`}}

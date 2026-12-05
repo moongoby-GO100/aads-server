@@ -185,6 +185,23 @@
         insuranceTerms: "사업소득 3.3% 원천징수 기준으로 신고하며, 근로자성이 인정될 수 있는 지휘감독·고정근로 운영은 하지 않는다."
       }
     };
+    function residentNumberIdentity(value) {
+      const match = /^([0-9]{2})([0-9]{2})([0-9]{2})-?([0-9])[0-9]{6}$/.exec(String(value ?? "").trim());
+      if (!match) return null;
+      const [, yy, mm, dd, digit] = match;
+      const century = "90".includes(digit) ? 1800 : "1256".includes(digit) ? 1900 : 2000;
+      const birthDate = `${century + Number(yy)}-${mm}-${dd}`;
+      const day = new Date(birthDate + "T00:00:00Z");
+      if (Number.isNaN(day.getTime()) || day.toISOString().slice(0, 10) !== birthDate || birthDate > today()) return null;
+      return { birthDate, mask: `${yy}${mm}${dd}-${digit}******` };
+    }
+
+    function contractResidentMask(contract) {
+      const stored = contractValue(contract, "residentNoMasked", "resident_no_masked");
+      return residentNumberIdentity(contractValue(contract, "employeeResidentNo", "employee_resident_no"))?.mask
+        || (/^[0-9]{6}-[0-9]\*{6}$/.test(stored) ? stored : "");
+    }
+
     function validateContractDraft(draft) {
       const missing = [];
       const requireValue = (label, value) => {
@@ -194,7 +211,13 @@
       requireValue("직원명", draft.employeeName);
       requireValue("직원 이메일", draft.employeeEmail);
       requireValue("근로자 연락처", draft.employeePhone);
-      requireValue("근로자 생년월일", draft.employeeBirthDate);
+      const residentIdentity = residentNumberIdentity(draft.employeeResidentNo);
+      if (draft.employeeResidentNo && !residentIdentity) throw new Error("주민등록번호 13자리와 생년월일을 확인하십시오.");
+      if (Object.hasOwn(draft, "employeeResidentNo") || contractResidentMask(draft)) {
+        requireValue("근로자 주민등록번호", residentIdentity || contractResidentMask(draft));
+      } else {
+        requireValue("근로자 생년월일", draft.employeeBirthDate);
+      }
       requireValue("근로자 주소", draft.employeeAddress);
       requireValue("사업자/지점", draft.businessId && draft.branch);
       requireValue("계약 작성일", draft.contractDate);
@@ -202,8 +225,9 @@
       requireValue("사업자등록번호", draft.employerRegistrationNo);
       requireValue("대표자", draft.employerRepresentative);
       requireValue("사용자 주소", draft.employerAddress);
-      if (draft.employeeBirthDate) {
-        const birthDate = new Date(`${draft.employeeBirthDate}T00:00:00`);
+      const birth = residentIdentity?.birthDate || draft.employeeBirthDate;
+      if (birth) {
+        const birthDate = new Date(`${birth}T00:00:00`);
         const referenceDate = new Date(`${draft.startDate || draft.contractDate || today()}T00:00:00`);
         if (Number.isNaN(birthDate.getTime()) || birthDate > referenceDate) throw new Error("근로자 생년월일을 확인하십시오.");
         let age = referenceDate.getFullYear() - birthDate.getFullYear();
@@ -367,6 +391,7 @@
       const signedAt = contractValue(contract, "signedAt", "signed_at");
       const signerName = contractValue(contract, "signerName", "signer_name") || employeeName;
       const employeeBirthDate = contractValue(contract, "employeeBirthDate", "employee_birth_date");
+      const residentMask = contractResidentMask(contract);
       const employeePhone = contractValue(contract, "employeePhone", "employee_phone");
       const employeeNationality = contractValue(contract, "employeeNationality", "employee_nationality") || "대한민국";
       const bankName = contractValue(contract, "bankName", "bank_name");
@@ -390,7 +415,7 @@
             <tr>
               <th class="section-head" rowspan="4">${partyLabel}</th>
               <th>성명</th><td>${previewText(employeeName)}</td>
-              <th>생년월일·국적</th><td>${previewText(employeeBirthDate)} / ${previewText(employeeNationality)}</td>
+              <th>${residentMask ? "주민등록번호·국적" : "생년월일·국적"}</th><td>${previewText(residentMask || employeeBirthDate)} / ${previewText(employeeNationality)}</td>
             </tr>
             <tr>
               <th>주소</th><td colspan="3">${previewText(contractValue(contract, "employeeAddress", "employee_address"))}</td>
@@ -589,7 +614,7 @@
       contractTypeLabels, employmentTaxTypeLabels, wageTypeLabels, standardContractDefaults,
       MINIMUM_HOURLY_WAGE_2026, FREELANCER_FEE_BASES, feeBasisLabels, feeRateLabels, FREELANCER_LABOR_RISK_NOTICE, feeBasisOf, feeFormula, feeWarnings, laborRiskNotice, CONTRACT_STATUS, EMPLOYMENT_TYPES,
       DELIVERY_RESTAURANT_BUSINESS_IDS, DELIVERY_RESTAURANT_PRESET, isDeliveryRestaurant, deliveryRestaurantDefaults, defaultsFor, classificationFor, FREELANCER_WAGE_TYPES, splitMonthlyWage, NON_TAX_MEAL_LIMIT, validateContractDraft, checkDraft, contractPreviewHtml, contractDraftGuidanceHtml, setBusinessResolver,
-      escapeHtml, formatMoney, today
+      escapeHtml, formatMoney, today, residentNumberIdentity, contractResidentMask
     };
     root.ObysContractCore = api;
     if (typeof module !== "undefined" && module.exports) module.exports = api;
