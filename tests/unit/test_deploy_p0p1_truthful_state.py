@@ -106,6 +106,70 @@ def test_b_new_event_key_fails():
     assert any(ln.startswith("NOISE llm_first_response_timeout") for ln in lines)
 
 
+SESSION = "8bf0405a-1234-4567-89ab-0123456789ab"
+
+
+def _monitor_logs(logs: str):
+    observed = "\n".join(f"{k} {n}" for k, n in _counts(logs).items())
+    return _classify("", observed)
+
+
+def test_cancelled_client_gone_actual_incident_log_shape_is_noise():
+    # The brief provides the three messages and session prefix, not full raw lines.
+    logs = "\n".join([
+        _ev(f"bg_producer_error session={SESSION}: CancelledError: "),
+        _ev(f"stream_producer_exit session_id={SESSION} reason=CancelledError client_gone=True", "warning"),
+        _ev("chat_execution_interrupt_skipped_terminal_status session=8bf0405a execution=12345678 status=completed", "warning"),
+    ])
+    lines, rc = _monitor_logs(logs)
+    assert rc == "rc=0"
+    assert lines == ["NOISE bg_producer_cancelled_client_gone obs=1 reason=CancelledError_client_gone"]
+
+
+def test_cancelled_completed_terminal_status_is_noise():
+    logs = "\n".join([
+        _ev(f"bg_producer_error session={SESSION}: CancelledError: "),
+        _ev("chat_execution_interrupt_skipped_terminal_status session=8bf0405a execution=12345678 status=completed", "warning"),
+    ])
+    lines, rc = _monitor_logs(logs)
+    assert rc == "rc=0"
+    assert lines == ["NOISE bg_producer_cancelled_completed obs=1 reason=CancelledError_completed"]
+
+
+def test_cancelled_without_matching_evidence_remains_failure():
+    logs = "\n".join([
+        _ev(f"bg_producer_error session={SESSION}: CancelledError: "),
+        _ev(f"stream_producer_exit session_id={SESSION} reason=CancelledError client_gone=False", "warning"),
+        _ev("chat_execution_interrupt_skipped_terminal_status session=8bf0405a status=failed", "warning"),
+        _ev("stream_producer_exit session_id=other reason=CancelledError client_gone=True", "warning"),
+    ])
+    lines, rc = _monitor_logs(logs)
+    assert rc == "rc=1" and lines == ["FAIL_NEW bg_producer_error obs=1 baseline=none"]
+
+
+def test_normal_exception_and_mixed_failures_are_not_suppressed():
+    logs = "\n".join([
+        _ev(f"bg_producer_error session={SESSION}: ValueError: boom"),
+        _ev(f"stream_producer_exit session_id={SESSION} reason=ValueError client_gone=True", "warning"),
+        _ev(f"bg_producer_error session={SESSION}: CancelledError: "),
+        _ev(f"stream_producer_exit session_id={SESSION} reason=CancelledError client_gone=True", "warning"),
+    ])
+    lines, rc = _monitor_logs(logs)
+    assert rc == "rc=1"
+    assert "FAIL_NEW bg_producer_error obs=1 baseline=none" in lines
+    assert "NOISE bg_producer_cancelled_client_gone obs=1 reason=CancelledError_client_gone" in lines
+
+
+def test_ambiguous_terminal_session_prefix_does_not_hide_errors():
+    logs = "\n".join([
+        _ev(f"bg_producer_error session={SESSION}: CancelledError: "),
+        _ev("bg_producer_error session=8bf0405a-aaaa-4567-89ab-0123456789ab: CancelledError: "),
+        _ev("chat_execution_interrupt_skipped_terminal_status session=8bf0405a status=completed", "warning"),
+    ])
+    lines, rc = _monitor_logs(logs)
+    assert rc == "rc=1" and lines == ["FAIL_NEW bg_producer_error obs=2 baseline=none"]
+
+
 def test_known_key_with_clear_increase_fails():
     # 기준선 2건/분 → 5분 허용 = 2*5*3+3 = 33. 34건이면 실패, 33건은 소음.
     _, rc_ok = _classify("B k 30 900", "k 33")

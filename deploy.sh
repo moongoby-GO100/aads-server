@@ -2431,7 +2431,42 @@ P0P1_NOISE_NOTE=""
 # 다시 세지 않는다.
 p0p1_event_counts() {
     local pattern="$1" exclude="$2"
-    { grep -nE -B1 -- "$pattern" || true; } | { grep -Ev -- "$exclude" || true; } | awk '
+    # Match subsequent exit evidence to the pending error in the same session.
+    # The terminal-status log uses an eight-character session prefix; accept it
+    # only when it identifies exactly one pending session.
+    awk '
+        function session(t, s) {
+            if (!match(t, /session(_id)?=[A-Za-z0-9-]+/)) return ""
+            s = substr(t, RSTART, RLENGTH)
+            sub(/^session(_id)?=/, "", s)
+            return s
+        }
+        {
+            lines[NR] = $0
+            s = session($0)
+            if (s == "") next
+            if ($0 ~ /bg_producer_error/ && $0 ~ /bg_producer_error session=[A-Za-z0-9-]+: CancelledError([: \\"\\]|$)/) {
+                pending[s] = NR
+                next
+            }
+            if ($0 ~ /bg_producer_error session=/) { delete pending[s]; next }
+            reason = ""
+            if ($0 ~ /stream_producer_exit/ && $0 ~ /client_gone=True([^A-Za-z0-9_]|$)/) reason = "client_gone"
+            if ($0 ~ /chat_execution_interrupt_skipped_terminal_status/ && $0 ~ /status=completed([^A-Za-z0-9_]|$)/) reason = "completed"
+            if (reason == "") next
+            matches = 0; matched = ""
+            for (p in pending) {
+                if (p == s || (length(s) == 8 && substr(p, 1, 8) == s)) { matches++; matched = p }
+            }
+            if (matches == 1) { noise[pending[matched]] = reason; delete pending[matched] }
+        }
+        END {
+            for (i = 1; i <= NR; i++) {
+                if (i in noise) sub(/bg_producer_error/, "bg_producer_cancelled_" noise[i], lines[i])
+                print lines[i]
+            }
+        }
+    ' | { grep -nE -B1 -- "$pattern" || true; } | { grep -Ev -- "$exclude" || true; } | awk '
         function key_of(t,   s) {
             if (match(t, /"event"[ \t]*:[ \t]*"[^" \t:|=,\\]+/)) {
                 s = substr(t, RSTART, RLENGTH)
@@ -2489,6 +2524,10 @@ p0p1_classify_hits() {
         END {
             em = elapsed / 60
             for (k in obs) {
+                if (k == "bg_producer_cancelled_client_gone" || k == "bg_producer_cancelled_completed") {
+                    printf "NOISE %s obs=%d reason=CancelledError_%s\n", k, obs[k], (k == "bg_producer_cancelled_client_gone" ? "client_gone" : "completed")
+                    continue
+                }
                 if (!(k in base)) {
                     printf "FAIL_NEW %s obs=%d baseline=none\n", k, obs[k]
                     continue
@@ -4552,11 +4591,11 @@ while [[ "$MONITOR_ELAPSED" -lt "$MONITOR_SECONDS" ]]; do
         if [[ -n "$MONITOR_FAIL_LINES" ]]; then
             p0p1_monitor_fail "P0/P1 monitor regression" "${MONITOR_FAIL_LINES//$'\n'/ | } || ${MONITOR_HITS}"
         fi
-        P0P1_NOISE_NOTE="p0p1 baseline noise (not a failure): $(grep '^NOISE ' <<<"$MONITOR_VERDICT" | sed 's/^NOISE //' | tr '\n' ',' | head -c 300)"
-        echo "[deploy.sh] ⚠️ Phase 7: 구 슬롯에도 있던 기존 소음만 감지 — 실패로 보지 않음"
+        P0P1_NOISE_NOTE="p0p1 noise (not a failure): $(grep '^NOISE ' <<<"$MONITOR_VERDICT" | sed 's/^NOISE //' | tr '\n' ',' | head -c 300)"
+        echo "[deploy.sh] ⚠️ Phase 7: 소음만 감지 — 실패로 보지 않음"
         if [[ "${P0P1_NOISE_NOTIFIED:-false}" != "true" ]]; then
             P0P1_NOISE_NOTIFIED=true
-            notify "⚠️ 배포 후 P0/P1 감시: 기존 소음만 감지(구 슬롯 기준선 이내) — 통과"
+            notify "⚠️ 배포 후 P0/P1 감시: 소음만 감지 — 통과"
         fi
     fi
     # 로그만 보면 "조용한 실패"(프로세스는 살아 있는데 응답을 못 하는 상태)를
