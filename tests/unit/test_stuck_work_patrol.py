@@ -34,15 +34,20 @@ def item(kind, **overrides):
         "project": "AADS", "title": "작업", "stalled_at": NOW - timedelta(minutes=130),
     }
     extras = {
-        "approval": {"executed": False, "expires_at": NOW + timedelta(hours=3), "action_type": "next_step"},
+        "approval": {
+            "executed": False, "expires_at": NOW + timedelta(hours=3), "action_type": "next_step",
+            "evidence_status": "approved",
+        },
         "expiring_approval": {
             "executed": False, "expires_at": NOW + timedelta(hours=2), "action_type": "other",
+            "evidence_status": "approved",
         },
         "document": {"state": "draft", "verdict": "attempt_failed", "doc_tier": "D2", "review_id": 42},
-        "runner_job": {"has_followup": False, "instruction": "TITLE: 작업"},
+        "runner_job": {"has_followup": False, "instruction": "TITLE: 작업", "evidence_status": "error"},
         "deploy": {"status": "running"},
-        "milestone": {"goal_title": "목표", "stalled_at": NOW - timedelta(hours=25)},
-        "todo": {"metadata": {"priority": "P1"}, "nudge_last_at": None},
+        "milestone": {"goal_title": "목표", "stalled_at": NOW - timedelta(hours=25),
+                      "evidence_status": "in_progress/active"},
+        "todo": {"metadata": {"priority": "P1"}, "nudge_last_at": None, "evidence_status": "pending"},
     }
     return {**row, **extras[kind], **overrides}
 
@@ -62,6 +67,7 @@ class Connection:
         self.sql = []
         self.history = []
         self.messages = []
+        self.alerts = {}
         self.settings = {}
         self.settings_error = None
         self.settings_batches = []
@@ -73,6 +79,10 @@ class Connection:
         self.transaction_depth = 0
         self.locks = {patrol._FLAG: True, "todo_nudge": True}
 
+    def record_history(self, markers, at=NOW, *, tenant=TENANT, wake_at=None):
+        self.history.extend({"tenant_id": tenant, "item_key": key, "fingerprint": fingerprint,
+                             "created_at": at, "wake_at": wake_at or at} for key, fingerprint in markers)
+
     @asynccontextmanager
     async def transaction(self):
         self.transaction_depth += 1
@@ -81,18 +91,40 @@ class Connection:
         finally:
             self.transaction_depth -= 1
 
-    async def execute(self, sql):
+    async def execute(self, sql, *params):
         self.sql.append(sql)
+        if sql.startswith("INSERT INTO alert_history"):
+            _, category, title, body, _, _ = params
+            self.alerts[title] = {"id": len(self.alerts) + 1, "category": category, "message": body}
+        elif sql == patrol._UPDATE_DAILY_REPORT:
+            alert_id, body = params
+            alert = next(alert for alert in self.alerts.values() if alert["id"] == alert_id)
+            alert["message"] = body
 
-    async def fetchval(self, sql, key):
+    async def fetchrow(self, sql, category, title):
         self.sql.append(sql)
+        assert sql == patrol._DAILY_REPORT
+        alert = self.alerts.get(title)
+        return alert if alert and alert["category"] == category else None
+
+    async def fetchval(self, sql, key=None, *params):
+        self.sql.append(sql)
+        if sql == patrol._INTERNAL_TENANT:
+            return TENANT
+        if sql.startswith("SELECT 1 FROM alert_history"):
+            assert params == ("1440",)
+            return key in self.alerts
         assert sql == patrol._LOCK
         return self.locks[key]
 
     async def fetch(self, sql, *params):
         self.sql.append(sql)
         if sql == patrol._HISTORY:
-            return [r for r in self.history if r["idempotency_key"] in params[0]]
+            latest = {}
+            for row in sorted(self.history, key=lambda row: (row["created_at"], row["wake_at"])):
+                if row["item_key"] in params[0]:
+                    latest[row["tenant_id"], row["item_key"]] = row
+            return list(latest.values())
         if sql == patrol._RECIPIENTS:
             return [{"position": row["position"], "session_id": row["session_id"] or self.owner_session}
                     for row in json.loads(params[0]) if row["tenant_id"] == str(TENANT)]
@@ -236,23 +268,113 @@ async def test_todo_selected_by_existing_nudge_is_skipped(conn, monkeypatch):
 @pytest.mark.asyncio
 async def test_daily_limit_cooldown_and_rollover(conn):
     row = item("todo")
-    for minutes, expected in [(0, 1), (59, 0), (60, 1), (119, 0), (120, 1), (180, 1), (240, 1), (1440, 1)]:
+    for minutes, expected in [(0, 1), (59, 0), (60, 0), (1439, 0), (1440, 1), (1441, 0), (2880, 1)]:
         now = NOW + timedelta(minutes=minutes)
         async with conn.transaction():
             notices, _ = await patrol._prepare(conn, [row], now, limit=10, nudge_sessions=set())
         assert len(notices) == expected
-        conn.history.extend({"idempotency_key": key, "tenant_id": TENANT, "created_at": now}
-                            for _, _, keys, _ in notices for key in keys)
+        for notice in notices:
+            conn.record_history(notice.evidence, now)
 
-    current = patrol._message_keys(row, NOW)
-    assert patrol._available_key(current, {current[0]: NOW - timedelta(minutes=59)}, NOW) is None
-    assert patrol._message_keys({**row, "tenant_id": UUID(int=11)}, NOW) != current
+    current = patrol._message_keys(row)
+    assert patrol._message_keys({**row, "tenant_id": UUID(int=11)})[0] != current[0]
+
+
+@pytest.mark.asyncio
+async def test_changed_evidence_wakes_immediately_against_latest_notice(conn):
+    original = item("deploy", status="blocked", evidence_updated_at=NOW - timedelta(minutes=5))
+    changed_status = {**original, "status": "running"}
+    changed_timestamp = {**original, "evidence_updated_at": NOW}
+    idempotency_keys = set()
+    snapshots = [original, changed_status, original, changed_timestamp, changed_timestamp]
+    for minute, row in enumerate(snapshots):
+        now = NOW + timedelta(minutes=minute)
+        async with conn.transaction():
+            notices, _ = await patrol._prepare(conn, [row], now, limit=1, nudge_sessions=set())
+        if minute == 4:
+            assert not notices
+        else:
+            notice, = notices
+            assert notice.idempotency_key not in idempotency_keys
+            idempotency_keys.add(notice.idempotency_key)
+            conn.record_history(notice.evidence, now)
 
 
 def test_approval_uses_same_limit_when_it_enters_expiry_window():
     row = item("approval")
     expiring = {**row, "kind": "expiring_approval"}
-    assert patrol._message_keys(row, NOW) == patrol._message_keys(expiring, NOW)
+    assert patrol._message_keys(row) == patrol._message_keys(expiring)
+
+
+@pytest.mark.asyncio
+async def test_human_decisions_use_one_internal_ohvis_report_per_kst_day(conn, monkeypatch, delivery):
+    now = NOW.replace(hour=14, minute=50)  # KST 자정 전후에 같은 UTC 날짜가 사용된다.
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(patrol, "datetime", Clock)
+    monkeypatch.setattr("app.core.db_pool.get_pool", lambda: conn)
+    conn.settings[TENANT, UUID(SESSION)] = False
+    conn.rows[patrol._DOCUMENTS] = [
+        item("document", item_id="review-passed", verdict="pass", state="review", session_id=None),
+        item("document", item_id="other-tenant", verdict="pass", tenant_id=UUID(int=11)),
+    ]
+    expires = now + timedelta(hours=3)
+    conn.rows[patrol._APPROVALS] = [
+        item("approval", item_id="old-card", replacement_id="new-card", expires_at=expires),
+        item("approval", item_id="new-card", evidence_status="pending", expires_at=expires),
+    ]
+
+    assert await patrol.run_stuck_work_patrol_cycle() == 0
+    now += timedelta(minutes=5)
+    assert await patrol.run_stuck_work_patrol_cycle() == 0
+    (title, alert), = conn.alerts.items()
+    assert alert["category"] == patrol._FLAG
+    body = alert["message"]
+    assert "2026-12-04" in title
+    assert body.startswith("총 3건\n") and len(body.splitlines()) == 4
+    assert "교차검토 통과 · 대표님 승인 대기 (근거 review-passed)" in body
+    assert "새 카드 new-card로 대체됨 (근거 old-card)" in body
+    assert "승인 카드 결정 대기 (근거 new-card)" in body
+    assert "other-tenant" not in body
+    assert patrol._RECIPIENTS not in conn.sql
+    assert not conn.policy_batches and not conn.messages
+    delivery.assert_not_awaited()
+    assert patrol._UPDATE_DAILY_REPORT not in conn.sql
+
+    conn.rows[patrol._APPROVALS] = [item("approval", item_id="late-card", evidence_status="pending", expires_at=expires)]
+    assert await patrol.run_stuck_work_patrol_cycle() == 0
+    assert len(conn.alerts) == 1
+    body = alert["message"]
+    assert body.startswith("총 4건\n") and len(body.splitlines()) == 5
+    assert "근거 late-card" in body and "근거 old-card" in body
+
+    now += timedelta(minutes=15)
+    assert await patrol.run_stuck_work_patrol_cycle() == 0
+    assert [title[-11:] for title in conn.alerts] == ["2026-12-04)", "2026-12-05)"]
+    assert conn.alerts[title]["message"] == body
+
+
+@pytest.mark.asyncio
+async def test_human_decision_row_does_not_enter_actionable_bundle(conn, monkeypatch, delivery):
+    now = datetime.now(UTC)
+    conn.rows[patrol._DOCUMENTS] = [item("document", item_id="needs-ceo", verdict="pass")]
+    conn.rows[patrol._DEPLOYS] = [item("deploy", status="blocked", stalled_at=now)]
+    conn.policies[TENANT, UUID(SESSION)] = policy_grant()
+    report = AsyncMock(return_value=True)
+    monkeypatch.setattr(patrol.ohvis_alert, "notify", report)
+
+    assert await patrol.run_stuck_work_patrol_cycle() == 1
+    await asyncio.gather(*patrol._send_tasks.values())
+
+    sent, = conn.messages
+    assert "근거 deploy" in sent["content"]
+    assert "needs-ceo" not in sent["content"]
+    assert "다음 조치는 실제로 진행하세요" in sent["content"]
+    report.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -303,9 +425,9 @@ async def test_milestone_delivery_prefers_goal_owner_and_falls_back_to_project_o
         rows, nudge_sessions = await patrol._scan(conn, NOW, (False, set()))
         notices, _ = await patrol._prepare(conn, rows, NOW, limit=20, nudge_sessions=nudge_sessions)
 
-    assert [notice[0] for notice in notices] == [goal_owner, SESSION]
-    message = notices[0][1]
-    assert message.splitlines()[0] == "[멈춘 일] AADS · 멈춘 마일스톤 · 목표 / 세부 작업 · 1500분 경과"
+    assert [notice.session_id for notice in notices] == [goal_owner, SESSION]
+    message = notices[0].message
+    assert "[멈춘 일] AADS · 멈춘 마일스톤 · 목표 / 세부 작업 · 1500분 경과" in message.splitlines()
     assert message.endswith(f"직전 판단(ms:{milestone['item_id']}:state)과 막힌 이유, 다음 조치를 보고하세요.")
 
 
@@ -334,8 +456,9 @@ async def test_cycle_uses_chat_stream_after_returning_connection_without_sql_wri
     assert sent["session_id"] == SESSION
     assert sent["intent_override"] == "system_trigger"
     assert sent["response_mode"] == "quality"
-    assert sent["content"].endswith(f"순찰 키 {sent['idempotency_key']}")
-    assert sent["idempotency_key"] == patrol._message_keys(item("deploy"), now)[0]
+    evidence = patrol._message_keys(conn.rows[patrol._DEPLOYS][0])
+    assert sent["content"].endswith(patrol._history_marker(*evidence))
+    assert sent["idempotency_key"] == patrol._available_key(evidence, None, now)
     delivery.assert_awaited_once_with(SESSION, sent["content"], source="stuck_work_patrol")
     assert any("SET LOCAL statement_timeout = '5s'" in sql for sql in conn.sql)
     writes = [sql for sql in conn.sql if re.search(r"\b(?:INSERT|UPDATE|DELETE)\s", sql, re.I)]
@@ -366,8 +489,10 @@ async def test_policy_validity_controls_patrol_prompt(conn, delivery, overrides,
     await asyncio.gather(*patrol._send_tasks.values())
 
     sent, = conn.messages
-    instructions, key_line = sent["content"].splitlines()[-2:]
-    assert key_line == f"순찰 키 {sent['idempotency_key']}"
+    instructions, key_line, fingerprint = sent["content"].splitlines()[-3:]
+    assert f"{key_line}\n{fingerprint}" == patrol._history_marker(
+        *patrol._message_keys(conn.rows[patrol._DEPLOYS][0]),
+    )
     if allowed_labels is None:
         assert instructions == (
             "근거와 다음에 필요한 조치만 보고하세요. 승인 카드, 배포, 러너 작업은 생성하거나 실행하지 마세요."
@@ -432,8 +557,16 @@ async def test_policy_lookup_failure_reports_and_warns(conn, delivery, error, lo
 async def test_scan_failure_does_not_block_other_categories(conn, delivery):
     conn.rows[patrol._DOCUMENTS] = RuntimeError("statement timed out")
     conn.rows[patrol._DEPLOYS] = [item("deploy", status="blocked", stalled_at=datetime.now(UTC))]
-    assert await patrol.run_stuck_work_patrol_cycle() == 1
+    with capture_logs() as logs:
+        assert await patrol.run_stuck_work_patrol_cycle() == 1
     await asyncio.gather(*patrol._send_tasks.values())
+    failure, _ = logs
+    assert failure["event"] == "stuck_work_patrol_scan_failed"
+    assert failure["scan"] == "documents"
+    assert failure["error_type"] == "RuntimeError"
+    assert failure["error_message"] == "statement timed out"
+    assert "Traceback (most recent call last):" in failure["traceback"]
+    assert "RuntimeError: statement timed out" in failure["traceback"]
 
 
 @pytest.mark.asyncio
@@ -443,12 +576,23 @@ async def test_cycle_timeout_returns_control_to_scheduler(conn, monkeypatch):
 
     monkeypatch.setattr(conn, "fetch", stalled_read)
     monkeypatch.setattr(patrol, "_CYCLE_SECONDS", 0.01)
-    assert await patrol.run_stuck_work_patrol_cycle() == 0
+    with capture_logs() as logs:
+        assert await patrol.run_stuck_work_patrol_cycle() == 0
     assert conn.messages == []
+    failure, = logs
+    assert failure["event"] == "stuck_work_patrol_cycle_failed"
+    assert failure["error_type"] == "TimeoutError"
+    assert failure["error_message"] == ""
+    assert "Traceback (most recent call last):" in failure["traceback"]
+    assert "TimeoutError" in failure["traceback"]
 
 
 def test_scan_queries_scope_evidence_and_core_time_windows():
     assert "a.decision = 'approved'" in patrol._APPROVALS
+    assert "a.decision = 'pending'" in patrol._APPROVALS
+    assert "n.tenant_id = a.tenant_id AND n.action_type = a.action_type" in patrol._APPROVALS
+    assert "n.created_at > a.created_at" in patrol._APPROVALS
+    assert "n.work_key = NULLIF(a.work_key, '')" in patrol._APPROVALS
     assert "GREATEST(j.created_at, j.started_at) > a.decided_at" in patrol._APPROVALS
     assert "j.tenant_id = a.tenant_id AND j.chat_session_id = a.origin_session::text" in patrol._APPROVALS
     assert "d.tenant_id = a.tenant_id AND d.session_id = a.origin_session" in patrol._APPROVALS
@@ -473,8 +617,9 @@ def test_scan_queries_bound_freshness_and_exclude_superseded_blocked_deploys():
     assert "t.metadata->>'priority' IN ('P0', 'P1') OR t.title ~" in patrol._TODOS
     assert patrol._TODOS.strip().endswith("LIMIT 500")
     assert patrol._RUNNER_JOBS.strip().endswith("LIMIT 500")
-    assert "m.content ~" in patrol._TODOS
-    assert "FROM chat_deferred_reactions q" in patrol._TODOS
+    assert "FROM chat_messages" not in patrol._TODOS
+    assert "FROM chat_deferred_reactions" not in patrol._TODOS
+    assert "FROM chat_deferred_reactions q" in patrol._HISTORY
 
 
 def test_deploy_scan_returns_recent_blocked_runs_without_a_newer_run():
@@ -650,11 +795,11 @@ async def test_standby_handoff_leaves_key_for_deferred_history(conn, delivery):
     assert not conn.messages
     assert delivery.await_args.kwargs == {"source": "stuck_work_patrol"}
     assert delivery.await_args.args[0] == SESSION
-    key = patrol._message_keys(row, now)[0]
-    assert delivery.await_args.args[1].endswith(f"순찰 키 {key}")
+    keys = patrol._message_keys(row)
+    assert delivery.await_args.args[1].endswith(patrol._history_marker(*keys))
     assert "다음 조치는 실제로 진행하세요." in delivery.await_args.args[1]
     assert "FROM chat_deferred_reactions q" in patrol._HISTORY
-    conn.history = [{"idempotency_key": key, "tenant_id": TENANT, "created_at": now}]
+    conn.record_history([keys], now)
     assert await patrol.run_stuck_work_patrol_cycle() == 0
 
 
@@ -667,10 +812,10 @@ async def test_bundle_records_each_item_key_and_restart_deduplicates(conn, deliv
     await asyncio.gather(*patrol._send_tasks.values())
     sent, = conn.messages
     for row in rows:
-        key = patrol._message_keys(row, now)[0]
+        keys = patrol._message_keys(row)
         assert row["item_id"] in sent["content"]
-        assert f"순찰 키 {key}" in sent["content"]
-        conn.history.append({"idempotency_key": key, "tenant_id": TENANT, "created_at": now})
+        assert patrol._history_marker(*keys) in sent["content"]
+        conn.record_history([keys], now)
     patrol._send_tasks.clear()
     assert await patrol.run_stuck_work_patrol_cycle() == 0
 
@@ -678,11 +823,10 @@ async def test_bundle_records_each_item_key_and_restart_deduplicates(conn, deliv
 @pytest.mark.asyncio
 async def test_bucket_boundary_keeps_full_cooldown(conn):
     row = item("todo")
-    before = NOW + timedelta(minutes=59)
-    key = patrol._message_keys(row, before)[0]
-    conn.history = [{"idempotency_key": key, "tenant_id": TENANT, "created_at": before}]
+    before = NOW.replace(hour=23, minute=59)
+    conn.record_history([patrol._message_keys(row)], before)
     async with conn.transaction():
-        notices, _ = await patrol._prepare(conn, [row], NOW + timedelta(minutes=60), limit=1, nudge_sessions=set())
+        notices, _ = await patrol._prepare(conn, [row], before + timedelta(minutes=1), limit=1, nudge_sessions=set())
     assert not notices
 
 
@@ -696,6 +840,34 @@ async def test_large_bundle_is_summarized_within_message_budget(conn, delivery):
     assert await patrol.run_stuck_work_patrol_cycle() == 1
     await asyncio.gather(*patrol._send_tasks.values())
     sent, = conn.messages
-    assert "총 30건" in sent["content"]
+    assert "총 6건\n이번 6건, 다음 순찰 24건" in sent["content"]
     assert len(sent["content"].encode()) <= 8192
-    assert sent["content"].count("순찰 키 ") == 30
+    markers = re.findall(patrol._EVIDENCE_MARKER, sent["content"])
+    assert len(markers) == len(re.findall(r"^근거 (?!지문 )", sent["content"], re.MULTILINE)) == 6
+    conn.record_history(markers, now)
+
+    assert await patrol.run_stuck_work_patrol_cycle() == 1
+    await asyncio.gather(*patrol._send_tasks.values())
+    next_sent = conn.messages[-1]["content"]
+    assert "총 6건\n이번 6건, 다음 순찰 18건" in next_sent
+    assert set(re.findall(patrol._EVIDENCE_MARKER, next_sent)).isdisjoint(markers)
+
+
+@pytest.mark.asyncio
+async def test_bundle_defers_whole_items_when_utf8_budget_fills(conn, delivery):
+    long_title = "🛠" * 120
+    conn.rows[patrol._MILESTONES] = [
+        item("milestone", item_id=str(UUID(int=100 + i)), title=long_title, goal_title=long_title, project=long_title)
+        for i in range(6)
+    ]
+    assert await patrol.run_stuck_work_patrol_cycle() == 1
+    await asyncio.gather(*patrol._send_tasks.values())
+
+    sent, = conn.messages
+    content = sent["content"]
+    shown = len(re.findall(patrol._EVIDENCE_MARKER, content))
+    assert 0 < shown < 6
+    assert f"총 {shown}건\n이번 {shown}건, 다음 순찰 {6 - shown}건" in content
+    assert len(content.encode()) <= 8192
+    evidence_ids = re.findall(r"^근거 ([a-f0-9-]{36})$", content, re.MULTILINE)
+    assert evidence_ids == [row["item_id"] for row in conn.rows[patrol._MILESTONES][:shown]]
