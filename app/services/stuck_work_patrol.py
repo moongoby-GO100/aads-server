@@ -17,6 +17,7 @@ from app.core.db_pool import get_pool
 from app.core.feature_flags import get_flag
 from app.services import ohvis_alert, session_auto_approve_policy, todo_nudge
 from app.services.chat_todo_service import todo_priority
+from app.services.goal_failure_retry import parse_supersede_markers
 from app.services.runner_todo_sync import title_of
 
 logger = structlog.get_logger(__name__)
@@ -139,17 +140,15 @@ SELECT 'runner_job' AS kind, j.job_id AS item_id, j.tenant_id,
            AS session_id,
        j.project, j.instruction, j.completed_at AS stalled_at, g.priority,
        j.status AS evidence_status, GREATEST(j.updated_at, j.completed_at) AS evidence_updated_at,
-       EXISTS (
-           SELECT 1 FROM pipeline_jobs followup
+       COALESCE((
+           SELECT json_agg(json_build_object('job_id', followup.job_id,
+                          'status', followup.status, 'instruction', followup.instruction)
+                          ORDER BY followup.created_at DESC, followup.job_id DESC)
+             FROM pipeline_jobs followup
             WHERE followup.tenant_id = j.tenant_id AND followup.job_id <> j.job_id
               AND followup.created_at > j.created_at
               AND position(j.job_id IN followup.instruction) > 0
-              AND EXISTS (
-                  SELECT 1 FROM regexp_matches(followup.instruction,
-                       '^[ \t]*(?:REWORK_OF|RETRY_OF_LINK):[ \t]*([^[:space:]]+)', 'gn') AS link(parts)
-                   WHERE link.parts[1] = j.job_id
-              )
-       ) AS has_followup
+       ), '[]'::json) AS followups
   FROM pipeline_jobs j
   LEFT JOIN milestones m ON m.id = j.milestone_id AND m.tenant_id = j.tenant_id
   LEFT JOIN goals g ON g.id = COALESCE(m.goal_id, j.goal_id)
@@ -350,6 +349,8 @@ def _message(row, now):
     location = " ".join((row["project"] or "").split())[:120]
     location = location or ("담당 세션" if row["session_id"] else "출처 세션 미지정")
     evidence = row["item_id"]
+    if row.get("failed_followup_id"):
+        evidence += f", 마지막 후속 {row['failed_followup_id']}"
     if row["kind"] == "milestone":
         goal_title = " ".join(row["goal_title"].split())[:120]
         title = f"{goal_title} / {title}"
@@ -433,6 +434,23 @@ def _approval_kind(row, now):
     return None
 
 
+def _runner_followups(row):
+    followups = row["followups"]
+    if isinstance(followups, str):
+        followups = json.loads(followups)
+    failed_id = None
+    for followup in followups:
+        if not any(job_id == row["item_id"] for job_id, _ in
+                   parse_supersede_markers(followup["instruction"])):
+            continue
+        if str(followup["status"] or "").lower() not in {
+            "error", "failed", "rejected", "rejected_done", "cancelled", "canceled",
+        }:
+            return True, None
+        failed_id = failed_id or followup["job_id"]
+    return False, failed_id
+
+
 def _matches(row, now):
     match row["kind"]:
         case "document":
@@ -503,6 +521,8 @@ async def _scan(conn, now, todo_settings):
                         continue
                     if name == "runner_jobs":
                         row["title"] = title_of(row["instruction"], limit=120)
+                        if "followups" in row:
+                            row["has_followup"], row["failed_followup_id"] = _runner_followups(row)
                     if _matches(row, now):
                         candidates.append(row)
         except Exception as exc:

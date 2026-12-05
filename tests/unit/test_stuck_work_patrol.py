@@ -211,6 +211,61 @@ async def test_detects_only_eligible_items(conn, kind, excluded):
 
 
 @pytest.mark.asyncio
+async def test_runner_completed_rework_with_comma_after_parent_is_suppressed(conn):
+    conn.rows[patrol._RUNNER_JOBS] = [item(
+        "runner_job", item_id="runner-46f0d80f", followups=json.dumps([
+            {"job_id": "runner-d6a1590f", "status": "done",
+             "instruction": "REWORK_OF: runner-46f0d80f, runner-f8376147"},
+            {"job_id": "runner-f8376147", "status": "rejected_done",
+             "instruction": "AUTO_REWORK_OF: runner-46f0d80f"},
+        ]),
+    )]
+    rows, _ = await patrol._scan(conn, NOW, (False, set()))
+    assert rows == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["error", "failed", "rejected", "rejected_done", "cancelled"])
+async def test_runner_failed_successor_is_reported_with_latest_id(conn, status):
+    conn.rows[patrol._RUNNER_JOBS] = [item(
+        "runner_job", item_id="runner-46f0d80f", followups=[
+            {"job_id": "runner-d6a1590f", "status": status,
+             "instruction": "REWORK_OF: runner-46f0d80f"},
+            {"job_id": "runner-f8376147", "status": "rejected_done",
+             "instruction": "AUTO_REWORK_OF: runner-46f0d80f"},
+        ],
+    )]
+    rows, _ = await patrol._scan(conn, NOW, (False, set()))
+    assert len(rows) == 1
+    assert "근거 runner-46f0d80f, 마지막 후속 runner-d6a1590f" in patrol._message(rows[0], NOW)
+
+
+@pytest.mark.asyncio
+async def test_runner_without_matching_header_is_reported(conn):
+    conn.rows[patrol._RUNNER_JOBS] = [item(
+        "runner_job", item_id="runner-46f0d80f", followups=[
+            {"job_id": "runner-d6a1590f", "status": "done",
+             "instruction": "REWORK_OF: runner-f8376147, runner-46f0d80f"},
+            {"job_id": "runner-12345678", "status": "done",
+             "instruction": "TITLE: runner-46f0d80f"},
+        ],
+    )]
+    rows, _ = await patrol._scan(conn, NOW, (False, set()))
+    assert [row["item_id"] for row in rows] == ["runner-46f0d80f"]
+    assert "마지막 후속" not in patrol._message(rows[0], NOW)
+
+
+@pytest.mark.parametrize("status", ["queued", "running", "awaiting_approval", "done"])
+@pytest.mark.parametrize("header", ["REWORK_OF", "AUTO_REWORK_OF", "SUPERSEDES", "RETRY_OF_LINK"])
+def test_runner_active_or_done_successor_markers(status, header):
+    row = item("runner_job", item_id="runner-46f0d80f", followups=[
+        {"job_id": "runner-d6a1590f", "status": status,
+         "instruction": f"{header}: runner-46f0d80f"},
+    ])
+    assert patrol._runner_followups(row) == (True, None)
+
+
+@pytest.mark.asyncio
 async def test_document_and_deploy_alternate_matches(conn):
     conn.rows[patrol._DOCUMENTS] = [
         item("document", item_id="blocked", verdict="blocked"),
@@ -602,7 +657,11 @@ def test_scan_queries_scope_evidence_and_core_time_windows():
     assert "j.status = 'error'" in patrol._RUNNER_JOBS
     assert "interval '6 hours'" in patrol._RUNNER_JOBS
     assert "followup.tenant_id = j.tenant_id" in patrol._RUNNER_JOBS
-    assert "REWORK_OF|RETRY_OF_LINK" in patrol._RUNNER_JOBS
+    assert "followup.created_at > j.created_at" in patrol._RUNNER_JOBS
+    assert "position(j.job_id IN followup.instruction) > 0" in patrol._RUNNER_JOBS
+    assert "'job_id', followup.job_id" in patrol._RUNNER_JOBS
+    assert "'status', followup.status, 'instruction', followup.instruction" in patrol._RUNNER_JOBS
+    assert "ORDER BY followup.created_at DESC, followup.job_id DESC" in patrol._RUNNER_JOBS
     assert "t.status IN ('pending', 'in_progress')" in patrol._TODOS
     assert "interval '120 minutes'" in patrol._TODOS
 
