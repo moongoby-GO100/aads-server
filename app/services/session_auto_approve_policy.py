@@ -7,9 +7,13 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
 DEFAULT_EXCLUSIONS = ("production_deploy", "db_write", "live_trading", "cost_over_5", "external_send")
-OPT_IN_CATEGORIES = ("runner_push_only", "doc_draft")
+GOAL_WORK_CATEGORY = "goal_work_registration"
+GOAL_WORK_TOOLS = ("work_item_create", "work_item_bind_job")
+OPT_IN_CATEGORIES = ("runner_push_only", "doc_draft", GOAL_WORK_CATEGORY)
 OPT_IN_MARKER = "opt_in:v1"
 OPT_IN_V2_MARKER = "opt_in:v2"
+# Pre-existing v2 grants did not offer goal work, even when they allowed all categories.
+_GOAL_WORK_OPT_IN_MARKER = "opt_in:goal_work_registration"
 REACTION_MARKER = "[session_policy_approval] "
 SELECTABLE_CATEGORIES = {
     "production_deploy": ("운영 배포", "high"),
@@ -19,6 +23,7 @@ SELECTABLE_CATEGORIES = {
     "external_send": ("외부 발송", "high"),
     "runner_push_only": ("러너 푸시 전용", "medium"),
     "doc_draft": ("문서 초안", "medium"),
+    GOAL_WORK_CATEGORY: ("목표 업무 등록", "medium"),
 }
 OPT_IN_TOOLS = ("pipeline_runner_submit", "canonical_document_register")
 # These names denote tools whose implementation cannot deploy, write DB rows,
@@ -36,7 +41,7 @@ CATEGORY_ACTIONS = {
     "external_send": "external_send", "paid_action": "cost_over_5",
 }
 _NEXT_STEP_ELEVATED_CATEGORIES = frozenset({
-    "production_deploy", "db_write", "runner_push_only", "cost_over_5",
+    "production_deploy", "db_write", "runner_push_only", "cost_over_5", GOAL_WORK_CATEGORY,
 })
 _NEXT_STEP_BLOCKED_TOOLS = frozenset({
     "write_remote_file", "patch_remote_file", "run_remote_command", "pc_execute", "device_command",
@@ -90,9 +95,30 @@ def _approval_scope(card):
     return scope if isinstance(scope, dict) else None
 
 
-def _next_step_category(scope):
+def _goal_work_review(card, scope):
+    from app.services.next_step_proposals import has_goal_change_blocker
+
+    execution = scope.get("approval_execution")
+    if (scope.get("goal_work_source_blocked")
+            or scope.get("exec_tool") not in (None, scope["policy_tool_raw"])
+            or (execution is not None and (not isinstance(execution, dict) or execution.get("direct_allowed")))):
+        return None
+    fields = {"action_summary": card.get("action_summary") or ""}
+    for key in ("exec", "exec_input", "tool_input"):
+        if key in scope:
+            fields[f"approval_scope.{key}"] = scope[key]
+    if any(has_goal_change_blocker(text) for text in fields.values()):
+        return None
+    return {"scanned_fields": list(fields), "match_count": 0}
+
+
+def _next_step_category(scope, card=None):
     tool, reason = scope.get("policy_tool_raw"), scope.get("policy_class_reason")
     if not isinstance(tool, str) or not isinstance(reason, str) or tool in _NEXT_STEP_BLOCKED_TOOLS:
+        return None
+    if reason == "goal_state_change" or reason.startswith("goal_state_change:"):
+        if card is not None and tool in GOAL_WORK_TOOLS and _goal_work_review(card, scope) is not None:
+            return GOAL_WORK_CATEGORY
         return None
     if tool == "pipeline_runner_approve":
         if reason not in {"deploy_restart", "tool=pipeline_runner_approve"}:
@@ -127,7 +153,7 @@ def _card_categories(card):
     if next_step:
         raw_tool = scope.get("policy_tool_raw")
         opt_in_card = raw_tool in OPT_IN_TOOLS and scope.get("policy_class_reason") == f"tool={raw_tool}"
-        category = _next_step_category(scope)
+        category = _next_step_category(scope, card)
         if risk == "high" and category not in _NEXT_STEP_ELEVATED_CATEGORIES:
             return ("unknown",)
         # Older read-only cards predate the raw tool/reason fields.
@@ -185,6 +211,8 @@ def _card_categories(card):
 
 def _effective_exclusions(exclusions):
     exclusions = set(exclusions)
+    if _GOAL_WORK_OPT_IN_MARKER not in exclusions:
+        exclusions.add(GOAL_WORK_CATEGORY)
     if OPT_IN_V2_MARKER not in exclusions:
         exclusions.update(DEFAULT_EXCLUSIONS)
         if OPT_IN_MARKER not in exclusions:
@@ -238,8 +266,8 @@ async def consume_policy(conn, tenant_id, policy_id):
     )
 
 
-async def apply_policy(conn, request_id, tenant_id, session_id):
-    """Approve a newly created card and debit its policy in one transaction.
+async def apply_policy(conn, request_id, tenant_id, session_id, *, retroactive_policy_id=None):
+    """Approve a card and debit its policy in one transaction.
 
     Lock the card first so retries of a producer cannot debit a grant twice.
     Every policy lookup and write is scoped to the caller's tenant.
@@ -261,7 +289,7 @@ async def apply_policy(conn, request_id, tenant_id, session_id):
                  AND (max_count IS NULL OR used_count < max_count)""",
             tenant_id, session_id,
         )
-        if not policy:
+        if not policy or (retroactive_policy_id is not None and policy["id"] != retroactive_policy_id):
             return None
         category = _allowed_category(card, policy["excluded_categories"])
         if category is None:
@@ -269,22 +297,43 @@ async def apply_policy(conn, request_id, tenant_id, session_id):
         policy = await consume_policy(conn, tenant_id, policy["id"])
         if not policy:
             return None
+        scope = _approval_scope(card)
+        goal_work = category == GOAL_WORK_CATEGORY
+        # Goal operations are reinjected. A pipeline job cannot certify their completion.
+        review = {
+            "category": category,
+            "tool": scope.get("policy_tool_raw", scope.get("policy_tool") or card["action_type"]),
+            "class_reason": scope.get("policy_class_reason"),
+            "risk": card["risk_level"],
+            "block_keyword_check": (_goal_work_review(card, scope) if goal_work else
+                                    {"scanned_fields": [], "match_count": 0}),
+            "policy_id": str(policy["id"]),
+            "remaining_count": _policy_status(policy, datetime.now(timezone.utc))[1],
+            "retroactive": retroactive_policy_id is not None,
+        }
         row = await conn.fetchrow(
             """UPDATE agent_permission_requests
                SET decision='approved', decided_by=$3, decided_at=now(), updated_at=now(),
                    reason=COALESCE(reason,'') || $4::text,
-                   approval_scope=CASE WHEN gate_source = 'next_step' AND action_type = 'next_step'
-                                           AND approval_scope->>'exec_tool' IS NOT NULL
-                       THEN jsonb_set(approval_scope, '{approval_execution}', $5::jsonb)
-                       ELSE approval_scope END
+                   approval_scope=jsonb_set(CASE
+                       WHEN $7::boolean THEN approval_scope - 'handoff_pipeline_target'
+                       WHEN gate_source = 'next_step' AND action_type = 'next_step'
+                            AND approval_scope->>'exec_tool' IS NOT NULL
+                           THEN jsonb_set(approval_scope, '{approval_execution}', $5::jsonb)
+                       ELSE COALESCE(approval_scope, '{}'::jsonb) END, '{policy_review}', $6::jsonb)
                WHERE id=$1::uuid AND tenant_id=$2::uuid AND decision='pending'
                RETURNING *""", request_id, tenant_id, "policy:" + str(policy["id"]),
             f" 자동승인(정책:{category})",
             json.dumps({"status": "pending", "direct_allowed": True, "attempt_count": 0}),
+            json.dumps(review), goal_work,
         )
         if not row:
             # A trigger or a future writer must not leave a charged, unapproved card.
             raise RuntimeError("policy approval lost its locked pending card")
+        if retroactive_policy_id is not None:
+            from app.services.next_step_proposals import enqueue_retroactive_approval
+
+            await enqueue_retroactive_approval(conn, row, tenant_id, session_id)
         await disable_spent(conn, tenant_id, session_id)
         return dict(row)
 
@@ -338,7 +387,7 @@ async def read_policy(conn, tenant_id, session_id):
         unlimited_time=seconds is None,
         remaining_count=remaining, remaining_seconds=seconds,
         excluded_categories=[category for category in exclusions
-                             if category not in (OPT_IN_MARKER, OPT_IN_V2_MARKER)],
+                             if category not in (OPT_IN_MARKER, OPT_IN_V2_MARKER, _GOAL_WORK_OPT_IN_MARKER)],
         available_opt_in_categories=list(OPT_IN_CATEGORIES),
         allowed_opt_in=[category for category in OPT_IN_CATEGORIES if category in allowed],
         selectable_categories=[{"key": key, "label": label, "risk": risk}
@@ -359,6 +408,8 @@ async def put_policy(conn, tenant_id, session_id, user_id, *, enabled, hours, ma
         exclusions.difference_update(selectable)
     else:
         exclusions.update(selectable.difference(allowed_opt_in))
+    if GOAL_WORK_CATEGORY not in exclusions:
+        exclusions.add(_GOAL_WORK_OPT_IN_MARKER)
     exclusions = sorted(exclusions | {OPT_IN_V2_MARKER})
     async with conn.transaction():
         await conn.execute(
@@ -378,6 +429,26 @@ async def put_policy(conn, tenant_id, session_id, user_id, *, enabled, hours, ma
             tenant_id, session_id, enabled, hours, max_count, str(user_id), exclusions,
         )
         return await read_policy(conn, tenant_id, session_id)
+
+
+async def apply_policy_to_pending(conn, tenant_id, session_id, grant):
+    """Apply a committed grant from the authenticated human PUT route only."""
+    remaining = grant["remaining_count"]
+    limit = 50 if remaining is None else min(remaining, 50)
+    if not grant["enabled"] or not limit:
+        return grant
+    cards = await conn.fetch(
+        """SELECT id FROM agent_permission_requests
+           WHERE tenant_id=$1::uuid AND requested_by=$2 AND decision='pending' AND expires_at > now()
+           ORDER BY created_at, id LIMIT $3""", tenant_id, str(session_id), limit,
+    )
+    for card in cards:
+        try:
+            await apply_policy(conn, card["id"], tenant_id, session_id, retroactive_policy_id=grant["id"])
+        except Exception as exc:
+            logging.getLogger(__name__).warning("session_policy_retroactive_failed request=%s error_type=%s",
+                                               card["id"], type(exc).__name__)
+    return await read_policy(conn, tenant_id, session_id)
 
 
 async def delete_policy(conn, tenant_id, session_id):
@@ -403,7 +474,7 @@ async def reaction_reason(conn, session_id, message, *, next_step_reason=None):
     if request_id is None:
         return "invalid_policy_approval"
     card = await conn.fetchrow(
-        """SELECT r.tenant_id::text AS tenant_id, r.action_type, r.gate_source,
+        """SELECT r.tenant_id::text AS tenant_id, r.action_type, r.gate_source, r.action_summary,
                   r.risk_level, r.tier, r.approval_scope
            FROM agent_permission_requests r
            JOIN chat_sessions s ON s.tenant_id=r.tenant_id AND s.id=$2::uuid
@@ -421,7 +492,7 @@ async def reaction_reason(conn, session_id, message, *, next_step_reason=None):
     scope = _approval_scope(card)
     if category not in _NEXT_STEP_ELEVATED_CATEGORIES or _next_step_category({
         **scope, "policy_class_reason": next_step_reason,
-    }) != category:
+    }, card) != category:
         return next_step_reason
     if category == "runner_push_only":
         from app.services.next_step_proposals import _runner_approval_is_push_only

@@ -55,7 +55,9 @@ from typing import Any, Dict, List, Optional
 import structlog
 
 from app.services import live_trading_guard
-from app.services.session_auto_approve_policy import OPT_IN_TOOLS, REACTION_MARKER, READ_ACTIONS
+from app.services.session_auto_approve_policy import (
+    GOAL_WORK_CATEGORY, GOAL_WORK_TOOLS, OPT_IN_TOOLS, REACTION_MARKER, READ_ACTIONS,
+)
 
 logger = structlog.get_logger()
 
@@ -123,6 +125,21 @@ _ALWAYS_CARD_PATTERNS_COMPILED = tuple(
 
 def _normalize_text(text: str) -> str:
     return "".join(c for c in unicodedata.normalize("NFKC", text or "").lower() if c.isalnum())
+
+
+def has_goal_change_blocker(value: Any) -> bool:
+    """Check goal-state keywords and patterns on decoded text, including nested inputs."""
+    if isinstance(value, dict):
+        return any(has_goal_change_blocker(key) or has_goal_change_blocker(item) for key, item in value.items())
+    if isinstance(value, list):
+        return any(has_goal_change_blocker(item) for item in value)
+    if not isinstance(value, str):
+        return False
+    raw = unicodedata.normalize("NFKC", value).lower()
+    compact = _normalize_text(raw)
+    return (any(_normalize_text(word) in compact for word in ALWAYS_CARD_KEYWORDS["goal_state_change"])
+            or any(rx.search(raw) for category, rx in _ALWAYS_CARD_PATTERNS_COMPILED
+                   if category == "goal_state_change"))
 
 
 def always_card_reason_text(text: str, tool: str = "", risk: str = "low") -> Optional[str]:
@@ -271,6 +288,8 @@ def approval_class(step: Dict[str, Any]) -> tuple[str, str]:
         return "release", "deploy_restart"
     if tool == "pipeline_runner_approve":
         return "ceo", "tool=pipeline_runner_approve"
+    if tool in GOAL_WORK_TOOLS:
+        return "approve", "goal_state_change:work_item_registration"
     if structured_opt_in:
         return "approve", f"tool={tool}"
     return "auto", "auto_class"
@@ -647,6 +666,11 @@ def _card_policy_metadata(step: Dict[str, Any]) -> Dict[str, Any]:
                 metadata["handoff_deploy_target"] = {
                     "job_id": next(iter(jobs), None), "commit": next(iter(commits), None),
                 }
+    elif tool in GOAL_WORK_TOOLS:
+        if "tool_input" in step:
+            metadata["tool_input"] = inp
+        if has_goal_change_blocker(step.get("source_text")) or has_goal_change_blocker(step.get("rollback")):
+            metadata["goal_work_source_blocked"] = True
     elif tool and tool not in _DIRECT_TOOLS and isinstance(inp, dict):
         project, instruction = inp.get("project"), inp.get("instruction")
         if (isinstance(project, str) and project and isinstance(instruction, str)
@@ -675,7 +699,7 @@ def _card_policy_metadata(step: Dict[str, Any]) -> Dict[str, Any]:
                 for part in ("approval", "approve", "review")
             ),
         }
-    if tool in OPT_IN_TOOLS and step.get("estimated_cost_usd") is not None:
+    if tool in OPT_IN_TOOLS + GOAL_WORK_TOOLS and step.get("estimated_cost_usd") is not None:
         metadata["estimated_cost_usd"] = str(step["estimated_cost_usd"])
     return metadata
 
@@ -771,11 +795,72 @@ async def _create_or_reuse_card(
         if approved:
             card["decision"] = "approved"
             card["decided_by"] = approved["decided_by"]
-            if ((_approval_scope(approved) or {}).get("approval_execution") or {}).get("direct_allowed"):
+            scope = _approval_scope(approved) or {}
+            if (scope.get("approval_execution") or {}).get("direct_allowed"):
                 card["direct_execution"] = "1"
+            if (scope.get("policy_review") or {}).get("category") == GOAL_WORK_CATEGORY:
+                card["policy_category"] = GOAL_WORK_CATEGORY
     if reason:
         card["reason"] = reason
     return card
+
+
+_NO_REACTION_INPUT = object()
+
+
+def _next_step_reaction_prompt(summary, tool, risk, *, card_id=None, approved_input=_NO_REACTION_INPUT,
+                               classified_input=_NO_REACTION_INPUT, goal_work=False):
+    prompt = (
+        "[시스템] 사전 승인 범위에 포함된 다음 단계입니다. 지금 수행하세요.\n\n"
+        f"{summary}\n\n"
+        "이 항목을 실제로 실행하고 결과를 보고하세요. 적힌 범위만 하고, "
+        "이미 끝낸 항목은 다시 하지 마세요.\n"
+        "**같은 항목을 propose_next_steps 로 다시 올리지 마세요** — 중복 실행이 됩니다."
+    )
+    if card_id:
+        prompt = REACTION_MARKER + card_id + "\n" + prompt
+    if approved_input is not _NO_REACTION_INPUT:
+        prompt += ("\n\n승인된 도구와 입력을 그대로 사용하세요.\n"
+                   + json.dumps({"tool": tool.strip().lower(), "tool_input": approved_input}))
+    if classified_input is not _NO_REACTION_INPUT:
+        prompt += ("\n\n분류된 도구와 입력을 그대로 사용하세요.\n"
+                   + json.dumps({"tool": "pipeline_runner_submit", "tool_input": classified_input}))
+    if goal_work:
+        prompt += ("\n\n승인된 업무 등록 또는 러너 작업 연결 도구만 사용하세요. "
+                   "도구 결과의 업무 카드 ID 또는 확인한 goal_task_links 행을 실행 근거로 남기세요. "
+                   "등록 또는 연결 근거가 없으면 완료로 표시하지 마세요.")
+    return prompt + "\n" + NEXT_STEP_METADATA_PREFIX + json.dumps({
+        "risk": risk, "tool": tool,
+    }, ensure_ascii=False) + "\n"
+
+
+async def enqueue_retroactive_approval(conn, card, tenant_id, session_id):
+    """Persist the existing next-step reaction with the locked card decision."""
+    from app.services.session_auto_approve_policy import _approval_scope
+
+    if card["gate_source"] != GATE_SOURCE or card["action_type"] != ACTION_TYPE:
+        return
+    scope = _approval_scope(card)
+    if (scope.get("approval_execution") or {}).get("direct_allowed"):
+        return  # Already registered for the active slot's direct execution recovery.
+    from app.services.chat_service import _safe_reaction_message
+
+    card_id = str(card["id"])
+    tool_input = scope.get("exec_input", scope.get("tool_input"))
+    prompt = _next_step_reaction_prompt(
+        card["action_summary"], scope.get("policy_tool_raw") or scope.get("policy_tool") or "",
+        card["risk_level"], card_id=card_id,
+        approved_input=tool_input if isinstance(tool_input, dict) else _NO_REACTION_INPUT,
+        goal_work=scope["policy_review"]["category"] == GOAL_WORK_CATEGORY,
+    )
+    queue_id = await conn.fetchval(
+        """INSERT INTO chat_deferred_reactions (session_id, system_message, dedupe_key)
+           SELECT id, $3, $4 FROM chat_sessions WHERE tenant_id=$1::uuid AND id=$2::uuid
+           RETURNING id""", tenant_id, session_id, _safe_reaction_message(str(session_id), prompt),
+        f"next_step:auto:policy:{card_id}",
+    )
+    if not queue_id:
+        raise RuntimeError("policy approval reaction session missing")
 
 
 async def return_to_card(
@@ -976,6 +1061,7 @@ async def propose(
                 )
                 if card.get("decision") == "approved":
                     auto.append({**step, "reason": "session_policy", "approval_request_id": card["id"],
+                                 **({"policy_category": card["policy_category"]} if card.get("policy_category") else {}),
                                  **({"execution_status": "pending"} if card.get("direct_execution") else {})})
                 else:
                     cards.append(card)
@@ -991,34 +1077,24 @@ async def propose(
             tool_input = item.pop("tool_input", None)
             if item.get("execution_status") == "pending":
                 continue  # The policy transaction registered it for direct execution by the active slot.
-            prompt = (
-                "[시스템] 사전 승인 범위에 포함된 다음 단계입니다. 지금 수행하세요.\n\n"
-                f"{_summary_of(item, context)}\n\n"
-                "이 항목을 실제로 실행하고 결과를 보고하세요. 적힌 범위만 하고, "
-                "이미 끝낸 항목은 다시 하지 마세요.\n"
-                "**같은 항목을 propose_next_steps 로 다시 올리지 마세요** — 중복 실행이 됩니다."
+            card_id = item.get("approval_request_id")
+            goal_work = item.get("policy_category") == GOAL_WORK_CATEGORY
+            use_approved_input = card_id and (item["approval_class"] == "approve" or (
+                item["approval_class"] in {"ceo", "release"} and isinstance(tool_input, dict)
+            ))
+            classified = _approval_min_enabled() and item.get("approval_min_category") == "runner_push_only"
+            prompt = _next_step_reaction_prompt(
+                _summary_of(item, context), item["original_tool"], item["original_risk"], card_id=card_id,
+                approved_input=tool_input if use_approved_input else _NO_REACTION_INPUT,
+                classified_input=tool_input if classified else _NO_REACTION_INPUT,
+                goal_work=goal_work,
             )
-            if item.get("approval_request_id"):
-                prompt = REACTION_MARKER + item["approval_request_id"] + "\n" + prompt
-                if (item["approval_class"] == "approve"
-                        or (item["approval_class"] in {"ceo", "release"} and isinstance(tool_input, dict))):
-                    prompt += (
-                        "\n\n승인된 도구와 입력을 그대로 사용하세요.\n"
-                        + json.dumps({"tool": item["original_tool"].strip().lower(), "tool_input": tool_input})
-                    )
-            if _approval_min_enabled() and item.get("approval_min_category") == "runner_push_only":
-                prompt += (
-                    "\n\n분류된 도구와 입력을 그대로 사용하세요.\n"
-                    + json.dumps({"tool": "pipeline_runner_submit", "tool_input": tool_input})
-                )
-            prompt += "\n" + NEXT_STEP_METADATA_PREFIX + json.dumps({
-                "risk": item["original_risk"], "tool": item["original_tool"],
-            }, ensure_ascii=False) + "\n"
             try:
                 from app.services.chat_service import enqueue_next_step_reaction
                 queued = await enqueue_next_step_reaction(
                     session_id, prompt,
-                    dedupe_key=f"next_step:auto:{_work_key(session_id, item['title'])}",
+                    dedupe_key=(f"next_step:auto:policy:{card_id}" if goal_work
+                                else f"next_step:auto:{_work_key(session_id, item['title'])}"),
                     reuse_seconds=900,
                 )
                 item["queue_id"] = queued["queue_id"]

@@ -53,20 +53,29 @@ class DB:
             id TEXT PRIMARY KEY, tenant_id TEXT, requested_by TEXT, decision TEXT,
             action_type TEXT, gate_source TEXT, risk_level TEXT, tier TEXT,
             approval_scope TEXT, action_summary TEXT DEFAULT 'ordinary', reason TEXT DEFAULT '',
-            expires_at REAL, decided_by TEXT, decided_at REAL, updated_at REAL);
+            expires_at REAL, decided_by TEXT, decided_at REAL, updated_at REAL, created_at REAL DEFAULT (now()));
         CREATE TABLE chat_sessions (id TEXT, tenant_id TEXT);
+        CREATE TABLE chat_deferred_reactions (
+            id TEXT PRIMARY KEY DEFAULT (gen_random_uuid()), session_id TEXT, system_message TEXT, dedupe_key TEXT);
         CREATE TABLE pipeline_jobs (job_id TEXT, tenant_id TEXT, instruction TEXT);
         ''')
         self.db.execute('INSERT INTO chat_sessions VALUES (?,?)', (SESSION, TENANT))
         self.lock = asyncio.Lock()
         self.fail_approval = False
+        self.failed_queue_card = None
 
     def query(self, sql, args):
         if self.fail_approval and "SET decision='approved'" in sql:
             raise RuntimeError('simulated card write failure')
-        sql = re.sub(r'::(?:uuid|int|text|jsonb)(?:\[\])?', '', sql)
+        if self.failed_queue_card and 'INSERT INTO chat_deferred_reactions' in sql and self.failed_queue_card in args[3]:
+            raise RuntimeError('simulated reaction write failure')
+        sql = re.sub(r'::(?:uuid|int|text|jsonb|boolean)(?:\[\])?', '', sql)
         sql = sql.replace("jsonb_set(approval_scope, '{approval_execution}', $5)",
                           "json_set(approval_scope, '$.approval_execution', json($5))")
+        sql = sql.replace("approval_scope - 'handoff_pipeline_target'",
+                          "json_remove(approval_scope, '$.handoff_pipeline_target')")
+        sql = sql.replace("jsonb_set(CASE", "json_set(CASE").replace(
+            "'{policy_review}', $6", "'$.policy_review', json($6)")
         sql = sql.replace("->>'direct_allowed' = 'true'", "->>'direct_allowed' = 1")
         sql = sql.replace(' FOR UPDATE', '')
         sql = sql.replace('make_interval(hours => $4)', '($4 * 3600)')
@@ -341,10 +350,12 @@ def api_client(monkeypatch, db, user):
 ])
 def test_h_put_rejects_non_ceo_human_auth(monkeypatch, user):
     db = DB()
+    card = db.card()
     client = api_client(monkeypatch, db, user)
     response = client.put(f'/api/v1/chat/sessions/{SESSION}/auto-approve-policy', json={})
     assert response.status_code == 403
     assert db.db.execute('SELECT count(*) FROM session_auto_approve_policies').fetchone()[0] == 0
+    assert db.state(card)['decision'] == 'pending'
 
 
 def test_api_human_put_get_delete_and_limits(monkeypatch):
@@ -502,10 +513,12 @@ def test_disabled_policy_and_renewal(monkeypatch):
     client = api_client(monkeypatch, db, {'auth_type': 'human_session', 'user_id': 'ceo', 'is_admin': True})
     url = f'/api/v1/chat/sessions/{SESSION}/auto-approve-policy'
     assert client.put(url, json={'enabled': False}).status_code == 200
-    assert run(policy.apply_policy(db, db.card(), TENANT, SESSION)) is None
+    pending = db.card()
+    assert run(policy.apply_policy(db, pending, TENANT, SESSION)) is None
     renewed = client.put(url, json={'hours': 24, 'max_count': 100}).json()
-    assert renewed['enabled'] and renewed['used_count'] == 0
-    assert renewed['remaining_count'] == 100
+    assert renewed['enabled'] and renewed['used_count'] == 1
+    assert db.state(pending)['decided_by'] == 'policy:' + renewed['id']
+    assert renewed['remaining_count'] == 99
     assert renewed['id'] != grant
 
 
@@ -740,8 +753,8 @@ def test_v1_opt_in_cannot_remove_default_exclusions():
     grant = db.grant(excluded=['opt_in:v1'])
     response = run(policy.read_policy(db, TENANT, SESSION))
     assert response['excluded_categories'] == []
-    assert response['allowed_opt_in'] == list(policy.OPT_IN_CATEGORIES)
-    assert response['allowed_categories'] == list(policy.OPT_IN_CATEGORIES)
+    assert response['allowed_opt_in'] == ['runner_push_only', 'doc_draft']
+    assert response['allowed_categories'] == ['runner_push_only', 'doc_draft']
     assert not response['allow_all']
     for action in policy.DEFAULT_EXCLUSIONS:
         scope = {'estimated_cost_usd': 6} if action == 'cost_over_5' else {}
@@ -763,7 +776,7 @@ def test_api_reports_opt_in_categories_and_hides_marker(monkeypatch):
     assert response.status_code == 200, response.text
     for result in (response.json(), client.get(url).json()):
         assert result['available_opt_in_categories'] == list(policy.OPT_IN_CATEGORIES)
-        assert result['allowed_opt_in'] == ['runner_push_only']
+        assert result['allowed_opt_in'] == ['runner_push_only', 'goal_work_registration']
         assert set(result['excluded_categories']) == set(policy.DEFAULT_EXCLUSIONS + ('doc_draft',))
     assert client.put(url, json={}).json()['allowed_opt_in'] == []
 
@@ -784,12 +797,13 @@ def test_v2_selective_policy_and_read_fields(monkeypatch):
             set(policy.DEFAULT_EXCLUSIONS + policy.OPT_IN_CATEGORIES) - {'production_deploy'}
         )
         selectable = result['selectable_categories']
-        assert len(selectable) == 7
+        assert len(selectable) == 8
         assert {item['key']: item['risk'] for item in selectable} == {
             'production_deploy': 'high', 'db_write': 'high', 'live_trading': 'high',
             'cost_over_5': 'high', 'external_send': 'high',
-            'runner_push_only': 'medium', 'doc_draft': 'medium',
+            'runner_push_only': 'medium', 'doc_draft': 'medium', 'goal_work_registration': 'medium',
         }
+        assert {'key': 'goal_work_registration', 'label': '목표 업무 등록', 'risk': 'medium'} in selectable
         assert all(re.search(r'[가-힣]', item['label']) for item in selectable)
 
     approved = db.card(action='deploy_safe', risk='low')
@@ -818,7 +832,9 @@ def test_allow_all_approves_seven_categories_and_keeps_unknown_pending(monkeypat
     assert grant['allow_all'] is True
     assert set(grant['allowed_categories']) == set(policy.DEFAULT_EXCLUSIONS + policy.OPT_IN_CATEGORIES)
     assert grant['excluded_categories'] == ['read_only']
-    assert json.loads(db.grant_state(grant['id'])['excluded_categories']) == ['opt_in:v2', 'read_only']
+    assert set(json.loads(db.grant_state(grant['id'])['excluded_categories'])) == {
+        policy._GOAL_WORK_OPT_IN_MARKER, policy.OPT_IN_V2_MARKER, 'read_only',
+    }
 
     for category, card in [
         ('production_deploy', db.card(action='deploy_safe')),
@@ -906,6 +922,7 @@ def test_high_next_step_requires_explicit_category(tool, reason, category, mode)
     ('db_safe_write', 'destructive_delete', 'high'),
     ('deploy_safe', 'deploy_restart', 'critical'),
     ('db_safe_write', 'credentials', 'high'),
+    ('db_safe_write', 'goal_state_change', 'high'),
     ('deploy_safe', 'goal_state_change', 'high'),
     ('deploy_safe', 'process_stop', 'high'),
     ('', 'destructive_or_db_write', 'high'),
@@ -1083,3 +1100,191 @@ def test_last_policy_reservation_stays_enabled_while_direct_card_is_pending():
                   "approval_scope, '$.approval_execution.status', 'done') WHERE id = ?", (card,))
     run(policy.disable_spent(db, TENANT, SESSION))
     assert db.grant_state(grant['id'])['disabled_reason'] == 'count_exhausted'
+
+
+@pytest.mark.parametrize('tool,reason,category', [
+    ('deploy_safe', 'deploy_restart', 'production_deploy'),
+    ('work_item_bind_job', 'goal_state_change', 'goal_work_registration'),
+])
+def test_human_put_retroactively_dispatches_only_matching_live_pending_cards(monkeypatch, tool, reason, category):
+    from app.services import next_step_proposals as proposals
+
+    db = DB()
+    client = api_client(monkeypatch, db, {'auth_type': 'human_session', 'user_id': 'ceo', 'is_admin': True})
+    queue_module = ModuleType('app.services.chat_service')
+    queue_module._safe_reaction_message = lambda sid, prompt: prompt + 'guard suffix'
+    monkeypatch.setitem(sys.modules, 'app.services.chat_service', queue_module)
+    url = f'/api/v1/chat/sessions/{SESSION}/auto-approve-policy'
+    scope = {'policy_tool_raw': tool, 'policy_class_reason': reason}
+    if tool == 'work_item_bind_job':
+        scope['tool_input'] = {'job_id': 'runner-12345678', 'work_item_id': str(uuid4())}
+    newest, failed, oldest = [db.card(action='next_step', gate='next_step', risk='high', scope=scope)
+                              for _ in range(3)]
+    for index, card in enumerate((oldest, failed, newest)):
+        db.db.execute('UPDATE agent_permission_requests SET created_at=?, action_summary=? WHERE id=?',
+                      (NOW - 3 + index, f'[다음단계 1] 실행 도구 {tool}', card))
+    db.failed_queue_card = failed
+    other_tenant = db.card(tenant=OTHER_TENANT)
+    other_session = db.card(session=OTHER_SESSION)
+    expired, rejected = db.card(), db.card()
+    db.db.execute('UPDATE agent_permission_requests SET expires_at=? WHERE id=?', (NOW, expired))
+    db.db.execute("UPDATE agent_permission_requests SET decision='rejected' WHERE id=?", (rejected,))
+    direct = db.card(action='next_step', gate='next_step', risk='medium', scope={
+        'policy_tool_raw': 'canonical_document_register', 'policy_class_reason': 'tool=canonical_document_register',
+        'doc_policy': {'draft': True, 'approval_requested': False}, 'exec_tool': 'canonical_document_register',
+    })
+    excluded = (other_tenant, other_session, expired, rejected)
+    before = {card: db.state(card) for card in excluded}
+
+    response = client.put(url, json={'allowed_opt_in': [category, 'doc_draft']})
+    assert response.status_code == 200, response.text
+    grant = response.json()
+    assert grant['used_count'] == 3
+    assert [db.state(card)['decision'] for card in (oldest, failed, newest, direct)] == [
+        'approved', 'pending', 'approved', 'approved',
+    ]
+    assert before == {card: db.state(card) for card in excluded}
+    queued = db.db.execute('SELECT * FROM chat_deferred_reactions ORDER BY rowid').fetchall()
+    assert [row['dedupe_key'] for row in queued] == [f'next_step:auto:policy:{card}' for card in (oldest, newest)]
+    for index, (row, card) in enumerate(zip(queued, (oldest, newest)), 1):
+        assert row['session_id'] == SESSION and row['system_message'].endswith('guard suffix')
+        assert row['system_message'].startswith(policy.REACTION_MARKER + card + '\n')
+        checked_reason = proposals.reinjected_message_reason(row['system_message'])
+        assert checked_reason == ('goal_state_change:work_item_registration' if tool == 'work_item_bind_job' else reason)
+        assert run(policy.reaction_reason(db, SESSION, row['system_message'], next_step_reason=checked_reason)) is None
+        if tool == 'work_item_bind_job':
+            assert scope['tool_input']['work_item_id'] in row['system_message']
+            assert 'goal_task_links' in row['system_message']
+        review = json.loads(db.state(card)['approval_scope'])['policy_review']
+        assert (review['retroactive'], review['remaining_count'], review['policy_id']) == (True, 20-index, grant['id'])
+    assert 'policy_review' not in json.loads(db.state(failed)['approval_scope'])
+    assert json.loads(db.state(direct)['approval_scope'])['approval_execution']['status'] == 'pending'
+
+
+@pytest.mark.parametrize('max_count,limit', [(20, 20), (100, 50), (None, 50)])
+def test_human_put_respects_retroactive_limit(monkeypatch, max_count, limit):
+    db = DB()
+    client = api_client(monkeypatch, db, {'auth_type': 'human_session', 'user_id': 'ceo', 'is_admin': True})
+    cards = [db.card() for _ in range(55)]
+    db.db.executemany('UPDATE agent_permission_requests SET created_at=? WHERE id=?', enumerate(cards))
+    response = client.put(f'/api/v1/chat/sessions/{SESSION}/auto-approve-policy', json={'max_count': max_count})
+    assert response.status_code == 200, response.text
+    assert response.json()['used_count'] == limit
+    assert [db.state(card)['decision'] for card in cards] == ['approved']*limit + ['pending']*(55-limit)
+
+
+def test_service_policy_write_and_stale_grant_do_not_approve_pending_cards():
+    db = DB()
+    card = db.card()
+    old = write_opt_in_policy(db)
+    new = write_opt_in_policy(db)
+    assert old['id'] != new['id']
+    assert db.state(card)['decision'] == 'pending'
+    assert run(policy.apply_policy_to_pending(db, TENANT, SESSION, old))['used_count'] == 0
+    assert db.state(card)['decision'] == 'pending'
+
+
+@pytest.mark.parametrize('tool', policy.GOAL_WORK_TOOLS)
+@pytest.mark.parametrize('mode', ['default', 'selected', 'all', 'legacy_all'])
+def test_goal_work_approval_requires_opt_in_and_records_review(tool, mode):
+    from app.services import next_step_proposals as proposals
+    from app.services.runner_todo_sync import _handoff_evidence
+
+    db = DB()
+    grant = db.grant(excluded=[policy.OPT_IN_V2_MARKER]) if mode == 'legacy_all' else run(policy.put_policy(
+        db, TENANT, SESSION, 'ceo', enabled=True, hours=1, max_count=20, excluded_categories=[],
+        allow_all=mode == 'all', allowed_opt_in=[policy.GOAL_WORK_CATEGORY] if mode == 'selected' else [],
+    ))['id']
+    step = proposals._normalize({'title': '업무 등록', 'tool': tool, 'tool_input': {'title': '신규 업무'}}, 0)
+    scope = proposals._card_policy_metadata(step)
+    scope['handoff_pipeline_target'] = {'project': 'AADS', 'instruction': tool}
+    card = db.card(action='next_step', gate='next_step', risk='high', scope=scope)
+    assert policy.excluded_category(db.state(card)) == policy.GOAL_WORK_CATEGORY
+    row = run(policy.apply_policy(db, card, TENANT, SESSION))
+    if mode in ('default', 'legacy_all'):
+        assert row is None
+        assert db.state(card)['decision'] == 'pending'
+        return
+    approved = json.loads(row['approval_scope'])
+    assert row['decision'] == 'approved'
+    assert approved['tool_input'] == scope['tool_input']
+    assert approved['policy_review'] == {
+        'category': policy.GOAL_WORK_CATEGORY, 'tool': tool, 'class_reason': 'goal_state_change:work_item_registration',
+        'risk': 'high', 'block_keyword_check': {'scanned_fields': ['action_summary', 'approval_scope.tool_input'],
+                                               'match_count': 0},
+        'policy_id': grant, 'remaining_count': 19, 'retroactive': False,
+    }
+    assert 'approval_execution' not in approved and 'handoff_pipeline_target' not in approved
+    assert run(_handoff_evidence(None, SESSION, TENANT, tool, approved, NOW, NOW, NOW)) is None
+    message = policy.REACTION_MARKER + card
+    assert run(policy.reaction_reason(db, SESSION, message, next_step_reason=step['reason'])) is None
+    assert run(policy.reaction_reason(db, SESSION, message, next_step_reason='live_trading:실매매')) == 'live_trading:실매매'
+
+
+@pytest.mark.parametrize('text', ['취소', '보관', '완료로 확정', '완료 판정', '삭제', 'P０ 변경', '목표를 종료', 'merge milestone'])
+@pytest.mark.parametrize('field', ['action_summary', 'exec_input', 'tool_input', 'exec'])
+def test_goal_work_blockers_keep_card_pending(text, field):
+    db = DB()
+    write_opt_in_policy(db, policy.GOAL_WORK_CATEGORY, 'db_write')
+    scope = {'policy_tool_raw': 'work_item_create', 'policy_class_reason': 'goal_state_change'}
+    if field != 'action_summary':
+        scope[field] = {'nested': [{'title': text}]}
+    card = db.card(action='next_step', gate='next_step', risk='high', scope=scope)
+    if field == 'action_summary':
+        db.db.execute('UPDATE agent_permission_requests SET action_summary=? WHERE id=?', (text, card))
+    assert policy.excluded_category(db.state(card)) == 'unknown'
+    assert run(policy.apply_policy(db, card, TENANT, SESSION)) is None
+    assert db.state(card)['decision'] == 'pending'
+
+
+def test_goal_work_blocker_beyond_display_truncation():
+    from app.services import next_step_proposals as proposals
+
+    db = DB()
+    write_opt_in_policy(db, policy.GOAL_WORK_CATEGORY)
+    tool = 'work_item_create'
+    step = proposals._normalize({'title': '업무 등록', 'tool': tool, 'detail': '가'*1000 + '목표 삭제'}, 0)
+    assert '목표 삭제' not in proposals._summary_of(step, '')
+    card = db.card(action='next_step', gate='next_step', risk='high', scope=proposals._card_policy_metadata(step))
+    assert run(policy.apply_policy(db, card, TENANT, SESSION)) is None
+
+
+@pytest.mark.parametrize('action,gate,risk,scope', [
+    ('next_step', 'next_step', 'high',
+     {'policy_tool_raw': 'db_safe_write', 'policy_class_reason': 'goal_state_change'}),
+    ('kis_order', 'live_trading', 'medium', {}),
+    ('send_email', 'general', 'low', {}),
+])
+def test_goal_work_opt_in_does_not_approve_other_categories(action, gate, risk, scope):
+    db = DB()
+    write_opt_in_policy(db, policy.GOAL_WORK_CATEGORY)
+    card = db.card(action=action, gate=gate, risk=risk, scope=scope)
+    assert run(policy.apply_policy(db, card, TENANT, SESSION)) is None
+    assert db.state(card)['decision'] == 'pending'
+
+
+def test_non_human_put_does_not_invoke_retroactive_approval(monkeypatch):
+    db = DB()
+    calls = []
+
+    async def retroactive(*args):
+        calls.append(args)
+
+    monkeypatch.setattr(policy, 'apply_policy_to_pending', retroactive)
+    client = api_client(monkeypatch, db, {'auth_type': 'agent', 'user_id': 'agent:1', 'is_admin': True})
+    response = client.put(f'/api/v1/chat/sessions/{SESSION}/auto-approve-policy', json={'enabled': True})
+    assert response.status_code == 403
+    assert calls == []
+
+
+def test_zero_remaining_count_does_not_retroactively_approve():
+    db = DB()
+    card = db.card()
+    grant_id = db.grant(used=20, max_count=20)
+    grant = run(policy.read_policy(db, TENANT, SESSION))
+    assert grant['remaining_count'] == 0
+    # Exercise the count guard independently of read_policy's spent-policy disablement.
+    grant['enabled'] = True
+    assert run(policy.apply_policy_to_pending(db, TENANT, SESSION, grant)) == grant
+    assert db.state(card)['decision'] == 'pending'
+    assert db.grant_state(grant_id)['used_count'] == 20

@@ -1169,11 +1169,11 @@ class SessionAutoApprovePolicyIn(BaseModel):
     max_count: Optional[Literal[20, 50, 100]] = 20
     excluded_categories: List[Literal[
         "production_deploy", "db_write", "live_trading", "cost_over_5", "external_send", "read_only",
-        "runner_push_only", "doc_draft",
+        "runner_push_only", "doc_draft", "goal_work_registration",
     ]] = Field(default_factory=list)
     allowed_opt_in: List[Literal[
         "production_deploy", "db_write", "live_trading", "cost_over_5", "external_send",
-        "runner_push_only", "doc_draft",
+        "runner_push_only", "doc_draft", "goal_work_registration",
     ]] = Field(default_factory=list)
     allow_all: bool = False
 
@@ -1201,14 +1201,16 @@ async def put_session_auto_approve_policy(
     context: TenantContext = Depends(require_tenant_admin),
 ):
     from app.core.db_pool import get_pool
-    from app.services.session_auto_approve_policy import put_policy, require_human_owner
+    from app.services.session_auto_approve_policy import apply_policy_to_pending, put_policy, require_human_owner
 
     require_human_owner(context["user"])
     await _auto_approve_session(session_id, context)
     async with get_pool().acquire() as conn:
-        return await put_policy(
-            conn, _tenant_id(context), session_id, _user_id(context), **req.model_dump(),
+        tenant_id = _tenant_id(context)
+        grant = await put_policy(
+            conn, tenant_id, session_id, _user_id(context), **req.model_dump(),
         )
+        return await apply_policy_to_pending(conn, tenant_id, session_id, grant) if req.enabled else grant
 
 
 @router.delete("/chat/sessions/{session_id}/auto-approve-policy", tags=["chat-session"])
