@@ -1296,6 +1296,8 @@ class ToolExecutor:
             "work_item_change_set_decide": self._work_item_change_set_decide,
             "work_item_change_set_create": self._work_item_change_set_create,
             "work_item_create": self._work_item_create,
+            "work_item_evidence_add": self._work_item_evidence_add,
+            "work_item_submit_review": self._work_item_submit_review,
             # AADS-190: 내보내기 + 스케줄러
             "export_data":            self._export_data,
             "schedule_task":          self._schedule_task,
@@ -6150,6 +6152,60 @@ class ToolExecutor:
             "status": item.get("status"),
             "idempotent_replay": not created,
         }
+
+    async def _work_item_evidence_add(self, inp: Dict[str, Any]) -> Any:
+        from app.services.goal_workflow_approval import add_evidence
+
+        return await self._work_item_review_write(inp, add_evidence, evidence={
+            "evidence_type": inp.get("evidence_type"), "criterion_key": inp.get("criterion_key"),
+            "uri": inp.get("uri"), "payload": inp.get("payload"),
+        })
+
+    async def _work_item_submit_review(self, inp: Dict[str, Any]) -> Any:
+        from app.services.goal_workflow_approval import submit_review
+
+        return await self._work_item_review_write(inp, submit_review)
+
+    async def _work_item_review_write(self, inp, operation, *, evidence=None):
+        from fastapi import HTTPException
+
+        from app.core.db_pool import get_pool
+        from app.core.goal_work_hierarchy_policy import goal_work_hierarchy_enabled, workflow_approval_enabled
+
+        fail = self._work_item_write_fail
+        if not goal_work_hierarchy_enabled():
+            return fail("goal_work_hierarchy_disabled")
+        if not workflow_approval_enabled():
+            return fail("goal_workflow_approval_disabled")
+        try:
+            item_id = str(uuid.UUID(str(inp.get("item_id") or "")))
+        except ValueError:
+            return fail("invalid_request")
+        sid = self._work_item_bound_session()
+        if not sid:
+            return fail("execute_session_required")
+        try:
+            async with get_pool().acquire() as conn, conn.transaction():
+                target = await conn.fetchrow(
+                    """SELECT w.project,w.goal_id::text FROM work_items w JOIN chat_sessions s
+                       ON s.tenant_id=w.tenant_id WHERE w.id=$1::uuid AND s.id=$2::uuid""", item_id, sid,
+                )
+                if not target:
+                    return fail("work_item_not_found")
+                actor, err = await self._work_item_write_actor(
+                    conn, target_project=target["project"], goal_id=target["goal_id"],
+                )
+                if err:
+                    return fail(err)
+                result = await operation(conn, tenant_id=actor.tenant_id, actor=actor, item_id=item_id,
+                                         **(evidence or {}))
+        except HTTPException as exc:
+            detail = exc.detail if isinstance(exc.detail, dict) else {}
+            return fail(str(detail.get("code") or "work_item_write_failed"))
+        except Exception:
+            logger.exception("work_item_review_write failed item=%s", item_id)
+            return fail("work_item_write_failed")
+        return {"ok": True, "work_item_id": item_id, **result}
 
     async def _ask_session(self, inp: Dict[str, Any]) -> Any:
         """다른 담당에게 묻는다. 답은 나중에 이 대화로 돌아온다.

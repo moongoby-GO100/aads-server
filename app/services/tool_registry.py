@@ -78,6 +78,8 @@ _DEFER_LOADING: Dict[str, bool] = {
     "work_item_change_set_decide": True,  # 변경안 승인 경로 결정 (2026-12-01)
     "work_item_change_set_create": True,   # 업무 변경안 등록 — create_change_set+route_change_set 경유 (2026-11-11)
     "work_item_create": True,              # 목표·마일스톤 아래 epic/story/task 등록 — create_work_item 경유 (2026-11-11)
+    "work_item_evidence_add": True,
+    "work_item_submit_review": True,
     "save_note": True,
     "recall_notes": True,
     "delete_note": True,
@@ -586,6 +588,24 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
         "input_schema": {"type": "object", "properties": {
             "job_id": {"type": "string"}, "work_item_id": {"type": "string"}},
             "required": ["job_id", "work_item_id"]},
+    },
+    "work_item_evidence_add": {
+        "name": "work_item_evidence_add",
+        "description": "업무 카드 증거를 첨부합니다. 다른 세션이 증거를 직접 확인한 뒤 같은 criterion_key와 "
+                       "evidence_type=verify, payload={evidence_id: 증거 UUID}로 독립 확인을 기록할 수 있습니다.",
+        "input_schema": {"type": "object", "properties": {
+            "item_id": {"type": "string"},
+            "evidence_type": {"type": "string", "enum": ["command", "test", "file", "commit", "job",
+                              "acceptance_criterion", "api", "e2e", "rollup", "verify"]},
+            "criterion_key": {"type": "string", "minLength": 1},
+            "uri": {"type": "string"}, "payload": {"type": "object"},
+        }, "required": ["item_id", "evidence_type", "criterion_key"]},
+    },
+    "work_item_submit_review": {
+        "name": "work_item_submit_review",
+        "description": "증거가 있는 업무 카드의 인수를 요청합니다. 완료된 마일스톤의 draft 카드도 제출할 수 있습니다.",
+        "input_schema": {"type": "object", "properties": {"item_id": {"type": "string"}},
+                         "required": ["item_id"]},
     },
     "work_item_review": {
         "name": "work_item_review",
@@ -4155,7 +4175,8 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
 
 _GROUPS: Dict[str, List[str]] = {
     "system": ["health_check", "dashboard_query", "task_history", "server_status"],
-    "action": ["goal_register", "directive_create", "create_design_modification_request", "todo_write", "handover_write", "handover_search", "handover_export", "canonical_document_register", "canonical_document_lookup", "canonical_document_review", "canonical_document_approve", "mockup_review_submit", "skill_find", "skill_load", "skill_execute", "read_github_file", "query_database", "query_project_database", "read_remote_file", "list_remote_dir", "cost_report", "export_data", "schedule_task", "read_uploaded_file", "google_sheets_register", "google_sheets_read", "google_sheets_update", "google_sheets_append", "google_sheets_write_records", "google_sheets_clear", "google_sheets_create", "device_command", "generate_image", "edit_image", "generate_video", "video_status", "video_download", "local_model_queue_status", "local_model_install_test", "generate_music", "generate_three_d_asset", "media_job_status", "work_item_change_set_execute", "work_item_change_set_decide", "work_item_change_set_create", "work_item_create", "work_item_bind_job"],
+    "action": ["goal_register", "directive_create", "create_design_modification_request", "todo_write", "handover_write", "handover_search", "handover_export", "canonical_document_register", "canonical_document_lookup", "canonical_document_review", "canonical_document_approve", "mockup_review_submit", "skill_find", "skill_load", "skill_execute", "read_github_file", "query_database", "query_project_database", "read_remote_file", "list_remote_dir", "cost_report", "export_data", "schedule_task", "read_uploaded_file", "google_sheets_register", "google_sheets_read", "google_sheets_update", "google_sheets_append", "google_sheets_write_records", "google_sheets_clear", "google_sheets_create", "device_command", "generate_image", "edit_image", "generate_video", "video_status", "video_download", "local_model_queue_status", "local_model_install_test", "generate_music", "generate_three_d_asset", "media_job_status", "work_item_change_set_execute", "work_item_change_set_decide", "work_item_change_set_create", "work_item_create", "work_item_bind_job",
+               "work_item_evidence_add", "work_item_submit_review"],
     "search": ["search_crawl_match", "search_searxng", "web_search"],
     "workflow": ["inspect_service", "get_all_service_status", "generate_directive"],
     # AADS-159: 브라우저 도구 그룹 (소스 분석 도구도 함께 제공 — Tier 6 원칙)

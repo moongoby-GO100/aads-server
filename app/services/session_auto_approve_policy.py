@@ -3,17 +3,22 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+from uuid import UUID
 
 DEFAULT_EXCLUSIONS = ("production_deploy", "db_write", "live_trading", "cost_over_5", "external_send")
 GOAL_WORK_CATEGORY = "goal_work_registration"
 GOAL_WORK_TOOLS = ("work_item_create", "work_item_bind_job")
-OPT_IN_CATEGORIES = ("runner_push_only", "doc_draft", GOAL_WORK_CATEGORY)
+GOAL_STATE_CATEGORY = "goal_state_verified"
+GOAL_STATE_TOOLS = ("goal_update", "milestone_update", "work_item_update", "confirm_milestone", "work_item_review")
+OPT_IN_CATEGORIES = ("runner_push_only", "doc_draft", GOAL_WORK_CATEGORY, GOAL_STATE_CATEGORY)
 OPT_IN_MARKER = "opt_in:v1"
 OPT_IN_V2_MARKER = "opt_in:v2"
 # Pre-existing v2 grants did not offer goal work, even when they allowed all categories.
 _GOAL_WORK_OPT_IN_MARKER = "opt_in:goal_work_registration"
+_GOAL_STATE_OPT_IN_MARKER = "opt_in:goal_state_verified"
 REACTION_MARKER = "[session_policy_approval] "
 SELECTABLE_CATEGORIES = {
     "production_deploy": ("운영 배포", "high"),
@@ -24,6 +29,7 @@ SELECTABLE_CATEGORIES = {
     "runner_push_only": ("러너 푸시 전용", "medium"),
     "doc_draft": ("문서 초안", "medium"),
     GOAL_WORK_CATEGORY: ("목표 업무 등록", "medium"),
+    GOAL_STATE_CATEGORY: ("목표 상태 변경(자동 검증)", "high"),
 }
 OPT_IN_TOOLS = ("pipeline_runner_submit", "canonical_document_register")
 # These names denote tools whose implementation cannot deploy, write DB rows,
@@ -42,6 +48,7 @@ CATEGORY_ACTIONS = {
 }
 _NEXT_STEP_ELEVATED_CATEGORIES = frozenset({
     "production_deploy", "db_write", "runner_push_only", "cost_over_5", GOAL_WORK_CATEGORY,
+    GOAL_STATE_CATEGORY,
 })
 _NEXT_STEP_BLOCKED_TOOLS = frozenset({
     "write_remote_file", "patch_remote_file", "run_remote_command", "pc_execute", "device_command",
@@ -119,6 +126,8 @@ def _next_step_category(scope, card=None):
     if reason == "goal_state_change" or reason.startswith("goal_state_change:"):
         if card is not None and tool in GOAL_WORK_TOOLS and _goal_work_review(card, scope) is not None:
             return GOAL_WORK_CATEGORY
+        if card is not None and card.get("risk_level") == "high" and _verified_action(scope):
+            return GOAL_STATE_CATEGORY
         return None
     if tool == "pipeline_runner_approve":
         if reason not in {"deploy_restart", "tool=pipeline_runner_approve"}:
@@ -213,6 +222,8 @@ def _effective_exclusions(exclusions):
     exclusions = set(exclusions)
     if _GOAL_WORK_OPT_IN_MARKER not in exclusions:
         exclusions.add(GOAL_WORK_CATEGORY)
+    if _GOAL_STATE_OPT_IN_MARKER not in exclusions:
+        exclusions.add(GOAL_STATE_CATEGORY)
     if OPT_IN_V2_MARKER not in exclusions:
         exclusions.update(DEFAULT_EXCLUSIONS)
         if OPT_IN_MARKER not in exclusions:
@@ -266,6 +277,305 @@ async def consume_policy(conn, tenant_id, policy_id):
     )
 
 
+def _verified_action(scope):
+    tool, inputs = scope.get("policy_tool_raw"), scope.get("tool_input")
+    if (tool not in GOAL_STATE_TOOLS or not isinstance(inputs, dict)
+            or any(key in scope for key in ("exec_tool", "exec_input", "approval_execution"))):
+        return None
+    table, id_key = {
+        "goal_update": ("goals", "goal_id"), "milestone_update": ("milestones", "milestone_id"),
+        "confirm_milestone": ("milestones", "milestone_id"),
+        "work_item_update": ("work_items", "item_id"), "work_item_review": ("work_items", "item_id"),
+    }[tool]
+    try:
+        target_id = str(UUID(inputs[id_key]))
+    except (ValueError, TypeError, AttributeError, KeyError):
+        return None
+    fields = {key: value for key, value in inputs.items() if key != id_key}
+    reason = fields.pop("reason", "") if tool in {"confirm_milestone", "work_item_review"} else ""
+    if not isinstance(reason, str):
+        return None
+    if (tool == "confirm_milestone" and fields.pop("negative", False) is False
+            and fields.keys() == {"ok"} and fields["ok"] is True):
+        return table, target_id, "status", "completed"
+    if tool == "work_item_review" and fields == {"decision": "accept"}:
+        return table, target_id, "status", "completed"
+    if tool == "goal_update" and fields == {"priority": "P0"}:
+        return table, target_id, "priority", "P0"
+    if tool.endswith("_update") and fields in ({"status": "cancelled"}, {"status": "archived"}):
+        if table != "work_items" or fields["status"] == "cancelled":
+            return table, target_id, "status", fields["status"]
+    return None
+
+
+async def _verified_linked_jobs(conn, tenant_id, goal_id, milestone_id, item_ids):
+    ids = await conn.fetch(
+        """SELECT DISTINCT l.task_id FROM goal_task_links l
+           WHERE l.tenant_id=$1::uuid AND l.task_type='pipeline_job' AND (
+             ($2::uuid IS NULL AND (l.goal_id=$3::uuid OR l.milestone_id IN (
+               SELECT id FROM milestones WHERE goal_id=$3::uuid AND tenant_id=$1::uuid))) OR
+             (l.milestone_id=$2::uuid AND ($4::uuid[] IS NULL OR
+               COALESCE(cardinality(l.work_item_ids),0)=0 OR l.work_item_ids && $4::uuid[])))
+           UNION SELECT j.job_id FROM pipeline_jobs j WHERE j.tenant_id=$1::uuid
+             AND (j.milestone_id=$2::uuid OR ($2::uuid IS NULL AND j.goal_id=$3::uuid))
+             AND ($4::uuid[] IS NULL OR NOT EXISTS (SELECT 1 FROM goal_task_links l
+                WHERE l.tenant_id=j.tenant_id AND l.milestone_id=j.milestone_id
+                  AND l.task_type='pipeline_job' AND l.task_id=j.job_id))
+           ORDER BY 1""", tenant_id, milestone_id, goal_id, item_ids,
+    )
+    refs = [row["task_id"] for row in ids]
+    if not refs:
+        return []
+    jobs = list(await conn.fetch(
+        """SELECT job_id,project,status,commit_hash,review_verdict FROM pipeline_jobs
+           WHERE tenant_id=$1::uuid AND job_id=ANY($2::text[]) ORDER BY job_id FOR UPDATE""", tenant_id, refs,
+    ))
+    missing = sorted(set(refs) - {job["job_id"] for job in jobs})
+    if missing:
+        jobs.extend(await conn.fetch(
+            """SELECT job_id,project,status,row_data->>'commit_hash' AS commit_hash,
+                      row_data->>'review_verdict' AS review_verdict FROM pipeline_jobs_archive
+               WHERE row_data->>'tenant_id'=$1 AND job_id=ANY($2::text[]) FOR SHARE""", str(tenant_id), missing,
+        ))
+    return jobs if len(jobs) == len(refs) else None
+
+
+async def _merged_job_proof(conn, jobs):
+    import asyncio
+
+    from app.core.project_config import get_workdir, resolve_project
+    from app.services.runner_approval_precheck import _run_git
+
+    commits, approved, branches = {}, [], {}
+    async with asyncio.timeout(12):
+        for job in jobs:
+            sha = job["commit_hash"] or ""
+            if job["status"] != "done" or not re.fullmatch(r"[a-f0-9]{40}", sha):
+                return None
+            repo = get_workdir(resolve_project(job["project"] or "") or "")
+            if not repo:
+                return None
+            if repo not in branches:
+                rc, branch = await _run_git(repo, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
+                if rc or not re.fullmatch(r"[a-f0-9]{40}", branch):
+                    return None
+                branches[repo] = branch
+            rc, _ = await _run_git(repo, "merge-base", "--is-ancestor", sha, branches[repo])
+            if rc:
+                return None
+            commits[job["job_id"]] = {"status": "done", "commit": sha, "origin_main": branches[repo]}
+            if job["review_verdict"] == "APPROVE" and await conn.fetchval(
+                """SELECT verdict='APPROVE' AND NULLIF(model_used,'') IS NOT NULL
+                          AND model_used NOT IN ('origin_session_adjudicator','cto_session_adjudicator','precheck')
+                   FROM code_reviews
+                   WHERE job_id=$1 AND project=$2 ORDER BY created_at DESC, id DESC LIMIT 1""",
+                job["job_id"], job["project"],
+            ):
+                approved.append(job["job_id"])
+    return commits, approved
+
+
+async def _completion_proof(conn, tenant_id, session_id, milestone_id, item_id, goal_id):
+    items = await conn.fetch(
+        """WITH RECURSIVE tree(id) AS (
+             SELECT id FROM work_items WHERE tenant_id=$1::uuid AND milestone_id=$2::uuid
+               AND ($3::uuid IS NULL OR id=$3::uuid)
+             UNION
+             SELECT c.id FROM work_items c JOIN tree t ON c.parent_id=t.id
+              WHERE c.tenant_id=$1::uuid AND c.milestone_id=$2::uuid
+           ) SELECT w.id::text,w.type,w.status FROM work_items w JOIN tree t ON t.id=w.id
+             WHERE w.tenant_id=$1::uuid ORDER BY w.id FOR UPDATE OF w""", tenant_id, milestone_id, item_id,
+    )
+    if any(row["status"] != "completed" for row in items if row["id"] != item_id):
+        return None
+    item_ids = [row["id"] for row in items]
+    tasks = {row["id"] for row in items if row["type"] == "task"}
+    proofs = await conn.fetch(
+        """SELECT e.id::text,e.work_item_id::text,
+                  (e.verified AND e.verification_state='verified' AND e.verified_by<>$3::uuid
+                   AND e.verified_by<>w.created_by AND e.verified_by<>e.created_by) AS independent
+           FROM work_item_evidence e JOIN work_items w ON w.id=e.work_item_id AND w.tenant_id=e.tenant_id
+           WHERE e.tenant_id=$1::uuid AND e.work_item_id=ANY($2::uuid[])
+             AND COALESCE(e.verification_state,'pending') IN ('pending','verified')
+             AND (e.work_item_version IS NULL OR e.work_item_version BETWEEN w.version-2 AND w.version)
+           ORDER BY e.id FOR SHARE OF e""", tenant_id, item_ids, session_id,
+    )
+    if not tasks or not tasks.issubset(row["work_item_id"] for row in proofs):
+        return None
+    independent = [row["id"] for row in proofs if row["independent"]]
+    jobs = await _verified_linked_jobs(conn, tenant_id, goal_id, milestone_id, item_ids if item_id else None)
+    merged = await _merged_job_proof(conn, jobs) if jobs is not None else None
+    if merged is None or not (independent or merged[1]):
+        return None
+    return {"task_evidence_ids": [row["id"] for row in proofs], "task_count": len(tasks),
+            "open_children": 0, "merged_runners": merged[0], "runner_ai_approvals": merged[1],
+            "independent_evidence_ids": independent}
+
+
+async def _verify_goal_state(conn, tenant_id, session_id, action):
+    from app.services.goal_signals import P0_CAP, active_p0_goals, p0_cap_violation
+    from app.services.goal_work_hierarchy import resolve_actor_scope
+    from app.services.goal_workflow_approval import _review_milestone_status
+
+    table, target_id, field, value = action
+    user_id = await conn.fetchval(
+        "SELECT user_id::text FROM chat_sessions WHERE id=$1::uuid AND tenant_id=$2::uuid", session_id, tenant_id,
+    )
+    if not user_id:
+        return None
+    actor = await resolve_actor_scope(conn, tenant_id=tenant_id, user_id=user_id, actor_session_id=str(session_id))
+    if field == "priority":
+        for namespace in ("goal-register:", "goal_triage:"):
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", namespace + str(tenant_id))
+    if table == "work_items":
+        from app.core.goal_work_hierarchy_policy import goal_work_hierarchy_enabled, workflow_approval_enabled
+
+        if not goal_work_hierarchy_enabled() or not workflow_approval_enabled():
+            return None
+        milestone_status = await _review_milestone_status(conn, tenant_id, target_id)
+        if not milestone_status or (value == "completed" and milestone_status != "completed"):
+            return None
+    row = await conn.fetchrow(
+        f"SELECT * FROM {table} WHERE id=$1::uuid AND tenant_id=$2::uuid FOR UPDATE", target_id, tenant_id,
+    )
+    if not row or not actor.may_access(str(row["project"])) or row[field] in (None, value):
+        return None
+    goal_id = target_id if table == "goals" else row["goal_id"]
+    milestone_id = target_id if table == "milestones" else row["milestone_id"] if table == "work_items" else None
+    item_id = target_id if table == "work_items" else None
+    checks = {"target_table": table, "target_id": target_id, "target_project": row["project"],
+              "goal_id": str(goal_id), "field": field, "previous_value": row[field], "new_value": value}
+    if field == "priority":
+        others = await active_p0_goals(conn, tenant_id, exclude_goal_id=target_id)
+        if p0_cap_violation(current_priority=row["priority"], current_status=row["status"], new_priority=value,
+                            new_status=row["status"], others=others):
+            return None
+        checks.update(p0_cap=P0_CAP, other_active_p0_ids=[goal["goal_id"] for goal in others])
+    elif value == "completed":
+        if row["status"] != ("review" if table == "milestones" else "in_review"):
+            return None
+        if item_id and row["assignment_id"] and await conn.fetchval(
+            "SELECT session_id=$2::uuid FROM project_role_assignments WHERE id=$1::uuid AND tenant_id=$3::uuid",
+            row["assignment_id"], session_id, tenant_id,
+        ) is not False:
+            return None
+        completion = await _completion_proof(conn, tenant_id, session_id, milestone_id, item_id, goal_id)
+        if completion is None:
+            return None
+        checks.update(completion)
+    else:
+        jobs = await _verified_linked_jobs(conn, tenant_id, goal_id, milestone_id, [item_id] if item_id else None)
+        terminal = {"done", "completed", "error", "failed", "rejected", "rejected_done", "cancelled", "canceled",
+                    "build_fail", "deploy_failed", "review_failed"}
+        if jobs is None or any(job["status"] not in terminal for job in jobs):
+            return None
+        checks.update(active_runners=0, runner_statuses={job["job_id"]: job["status"] for job in jobs})
+    return checks, actor
+
+
+async def _execute_verified_goal_state(conn, tenant_id, action, checks, actor):
+    from app.services.goal_workflow_approval import append_event, review_item
+
+    table, target_id, field, value = action
+    if table == "work_items" and value == "completed":
+        return await review_item(conn, tenant_id=tenant_id, item_id=target_id, actor=actor, accept=True,
+                                 reason="세션 정책의 목표 상태 검증 통과")
+    sql = f"UPDATE {table} SET {field}=$3, updated_at=clock_timestamp()"
+    if table in {"work_items", "milestones"}:
+        sql += ", version=version+1"
+    if table == "milestones" and value == "completed":
+        sql += ", completed_at=clock_timestamp()"
+    sql += f" WHERE id=$1::uuid AND tenant_id=$2::uuid AND {field}=$4"
+    if table == "goals" and field == "status":
+        from app.services.goal_manager import _audited_goal_status_update
+
+        result = await _audited_goal_status_update(
+            conn, target_id, value, sql, target_id, tenant_id, value, checks["previous_value"],
+            source=GOAL_STATE_CATEGORY, actor=f"chat_session:{actor.session_id}",
+        )
+    else:
+        result = await conn.execute(sql, target_id, tenant_id, value, checks["previous_value"])
+    if result != "UPDATE 1":
+        raise RuntimeError("goal state update lost its locked target")
+    if table == "work_items":
+        from uuid import uuid4
+
+        await append_event(conn, tenant_id=tenant_id, project=checks["target_project"], aggregate_type="work_item",
+                           aggregate_id=target_id, event_type="work_item_cancelled", actor=actor,
+                           payload=checks, correlation_id=str(uuid4()))
+    if table == "milestones" and value == "completed":
+        from app.services.goal_progress import goal_progress_ratio
+
+        goal_id = checks["goal_id"]
+        progress = await goal_progress_ratio(conn, goal_id, tenant_id=tenant_id)
+        await conn.execute("UPDATE goals SET progress=$3, updated_at=clock_timestamp() "
+                           "WHERE id=$1::uuid AND tenant_id=$2::uuid", goal_id, tenant_id, progress)
+
+
+async def _finish_verified_approval(conn, card, tenant_id, session_id, prepared):
+    action, checks, actor, inbox_id = prepared
+    request_id = card["id"]
+    outcome = {"status": "done"}
+    try:
+        async with conn.transaction():
+            await _execute_verified_goal_state(conn, tenant_id, action, checks, actor)
+    except Exception as exc:
+        outcome = {"status": "failed", "error_type": type(exc).__name__}
+        await conn.execute(
+            """UPDATE session_auto_approve_policies
+               SET excluded_categories=array_append(excluded_categories,$3)
+               WHERE tenant_id=$1::uuid AND session_id=$2::uuid AND NOT ($3=ANY(excluded_categories))""",
+            tenant_id, session_id, GOAL_STATE_CATEGORY,
+        )
+        await conn.execute(
+            """WITH posted AS (
+                   INSERT INTO chat_messages (session_id,tenant_id,role,content,intent,idempotency_key)
+                   SELECT id, tenant_id, 'assistant', $3, 'runner_notification', $4 FROM chat_sessions
+                   WHERE id=$1::uuid AND tenant_id=$2::uuid
+                   ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING session_id
+               ) UPDATE chat_sessions SET message_count=message_count+1,updated_at=now()
+                 WHERE tenant_id=$2::uuid AND id IN (SELECT session_id FROM posted)""",
+            inbox_id, tenant_id, f"목표 상태 변경 자동 검증 승인 후 실행에 실패했습니다. "
+            f"세션 {session_id}의 해당 분류를 껐습니다. 승인 카드 {request_id}", f"goal-state-failed:{request_id}",
+        )
+    return await conn.fetchrow(
+        """UPDATE agent_permission_requests
+           SET approval_scope=jsonb_set(approval_scope,'{policy_review,execution}',$3::jsonb),updated_at=now()
+           WHERE id=$1::uuid AND tenant_id=$2::uuid RETURNING *""", request_id, tenant_id, json.dumps(outcome),
+    )
+
+
+async def _prepare_verified_approval(conn, tenant_id, session_id, policy, scope):
+    from app.services.chat_service import _is_local_active_api_slot
+    from app.services.runner_repeat_guard import _CEO_WORKSPACE
+
+    if not _is_local_active_api_slot():
+        return None
+    # The caller holds the policy row, so renewals and other approvals cannot race the daily cap.
+    used = await conn.fetchval(
+        """SELECT count(*) FROM agent_permission_requests
+           WHERE tenant_id=$1::uuid AND requested_by=$2 AND decided_by LIKE 'policy:%'
+             AND decided_at > now()-interval '24 hours' AND approval_scope->'policy_review'->>'category'=$3""",
+        tenant_id, str(session_id), GOAL_STATE_CATEGORY,
+    )
+    if used >= 20:
+        return None
+    inbox = await conn.fetchval(
+        f"""SELECT s.id FROM chat_sessions s JOIN chat_workspaces w ON w.id=s.workspace_id AND w.tenant_id=s.tenant_id
+            WHERE s.tenant_id=$1::uuid AND s.user_id::text=$2 AND {_CEO_WORKSPACE}
+            ORDER BY s.updated_at DESC,s.id LIMIT 1""", tenant_id, str(policy["created_by"]),
+    )
+    if not inbox:
+        return None
+    action = _verified_action(scope)
+    verified = await _verify_goal_state(conn, tenant_id, session_id, action)
+    if verified is None or not _is_local_active_api_slot():
+        return None
+    checks, actor = verified
+    checks["approvals_in_last_24h"] = used
+    return action, checks, actor, inbox
+
+
 async def apply_policy(conn, request_id, tenant_id, session_id, *, retroactive_policy_id=None):
     """Approve a card and debit its policy in one transaction.
 
@@ -294,10 +604,24 @@ async def apply_policy(conn, request_id, tenant_id, session_id, *, retroactive_p
         category = _allowed_category(card, policy["excluded_categories"])
         if category is None:
             return None
+        scope = _approval_scope(card)
+        verified = None
+        if category == GOAL_STATE_CATEGORY:
+            policy = await conn.fetchrow(
+                """SELECT * FROM session_auto_approve_policies
+                   WHERE tenant_id=$1::uuid AND session_id=$2::uuid AND id=$3::uuid AND enabled
+                     AND (expires_at IS NULL OR expires_at > now())
+                     AND (max_count IS NULL OR used_count < max_count) FOR UPDATE""",
+                tenant_id, session_id, policy["id"],
+            )
+            if not policy or _allowed_category(card, policy["excluded_categories"]) != category:
+                return None
+            verified = await _prepare_verified_approval(conn, tenant_id, session_id, policy, scope)
+            if verified is None:
+                return None
         policy = await consume_policy(conn, tenant_id, policy["id"])
         if not policy:
             return None
-        scope = _approval_scope(card)
         goal_work = category == GOAL_WORK_CATEGORY
         # Goal operations are reinjected. A pipeline job cannot certify their completion.
         review = {
@@ -311,6 +635,8 @@ async def apply_policy(conn, request_id, tenant_id, session_id, *, retroactive_p
             "remaining_count": _policy_status(policy, datetime.now(timezone.utc))[1],
             "retroactive": retroactive_policy_id is not None,
         }
+        if verified:
+            review["verification"] = verified[1]
         row = await conn.fetchrow(
             """UPDATE agent_permission_requests
                SET decision='approved', decided_by=$3, decided_at=now(), updated_at=now(),
@@ -325,12 +651,14 @@ async def apply_policy(conn, request_id, tenant_id, session_id, *, retroactive_p
                RETURNING *""", request_id, tenant_id, "policy:" + str(policy["id"]),
             f" 자동승인(정책:{category})",
             json.dumps({"status": "pending", "direct_allowed": True, "attempt_count": 0}),
-            json.dumps(review), goal_work,
+            json.dumps(review), goal_work or bool(verified),
         )
         if not row:
             # A trigger or a future writer must not leave a charged, unapproved card.
             raise RuntimeError("policy approval lost its locked pending card")
-        if retroactive_policy_id is not None:
+        if verified:
+            row = await _finish_verified_approval(conn, row, tenant_id, session_id, verified)
+        elif retroactive_policy_id is not None:
             from app.services.next_step_proposals import enqueue_retroactive_approval
 
             await enqueue_retroactive_approval(conn, row, tenant_id, session_id)
@@ -387,7 +715,8 @@ async def read_policy(conn, tenant_id, session_id):
         unlimited_time=seconds is None,
         remaining_count=remaining, remaining_seconds=seconds,
         excluded_categories=[category for category in exclusions
-                             if category not in (OPT_IN_MARKER, OPT_IN_V2_MARKER, _GOAL_WORK_OPT_IN_MARKER)],
+                             if category not in (OPT_IN_MARKER, OPT_IN_V2_MARKER, _GOAL_WORK_OPT_IN_MARKER,
+                                                 _GOAL_STATE_OPT_IN_MARKER)],
         available_opt_in_categories=list(OPT_IN_CATEGORIES),
         allowed_opt_in=[category for category in OPT_IN_CATEGORIES if category in allowed],
         selectable_categories=[{"key": key, "label": label, "risk": risk}
@@ -410,6 +739,8 @@ async def put_policy(conn, tenant_id, session_id, user_id, *, enabled, hours, ma
         exclusions.update(selectable.difference(allowed_opt_in))
     if GOAL_WORK_CATEGORY not in exclusions:
         exclusions.add(_GOAL_WORK_OPT_IN_MARKER)
+    if GOAL_STATE_CATEGORY not in exclusions:
+        exclusions.add(_GOAL_STATE_OPT_IN_MARKER)
     exclusions = sorted(exclusions | {OPT_IN_V2_MARKER})
     async with conn.transaction():
         await conn.execute(
@@ -484,6 +815,9 @@ async def reaction_reason(conn, session_id, message, *, next_step_reason=None):
     )
     if not card:
         return "policy_approval_revoked"
+    review = (_approval_scope(card) or {}).get("policy_review")
+    if isinstance(review, dict) and review.get("category") == GOAL_STATE_CATEGORY:
+        return "goal_state_verified_already_processed"
     if not next_step_reason:
         return None
     if card["gate_source"] != "next_step" or card["action_type"] != "next_step":

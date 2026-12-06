@@ -56,7 +56,8 @@ import structlog
 
 from app.services import live_trading_guard
 from app.services.session_auto_approve_policy import (
-    GOAL_WORK_CATEGORY, GOAL_WORK_TOOLS, OPT_IN_TOOLS, REACTION_MARKER, READ_ACTIONS,
+    GOAL_STATE_CATEGORY, GOAL_STATE_TOOLS, GOAL_WORK_CATEGORY, GOAL_WORK_TOOLS, OPT_IN_TOOLS,
+    REACTION_MARKER, READ_ACTIONS,
 )
 
 logger = structlog.get_logger()
@@ -288,6 +289,9 @@ def approval_class(step: Dict[str, Any]) -> tuple[str, str]:
         return "release", "deploy_restart"
     if tool == "pipeline_runner_approve":
         return "ceo", "tool=pipeline_runner_approve"
+    if tool in GOAL_STATE_TOOLS and (tool != "work_item_review" or (
+            isinstance(step.get("tool_input"), dict) and step["tool_input"].get("decision") == "accept")):
+        return "ceo", "goal_state_change"
     if tool in GOAL_WORK_TOOLS:
         return "approve", "goal_state_change:work_item_registration"
     if structured_opt_in:
@@ -671,6 +675,13 @@ def _card_policy_metadata(step: Dict[str, Any]) -> Dict[str, Any]:
             metadata["tool_input"] = inp
         if has_goal_change_blocker(step.get("source_text")) or has_goal_change_blocker(step.get("rollback")):
             metadata["goal_work_source_blocked"] = True
+    elif tool in GOAL_STATE_TOOLS and isinstance(inp, dict):
+        if metadata["policy_class_reason"].startswith("goal_state_change"):
+            from app.services.session_auto_approve_policy import _verified_action
+
+            candidate = {**metadata, "tool_input": inp}
+            if _verified_action(candidate):
+                metadata["tool_input"] = {key: value for key, value in inp.items() if key != "reason"}
     elif tool and tool not in _DIRECT_TOOLS and isinstance(inp, dict):
         project, instruction = inp.get("project"), inp.get("instruction")
         if (isinstance(project, str) and project and isinstance(instruction, str)
@@ -699,7 +710,7 @@ def _card_policy_metadata(step: Dict[str, Any]) -> Dict[str, Any]:
                 for part in ("approval", "approve", "review")
             ),
         }
-    if tool in OPT_IN_TOOLS + GOAL_WORK_TOOLS and step.get("estimated_cost_usd") is not None:
+    if tool in OPT_IN_TOOLS + GOAL_WORK_TOOLS + GOAL_STATE_TOOLS and step.get("estimated_cost_usd") is not None:
         metadata["estimated_cost_usd"] = str(step["estimated_cost_usd"])
     return metadata
 
@@ -800,6 +811,9 @@ async def _create_or_reuse_card(
                 card["direct_execution"] = "1"
             if (scope.get("policy_review") or {}).get("category") == GOAL_WORK_CATEGORY:
                 card["policy_category"] = GOAL_WORK_CATEGORY
+            if (scope.get("policy_review") or {}).get("category") == GOAL_STATE_CATEGORY:
+                card["policy_category"] = GOAL_STATE_CATEGORY
+                card["execution_status"] = scope["policy_review"]["execution"]["status"]
     if reason:
         card["reason"] = reason
     return card
@@ -1062,7 +1076,8 @@ async def propose(
                 if card.get("decision") == "approved":
                     auto.append({**step, "reason": "session_policy", "approval_request_id": card["id"],
                                  **({"policy_category": card["policy_category"]} if card.get("policy_category") else {}),
-                                 **({"execution_status": "pending"} if card.get("direct_execution") else {})})
+                                 **({"execution_status": card["execution_status"]} if card.get("execution_status")
+                                    else {"execution_status": "pending"} if card.get("direct_execution") else {})})
                 else:
                     cards.append(card)
             except Exception as exc:  # noqa: BLE001
@@ -1075,6 +1090,8 @@ async def propose(
     if auto:
         for item in auto:
             tool_input = item.pop("tool_input", None)
+            if item.get("policy_category") == GOAL_STATE_CATEGORY:
+                continue  # The approval transaction recorded the final execution outcome.
             if item.get("execution_status") == "pending":
                 continue  # The policy transaction registered it for direct execution by the active slot.
             card_id = item.get("approval_request_id")
@@ -1128,6 +1145,7 @@ async def propose(
             "duplicates 는 기존 작업 중복이며 auto_class 는 notify 알림 행을 남긴다. "
             "직접 실행 대상 카드는 승인 후 서버에서 처리한다. 그 외에는 승인 프롬프트가 세션에 재주입된다. "
             "execution_status=pending 은 승인 기록이 저장됐으며 서버 실행 대기 중이라는 뜻이다. "
+            "목표 상태 검증의 execution_status=done 또는 failed 는 서버 실행 결과다. "
             "auto 는 queue_id 가 있는 항목만 실행 예약이 완료됐다. "
             "queue_status 는 실행 결과가 아니라 전달 큐 상태다. "
             "queued=false 항목을 '🟢자동'이라고 보고하지 마라. "

@@ -1191,11 +1191,122 @@ async def revoke_grant(conn: Any, *, tenant_id: str, grant_id: str, actor: Actor
     return _row_dict(row)
 
 
-async def submit_review(conn: Any, *, tenant_id: str, item_id: str, actor: ActorScope) -> dict[str, Any]:
+async def _review_milestone_status(conn: Any, tenant_id: str, item_id: str) -> str | None:
+    # Existing milestone synchronization also takes the milestone lock first.
+    return await conn.fetchval(
+        """SELECT m.status FROM work_items w JOIN milestones m
+             ON (m.id,m.tenant_id,m.goal_id,m.project)=(w.milestone_id,w.tenant_id,w.goal_id,w.project)
+           WHERE w.id=$1::uuid AND w.tenant_id=$2::uuid FOR UPDATE OF m""", item_id, tenant_id,
+    )
+
+
+async def add_evidence(
+    conn: Any, *, tenant_id: str, item_id: str, actor: ActorScope, evidence_type: str,
+    criterion_key: str, uri: str | None = None, payload: dict | None = None,
+) -> dict[str, Any]:
+    _require_enabled()
+    milestone_status = await _review_milestone_status(conn, tenant_id, item_id)
     item = await _target(conn, tenant_id, item_id)
     if not actor.may_access(str(item["project"])):
         raise _error(403, "project_scope_denied")
-    if item["status"] not in {"ready", "in_progress", "changes_requested"}:
+    if item["status"] in {"completed", "cancelled"}:
+        raise _error(409, "work_item_already_closed")
+    if not isinstance(criterion_key, str) or not criterion_key.strip() or not actor.session_id:
+        raise _error(422, "invalid_evidence")
+    criterion_key = criterion_key.strip()
+    if payload is not None and not isinstance(payload, dict):
+        raise _error(422, "invalid_evidence")
+    if evidence_type == "verify":
+        try:
+            if uri is not None or set(payload or {}) != {"evidence_id"}:
+                raise ValueError
+            evidence_id = str(UUID(payload["evidence_id"]))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise _error(422, "invalid_evidence") from exc
+        row = await conn.fetchrow(
+            """UPDATE work_item_evidence e SET verified=true, verification_state='verified',
+                     verified_by=$5::uuid, verified_at=clock_timestamp()
+               FROM work_items w
+               WHERE e.id=$3::uuid AND e.work_item_id=w.id AND e.tenant_id=w.tenant_id
+                 AND w.id=$1::uuid AND w.tenant_id=$2::uuid AND e.criterion_key=$4
+                 AND (e.work_item_version=w.version OR
+                       (w.status='in_review' AND e.work_item_version=w.version-1))
+                 AND e.created_by<>$5::uuid AND w.created_by<>$5::uuid
+                 AND (e.verification_state='pending' OR
+                      (e.verification_state='verified' AND e.verified_by=$5::uuid))
+               RETURNING e.*""", item_id, tenant_id, evidence_id, criterion_key, actor.session_id,
+        )
+        if not row:
+            raise _error(409, "independent_evidence_required")
+    else:
+        types = {"command", "test", "file", "commit", "job", "acceptance_criterion", "api", "e2e", "rollup"}
+        if evidence_type not in types or (uri is not None and not isinstance(uri, str)):
+            raise _error(422, "invalid_evidence")
+        uri = (uri or "").strip() or None
+        body = payload or {}
+        if not (uri or body):
+            raise _error(422, "invalid_evidence")
+        digest = canonical_hash({"type": evidence_type, "criterion_key": criterion_key, "uri": uri, "payload": body})
+        row = await conn.fetchrow(
+            """WITH existing AS (
+                 SELECT * FROM work_item_evidence WHERE work_item_id=$1::uuid AND tenant_id=$2::uuid
+                   AND work_item_version=$9 AND created_by=$8::uuid AND content_hash=$10
+                 ORDER BY created_at, id LIMIT 1
+               ), inserted AS (
+                 INSERT INTO work_item_evidence (work_item_id,tenant_id,project,goal_id,evidence_type,uri,
+                     payload,created_by,work_item_version,content_hash,criterion_key)
+                 SELECT $1::uuid,$2::uuid,$3,$4::uuid,$5,$6,$7::jsonb,$8::uuid,$9,$10,$11
+                 WHERE NOT EXISTS (SELECT 1 FROM existing) RETURNING *
+               ) SELECT * FROM inserted UNION ALL SELECT * FROM existing""",
+            item_id, tenant_id, item["project"], item["goal_id"], evidence_type, uri, json.dumps(body),
+            actor.session_id, item["version"], digest, criterion_key,
+        )
+    closed = await auto_close_review(conn, tenant_id=tenant_id, item=item, milestone_status=milestone_status)
+    return {"evidence": _row_dict(row), "status": closed["status"] if closed else item["status"]}
+
+
+async def auto_close_review(conn: Any, *, tenant_id: str, item: Any, milestone_status: str | None) -> dict | None:
+    """Evaluate historical cards under the item and milestone locks held by the caller."""
+    if milestone_status != "completed" or item["status"] != "in_review" or not item["created_by"]:
+        return None
+    criteria = _row_dict(item)["acceptance_criteria"]
+    if not isinstance(criteria, list):
+        return None
+    proof = await conn.fetchrow(
+        """SELECT count(*) AS evidence_count,
+                  min(e.verified_by::text) FILTER (WHERE e.verified AND e.verification_state='verified'
+                     AND e.verified_by<>$4::uuid AND e.verified_by<>e.created_by
+                     AND NOT EXISTS (SELECT 1 FROM project_role_assignments a
+                       WHERE a.id=$5::uuid AND a.tenant_id=e.tenant_id AND a.session_id=e.verified_by)) AS verifier
+           FROM work_item_evidence e WHERE e.work_item_id=$1::uuid AND e.tenant_id=$2::uuid
+             AND e.work_item_version IN ($3::bigint, $3::bigint-1)
+             AND e.verification_state IN ('pending','verified')""",
+        item["id"], tenant_id, item["version"], item["created_by"], item["assignment_id"],
+    )
+    if proof["evidence_count"] < len(criteria) or not proof["verifier"]:
+        return None
+    item_id = str(item["id"])
+    children_open = await conn.fetchval(
+        """SELECT EXISTS(SELECT 1 FROM work_items
+             WHERE parent_id=$1::uuid AND tenant_id=$2::uuid AND status<>'completed')""", item_id, tenant_id,
+    )
+    if children_open:
+        return None
+    verifier = ActorScope(tenant_id, proof["verifier"], "system_verifier", str(item["project"]), "project",
+                          user_id="system:goal-workflow-verifier")
+    return await review_item(conn, tenant_id=tenant_id, item_id=item_id, actor=verifier, accept=True,
+                             reason="완료 마일스톤의 독립 검증 증거 확인")
+
+
+async def submit_review(conn: Any, *, tenant_id: str, item_id: str, actor: ActorScope) -> dict[str, Any]:
+    milestone_status = await _review_milestone_status(conn, tenant_id, item_id)
+    item = await _target(conn, tenant_id, item_id)
+    if not actor.may_access(str(item["project"])):
+        raise _error(403, "project_scope_denied")
+    allowed = {"ready", "in_progress", "changes_requested"}
+    if milestone_status == "completed":
+        allowed.add("draft")
+    if item["status"] not in allowed:
         raise _error(409, "invalid_review_transition")
     missing = await conn.fetchval(
         "SELECT NOT EXISTS(SELECT 1 FROM work_item_evidence WHERE work_item_id=$1::uuid AND tenant_id=$2::uuid)",
@@ -1209,10 +1320,11 @@ async def submit_review(conn: Any, *, tenant_id: str, item_id: str, actor: Actor
         raise _error(422, "evidence_required")
     row = await conn.fetchrow(
         """UPDATE work_items SET status='in_review',version=version+1,updated_at=clock_timestamp()
-             WHERE id=$1::uuid AND tenant_id=$2::uuid AND status IN ('ready','in_progress','changes_requested')
-             RETURNING *""", item_id, tenant_id,
+             WHERE id=$1::uuid AND tenant_id=$2::uuid AND status=$3
+             RETURNING *""", item_id, tenant_id, item["status"],
     )
-    return _row_dict(row)
+    closed = await auto_close_review(conn, tenant_id=tenant_id, item=row, milestone_status=milestone_status)
+    return closed or _row_dict(row)
 
 
 async def review_item(conn: Any, *, tenant_id: str, item_id: str, actor: ActorScope,

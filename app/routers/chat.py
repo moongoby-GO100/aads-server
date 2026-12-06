@@ -1169,11 +1169,11 @@ class SessionAutoApprovePolicyIn(BaseModel):
     max_count: Optional[Literal[20, 50, 100]] = 20
     excluded_categories: List[Literal[
         "production_deploy", "db_write", "live_trading", "cost_over_5", "external_send", "read_only",
-        "runner_push_only", "doc_draft", "goal_work_registration",
+        "runner_push_only", "doc_draft", "goal_work_registration", "goal_state_verified",
     ]] = Field(default_factory=list)
     allowed_opt_in: List[Literal[
         "production_deploy", "db_write", "live_trading", "cost_over_5", "external_send",
-        "runner_push_only", "doc_draft", "goal_work_registration",
+        "runner_push_only", "doc_draft", "goal_work_registration", "goal_state_verified",
     ]] = Field(default_factory=list)
     allow_all: bool = False
 

@@ -776,7 +776,7 @@ def test_api_reports_opt_in_categories_and_hides_marker(monkeypatch):
     assert response.status_code == 200, response.text
     for result in (response.json(), client.get(url).json()):
         assert result['available_opt_in_categories'] == list(policy.OPT_IN_CATEGORIES)
-        assert result['allowed_opt_in'] == ['runner_push_only', 'goal_work_registration']
+        assert result['allowed_opt_in'] == ['runner_push_only', 'goal_work_registration', 'goal_state_verified']
         assert set(result['excluded_categories']) == set(policy.DEFAULT_EXCLUSIONS + ('doc_draft',))
     assert client.put(url, json={}).json()['allowed_opt_in'] == []
 
@@ -797,11 +797,12 @@ def test_v2_selective_policy_and_read_fields(monkeypatch):
             set(policy.DEFAULT_EXCLUSIONS + policy.OPT_IN_CATEGORIES) - {'production_deploy'}
         )
         selectable = result['selectable_categories']
-        assert len(selectable) == 8
+        assert len(selectable) == 9
         assert {item['key']: item['risk'] for item in selectable} == {
             'production_deploy': 'high', 'db_write': 'high', 'live_trading': 'high',
             'cost_over_5': 'high', 'external_send': 'high',
             'runner_push_only': 'medium', 'doc_draft': 'medium', 'goal_work_registration': 'medium',
+            'goal_state_verified': 'high',
         }
         assert {'key': 'goal_work_registration', 'label': '목표 업무 등록', 'risk': 'medium'} in selectable
         assert all(re.search(r'[가-힣]', item['label']) for item in selectable)
@@ -833,7 +834,7 @@ def test_allow_all_approves_seven_categories_and_keeps_unknown_pending(monkeypat
     assert set(grant['allowed_categories']) == set(policy.DEFAULT_EXCLUSIONS + policy.OPT_IN_CATEGORIES)
     assert grant['excluded_categories'] == ['read_only']
     assert set(json.loads(db.grant_state(grant['id'])['excluded_categories'])) == {
-        policy._GOAL_WORK_OPT_IN_MARKER, policy.OPT_IN_V2_MARKER, 'read_only',
+        policy._GOAL_WORK_OPT_IN_MARKER, policy._GOAL_STATE_OPT_IN_MARKER, policy.OPT_IN_V2_MARKER, 'read_only',
     }
 
     for category, card in [
@@ -1219,6 +1220,32 @@ def test_goal_work_approval_requires_opt_in_and_records_review(tool, mode):
     message = policy.REACTION_MARKER + card
     assert run(policy.reaction_reason(db, SESSION, message, next_step_reason=step['reason'])) is None
     assert run(policy.reaction_reason(db, SESSION, message, next_step_reason='live_trading:실매매')) == 'live_trading:실매매'
+
+
+def test_verified_goal_state_records_effect_and_never_reinjects(monkeypatch):
+    db = DB()
+    grant = write_opt_in_policy(db, policy.GOAL_STATE_CATEGORY)
+    target = str(uuid4())
+    scope = {'policy_tool_raw': 'goal_update', 'policy_class_reason': 'goal_state_change',
+             'tool_input': {'goal_id': target, 'status': 'archived'}}
+    request = db.card(action='next_step', gate='next_step', risk='high', scope=scope)
+    checks = {'target_id': target, 'previous_value': 'completed', 'active_runners': 0}
+
+    async def prepare(*args):
+        return policy._verified_action(scope), checks, None, SESSION
+
+    async def finish(conn, row, tenant, session, prepared):
+        assert db.state(request)['decision'] == 'approved'
+        assert prepared[1] == checks
+        return row
+
+    monkeypatch.setattr(policy, '_prepare_verified_approval', prepare)
+    monkeypatch.setattr(policy, '_finish_verified_approval', finish)
+    row = run(policy.apply_policy(db, request, TENANT, SESSION, retroactive_policy_id=grant['id']))
+    review = json.loads(row['approval_scope'])['policy_review']
+    assert review['verification'] == checks and review['retroactive']
+    assert db.grant_state(grant['id'])['used_count'] == 1
+    assert not db.db.execute('SELECT * FROM chat_deferred_reactions').fetchall()
 
 
 @pytest.mark.parametrize('text', ['취소', '보관', '완료로 확정', '완료 판정', '삭제', 'P０ 변경', '목표를 종료', 'merge milestone'])
