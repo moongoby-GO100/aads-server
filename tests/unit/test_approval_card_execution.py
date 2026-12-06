@@ -236,11 +236,14 @@ async def test_session_card_skips_direct_execution(monkeypatch, tool):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("receipt", "reason"), [
-    ({"job_id": JOB, "commit": "a" * 40}, f"실행 근거 · 작업 {JOB} · 커밋 {'a' * 40}"),
-    ({"document_key": "approval-flow", "revision_id": "revision-1"}, "실행 근거 · 문서 approval-flow"),
+@pytest.mark.parametrize(("receipt", "status", "reason"), [
+    ({"job_id": JOB, "commit": "a" * 40}, "in_progress", f"검증 대기 · 작업 {JOB}"),
+    ({"job_id": JOB, "submission_status": "reused"}, "in_progress", f"검증 대기 · 작업 {JOB}"),
+    ({"document_key": "approval-flow", "revision_id": "revision-1"}, "completed", "실행 근거 · 문서 approval-flow"),
+    ({"document_key": "approval-flow"}, "pending", ""),
+    (None, "pending", ""),
 ])
-async def test_confirmed_receipt_completes_approved_card_todo(monkeypatch, receipt, reason):
+async def test_receipt_records_effect_at_its_verified_stage(monkeypatch, receipt, status, reason):
     from app.services import runner_todo_sync
 
     monkeypatch.setattr(runner_todo_sync, "_lock", AsyncMock())
@@ -251,7 +254,7 @@ async def test_confirmed_receipt_completes_approved_card_todo(monkeypatch, recei
     )
     save.assert_awaited_once()
     todo = save.await_args.kwargs
-    assert (todo["value"], todo["status"], todo["source"]) == (CARD, "completed", "approved_card")
+    assert (todo["value"], todo["status"], todo["source"]) == (CARD, status, "approved_card")
     assert todo["metadata"]["reason"] == reason
 
 

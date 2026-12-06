@@ -18,6 +18,25 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('source', 'status', 'expected'), [
+    ('assistant_tool', 'completed', 'in_progress'),
+    ('assistant_tool', 'failed', 'in_progress'),
+    ('assistant_tool', 'skipped', 'in_progress'),
+    ('chat_ui', 'completed', 'completed'),
+])
+async def test_assistant_cannot_finalize_approved_card_todo(source, status, expected):
+    from unittest.mock import AsyncMock
+
+    current = {'id': uuid.uuid4(), 'source': 'approved_card', 'status': 'in_progress',
+               'title': '승인 카드', 'metadata': {'reason': '러너 제출'}}
+    conn = AsyncMock()
+    conn.fetchrow.side_effect = [current, {**current, 'status': expected}]
+    updated = await svc.update_todo_item(todo_id=str(current['id']), status=status, source=source, conn=conn)
+    assert updated['status'] == expected
+    assert conn.fetchrow.await_count == (1 if source == 'assistant_tool' else 2)
+
+
 class _TodoConn:
     def __init__(self) -> None:
         self.items: dict[str, dict] = {}

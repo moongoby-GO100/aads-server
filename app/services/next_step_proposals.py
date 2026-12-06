@@ -614,6 +614,11 @@ def _runner_policy_metadata(inp: Any) -> Dict[str, Any]:
     }
 
 
+def _runner_instruction_fingerprint(instruction: str) -> str:
+    # The runner's R-DOC storage suffix drops trailing newlines from the submitted text.
+    return hashlib.sha256(instruction.rstrip("\n").encode()).hexdigest()
+
+
 def _policy_class_reason(reason: str) -> str:
     # Preserve the legacy display reason for migrations. Force-push has its own reason.
     return "db_write" if reason == "destructive_or_db_write" else reason
@@ -649,6 +654,13 @@ def _card_policy_metadata(step: Dict[str, Any]) -> Dict[str, Any]:
             metadata["handoff_pipeline_target"] = {"project": project, "instruction": instruction}
     if tool == "pipeline_runner_submit":
         metadata["runner_policy"] = _runner_policy_metadata(inp)
+        if isinstance(inp, dict):
+            project, instruction = inp.get("project"), inp.get("instruction")
+            if isinstance(project, str) and project and isinstance(instruction, str) and instruction.strip():
+                metadata["handoff_pipeline_target"] = {
+                    "project": project,
+                    "instruction_fingerprint": _runner_instruction_fingerprint(instruction),
+                }
     elif tool == "canonical_document_register":
         from app.services.tool_registry import _TOOLS
 

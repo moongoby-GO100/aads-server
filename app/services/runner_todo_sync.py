@@ -5,12 +5,19 @@ import json
 import os
 import re
 import uuid
+from collections import deque
 from datetime import datetime, timedelta, timezone
 
 from app.core.db_pool import get_pool
-from app.services.approval_card_execution import _DIRECT_TOOLS
+from app.services.approval_card_execution import (
+    _DIRECT_TOOLS,
+    evidence_reason,
+    push_only_instruction,
+)
 from app.services.chat_todo_service import _append_audit, _normalize_metadata, more_urgent, todo_priority
-from app.services.document_refs import with_rdoc_block
+from app.services.deploy_adapters.targets import get_execution_target
+from app.services.document_refs import RDOC_BLOCK_MARKER, with_rdoc_block
+from app.services.release_evidence import is_certified_deploy_row, normalize_full_sha
 
 ACTIVE = ('queued', 'running', 'awaiting_approval', 'claude_code_work', 'ai_review',
           'revision', 'deploying', 'verifying')
@@ -20,6 +27,23 @@ GOAL = re.compile(r'^\s*GOAL_ID:\s*([0-9a-fA-F-]{36})\s*$', re.M)
 POLICY_BROADCAST_EXPIRY_HOURS = float(os.getenv('AADS_POLICY_BROADCAST_EXPIRY_HOURS', '72'))
 EXPIRED_APPROVAL_EXPIRY_HOURS = float(os.getenv('AADS_EXPIRED_APPROVAL_EXPIRY_HOURS', '24'))
 TASK_ID = re.compile(r'^[ \t]*TASK_ID[ \t]*:[ \t]*([^\s]+)[ \t]*\r?$', re.M)
+SUBMISSION_CLOSURE = (
+    r'^(제출됨: runner-[0-9a-f]{8}|이미 제출됨: runner-[0-9a-f]{8} — 중복 제출 금지|'
+    r'실행 근거 · 작업 runner-[0-9a-f]{8}( · 커밋 [0-9a-f]{7,40})?|'
+    r'실행 근거 · 배포 [0-9]+ · 작업 (runner-[0-9a-f]{8}|-) · 커밋 [0-9a-f]{7,40})$'
+)
+JOB_FIELDS = 'job_id,instruction,instruction_hash,project,status,phase,commit_hash,created_at,completed_at'
+ARCHIVED_JOB_FIELDS = """job_id,project,status,created_at,row_data->>'instruction' AS instruction,
+    row_data->>'instruction_hash' AS instruction_hash,row_data->>'phase' AS phase,
+    row_data->>'commit_hash' AS commit_hash,(row_data->>'completed_at')::timestamptz AS completed_at"""
+CARD_FAILURES = {'error', 'review_failed', 'failed', 'rolling_back', 'rolled_back', 'rollback'}
+CARD_CANCELLATIONS = {'rejected', 'rejected_done', 'cancelled'}
+VERIFY_ONLY = re.compile(r'^[ \t]*VERIFY_ONLY[ \t]*:[ \t]*true[ \t\r]*$', re.IGNORECASE | re.MULTILINE)
+DEPLOY_REQUEST = re.compile(
+    r'^[ \t]*(?:DEPLOY(?:_ONLY)?[ \t]*:[ \t]*true[ \t\r]*$|'
+    r'DEPLOY_POLICY[ \t]*:[ \t]*(?:bluegreen|deploy)\b)',
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 def goal_id_of(text):
@@ -86,14 +110,19 @@ async def _lock(conn, *, wait=True):
 
 
 async def _save(conn, *, session_id, key, value, title, status, source, metadata, now, heartbeat=False,
-                preserve_terminal=False, preserve_manual_terminal=False):
+                preserve_terminal=False, preserve_manual_terminal=False, scanned_card=None):
     row = await conn.fetchrow(
         "SELECT * FROM chat_todo_items WHERE session_id=$1 AND metadata->>$2=$3 ORDER BY created_at LIMIT 1 FOR UPDATE",
         uuid.UUID(str(session_id)), key, value)
     old = dict(row) if row else None
-    if preserve_terminal and old and old['status'] in ('completed', 'skipped', 'failed'):
-        return
     merged = _normalize_metadata(old.get('metadata') if old else {})
+    if (preserve_terminal and old and old['status'] in ('completed', 'skipped', 'failed')
+            and (scanned_card is None or merged.get('updated_from') == 'todo_write'
+                 or any(old[key] != scanned_card[key] for key in ('status', 'updated_at', 'metadata', 'title')))):
+        return
+    if (old and scanned_card and scanned_card['status'] in ('completed', 'skipped', 'failed')
+            and old['status'] != scanned_card['status']):
+        return
     # Runner callers enable this only while the job is inactive; inspect the locked row
     # before merging runner metadata or appending a status-change audit.
     if (preserve_manual_terminal and old and old['status'] in ('completed', 'skipped', 'failed')
@@ -113,113 +142,294 @@ async def _save(conn, *, session_id, key, value, title, status, source, metadata
             or (heartbeat and now - old['updated_at'] >= timedelta(minutes=30))):
         await conn.execute(
             "UPDATE chat_todo_items SET title=$2,status=$3,metadata=$4::jsonb,updated_at=NOW(), "
-            "completed_at=CASE WHEN $3::varchar IN ('completed','skipped','failed') THEN COALESCE(completed_at,NOW()) ELSE NULL END WHERE id=$1",
+            "completed_at=CASE WHEN $3::varchar IN ('completed','skipped','failed') "
+            "THEN CASE WHEN source='approved_card' AND $3<>status THEN NOW() "
+            "ELSE COALESCE(completed_at,NOW()) END ELSE NULL END WHERE id=$1",
             old['id'], title, status, json.dumps(merged, ensure_ascii=False))
 
 
-async def _card_successor(conn, session_id, ids, decided_at, *, existing, card_id=None):
-    card_ref = None
-    if not ids:
-        prefix = str(card_id or '')[:8]
-        if not re.fullmatch(r'[0-9a-f]{8}', prefix, re.I):
-            return None
-        card_ref = re.compile(rf'\b{prefix}\b', re.I)
-    before_decision = bool(ids) and existing
-    rows = await conn.fetch(
-        "SELECT job_id,instruction,status,phase,created_at FROM pipeline_jobs WHERE chat_session_id=$1 "
-        "AND created_at " + ('<=' if before_decision else '>') + " $2 ORDER BY created_at,job_id",
-        str(session_id), decided_at)
-    for row in rows:
-        if row['job_id'] in ids:
-            continue
-        state = _job_state(row)
-        if state in ('rejected_done', 'cancelled'):
-            continue
-        if before_decision and state not in (*ACTIVE, 'done', 'push_only_by_directive'):
+async def _card_successor(conn, session_id, permission, ids, evidence_end, *, historical_job=None,
+                          allow_card_ref=True, now=None, started_ids=()):
+    """Find the latest eligible attempt for each explicitly linked approval target."""
+    card_id = re.escape(permission['id'])
+    if permission['unique_prefix']:
+        card_id += '|' + re.escape(permission['id'][:8])
+    card_ref = re.compile(rf'(?:승인[ \t]*카드(?:[ \t]+ID)?|\bAPPROVAL_CARD_ID)[ \t]*[:#]?[ \t]*\(?(?:{card_id})(?![\w-])',
+                          re.IGNORECASE)
+    historical_ref = re.compile(rf'(?<![\w-])(?:{card_id})(?![\w-])', re.IGNORECASE)
+    if not isinstance(historical_job, str) or not RUNNER_ID.fullmatch(historical_job):
+        historical_job = None
+    decided_at = permission['decided_at']
+    rows = list(await conn.fetch(
+        f"SELECT {JOB_FIELDS} FROM pipeline_jobs WHERE chat_session_id=$1 AND tenant_id=$2::uuid "
+        "AND created_at >= $3 AND created_at < $4 ORDER BY created_at,job_id",
+        str(session_id), permission['tenant_id'], decided_at, evidence_end))
+    if historical_job and not any(row['job_id'] == historical_job for row in rows):
+        rows.extend(row for row in await _jobs_by_ids(conn, session_id, permission['tenant_id'], {historical_job})
+                    if decided_at <= row['created_at'] < evidence_end)
+    if now and evidence_end < now:
+        rows.extend(await _linked_card_jobs(conn, session_id, permission['tenant_id'], evidence_end, now))
+    roots = {job_id: job_id for job_id in ids}
+    started = set(started_ids)
+    successors = {}
+    historical_linked = not historical_job or historical_job in ids
+    for row in sorted(rows, key=_attempt_order):
+        job_id = row['job_id']
+        if job_id in roots or row['created_at'] <= decided_at:
             continue
         instruction = row['instruction'] or ''
-        linked = card_ref.search(instruction) if card_ref else ids.intersection(LINK.findall(instruction))
-        if linked:
-            return row['job_id']
-    return None
+        in_window = row['created_at'] < evidence_end
+        targets = {roots[parent] for parent in LINK.findall(instruction)
+                   if parent in roots and (in_window or parent in started)}
+        if not targets and in_window and allow_card_ref and len(ids) <= 1 and (
+            card_ref.search(instruction) or (job_id == historical_job and historical_ref.search(instruction))
+        ):
+            targets = ids or {None}
+        if len(targets) != 1:
+            continue
+        target, = targets
+        roots[job_id] = target
+        started.add(job_id)
+        historical_linked |= job_id == historical_job
+        if target not in successors or not _cancelled_job(row):
+            successors[target] = dict(row)
+    return successors if historical_linked else {}
+
+
+def _cancelled_job(job):
+    return job['status'] in CARD_CANCELLATIONS or job['phase'] in CARD_CANCELLATIONS
 
 
 def _handoff_tool(scope):
     scope = _normalize_metadata(scope)
     tool = scope.get('policy_tool_raw')
     execution = _normalize_metadata(scope.get('approval_execution'))
-    return tool if isinstance(tool, str) and tool not in _DIRECT_TOOLS and not execution.get('direct_allowed') else None
+    if not isinstance(tool, str) or execution.get('direct_allowed'):
+        return None
+    if tool == 'pipeline_runner_submit' and (scope.get('handoff_pipeline_target') or scope.get('exec_tool') == tool):
+        return tool
+    return tool if tool not in _DIRECT_TOOLS else None
 
 
-async def _handoff_evidence(conn, session_id, tool, scope, decided_at, evidence_end):
+def _attempt_order(job):
+    return job['created_at'], job['job_id']
+
+
+async def _linked_card_jobs(conn, session_id, tenant_id, start, now, *, project=None):
+    """Read live and archived links within the approval scope."""
+    rows = await conn.fetch(f"""
+        SELECT {JOB_FIELDS} FROM pipeline_jobs
+        WHERE chat_session_id=$1 AND tenant_id=$2::uuid AND created_at >= $3 AND created_at < $4
+          AND ($5::text IS NULL OR project=$5) AND instruction ~ 'RETRY_OF_LINK|REWORK_OF'
+    """, str(session_id), tenant_id, start, now, project)
+    jobs = {row['job_id']: row for row in rows}
+    if await conn.fetchval("SELECT to_regclass('public.pipeline_jobs_archive') IS NOT NULL"):
+        for row in await conn.fetch(f"""
+            SELECT {ARCHIVED_JOB_FIELDS} FROM pipeline_jobs_archive
+            WHERE row_data->>'chat_session_id'=$1 AND row_data->>'tenant_id'=$2
+              AND created_at >= $3 AND created_at < $4 AND ($5::text IS NULL OR project=$5)
+              AND row_data->>'instruction' ~ 'RETRY_OF_LINK|REWORK_OF'
+        """, str(session_id), tenant_id, start, now, project):
+            jobs.setdefault(row['job_id'], row)
+    return list(jobs.values())
+
+
+async def _latest_linked_attempt(conn, session_id, tenant_id, root, now):
+    project = root['project']
+    if not project:
+        return root
+    children = {}
+    for row in await _linked_card_jobs(conn, session_id, tenant_id, root['created_at'], now, project=project):
+        for parent in set(LINK.findall(row['instruction'] or '')):
+            children.setdefault(parent, []).append(row)
+    attempts = {root['job_id']: (root, 0)}
+    pending = deque([root['job_id']])
+    while pending:
+        parent = pending.popleft()
+        depth = attempts[parent][1] + 1
+        for row in children.get(parent, ()):
+            job_id = row['job_id']
+            if job_id not in attempts:
+                attempts[job_id] = row, depth
+                pending.append(job_id)
+    # A linked retry takes precedence over its parent when their timestamps tie.
+    job, _ = max(attempts.values(),
+                 key=lambda entry: (not _cancelled_job(entry[0]), entry[0]['created_at'], entry[1], entry[0]['job_id']))
+    return job
+
+
+async def _deploy_outcome(conn, session_id, tenant_id, job_id, sha, start, end, *, runner_bound=False, project='AADS'):
+    if not (job_id or sha) or (runner_bound and not (job_id and sha)):
+        return None
+    rows = await conn.fetch("""
+        SELECT DISTINCT ON (d.component) d.id, d.runner_job_id, d.release_sha, d.status, d.phase,
+               d.image_digest, d.standby_digest,
+               d.component, d.deploy_type
+        FROM deploy_runs d
+        WHERE (d.chat_session_id=$1::uuid OR ($7::boolean AND d.chat_session_id IS NULL))
+          AND (d.created_at > $2 OR ($7 AND d.created_at=$2)) AND d.created_at < $3
+          AND d.project=$8 AND d.target_env='production'
+          AND ($7 OR (d.component='api' AND d.deploy_type='api_bluegreen'))
+          AND ($4::text IS NULL OR d.runner_job_id=$4)
+          AND ($5::text IS NULL OR d.release_sha=$5)
+          AND NOT EXISTS (
+              SELECT 1 FROM pipeline_jobs j WHERE j.job_id=d.runner_job_id
+                AND (j.tenant_id <> $6::uuid OR j.chat_session_id IS DISTINCT FROM $1::uuid::text)
+          )
+        ORDER BY d.component,d.created_at DESC,d.id DESC
+    """, session_id, start, end, job_id, sha, tenant_id, runner_bound, project)
+    outcomes = [_deploy_run_outcome(project, row) for row in rows]
+    for status in ('failed', 'in_progress', 'skipped'):
+        if outcome := next((outcome for outcome in outcomes if outcome[0] == status), None):
+            return outcome
+    if outcomes:
+        return 'completed', ' / '.join(reason for _, reason in outcomes)
+    return None
+
+
+def _deploy_run_outcome(project, row):
+    ref = f"배포 {row['id']} · 작업 {row['runner_job_id'] or '-'} · 커밋 {row['release_sha']}"
+    if row['status'] in CARD_FAILURES | {'blocked'} or row['phase'] in CARD_FAILURES:
+        return 'failed', f"실행 실패 · {ref} · {row['status']}/{row['phase']}"
+    if row['status'] == 'cancelled':
+        return 'skipped', f'배포 취소 · {ref}'
+    # API and dashboard blue/green require the digest-backed certificate.
+    # The unified component worker records its final certificate after health passes.
+    component, deploy_type = row['component'], row['deploy_type']
+    if project == 'AADS' and component in ('api', 'dashboard'):
+        allowed_types = ('api_bluegreen',) if component == 'api' else ('bluegreen', 'dashboard_bluegreen')
+        certified = deploy_type in allowed_types and is_certified_deploy_row(row)
+    else:
+        target = get_execution_target(project, component)
+        certified = (target and target.deploy_type == deploy_type
+                     and row['status'] == 'success' and row['phase'] == 'release_certified')
+    if certified:
+        return 'completed', f'실행 확인 · {ref} · 릴리스 인증'
+    return 'in_progress', f"검증 대기 · {ref} · {row['status']}/{row['phase']}"
+
+
+async def _job_outcome(conn, session_id, tenant_id, job, now, *, push_only, verify_only=False):
+    job_id, status, phase = job['job_id'], job['status'], job['phase']
+    sha = normalize_full_sha(job.get('commit_hash'))
+    ref = f'작업 {job_id}' + (f' · 커밋 {sha}' if sha else '')
+    if status in CARD_FAILURES or phase in CARD_FAILURES:
+        return 'failed', f'실행 실패 · {ref} · {status}/{phase}'
+    if _cancelled_job(job):
+        return 'skipped', f'작업 종료 · {ref} · {status}/{phase}'
+    if status == 'done':
+        if phase == 'verify_only_passed' and verify_only:
+            return 'completed', f'실행 확인 · {ref} · 검증 통과'
+        if phase == 'push_only_by_directive' and push_only and sha and push_only_instruction(job['instruction'] or ''):
+            return 'completed', f'실행 확인 · {ref} · 푸시 검증'
+    if not push_only and job.get('project') and sha and phase != 'push_only_by_directive':
+        deploy = await _deploy_outcome(conn, session_id, tenant_id, job_id, sha, job['created_at'], now,
+                                       runner_bound=True, project=job['project'])
+        if deploy and (deploy[0] != 'completed' or (status == 'done' and phase in ('done', 'completed', 'deploy_already_present'))):
+            return deploy
+    return 'in_progress', f'검증 대기 · {ref} · {status}/{phase}'
+
+
+def _submitted_instruction(job):
+    stored = job['instruction'] or ''
+    original, separator, _ = stored.partition('\n\n' + RDOC_BLOCK_MARKER)
+    if separator and with_rdoc_block(original, job['job_id']) == stored:
+        return original
+    return stored.rstrip('\n')
+
+
+async def _handoff_evidence(conn, session_id, tenant_id, tool, scope, decided_at, evidence_end, now, *, known_job=None):
     if tool == 'db_safe_write':
         fingerprint = scope.get('db_write_fingerprint')
         if not isinstance(fingerprint, str) or not fingerprint:
             return None
         evidence = await conn.fetchrow("""
-            SELECT c.id::text AS id FROM llmops_tool_calls c
+            SELECT c.id::text AS id, c.status FROM llmops_tool_calls c
             JOIN llmops_traces t ON c.trace_id=t.id::text
             WHERE t.session_id=$1::uuid AND c.created_at > $2 AND c.created_at < $3
-              AND c.tool_name='db_safe_write' AND c.status='success'
-              AND c.metadata->>'confirmed_db_write'=$4
-            ORDER BY c.created_at,c.id LIMIT 1
+              AND c.tool_name='db_safe_write'
+              AND ((c.status='success' AND c.metadata->>'confirmed_db_write'=$4)
+                   OR (c.status='error' AND c.metadata->>'failed_db_write'=$4))
+            ORDER BY c.created_at DESC,c.id DESC LIMIT 1
         """, session_id, decided_at, evidence_end, fingerprint)
         if evidence:
-            return f"실행 근거 · db_safe_write 감사 {evidence['id']} · 지문 {fingerprint}"
+            ref = f"db_safe_write 감사 {evidence['id']} · 지문 {fingerprint}"
+            return ('failed', f'실행 실패 · {ref}') if evidence['status'] == 'error' else ('completed', f'실행 근거 · {ref}')
         return None
 
     if tool == 'deploy_safe':
         target = _normalize_metadata(scope.get('handoff_deploy_target'))
-        job_id, sha = target.get('job_id'), target.get('commit')
-        if not (job_id or sha):
+        job_id, raw_sha = target.get('job_id'), target.get('commit')
+        sha = normalize_full_sha(raw_sha)
+        if ((job_id is not None and not RUNNER_ID.fullmatch(str(job_id)))
+                or (raw_sha is not None and not sha)):
             return None
-        evidence = await conn.fetchrow("""
-            SELECT id, runner_job_id, release_sha FROM deploy_runs
-            WHERE chat_session_id=$1::uuid AND created_at > $2 AND created_at < $3
-              AND project='AADS' AND deploy_type='api_bluegreen'
-              AND ($4::text IS NULL OR runner_job_id=$4)
-              AND ($5::text IS NULL OR release_sha=$5)
-              AND status IN ('queued','awaiting_approval','running','verifying','syncing_standby',
-                             'completed','success','success_partial')
-            ORDER BY created_at,id LIMIT 1
-        """, session_id, decided_at, evidence_end, job_id, sha)
-        if evidence:
-            return (f"실행 근거 · 배포 {evidence['id']} · 작업 {evidence['runner_job_id'] or '-'}"
-                    f" · 커밋 {evidence['release_sha']}")
-        return None
+        return await _deploy_outcome(conn, session_id, tenant_id, job_id, sha, decided_at, evidence_end)
 
     target = _normalize_metadata(scope.get('handoff_pipeline_target'))
+    if tool == 'pipeline_runner_submit' and not target and scope.get('exec_tool') == tool:
+        target = _normalize_metadata(scope.get('exec_input'))
     project, instruction = target.get('project'), target.get('instruction')
-    if not isinstance(project, str) or not isinstance(instruction, str):
+    fingerprint = target.get('instruction_fingerprint') if tool == 'pipeline_runner_submit' else None
+    if not isinstance(project, str) or not (isinstance(instruction, str) or isinstance(fingerprint, str)):
         return None
-    if not re.search(rf'(?<!\w){re.escape(tool)}(?!\w)', instruction):
+    if tool != 'pipeline_runner_submit' and not re.search(rf'(?<!\w){re.escape(tool)}(?!\w)', instruction):
         return None
-    from app.api.pipeline_runner import _compute_instruction_hash
+    rows = list(await conn.fetch(f"""
+        SELECT {JOB_FIELDS} FROM pipeline_jobs
+        WHERE chat_session_id=$1 AND tenant_id=$2::uuid AND created_at > $3 AND created_at < $4 AND project=$5
+    """, str(session_id), tenant_id, decided_at, evidence_end, project))
+    if tool == 'pipeline_runner_submit':
+        if await conn.fetchval("SELECT to_regclass('public.pipeline_jobs_archive') IS NOT NULL"):
+            rows.extend(await conn.fetch(f"""
+                SELECT {ARCHIVED_JOB_FIELDS} FROM pipeline_jobs_archive
+                WHERE row_data->>'chat_session_id'=$1 AND row_data->>'tenant_id'=$2
+                  AND created_at > $3 AND created_at < $4 AND project=$5
+            """, str(session_id), tenant_id, decided_at, evidence_end, project))
+    elif known_job and not any(row['job_id'] == known_job for row in rows):
+        archived = await _jobs_by_ids(conn, session_id, tenant_id, {known_job})
+        rows.extend(job for job in archived if job['project'] == project and decided_at < job['created_at'] < evidence_end)
+    # The runner can replace instruction_hash with the hash of the instruction including its R-DOC suffix.
+    if isinstance(instruction, str):
+        matches = [row for row in rows
+                   if row['instruction'] in (instruction, with_rdoc_block(instruction, row['job_id']))]
+    else:
+        from app.services.next_step_proposals import _runner_instruction_fingerprint
 
-    # The column is text. Bind the same UUID as for the other evidence tables
-    # and cast the parameter, leaving the indexed session column untouched.
-    rows = await conn.fetch("""
-        SELECT job_id, instruction FROM pipeline_jobs
-        WHERE chat_session_id=$1::uuid::text AND created_at > $2 AND created_at < $3
-          AND project=$4 AND (instruction=$5 OR instruction_hash=$6)
-          AND status NOT IN ('cancelled','error','review_failed')
-          AND COALESCE(phase, '') NOT IN ('cancelled','rejected_done','error','review_failed')
-        ORDER BY created_at,job_id
-    """, session_id, decided_at, evidence_end, project, instruction, _compute_instruction_hash(project, instruction))
-    for row in rows:
-        # Runner's DB fallback stores the raw instruction. The API appends a known R-DOC block.
-        if row['instruction'] in (instruction, with_rdoc_block(instruction, row['job_id'])):
-            return f"실행 근거 · 작업 {row['job_id']}"
-    return None
+        matches = [row for row in rows
+                   if _runner_instruction_fingerprint(row['instruction'] or '') == fingerprint
+                   or _runner_instruction_fingerprint(_submitted_instruction(row)) == fingerprint]
+    if not matches:
+        return None
+    if tool == 'pipeline_runner_submit':
+        roots = sorted(matches, key=_attempt_order)
+        root = attempt = roots[0]
+        for candidate in roots:
+            linked = await _latest_linked_attempt(conn, session_id, tenant_id, candidate, now)
+            if not _cancelled_job(linked):
+                root, attempt = candidate, linked
+                break
+    else:
+        root = attempt = max(matches, key=lambda row: (not _cancelled_job(row), *_attempt_order(row)))
+    if not isinstance(instruction, str):
+        instruction = _submitted_instruction(root)
+    return await _job_outcome(conn, session_id, tenant_id, attempt, now,
+                              push_only=push_only_instruction(instruction) and not DEPLOY_REQUEST.search(instruction),
+                              verify_only=bool(VERIFY_ONLY.search(instruction) and not DEPLOY_REQUEST.search(instruction)))
 
 
-async def _handoff_outcome(conn, card, meta, now):
-    """Return None for cards whose TODOs still use the existing successor path."""
-    session_id = uuid.UUID(str(card['session_id']))
-    row = await conn.fetchrow("""
-        SELECT a.decision, a.decided_at, a.expires_at, a.approval_scope,
+async def _approval_card(conn, session_id, card_id, now):
+    return await conn.fetchrow("""
+        SELECT a.id::text, a.tenant_id::text, a.action_summary, a.created_at,
+               a.decision, a.decided_at, a.expires_at, a.approval_scope,
+               NOT EXISTS (
+                   SELECT 1 FROM agent_permission_requests n
+                   WHERE n.tenant_id=a.tenant_id AND n.requested_by=a.requested_by
+                     AND n.gate_source=a.gate_source AND n.id<>a.id
+                     AND left(n.id::text,8)=left(a.id::text,8)
+               ) AS unique_prefix,
                successor.id::text AS replacement, successor.created_at AS replacement_at
         FROM agent_permission_requests a
+        JOIN chat_sessions s ON s.id=$2::uuid AND a.requested_by=s.id::text AND a.tenant_id=s.tenant_id
         LEFT JOIN LATERAL (
             SELECT n.id, n.created_at FROM agent_permission_requests n
             WHERE n.tenant_id=a.tenant_id AND n.requested_by=a.requested_by
@@ -228,61 +438,171 @@ async def _handoff_outcome(conn, card, meta, now):
               AND n.created_at <= $3
             ORDER BY n.created_at,n.id LIMIT 1
         ) successor ON true
-        WHERE a.id=$1::uuid AND a.requested_by=$2 AND a.gate_source='next_step'
-    """, meta['card_id'], str(session_id), now)
+        WHERE a.id=$1::uuid AND a.gate_source='next_step'
+    """, card_id, str(session_id), now)
+
+
+async def _jobs_by_ids(conn, session_id, tenant_id, ids):
+    if not ids:
+        return []
+    jobs = [dict(row) for row in await conn.fetch(
+        f"SELECT {JOB_FIELDS} FROM pipeline_jobs "
+        "WHERE chat_session_id=$1 AND job_id=ANY($2::text[]) AND tenant_id=$3::uuid",
+        str(session_id), sorted(ids), tenant_id)]
+    missing = ids - {job['job_id'] for job in jobs}
+    if missing and await conn.fetchval("SELECT to_regclass('public.pipeline_jobs_archive') IS NOT NULL"):
+        jobs.extend(dict(row) for row in await conn.fetch(f"""
+            SELECT {ARCHIVED_JOB_FIELDS}
+            FROM pipeline_jobs_archive WHERE job_id=ANY($1::text[])
+              AND row_data->>'chat_session_id'=$2 AND row_data->>'tenant_id'=$3
+        """, sorted(missing), str(session_id), tenant_id))
+    return jobs
+
+
+def _card_push_only(permission, scope):
+    if DEPLOY_REQUEST.search(permission['action_summary']):
+        return False
+    runner_policy = _normalize_metadata(scope.get('runner_policy'))
+    if runner_policy.get('deploy_policy') not in (None, '', 'push_only', 'none', 'block'):
+        return False
+    return (push_only_instruction(permission['action_summary'])
+            or runner_policy.get('deploy_policy') == 'push_only'
+            or (runner_policy.get('push_only') is True and not runner_policy.get('deploy_policy'))
+            or _normalize_metadata(scope.get('runner_approval')).get('push_only') is True)
+
+
+def _card_targets(text, scope):
+    ids = set(RUNNER_ID.findall(text))
+    target = _normalize_metadata(scope.get('target'))
+    retry = target.get('kind') == 'runner_retry'
+    runner_id = _normalize_metadata(scope.get('runner_approval')).get('job_id')
+    if runner_id:
+        ids = {runner_id} if RUNNER_ID.fullmatch(str(runner_id)) else set()
+    elif retry and RUNNER_ID.fullmatch(str(target.get('id') or '')):
+        ids.add(target['id'])
+    return ids, retry
+
+
+async def _legacy_card_outcome(conn, session_id, permission, scope, meta, evidence_end, now, *, historical_job=None):
+    text = permission['action_summary']
+    ids, retry = _card_targets(text, scope)
+    tool = scope.get('policy_tool_raw')
+    tenant_id = permission['tenant_id']
+    push_only = _card_push_only(permission, scope)
+    verify_only = bool(VERIFY_ONLY.search(text) and not DEPLOY_REQUEST.search(text))
+    approve_job = tool == 'pipeline_runner_approve' and not retry
+    anchor = meta.get('approval_runner_id') or historical_job
+    jobs = {}
+    if not retry and tool != 'pipeline_runner_submit':
+        decided_at = permission['decided_at']
+        jobs = {job['job_id']: job for job in await _jobs_by_ids(conn, session_id, tenant_id, ids)
+                if job['created_at'] < evidence_end
+                and (job['created_at'] >= decided_at
+                     or (approve_job and (job.get('completed_at') or decided_at) >= decided_at))}
+    successors = await _card_successor(conn, session_id, permission, ids, evidence_end,
+                                       historical_job=anchor, allow_card_ref=not approve_job,
+                                       now=now, started_ids=jobs)
+    if historical_job and historical_job not in ids and not successors:
+        jobs = {}
+    for target_id, attempt in successors.items():
+        original = jobs.get(target_id)
+        if not _cancelled_job(attempt) or original is None or _cancelled_job(original):
+            jobs[target_id] = attempt
+    if successors and len(ids) <= 1:
+        meta['approval_runner_id'] = anchor or next(iter(successors.values()))['job_id']
+    outcomes = [await _job_outcome(conn, session_id, tenant_id, job, now,
+                                   push_only=push_only, verify_only=verify_only)
+                for job in jobs.values()]
+    for status in ('failed', 'in_progress'):
+        if result := next((outcome for outcome in outcomes if outcome[0] == status), None):
+            return result
+    if len(outcomes) == max(1, len(ids)):
+        for outcome in outcomes:
+            if outcome[0] == 'skipped':
+                return outcome
+        return 'completed', ' / '.join(reason for _, reason in sorted(outcomes))
+    return None
+
+
+async def _direct_card_outcome(conn, session_id, permission, scope, now, *, evidence_end=None):
+    receipt = _normalize_metadata(scope.get('approval_receipt'))
+    execution = _normalize_metadata(scope.get('approval_execution'))
+    if execution.get('status') == 'failed':
+        return 'failed', execution.get('error_message') or '승인 카드 실행 실패'
+    if execution.get('status') != 'done':
+        return None
+    tool = scope.get('exec_tool')
+    if tool == 'canonical_document_register':
+        if receipt.get('document_key') and receipt.get('revision_id'):
+            return 'completed', evidence_reason(receipt)
+        return None
+    job_id = receipt.get('job_id')
+    if tool not in _DIRECT_TOOLS or not RUNNER_ID.fullmatch(str(job_id or '')):
+        return None
+    tenant_id = permission['tenant_id']
+    jobs = await _jobs_by_ids(conn, session_id, tenant_id, {job_id})
+    if jobs and jobs[0]['created_at'] < (evidence_end or now):
+        # The receipt binds the exact job via the transaction that submitted or approved it.
+        # Direct runner tools are enabled only for push-only grants.
+        job = jobs[0]
+        inputs = _normalize_metadata(scope.get('exec_input'))
+        instruction = job['instruction'] or ''
+        if tool == 'pipeline_runner_submit':
+            # The submission deduper can also reuse by title or TASK_ID. Only the
+            # approved instruction fingerprint can certify the reused execution.
+            from app.api.pipeline_runner import _compute_instruction_hash
+
+            instruction = inputs.get('instruction')
+            if not (isinstance(instruction, str) and inputs.get('project') == job['project']
+                    and (job['instruction'] in (instruction, with_rdoc_block(instruction, job_id))
+                         or job.get('instruction_hash') ==
+                         _compute_instruction_hash(job['project'], instruction))):
+                return 'in_progress', f'검증 대기 · 작업 {job_id} · 승인 지문 불일치'
+        elif inputs.get('job_id') != job_id or inputs.get('action') != 'approve':
+            return 'in_progress', f'검증 대기 · 작업 {job_id} · 승인 대상 불일치'
+        attempt = await _latest_linked_attempt(conn, session_id, tenant_id, job, now)
+        verify_only = bool(VERIFY_ONLY.search(instruction) and not DEPLOY_REQUEST.search(instruction))
+        outcome = await _job_outcome(conn, session_id, tenant_id, attempt, now, push_only=True, verify_only=verify_only)
+        if (outcome[0] == 'completed' and tool == 'pipeline_runner_approve'
+                and attempt['job_id'] == job_id
+                and normalize_full_sha(receipt.get('commit')) != normalize_full_sha(job.get('commit_hash'))):
+            return 'in_progress', f'검증 대기 · 작업 {job_id} · 승인 커밋 불일치'
+        return outcome
+    return None
+
+
+async def _handoff_outcome(conn, card, meta, now):
+    session_id = uuid.UUID(str(card['session_id']))
+    row = await _approval_card(conn, session_id, meta['card_id'], now)
     if not row:
         return None
     scope = _normalize_metadata(row['approval_scope'])
-    if not scope.get('policy_tool_raw'):
-        return await _legacy_card_outcome(conn, card, meta, row, now)
-    if not (tool := _handoff_tool(scope)):
-        return None
-    decided_at = row['decided_at']
-    expires_at = row['expires_at']
+    execution = _normalize_metadata(scope.get('approval_execution'))
+    decided_at, expires_at = row['decided_at'], row['expires_at']
     evidence_end = min(end for end in (now, expires_at, row['replacement_at']) if end is not None)
-    if row['decision'] == 'approved' and decided_at and decided_at < evidence_end:
-        reason = await _handoff_evidence(conn, session_id, tool, _normalize_metadata(row['approval_scope']),
-                                         decided_at, evidence_end)
-        if reason:
-            return 'completed', reason
+    if row['decision'] == 'approved' and decided_at:
+        outcome = None
+        if execution.get('direct_allowed'):
+            outcome = await _direct_card_outcome(conn, session_id, row, scope, now, evidence_end=evidence_end)
+        elif decided_at < evidence_end:
+            match = RUNNER_ID.search(str(meta.get('reason') or ''))
+            if tool := _handoff_tool(scope):
+                outcome = await _handoff_evidence(conn, session_id, row['tenant_id'], tool, scope,
+                                                  decided_at, evidence_end, now,
+                                                  known_job=match.group() if match else None)
+            elif scope.get('policy_tool_raw') != 'canonical_document_register':
+                historical_job = match.group() if match and card['status'] in ('completed', 'skipped', 'failed') else None
+                outcome = await _legacy_card_outcome(conn, session_id, row, scope, meta, evidence_end, now,
+                                                     historical_job=historical_job)
+        if outcome:
+            return outcome
+    if card['status'] in ('completed', 'skipped', 'failed'):
+        return None
     if row['replacement']:
         return 'skipped', f"새 카드로 대체됨: {row['replacement']}"
     if row['decision'] == 'expired' or (expires_at and expires_at <= now):
         return 'skipped', '승인 카드 만료'
-    return card['status'], meta.get('reason', '')
-
-
-async def _legacy_card_outcome(conn, card, meta, permission, now):
-    """Resolve old cards from their explicitly linked jobs, including archived jobs."""
-    raw_ids = meta.get('runner_ids')
-    valid_ids = isinstance(raw_ids, list) and all(
-        isinstance(value, str) and RUNNER_ID.fullmatch(value) for value in raw_ids)
-    ids = set(raw_ids) if valid_ids else set()
-    jobs = []
-    if ids:
-        jobs = [dict(row) for row in await conn.fetch(
-            "SELECT job_id,status,phase,commit_hash,created_at FROM pipeline_jobs "
-            "WHERE chat_session_id=$1 AND job_id=ANY($2::text[])", str(card['session_id']), sorted(ids))]
-        missing = ids - {job['job_id'] for job in jobs}
-        if missing and await conn.fetchval("SELECT to_regclass('public.pipeline_jobs_archive') IS NOT NULL"):
-            jobs.extend(dict(row) for row in await conn.fetch(
-                "SELECT job_id,row_data->>'status' AS status,row_data->>'phase' AS phase, "
-                "row_data->>'commit_hash' AS commit_hash,row_data->>'created_at' AS created_at "
-                "FROM pipeline_jobs_archive WHERE job_id=ANY($1::text[]) "
-                "AND row_data->>'chat_session_id'=$2", sorted(missing), str(card['session_id'])))
-    complete = valid_ids and len(jobs) == len(ids) and bool(ids)
-    if complete and all(_job_state(job) in ('done', 'push_only_by_directive')
-                        and job.get('phase') not in ('error', 'review_failed') for job in jobs):
-        evidence = ', '.join(f"{job['job_id']} (commit_hash: {job.get('commit_hash') or '없음'})"
-                             for job in sorted(jobs, key=lambda item: item['job_id']))
-        return 'completed', f'실행 근거 · {evidence}'
-    if permission['decision'] == 'expired' or (permission['expires_at'] and permission['expires_at'] <= now):
-        if complete and all(_job_state(job) in ('error', 'review_failed', 'rejected', 'rejected_done')
-                            for job in jobs):
-            last = max(jobs, key=lambda job: (str(job.get('created_at') or ''), job['job_id']))
-            return 'skipped', f"카드 만료 · 마지막 작업 {last['job_id']} · 상태 {_job_state(last)}"
-        return 'skipped', '카드 만료·실행 근거 없음 — 필요하면 재상정'
-    return card['status'], meta.get('reason', '')
+    return None
 
 
 async def ensure_approved_card_todos(conn, session_id, rows):
@@ -296,49 +616,68 @@ async def ensure_approved_card_todos(conn, session_id, rows):
         for row in rows:
             if row['decision'] != 'approved' or not row['active']:
                 continue
-            text = str(row['action_summary'])
-            decided_at = row.get('decided_at') or now
-            ids = set(RUNNER_ID.findall(text))
-            successor = None
-            if not _handoff_tool(row.get('approval_scope')):
-                successor = await _card_successor(conn, session_id, ids, decided_at, existing=True, card_id=row['id'])
-            if successor:
-                row['already_submitted_job_id'] = successor
-            # Preserve a model-completed card on repeated approval callbacks.
+            permission = await _approval_card(conn, session_id, str(row['id']), now)
+            if not permission or permission['decision'] != 'approved' or not permission['decided_at']:
+                continue
+            text = permission['action_summary']
+            decided_at = permission['decided_at']
             old = await conn.fetchrow(
                 "SELECT * FROM chat_todo_items WHERE session_id=$1 AND metadata->>'card_id'=$2 LIMIT 1",
                 uuid.UUID(str(session_id)), str(row['id']))
+            successor = None
+            scope = _normalize_metadata(permission['approval_scope'])
+            ids, retry = _card_targets(text, scope)
+            if not _handoff_tool(scope) and scope.get('policy_tool_raw') != 'canonical_document_register':
+                evidence_end = min(end for end in (now, permission['expires_at'], permission['replacement_at']) if end is not None)
+                anchor = _normalize_metadata(old['metadata']).get('approval_runner_id') if old else None
+                attempts = await _card_successor(
+                    conn, session_id, permission, ids, evidence_end, historical_job=anchor,
+                    allow_card_ref=scope.get('policy_tool_raw') != 'pipeline_runner_approve' or retry)
+                job = next(iter(attempts.values()), None) if len(ids) <= 1 else None
+                if (job and job['status'] not in CARD_CANCELLATIONS | CARD_FAILURES
+                        and job['phase'] not in CARD_CANCELLATIONS | CARD_FAILURES):
+                    successor = job['job_id']
+            if successor:
+                row['already_submitted_job_id'] = successor
             if old:
                 continue
             card_meta = {'card_id': str(row['id']), 'kind': 'approved_card',
                          'runner_ids': sorted(ids), 'decided_at': decided_at.isoformat(),
                          'card_title': title_of(text, limit=60),
                          'reason': f'이미 제출됨: {successor} — 중복 제출 금지' if successor else ''}
+            if successor:
+                card_meta['approval_runner_id'] = successor
             priority = todo_priority(text)
             if priority:
                 card_meta['priority'] = priority
-            status = 'pending'
-            if successor:
-                status = 'skipped' if ids else 'completed'
+            status = 'in_progress' if successor else 'pending'
+            label = '제출됨·검증 대기' if successor else '승인됨·미제출'
             await _save(conn, session_id=session_id, key='card_id', value=str(row['id']),
-                        title=f'[승인됨·미제출] {title_of(text, limit=60)}',
+                        title=f'[{label}] {title_of(text, limit=60)}',
                         status=status, source='approved_card', now=now,
                         metadata=card_meta)
 
 
 async def finish_direct_approval_todo(conn, session_id, row, *, receipt=None, failure=None):
     """Write the direct execution outcome in the caller's transaction."""
-    from app.services.approval_card_execution import evidence_reason
-
     await _lock(conn)
     now = datetime.now(timezone.utc)
     text = str(row['action_summary'])
     title = title_of(text, limit=60)
-    label, status = ('실패', 'failed') if failure else ('완료', 'completed')
+    receipt = receipt or {}
+    if failure:
+        label, status, reason = '실패', 'failed', failure
+    elif receipt.get('job_id'):
+        label, status = '제출됨·검증 대기', 'in_progress'
+        reason = f"검증 대기 · 작업 {receipt['job_id']}"
+    elif receipt.get('document_key') and receipt.get('revision_id'):
+        label, status, reason = '완료', 'completed', evidence_reason(receipt)
+    else:
+        label, status, reason = '승인됨·미제출', 'pending', ''
     metadata = {'card_id': str(row['id']), 'kind': 'approved_card',
                 'runner_ids': sorted(set(RUNNER_ID.findall(text))), 'card_title': title,
                 'decided_at': (row.get('decided_at') or now).isoformat(),
-                'reason': failure or evidence_reason(receipt)}
+                'reason': reason}
     if priority := todo_priority(text):
         metadata['priority'] = priority
     await _save(conn, session_id=session_id, key='card_id', value=str(row['id']),
@@ -374,6 +713,7 @@ async def _link_index(conn, jobs):
                 SELECT j.job_id, j.chat_session_id, m.parts[1] AS parent_job_id,
                        j.status, j.phase, j.created_at
                 FROM pipeline_jobs j
+                JOIN chat_sessions s ON s.id::text=j.chat_session_id AND s.tenant_id=j.tenant_id
                 CROSS JOIN LATERAL regexp_matches(j.instruction,
                     '^\s*(?:RETRY_OF_LINK|REWORK_OF|AUTO_REWORK_OF)\s*:\s*(runner-[0-9a-f]{8})(?![[:alnum:]_])', 'gn') AS m(parts)
                 WHERE j.chat_session_id = ANY($1::text[])
@@ -382,6 +722,7 @@ async def _link_index(conn, jobs):
                        regexp_replace(substring(j.instruction from
                            '(?n)^[ \t]*TASK_ID[ \t]*:[ \t]*([^\s]+)[ \t]*\r?$'), '-R[0-9]+$', '') AS base_task_id
                 FROM pipeline_jobs j
+                JOIN chat_sessions s ON s.id::text=j.chat_session_id AND s.tenant_id=j.tenant_id
                 WHERE j.chat_session_id = ANY($1::text[])
                   AND (j.status='done' OR j.phase='push_only_by_directive')
                   AND COALESCE(j.phase, '') NOT IN ('rejected_done', 'cancelled')
@@ -493,8 +834,9 @@ async def sync_runner_todos(*, lookback_hours=48) -> dict:
             await _lock(conn)
             await _expire_stale_todos(conn, now)
             jobs = [dict(r) for r in await conn.fetch(
-                "SELECT job_id,chat_session_id,instruction,status,phase,updated_at,created_at FROM pipeline_jobs "
-                "WHERE chat_session_id IS NOT NULL AND (status=ANY($1::text[]) OR updated_at >= $2)",
+                "SELECT j.job_id,j.chat_session_id,j.instruction,j.status,j.phase,j.updated_at,j.created_at "
+                "FROM pipeline_jobs j JOIN chat_sessions s ON s.id::text=j.chat_session_id AND s.tenant_id=j.tenant_id "
+                "WHERE j.status=ANY($1::text[]) OR j.updated_at >= $2",
                 list(ACTIVE), now - timedelta(hours=lookback_hours))]
             # 목표 우선순위는 GOAL_ID 가 하나라도 있을 때만, 전체 job 에 대해 1회 조회한다.
             goal_ids = {gid for gid in (goal_id_of(j.get('instruction')) for j in jobs) if gid}
@@ -523,23 +865,46 @@ async def sync_runner_todos(*, lookback_hours=48) -> dict:
                             title=f"[{label}] {title_of(job.get('instruction'))} ({job['job_id']})",
                             status=status, source='runner_job', now=now, heartbeat=job['status'] in ACTIVE,
                             metadata=job_meta, preserve_manual_terminal=job['status'] not in ACTIVE)
-            cards = await conn.fetch("SELECT * FROM chat_todo_items WHERE source='approved_card' AND status IN ('pending','in_progress')")
+            cards = await conn.fetch("""
+                SELECT * FROM chat_todo_items WHERE source='approved_card' AND (
+                    status IN ('pending','in_progress') OR (
+                        metadata->>'updated_from' IS DISTINCT FROM 'todo_write' AND (
+                            (status='completed' AND metadata->>'reason' ~ $1)
+                            OR (status='skipped' AND (metadata->>'reason' LIKE '이미 제출됨: % — 중복 제출 금지'
+                                                     OR metadata->>'reason' LIKE '작업 종료 · %'
+                                                     OR metadata->>'reason' LIKE '배포 취소 · %'))
+                            OR (status='failed' AND metadata->>'reason' LIKE '실행 실패 · %')
+                        )
+                    )
+                )
+            """, SUBMISSION_CLOSURE)
             for card in cards:
                 meta = _normalize_metadata(card['metadata'])
-                decided_at = datetime.fromisoformat(meta['decided_at'])
-                label = '승인됨·미제출 2h+' if now - decided_at >= timedelta(hours=2) else '승인됨·미제출'
-                status = card['status']
+                try:
+                    uuid.UUID(meta['card_id'])
+                    decided_at = datetime.fromisoformat(meta['decided_at'])
+                    if decided_at.tzinfo is None:
+                        continue
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    continue
                 outcome = await _handoff_outcome(conn, card, meta, now)
-                if outcome is not None:
+                if (outcome and card['status'] == 'completed'
+                        and str(meta.get('reason') or '').startswith('실행 근거 · ')
+                        and outcome[0] == 'in_progress'
+                        and re.fullmatch(r'검증 대기 · 작업 runner-[0-9a-f]{8}( · 커밋 [0-9a-f]{40})?'
+                                         r' · done/(done|completed|deploy_already_present)', outcome[1])):
+                    # Historical execution evidence is inconclusive if only the certificate is missing.
+                    continue
+                if outcome:
                     status, meta['reason'] = outcome
-                    label = {'completed': '완료', 'skipped': '건너뜀'}.get(status, label)
+                    label = {'completed': '완료', 'skipped': '건너뜀', 'failed': '실패',
+                             'in_progress': '실행·검증 대기'}[status]
+                elif card['status'] == 'pending':
+                    status = 'pending'
+                    label = '승인됨·미제출 2h+' if now - decided_at >= timedelta(hours=2) else '승인됨·미제출'
                 else:
-                    successor = await _card_successor(conn, card['session_id'], set(meta.get('runner_ids') or ()),
-                                                      decided_at, existing=False, card_id=meta['card_id'])
-                    if successor:
-                        status = 'completed'
-                        meta['reason'] = f'제출됨: {successor}'
+                    continue
                 await _save(conn, session_id=card['session_id'], key='card_id', value=meta['card_id'],
-                            title=f"[{label}] {meta['card_title']}", status=status,
-                            source='approved_card', metadata=meta, now=now, preserve_terminal=True)
+                            title=f"[{label}] {meta.get('card_title') or card['title']}", status=status,
+                            source='approved_card', metadata=meta, now=now, preserve_terminal=True, scanned_card=card)
     return {'enabled': True, 'jobs': len(jobs), 'cards': len(cards)}

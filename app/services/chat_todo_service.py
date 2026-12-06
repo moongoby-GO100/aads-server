@@ -1036,6 +1036,10 @@ async def update_todo_item(
         if not current:
             return None
         current_dict = dict(current)
+        if (source == 'assistant_tool' and current_dict.get('source') == 'approved_card'
+                and (status in TODO_TERMINAL_STATUSES or current_dict['status'] in TODO_TERMINAL_STATUSES)):
+            # Approval outcomes come from the durable execution, not the tool's report.
+            return _normalize_todo_row(current)
         merged_metadata = _normalize_metadata(current_dict.get("metadata"))
         incoming_metadata = _normalize_metadata(metadata)
         if incoming_metadata.get("auto_judged") and str(merged_metadata.get("reason") or "").strip():

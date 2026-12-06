@@ -4,6 +4,7 @@ import asyncio
 from functools import wraps
 import copy
 import json
+import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -14,14 +15,19 @@ import pytest
 from app.services import runner_todo_sync as sync
 
 NOW = datetime.now(timezone.utc)
+DECIDED = NOW - timedelta(minutes=2)
 SID = str(uuid4())
 SID2 = str(uuid4())
+TENANT = str(uuid4())
+OTHER_TENANT = str(uuid4())
+SHA = 'a' * 40
+PUSH_ONLY = 'PUSH_ONLY: true'
 
 
 def job(status='queued', **kwargs):
-    return dict(job_id='runner-1234abcd', chat_session_id=SID, instruction='TITLE: 테스트 업무',
-                status=status, phase=status, created_at=NOW-timedelta(hours=1),
-                updated_at=NOW, **kwargs)
+    return {'job_id': 'runner-1234abcd', 'chat_session_id': SID, 'instruction': 'TITLE: 테스트 업무',
+            'status': status, 'phase': status, 'created_at': NOW-timedelta(hours=1),
+            'updated_at': NOW, 'tenant_id': TENANT, 'project': 'AADS', **kwargs}
 
 
 class Connection:
@@ -38,6 +44,7 @@ class Connection:
         self.link_sqls = []
         self.approval_cards = {}
         self.archived_jobs = []
+        self.deploys = []
 
     @asynccontextmanager
     async def transaction(self):
@@ -75,7 +82,9 @@ class Connection:
 
     async def fetchrow(self, sql, *args):
         if 'FROM agent_permission_requests a' in sql:
-            return copy.deepcopy(self.approval_cards.get((args[0], args[1])))
+            assert 'a.tenant_id=s.tenant_id' in sql
+            permission = self.approval_cards.get((args[0], args[1]))
+            return copy.deepcopy(permission) if permission and permission['tenant_id'] == TENANT else None
         sid = args[0]
         key, value = args[1:] if len(args) == 3 else ('card_id', args[1])
         return next((copy.deepcopy(t) for t in self.todos if str(t['session_id']) == str(sid)
@@ -84,25 +93,55 @@ class Connection:
     async def fetch(self, sql, *args):
         if "t.source IN ('policy_broadcast','expired_approval')" in sql:
             return []
+        if 'FROM deploy_runs' in sql:
+            sid, start, end, job_id, sha, tenant, runner_bound, project = args
+            assert 'j.tenant_id <> $6::uuid' in sql and tenant == TENANT
+            assert 'DISTINCT ON (d.component)' in sql and "d.target_env='production'" in sql
+            runs = {}
+            for row in sorted(self.deploys, key=lambda row: (row['created_at'], row['id'])):
+                component = row.get('component', 'api')
+                if ((row['session'] == sid or (runner_bound and row['session'] is None))
+                        and (start < row['created_at'] < end or (runner_bound and start == row['created_at']))
+                        and row.get('project', 'AADS') == project
+                        and (not job_id or row['runner_job_id'] == job_id)
+                        and (not sha or row['release_sha'] == sha)):
+                    runs[component] = {'component': 'api', 'deploy_type': 'api_bluegreen', **row}
+            return list(runs.values())
         if 'FROM pipeline_jobs_archive' in sql:
-            ids, sid = args
+            if "row_data->>'instruction' ~" in sql:
+                sid, tenant, start, end, project = args
+                assert "row_data->>'chat_session_id'=$1" in sql and "row_data->>'tenant_id'=$2" in sql
+                assert 'project=$5' in sql
+                return [copy.deepcopy(j) for j in self.archived_jobs
+                        if str(j['chat_session_id']) == sid and j['tenant_id'] == tenant
+                        and (project is None or j['project'] == project)
+                        and start <= j['created_at'] < end and sync.LINK.search(j['instruction'])]
+            ids, sid, tenant = args
+            assert "row_data->>'tenant_id'=$3" in sql
             return [copy.deepcopy(j) for j in self.archived_jobs
-                    if j['job_id'] in ids and str(j['chat_session_id']) == sid]
+                    if j['job_id'] in ids and str(j['chat_session_id']) == sid and j['tenant_id'] == tenant]
         if 'job_id=ANY($2::text[])' in sql:
-            sid, ids = args
+            sid, ids, tenant = args
+            assert 'tenant_id=$3::uuid' in sql
             return [copy.deepcopy(j) for j in self.jobs
-                    if j['job_id'] in ids and str(j['chat_session_id']) == sid]
+                    if j['job_id'] in ids and str(j['chat_session_id']) == sid and j['tenant_id'] == tenant]
         if 'FROM goals' in sql:
             self.goal_queries += 1
             return [{'id': g, 'priority': p} for g, p in self.goals.items() if g in args[0]]
         if 'FROM chat_todo_items' in sql:
+            closure, = args
             return [copy.deepcopy(t) for t in self.todos if t['source'] == 'approved_card'
-                    and t['status'] in ('pending', 'in_progress')]
+                    and (t['status'] in ('pending', 'in_progress') or (
+                        t['metadata'].get('updated_from') != 'todo_write' and (
+                            t['status'] == 'completed' and re.fullmatch(closure, t['metadata'].get('reason', ''))
+                            or t['status'] == 'skipped' and t['metadata'].get('reason', '').startswith(('이미 제출됨: ', '작업 종료 · ', '배포 취소 · '))
+                            or t['status'] == 'failed' and t['metadata'].get('reason', '').startswith('실행 실패 · '))))]
         assert 'FROM pipeline_jobs' in sql
         if 'status=ANY' in sql:
             statuses, cutoff = args
+            assert 's.tenant_id=j.tenant_id' in sql
             return [copy.deepcopy(j) for j in self.jobs if j['chat_session_id'] is not None
-                    and (j['status'] in statuses or j['updated_at'] >= cutoff)]
+                    and j['tenant_id'] == TENANT and (j['status'] in statuses or j['updated_at'] >= cutoff)]
         if 'WITH links AS' in sql:
             self.link_queries += 1
             self.link_args.append(args[0])
@@ -110,7 +149,7 @@ class Connection:
             sessions, parents, task_ids = args
             rows, completed = [], {}
             for j in sorted(self.jobs, key=lambda j: (j['created_at'], j['job_id'])):
-                if str(j['chat_session_id']) not in sessions:
+                if str(j['chat_session_id']) not in sessions or j['tenant_id'] != TENANT:
                     continue
                 fields = {k: j[k] for k in ('job_id', 'chat_session_id', 'status', 'phase', 'created_at')}
                 for parent in sync.LINK.findall(j['instruction']):
@@ -121,9 +160,15 @@ class Connection:
                     completed[str(j['chat_session_id']), task_id] = dict(
                         fields, parent_job_id=None, base_task_id=task_id)
             return sorted(rows + list(completed.values()), key=lambda j: (j['created_at'], j['job_id']))
-        sid, cutoff = args
-        return [copy.deepcopy(j) for j in self.jobs if str(j['chat_session_id']) == sid
-                and (j['created_at'] <= cutoff if 'created_at <=' in sql else j['created_at'] > cutoff)]
+        sid, tenant, start, end, *project = args
+        assert 'tenant_id=$2::uuid' in sql
+        if project:
+            assert 'project=$5' in sql
+        return sorted((copy.deepcopy(j) for j in self.jobs if str(j['chat_session_id']) == sid
+                       and j['tenant_id'] == tenant and start <= j['created_at'] < end
+                       and (not project or project[0] is None or j['project'] == project[0])
+                       and ('instruction ~' not in sql or sync.LINK.search(j['instruction']))),
+                      key=lambda j: (j['created_at'], j['job_id']))
 
 
 def run_async(func):
@@ -297,34 +342,46 @@ async def test_active_job_resynchronizes_manual_terminal(db, active, terminal):
 
 def card():
     return dict(id=str(uuid4()), decision='approved', active=True,
-                action_summary='TITLE: 재작업 승인\nrunner-1234abcd', decided_at=NOW)
+                action_summary='TITLE: 재작업 승인\nrunner-1234abcd', decided_at=DECIDED)
+
+
+async def ensure_card(db, _session_id, rows):
+    for row in rows:
+        db.approval_cards.setdefault((row['id'], SID), {
+            'approval_scope': {}, 'tenant_id': TENANT, 'unique_prefix': True,
+            'replacement': None, 'replacement_at': None, 'expires_at': NOW + timedelta(hours=1),
+            'created_at': DECIDED - timedelta(hours=2), **row,
+        })
+    await sync.ensure_approved_card_todos(db, SID, rows)
 
 
 @pytest.mark.parametrize('case', ['completed', 'expired', 'failed', 'unexpired', 'missing', 'new_tool'])
 @run_async
 async def test_legacy_card_cleanup_and_new_card_isolation(db, case):
     row = card()
-    await sync.ensure_approved_card_todos(db, SID, [row])
+    row['action_summary'] += '\n' + PUSH_ONLY
+    await ensure_card(db, SID, [row])
     todo = db.todos[0]
-    permission = {**row, 'approval_scope': {}, 'replacement': None, 'replacement_at': None,
-                  'expires_at': NOW - timedelta(minutes=1)}
+    permission = db.approval_cards[row['id'], SID]
+    permission['expires_at'] = NOW - timedelta(minutes=1)
     db.jobs = []
     if case == 'completed':
         # Archived jobs are no longer in the normal lookback query.
-        archived = job('done')
-        archived['commit_hash'] = 'abc123'
+        archived = job('done', commit_hash=SHA, phase='push_only_by_directive',
+                       instruction=PUSH_ONLY, created_at=DECIDED+timedelta(seconds=1),
+                       completed_at=DECIDED+timedelta(seconds=2))
         db.archived_jobs = [archived]
     elif case == 'failed':
-        first = job('error')
+        first = job('error', created_at=DECIDED+timedelta(seconds=1))
         last = job('rejected_done')
-        last.update(job_id='runner-abcdef12', created_at=NOW + timedelta(seconds=1))
+        last.update(job_id='runner-abcdef12', created_at=DECIDED + timedelta(seconds=1))
         db.jobs = [first, last]
-        todo['metadata']['runner_ids'].append(last['job_id'])
+        permission['action_summary'] += '\n' + last['job_id']
     elif case == 'unexpired':
         permission['expires_at'] = NOW + timedelta(hours=1)
     elif case == 'missing':
-        db.jobs = [job('done')]
-        todo['metadata']['runner_ids'].append('runner-abcdef12')
+        db.jobs = [job('done', completed_at=NOW-timedelta(hours=1))]
+        permission['action_summary'] += '\nrunner-abcdef12'
     elif case == 'new_tool':
         permission['approval_scope'] = {'policy_tool_raw': 'db_safe_write'}
     db.approval_cards[row['id'], SID] = permission
@@ -333,12 +390,10 @@ async def test_legacy_card_cleanup_and_new_card_isolation(db, case):
 
     reason = todo['metadata']['reason']
     if case == 'completed':
-        assert todo['status'] == 'completed' and 'runner-1234abcd' in reason and 'abc123' in reason
+        assert todo['status'] == 'completed' and 'runner-1234abcd' in reason and SHA in reason
     elif case == 'failed':
-        assert todo['status'] == 'skipped' and 'runner-abcdef12' in reason and 'rejected_done' in reason
-    elif case in ('expired', 'missing'):
-        assert todo['status'] == 'skipped' and reason == '카드 만료·실행 근거 없음 — 필요하면 재상정'
-    elif case == 'new_tool':
+        assert todo['status'] == 'failed' and 'runner-1234abcd' in reason and 'error' in reason
+    elif case in ('expired', 'missing', 'new_tool'):
         assert todo['status'] == 'skipped' and reason == '승인 카드 만료'
     else:
         assert todo['status'] == 'pending' and reason == ''
@@ -350,23 +405,304 @@ async def test_legacy_card_cleanup_and_new_card_isolation(db, case):
 async def test_card_submitted_after_decision(db):
     db.jobs = []
     rows = [card()]
-    await sync.ensure_approved_card_todos(db, SID, rows)
+    await ensure_card(db, SID, rows)
     assert db.todos[0]['status'] == 'pending'
     successor = job()
     successor.update(job_id='runner-abcdef12', instruction='RETRY_OF_LINK: runner-1234abcd',
-                     created_at=NOW+timedelta(seconds=1))
+                     created_at=DECIDED+timedelta(seconds=1))
     db.jobs.append(successor)
     await sync.sync_runner_todos()
-    assert db.todos[0]['status'] == 'completed'
-    assert db.todos[0]['metadata']['reason'] == '제출됨: runner-abcdef12'
-    await sync.ensure_approved_card_todos(db, SID, rows)
-    assert db.todos[0]['status'] == 'completed'
+    assert db.todos[0]['status'] == 'in_progress'
+    assert db.todos[0]['metadata']['reason'] == '검증 대기 · 작업 runner-abcdef12 · queued/queued'
+    await ensure_card(db, SID, rows)
+    assert rows[0]['already_submitted_job_id'] == 'runner-abcdef12'
+    assert db.todos[0]['status'] == 'in_progress'
+
+
+@pytest.mark.parametrize(('old_status', 'archived'), [('pending', False), ('completed', False), ('completed', True)])
+@pytest.mark.parametrize('boundary', [None, 'expires_at', 'replacement_at'])
+@run_async
+async def test_card_18e6235c_follows_review_failure_and_retry(db, old_status, archived, boundary):
+    row = card()
+    row.update(id='18e6235c-1234-4321-8234-123456789abc',
+               action_summary=f'TITLE: 자동 승인 작업\n{PUSH_ONLY}')
+    db.jobs = []
+    await ensure_card(db, SID, [row])
+    todo = db.todos[0]
+    if old_status == 'completed':
+        todo.update(status='completed', completed_at=DECIDED + timedelta(seconds=10))
+        todo['metadata']['reason'] = '제출됨: runner-e2f7cf89'
+    attempt = job('review_failed', job_id='runner-e2f7cf89',
+                  instruction=f'승인 카드 18e6235c\n{PUSH_ONLY}', created_at=DECIDED + timedelta(seconds=5))
+    if archived:
+        attempt['instruction'] = f'TITLE: 카드 18e6235c 후속 검증\n{PUSH_ONLY}'
+        db.archived_jobs.append(attempt)
+    else:
+        db.jobs.append(attempt)
+
+    await sync.sync_runner_todos()
+    assert todo['status'] == 'failed'
+    assert 'runner-e2f7cf89' in todo['metadata']['reason'] and 'review_failed' in todo['metadata']['reason']
+    assert todo['metadata']['audit'][-1]['from'] == old_status
+
+    permission = db.approval_cards[row['id'], SID]
+    if boundary:
+        permission[boundary] = DECIDED + timedelta(seconds=20)
+    if boundary == 'replacement_at':
+        permission['replacement'] = str(uuid4())
+    retry = job('running', job_id='runner-aaaa1234', instruction=f'RETRY_OF_LINK: runner-e2f7cf89\n{PUSH_ONLY}',
+                created_at=DECIDED + timedelta(seconds=30))
+    db.jobs.append(retry)
+    await sync.sync_runner_todos()
+    assert todo['status'] == 'in_progress'
+    if not boundary:
+        await ensure_card(db, SID, [row])
+        assert row['already_submitted_job_id'] == retry['job_id']
+    retry.update(status='done', phase='push_only_by_directive', commit_hash=SHA)
+    await sync.sync_runner_todos()
+    assert todo['status'] == 'completed'
+    assert todo['metadata']['reason'] == f"실행 확인 · 작업 {retry['job_id']} · 커밋 {SHA} · 푸시 검증"
+    writes = db.writes
+    await sync.sync_runner_todos()
+    assert db.writes == writes
+
+
+@pytest.mark.parametrize(('receipt_tool', 'approval_sha', 'expected'), [
+    ('pipeline_runner_submit', None, 'completed'),
+    ('pipeline_runner_approve', SHA, 'completed'),
+    ('pipeline_runner_approve', 'b' * 40, 'in_progress'),
+])
+@run_async
+async def test_direct_runner_receipt_follows_exact_job(db, receipt_tool, approval_sha, expected):
+    row = card()
+    receipt = {'job_id': 'runner-abcdef12', 'commit': approval_sha}
+    inputs = ({'project': 'AADS', 'instruction': PUSH_ONLY} if receipt_tool == 'pipeline_runner_submit'
+              else {'job_id': receipt['job_id'], 'action': 'approve'})
+    scope = {'policy_tool_raw': receipt_tool, 'exec_tool': receipt_tool, 'exec_input': inputs,
+             'approval_receipt': receipt,
+             'approval_execution': {'direct_allowed': True, 'status': 'done'}}
+    row['approval_scope'] = scope
+    db.jobs = []
+    await ensure_card(db, SID, [row])
+    await sync.finish_direct_approval_todo(db, SID, row, receipt=receipt)
+    todo = db.todos[0]
+    assert todo['status'] == 'in_progress'
+    attempt = job('approved', job_id=receipt['job_id'], phase='awaiting_approval', instruction=PUSH_ONLY,
+                  commit_hash=SHA, tenant_id=OTHER_TENANT)
+    db.jobs.append(attempt)
+    await sync.sync_runner_todos()
+    assert 'approved' not in todo['metadata']['reason']
+    assert len(db.todos) == 1
+    attempt['tenant_id'] = TENANT
+    await sync.sync_runner_todos()
+    assert todo['status'] == 'in_progress' and 'approved' in todo['metadata']['reason']
+    attempt.update(status='error', phase='review_failed')
+    await sync.sync_runner_todos()
+    assert todo['status'] == 'failed'
+    attempt.update(status='queued', phase='queued')
+    await sync.sync_runner_todos()
+    assert todo['status'] == 'in_progress'
+    attempt.update(status='done', phase='push_only_by_directive')
+    await sync.sync_runner_todos()
+    assert todo['status'] == expected
+
+
+@pytest.mark.parametrize('tool', ['pipeline_runner_submit', 'pipeline_runner_approve'])
+@pytest.mark.parametrize(('directive', 'verified_phase'), [
+    (PUSH_ONLY, 'push_only_by_directive'), ('VERIFY_ONLY: true', 'verify_only_passed'),
+])
+@pytest.mark.parametrize('archived', [False, True])
+@run_async
+async def test_direct_receipt_rejects_links_across_projects(db, tool, directive, verified_phase, archived):
+    approved = f'TITLE: 승인된 작업\n{directive}'
+    root = job('review_failed', job_id='runner-1234abcd', instruction=approved,
+               created_at=DECIDED + timedelta(seconds=1), commit_hash=SHA)
+    receipt = {'job_id': root['job_id'], 'commit': SHA}
+    inputs = ({'project': 'AADS', 'instruction': approved} if tool == 'pipeline_runner_submit'
+              else {'job_id': root['job_id'], 'action': 'approve'})
+    row = card()
+    row['approval_scope'] = {
+        'policy_tool_raw': tool, 'exec_tool': tool, 'exec_input': inputs, 'approval_receipt': receipt,
+        'approval_execution': {'direct_allowed': True, 'status': 'done'},
+    }
+    foreign = job('done', project='GO100', job_id='runner-aaaa1234', phase=verified_phase, commit_hash=SHA,
+                  created_at=DECIDED + timedelta(seconds=2), instruction=f"REWORK_OF: {root['job_id']}\n{directive}")
+    bridged = {**foreign, 'project': 'AADS', 'job_id': 'runner-aaaa1235',
+               'created_at': DECIDED + timedelta(seconds=3),
+               'instruction': f"REWORK_OF: {foreign['job_id']}\n{directive}"}
+    local = {**bridged, 'job_id': 'runner-aaaa1236', 'created_at': DECIDED + timedelta(seconds=4),
+             'instruction': foreign['instruction']}
+    db.jobs = [root]
+    await ensure_card(db, SID, [row])
+    await sync.finish_direct_approval_todo(db, SID, row, receipt=receipt)
+    todo = db.todos[0]
+    link_rows = db.archived_jobs if archived else db.jobs
+
+    for wrong in (foreign, bridged):
+        link_rows.append(wrong)
+        await sync.sync_runner_todos()
+        assert todo['status'] == 'failed' and root['job_id'] in todo['metadata']['reason']
+
+    link_rows.append(local)
+    await sync.sync_runner_todos()
+    assert todo['status'] == 'completed' and local['job_id'] in todo['metadata']['reason']
+
+
+@run_async
+async def test_direct_submit_receipt_keeps_cancelled_job_when_exact_submission_succeeds(db):
+    root = job('cancelled', job_id='runner-1234abcd', instruction=PUSH_ONLY,
+               created_at=DECIDED + timedelta(seconds=1))
+    receipt = {'job_id': root['job_id']}
+    row = card()
+    row['approval_scope'] = {
+        'policy_tool_raw': 'pipeline_runner_submit', 'exec_tool': 'pipeline_runner_submit',
+        'exec_input': {'project': 'AADS', 'instruction': PUSH_ONLY}, 'approval_receipt': receipt,
+        'approval_execution': {'direct_allowed': True, 'status': 'done'},
+    }
+    db.jobs = [root, job('done', job_id='runner-aaaa1234', instruction=PUSH_ONLY,
+                         created_at=DECIDED + timedelta(seconds=2), phase='push_only_by_directive', commit_hash=SHA)]
+    await ensure_card(db, SID, [row])
+    await sync.finish_direct_approval_todo(db, SID, row, receipt=receipt)
+    await sync.sync_runner_todos()
+    todo = db.todos[0]
+    assert todo['status'] == 'skipped' and root['job_id'] in todo['metadata']['reason']
+
+
+@pytest.mark.parametrize('tool', ['pipeline_runner_submit', 'pipeline_runner_approve'])
+@pytest.mark.parametrize('duplicate_phase', ['cancelled', 'rejected_done'])
+@pytest.mark.parametrize('verified_phase', ['push_only_by_directive', 'verify_only_passed'])
+@run_async
+async def test_direct_receipt_follows_linked_rework_across_expiry_and_cycle(db, tool, duplicate_phase, verified_phase):
+    approved = f'{PUSH_ONLY}\nREWORK_OF: runner-aaaa1234'
+    if verified_phase == 'verify_only_passed':
+        approved += '\nVERIFY_ONLY: true'
+    root = job('review_failed', job_id='runner-e2f7cf89', instruction=approved,
+               created_at=DECIDED + timedelta(seconds=1), commit_hash=SHA)
+    receipt = {'job_id': root['job_id'], 'commit': SHA}
+    inputs = ({'project': 'AADS', 'instruction': approved} if tool == 'pipeline_runner_submit'
+              else {'job_id': root['job_id'], 'action': 'approve'})
+    row = card()
+    row.update(expires_at=DECIDED + timedelta(seconds=5), approval_scope={
+        'policy_tool_raw': tool, 'exec_tool': tool, 'exec_input': inputs, 'approval_receipt': receipt,
+        'approval_execution': {'direct_allowed': True, 'status': 'done'},
+    })
+    db.jobs = [root]
+    await ensure_card(db, SID, [row])
+    await sync.finish_direct_approval_todo(db, SID, row, receipt=receipt)
+    todo = db.todos[0]
+    await sync.sync_runner_todos()
+    assert todo['status'] == 'failed' and root['job_id'] in todo['metadata']['reason']
+
+    retry = job('done', job_id='runner-aaaa1234', phase=verified_phase, commit_hash='b' * 40,
+                created_at=DECIDED + timedelta(seconds=10), instruction=(
+                    f"AUTO_REWORK_OF: {root['job_id']}\nREWORK_OF: {root['job_id']}\n{PUSH_ONLY}"
+                ))
+    duplicate = job('done', job_id='runner-aaaa1235', phase=duplicate_phase,
+                    created_at=DECIDED + timedelta(seconds=11), instruction=f"RETRY_OF_LINK: {retry['job_id']}")
+    db.archived_jobs.append(db.jobs.pop())
+    db.jobs.extend([retry, duplicate])
+    await sync.sync_runner_todos()
+    assert todo['status'] == 'completed'
+    assert retry['job_id'] in todo['metadata']['reason'] and retry['commit_hash'] in todo['metadata']['reason']
+
+
+@run_async
+async def test_reused_direct_job_requires_approved_instruction_fingerprint(db):
+    from app.api.pipeline_runner import _compute_instruction_hash
+    from app.services.document_refs import with_rdoc_block
+
+    row = card()
+    approved = f'TITLE: 반복 작업\n{PUSH_ONLY}\nTASK_ID: APPROVED-001'
+    receipt = {'job_id': 'runner-abcdef12', 'submission_status': 'reused'}
+    row['approval_scope'] = {'policy_tool_raw': 'pipeline_runner_submit', 'exec_tool': 'pipeline_runner_submit',
+                             'exec_input': {'project': 'AADS', 'instruction': approved}, 'approval_receipt': receipt,
+                             'approval_execution': {'direct_allowed': True, 'status': 'done'}}
+    different = approved.replace('APPROVED-001', 'OTHER-002')
+    attempt = job('done', job_id=receipt['job_id'], phase='push_only_by_directive', commit_hash=SHA,
+                  instruction=with_rdoc_block(different, receipt['job_id']),
+                  instruction_hash=_compute_instruction_hash('AADS', different))
+    db.jobs = [attempt]
+    await ensure_card(db, SID, [row])
+    todo = db.todos[0]
+    todo['status'] = 'completed'
+    todo['metadata']['reason'] = f"실행 근거 · 작업 {receipt['job_id']}"
+    await sync.sync_runner_todos()
+    assert todo['status'] == 'in_progress' and '승인 지문 불일치' in todo['metadata']['reason']
+    attempt.update(instruction=with_rdoc_block(approved, receipt['job_id']),
+                   instruction_hash=_compute_instruction_hash('AADS', approved))
+    await sync.sync_runner_todos()
+    assert todo['status'] == 'completed'
+
+
+@pytest.mark.parametrize(('override', 'expected'), [
+    ({'status': 'queued', 'phase': 'queued'}, 'in_progress'),
+    ({'status': 'success_partial'}, 'in_progress'),
+    ({'status': 'failed', 'phase': 'rolled_back'}, 'failed'),
+    ({'release_sha': 'b' * 40}, 'in_progress'),
+    ({'session': uuid4()}, 'in_progress'),
+    ({'runner_job_id': 'runner-ffffffff'}, 'in_progress'),
+    ({}, 'completed'),
+])
+@run_async
+async def test_deployment_card_requires_bound_certification(db, override, expected):
+    row = card()
+    row['approval_scope'] = {'policy_tool_raw': 'pipeline_runner_submit'}
+    db.jobs = []
+    await ensure_card(db, SID, [row])
+    attempt = job('done', job_id='runner-abcdef12', phase='push_only_by_directive', commit_hash=SHA,
+                  instruction=f'REWORK_OF: runner-1234abcd\n{PUSH_ONLY}', created_at=DECIDED + timedelta(seconds=5))
+    db.jobs.append(attempt)
+    await sync.sync_runner_todos()
+    assert db.todos[0]['status'] == 'in_progress'
+    attempt['phase'] = 'done'
+    db.deploys.append({'id': 17, 'session': None, 'status': 'success', 'phase': 'completed',
+                       'created_at': DECIDED + timedelta(seconds=10), 'runner_job_id': attempt['job_id'],
+                       'release_sha': SHA, 'image_digest': 'digest', 'standby_digest': 'digest', **override})
+    await sync.sync_runner_todos()
+    assert db.todos[0]['status'] == expected
+    if expected == 'completed':
+        # A certified row for the same job also exists while the runner is still finalizing.
+        db.todos[0]['status'] = 'in_progress'
+        attempt['phase'] = 'deploy_queued'
+        await sync.sync_runner_todos()
+        assert db.todos[0]['status'] == 'in_progress'
+
+
+@pytest.mark.parametrize('mismatch', ['session', 'tenant', 'permission', 'prefix_collision', 'wrong_link', 'manual'])
+@run_async
+async def test_ambiguous_old_completion_is_preserved(db, mismatch):
+    row = card()
+    row.update(id='18e6235c-1234-4321-8234-123456789abc', action_summary='TITLE: 자동 승인 작업')
+    db.jobs = []
+    await ensure_card(db, SID, [row])
+    todo = db.todos[0]
+    todo['status'] = 'completed'
+    todo['metadata']['reason'] = '제출됨: runner-e2f7cf89'
+    attempt = job('review_failed', job_id='runner-e2f7cf89',
+                  instruction='승인 카드 18e6235c', created_at=DECIDED + timedelta(seconds=5))
+    permission = db.approval_cards[row['id'], SID]
+    if mismatch == 'session':
+        attempt['chat_session_id'] = SID2
+    elif mismatch == 'tenant':
+        attempt['tenant_id'] = OTHER_TENANT
+    elif mismatch == 'permission':
+        permission['tenant_id'] = OTHER_TENANT
+    elif mismatch == 'prefix_collision':
+        permission['unique_prefix'] = False
+    elif mismatch == 'wrong_link':
+        attempt['instruction'] = '승인 카드 fedcba98'
+    else:
+        todo['metadata']['updated_from'] = 'todo_write'
+    db.jobs.append(attempt)
+    before = copy.deepcopy(todo)
+    await sync.sync_runner_todos()
+    assert todo == before
 
 
 @pytest.mark.parametrize('tool,expected', [
-    ('pipeline_runner_submit', 'completed'),
-    ('pipeline_runner_approve', 'completed'),
-    ('canonical_document_register', 'completed'),
+    ('pipeline_runner_submit', 'in_progress'),
+    ('pipeline_runner_approve', 'in_progress'),
+    ('canonical_document_register', 'skipped'),
     ('db_safe_write', 'skipped'),
 ])
 @run_async
@@ -374,31 +710,31 @@ async def test_replaced_card_uses_tool_specific_completion_path(db, tool, expect
     row = card()
     row['approval_scope'] = {'policy_tool_raw': tool}
     db.jobs = []
-    await sync.ensure_approved_card_todos(db, SID, [row])
-    db.approval_cards[row['id'], SID] = {
-        **row, 'replacement': 'new-card', 'replacement_at': NOW,
-        'expires_at': NOW - timedelta(minutes=1),
-    }
+    await ensure_card(db, SID, [row])
+    db.approval_cards[row['id'], SID].update(replacement='new-card', replacement_at=NOW,
+                                            expires_at=NOW - timedelta(minutes=1))
     successor = job()
     successor.update(job_id='runner-abcdef12', instruction='RETRY_OF_LINK: runner-1234abcd',
-                     created_at=NOW + timedelta(seconds=1))
+                     created_at=DECIDED + timedelta(seconds=1))
     db.jobs.append(successor)
 
     await sync.sync_runner_todos()
 
     assert db.todos[0]['status'] == expected
     assert db.todos[0]['metadata']['reason'] == (
-        '제출됨: runner-abcdef12' if expected == 'completed' else '새 카드로 대체됨: new-card'
+        '검증 대기 · 작업 runner-abcdef12 · queued/queued' if expected == 'in_progress' else '새 카드로 대체됨: new-card'
     )
 
 
 @pytest.mark.parametrize('instruction,phase,session,offset,expected', [
-    ('승인 카드 84da7417', 'done', SID, 1, 'completed'),
-    ('승인 카드 (84DA7417)', 'done', SID, 1, 'completed'),
+    ('승인 카드 84da7417', 'done', SID, 1, 'in_progress'),
+    ('승인 카드 (84DA7417)', 'done', SID, 1, 'in_progress'),
+    ('APPROVAL_CARD_ID: 84da7417-1234-4321-8234-123456789abc', 'done', SID, 1, 'in_progress'),
+    ('다른 작업 84da7417', 'done', SID, 1, 'pending'),
     ('승인 카드 언급 없음', 'done', SID, 1, 'pending'),
     ('승인 카드 84da7417f', 'done', SID, 1, 'pending'),
-    ('승인 카드 84da7417', 'rejected_done', SID, 1, 'pending'),
-    ('승인 카드 84da7417', 'cancelled', SID, 1, 'pending'),
+    ('승인 카드 84da7417', 'rejected_done', SID, 1, 'skipped'),
+    ('승인 카드 84da7417', 'cancelled', SID, 1, 'skipped'),
     ('승인 카드 84da7417', 'done', SID2, 1, 'pending'),
     ('승인 카드 84da7417', 'done', SID, 0, 'pending'),
 ])
@@ -407,30 +743,31 @@ async def test_card_without_runner_ids_matches_prefix_after_decision(db, instruc
     row = card()
     row.update(id='84da7417-1234-4321-8234-123456789abc', action_summary='TITLE: 신규 승인')
     db.jobs = []
-    await sync.ensure_approved_card_todos(db, SID, [row])
+    await ensure_card(db, SID, [row])
     assert db.todos[0]['metadata']['runner_ids'] == []
     successor = job('done')
     successor.update(job_id='runner-2733ed87', chat_session_id=session, phase=phase,
-                     instruction=instruction, created_at=NOW+timedelta(seconds=offset))
+                     instruction=instruction, created_at=DECIDED+timedelta(seconds=offset))
     db.jobs.append(successor)
 
     await sync.sync_runner_todos()
 
     assert db.todos[0]['status'] == expected
-    if expected == 'completed':
-        assert db.todos[0]['metadata']['reason'] == '제출됨: runner-2733ed87'
-        await sync.ensure_approved_card_todos(db, SID, [row])
+    if expected == 'in_progress':
+        assert db.todos[0]['metadata']['reason'] == '검증 대기 · 작업 runner-2733ed87 · done/done'
+        await ensure_card(db, SID, [row])
         assert row['already_submitted_job_id'] == 'runner-2733ed87'
 
 
 @run_async
 async def test_existing_submission_and_prompt(db):
     successor = job()
-    successor.update(job_id='runner-abcdef12', instruction='REWORK_OF: runner-1234abcd')
+    successor.update(job_id='runner-abcdef12', instruction='REWORK_OF: runner-1234abcd',
+                     created_at=DECIDED+timedelta(seconds=1))
     db.jobs.append(successor)
     rows = [card()]
-    await sync.ensure_approved_card_todos(db, SID, rows)
-    assert db.todos[0]['status'] == 'skipped'
+    await ensure_card(db, SID, rows)
+    assert db.todos[0]['status'] == 'in_progress'
     assert '중복 제출 금지' in db.todos[0]['metadata']['reason']
     # Load the pure formatter without importing unrelated API dependencies.
     tree = ast.parse(Path('app/api/project_docs.py').read_text())
@@ -445,7 +782,8 @@ async def test_card_age_and_manual_completion(db):
     db.jobs = []
     row = card()
     row['decided_at'] = NOW-timedelta(hours=3)
-    await sync.ensure_approved_card_todos(db, SID, [row])
+    row['created_at'] = row['decided_at'] - timedelta(minutes=1)
+    await ensure_card(db, SID, [row])
     await sync.sync_runner_todos()
     assert db.todos[0]['title'].startswith('[승인됨·미제출 2h+]')
     db.todos[0]['status'] = 'completed'
@@ -457,7 +795,7 @@ async def test_card_age_and_manual_completion(db):
 async def test_disabled(db, monkeypatch):
     monkeypatch.setenv('RUNNER_TODO_SYNC_ENABLED', 'false')
     await sync.sync_runner_todos()
-    await sync.ensure_approved_card_todos(db, SID, [card()])
+    await ensure_card(db, SID, [card()])
     assert db.writes == 0
     assert not db.locked
 
@@ -489,14 +827,18 @@ async def test_disable_values(db, monkeypatch, flag):
 @pytest.mark.parametrize('link', ['RETRY_OF_LINK', 'REWORK_OF', 'AUTO_REWORK_OF'])
 @run_async
 async def test_card_requires_successor_link(db, existing, link):
-    created_at = NOW-timedelta(seconds=1) if existing else NOW+timedelta(seconds=1)
+    created_at = DECIDED+timedelta(seconds=-1 if existing else 1)
     db.jobs[0].update(instruction=f'{link}: runner-1234abcd', created_at=created_at)
     unrelated = job()
     unrelated.update(job_id='runner-abcdef12', instruction='본문 참고 runner-1234abcd', created_at=created_at)
     db.jobs.append(unrelated)
-    assert await sync._card_successor(db, SID, {'runner-1234abcd'}, NOW, existing=existing) is None
+    row = card()
+    await ensure_card(db, SID, [row])
+    permission = db.approval_cards[row['id'], SID]
+    assert await sync._card_successor(db, SID, permission, {'runner-1234abcd'}, NOW) == {}
     unrelated['instruction'] = f'{link}: runner-1234abcd'
-    assert await sync._card_successor(db, SID, {'runner-1234abcd'}, NOW, existing=existing) == 'runner-abcdef12'
+    result = await sync._card_successor(db, SID, permission, {'runner-1234abcd'}, NOW)
+    assert result == ({} if existing else {'runner-1234abcd': unrelated})
 
 
 @pytest.mark.parametrize('phase', ['rejected_done', 'cancelled'])
@@ -505,15 +847,15 @@ async def test_card_requires_successor_link(db, existing, link):
 async def test_card_terminal_phase_overrides_done(db, phase, existing):
     successor = job('done')
     successor.update(job_id='runner-abcdef12', phase=phase, instruction='REWORK_OF: runner-1234abcd',
-                     created_at=NOW-timedelta(seconds=1) if existing else NOW+timedelta(seconds=1))
+                     created_at=DECIDED+timedelta(seconds=-1 if existing else 1))
     db.jobs = [successor]
     assert sync.state_of(successor, [], NOW)[:2] == ('skipped', '반려' if phase == 'rejected_done' else '취소')
     rows = [card()]
-    await sync.ensure_approved_card_todos(db, SID, rows)
+    await ensure_card(db, SID, rows)
     assert 'already_submitted_job_id' not in rows[0]
     await sync.sync_runner_todos()
     todo = next(t for t in db.todos if t['source'] == 'approved_card')
-    assert todo['status'] == 'pending'
+    assert todo['status'] == ('pending' if existing else 'skipped')
 
 
 @run_async
@@ -521,7 +863,7 @@ async def test_approval_skips_busy_lock(db, monkeypatch):
     async def busy(*args):
         return False
     monkeypatch.setattr(db, 'fetchval', busy)
-    await sync.ensure_approved_card_todos(db, SID, [card()])
+    await ensure_card(db, SID, [card()])
     assert not db.todos
     assert db.writes == 0
 
@@ -531,11 +873,11 @@ async def test_approval_skips_busy_lock(db, monkeypatch):
 @run_async
 async def test_card_terminal_change_after_scan_is_preserved(db, monkeypatch, terminal, submitted):
     db.jobs = []
-    await sync.ensure_approved_card_todos(db, SID, [card()])
+    await ensure_card(db, SID, [card()])
     if submitted:
         successor = job()
         successor.update(job_id='runner-abcdef12', instruction='REWORK_OF: runner-1234abcd',
-                         created_at=NOW+timedelta(seconds=1), chat_session_id=SID)
+                         created_at=DECIDED+timedelta(seconds=1), chat_session_id=SID)
         db.jobs = [successor]
         await sync.sync_runner_todos()
         # Restore the card to the scanned active state before injecting the race.
@@ -650,13 +992,13 @@ async def test_approved_card_gets_priority_from_text(db):
     db.jobs = []
     row = card()
     row['action_summary'] = 'TITLE: [P1/M] 재작업 승인\nrunner-1234abcd'
-    await sync.ensure_approved_card_todos(db, SID, [row])
+    await ensure_card(db, SID, [row])
     assert db.todos[0]['metadata']['priority'] == 'P1'
     await sync.sync_runner_todos()
     assert db.todos[0]['metadata']['priority'] == 'P1'
     plain = card()
     plain['id'] = str(uuid4())
-    await sync.ensure_approved_card_todos(db, SID, [plain])
+    await ensure_card(db, SID, [plain])
     assert 'priority' not in db.todos[1]['metadata']
 
 
@@ -885,3 +1227,144 @@ async def test_expiring_sources_boundaries_and_audit(monkeypatch):
         assert metadata['original'] is True
         assert metadata['audit'][-1]['source'] == 'runner_todo_sync'
         assert metadata['audit'][-1]['to'] == 'skipped'
+
+
+@pytest.mark.parametrize('terminal', ['review_failed', 'cancelled', 'rejected_done'])
+@run_async
+async def test_legacy_card_ignores_preapproval_reference_and_rechecks_retry(db, terminal):
+    row = card()
+    row['action_summary'] += '\n' + PUSH_ONLY
+    db.jobs = [job(terminal)]
+    await ensure_card(db, SID, [row])
+    todo = db.todos[0]
+    await sync.sync_runner_todos()
+    assert todo['status'] == 'pending'
+
+    duplicate = job('done', job_id='runner-abcdef12', phase='cancelled',
+                    created_at=DECIDED+timedelta(seconds=1), instruction='REWORK_OF: runner-1234abcd')
+    db.jobs.append(duplicate)
+    await sync.sync_runner_todos()
+    assert todo['status'] == 'skipped'
+
+    retry = job('done', job_id='runner-abcdef13', phase='push_only_by_directive', commit_hash=SHA,
+                created_at=DECIDED+timedelta(seconds=2), instruction=f'REWORK_OF: runner-abcdef12\n{PUSH_ONLY}')
+    db.jobs.append(retry)
+    await sync.sync_runner_todos()
+    assert todo['status'] == 'completed'
+    assert 'runner-abcdef13' in todo['metadata']['reason']
+
+
+@pytest.mark.parametrize('duplicate_phase', ['cancelled', 'rejected_done'])
+@run_async
+async def test_explicit_approval_follows_verified_retry_despite_later_duplicate(db, duplicate_phase):
+    row = card()
+    row['action_summary'] += '\n' + PUSH_ONLY
+    row['approval_scope'] = {'policy_tool_raw': 'pipeline_runner_approve'}
+    db.jobs = [job('review_failed', completed_at=DECIDED+timedelta(seconds=1))]
+    await ensure_card(db, SID, [row])
+    todo = db.todos[0]
+    await sync.sync_runner_todos()
+    assert todo['status'] == 'failed'
+
+    retry = job('done', job_id='runner-abcdef12', phase='push_only_by_directive', commit_hash=SHA,
+                created_at=DECIDED+timedelta(seconds=2), instruction=f'REWORK_OF: runner-1234abcd\n{PUSH_ONLY}')
+    duplicate = job('done', job_id='runner-abcdef13', phase=duplicate_phase,
+                    created_at=DECIDED+timedelta(seconds=3), instruction='RETRY_OF_LINK: runner-abcdef12')
+    db.jobs.extend([retry, duplicate])
+    await ensure_card(db, SID, [row])
+    assert row['already_submitted_job_id'] == retry['job_id']
+    await sync.sync_runner_todos()
+    assert todo['status'] == 'completed'
+    assert retry['job_id'] in todo['metadata']['reason']
+
+
+@run_async
+async def test_multi_target_card_requires_evidence_for_every_target(db):
+    row = card()
+    row['action_summary'] += '\nrunner-abcdef12\n' + PUSH_ONLY
+    db.jobs = []
+    await ensure_card(db, SID, [row])
+    todo = db.todos[0]
+    first = job('done', job_id='runner-abcdef13', phase='push_only_by_directive', commit_hash=SHA,
+                created_at=DECIDED+timedelta(seconds=1), instruction=f"APPROVAL_CARD_ID: {row['id']}\n{PUSH_ONLY}")
+    db.jobs.append(first)
+    await sync.sync_runner_todos()
+    assert todo['status'] == 'pending'
+
+    first['instruction'] += '\nREWORK_OF: runner-1234abcd'
+    await sync.sync_runner_todos()
+    assert todo['status'] == 'pending'
+
+    second = job('review_failed', job_id='runner-abcdef14', created_at=DECIDED+timedelta(seconds=2),
+                 instruction=f'REWORK_OF: runner-abcdef12\n{PUSH_ONLY}')
+    db.jobs.append(second)
+    await sync.sync_runner_todos()
+    assert todo['status'] == 'failed' and second['job_id'] in todo['metadata']['reason']
+    second.update(status='done', phase='push_only_by_directive', commit_hash=SHA)
+    await sync.sync_runner_todos()
+    assert todo['status'] == 'completed'
+    assert all(attempt['job_id'] in todo['metadata']['reason'] for attempt in (first, second))
+
+
+@pytest.mark.parametrize(('project', 'component', 'deploy_type', 'certified_phase'), [
+    ('AADS', 'dashboard', 'dashboard_bluegreen', 'completed'),
+    ('KIS', 'backend', 'backend_graceful_reload', 'release_certified'),
+    ('GO100', 'frontend', 'dashboard_bluegreen', 'release_certified'),
+    ('SF', 'worker', 'worker_restart', 'release_certified'),
+    ('NTV2', 'app', 'php_optimize_reload', 'release_certified'),
+    ('NAS', 'backup', 'nas_backup_verify', 'release_certified'),
+])
+@run_async
+async def test_component_certification_and_uncertain_historical_completion(
+    db, project, component, deploy_type, certified_phase,
+):
+    row = card()
+    db.jobs = []
+    await ensure_card(db, SID, [row])
+    todo = db.todos[0]
+    attempt = job('done', project=project, commit_hash=SHA, created_at=DECIDED+timedelta(seconds=1))
+    db.jobs.append(attempt)
+
+    todo['status'] = 'completed'
+    todo['metadata']['reason'] = f"실행 근거 · 작업 {attempt['job_id']}"
+    before = copy.deepcopy(todo)
+    await sync.sync_runner_todos()
+    assert todo == before
+
+    todo.update(status='pending', metadata={**todo['metadata'], 'reason': ''})
+    run = dict(id=42, session=None, project=project, component=component, deploy_type=deploy_type,
+               created_at=DECIDED+timedelta(seconds=2), runner_job_id=attempt['job_id'],
+               release_sha=SHA, status='success_partial', phase=certified_phase,
+               image_digest='digest', standby_digest='digest')
+    db.deploys.append(run)
+    await sync.sync_runner_todos()
+    assert todo['status'] == 'in_progress'
+    run.update(status='failed', phase='rolled_back')
+    await sync.sync_runner_todos()
+    assert todo['status'] == 'failed'
+    run.update(status='success', phase=certified_phase)
+    await sync.sync_runner_todos()
+    assert todo['status'] == 'completed' and '릴리스 인증' in todo['metadata']['reason']
+
+
+@run_async
+async def test_component_success_does_not_hide_partial_sibling_deploy(db):
+    row = card()
+    attempt = job('done', commit_hash=SHA, created_at=DECIDED+timedelta(seconds=1))
+    db.jobs = [attempt]
+    await ensure_card(db, SID, [row])
+    todo = db.todos[0]
+    api = dict(id=42, session=None, component='api', deploy_type='api_bluegreen',
+               created_at=DECIDED+timedelta(seconds=2), runner_job_id=attempt['job_id'],
+               release_sha=SHA, status='success_partial', phase='completed',
+               image_digest='digest', standby_digest='digest')
+    dashboard = {**api, 'id': 43, 'component': 'dashboard', 'deploy_type': 'dashboard_bluegreen',
+                 'created_at': DECIDED+timedelta(seconds=3), 'status': 'success'}
+    db.deploys = [api, dashboard]
+    await sync.sync_runner_todos()
+    assert todo['status'] == 'in_progress' and '배포 42' in todo['metadata']['reason']
+
+    api['status'] = 'success'
+    await sync.sync_runner_todos()
+    assert todo['status'] == 'completed'
+    assert all(f"배포 {row['id']}" in todo['metadata']['reason'] for row in db.deploys)

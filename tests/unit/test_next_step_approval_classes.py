@@ -1,5 +1,6 @@
 """승인 3단계와 카드 생성 전 중복 차단 계약."""
 import asyncio
+import hashlib
 import json
 import re
 from unittest.mock import AsyncMock
@@ -129,6 +130,7 @@ def propose(step, **kwargs):
 ])
 def test_runner_card_persists_structured_policy(monkeypatch, instruction, push_only, deploy_policy, mentions_migration):
     conn = setup(monkeypatch)
+    instruction += '\nPRIVATE: unit-test-sensitive-value\n\n'
     result = propose(dict(title='러너 작업', detail='PUSH_ONLY:true', tool=' Pipeline_Runner_Submit ',
                           risk='medium', tool_input={'project': 'GO100', 'instruction': instruction},
                           estimated_cost_usd=5.01))
@@ -141,11 +143,16 @@ def test_runner_card_persists_structured_policy(monkeypatch, instruction, push_o
     assert json.loads(args[8]) == {
         'policy_tool_raw': 'pipeline_runner_submit',
         'policy_class_reason': 'tool=pipeline_runner_submit',
+        'handoff_pipeline_target': {
+            'project': 'GO100',
+            'instruction_fingerprint': hashlib.sha256(instruction.rstrip('\n').encode()).hexdigest(),
+        },
         'runner_policy': {'push_only': push_only, 'deploy_policy': deploy_policy,
                           'deploy_policy_raw': deploy_policy,
                           'mentions_migration': mentions_migration, 'project': 'GO100'},
         'estimated_cost_usd': '5.01',
     }
+    assert 'unit-test-sensitive-value' not in args[8]
 
 
 @pytest.mark.parametrize('extras,approval_requested', [({}, False), ({'request_approval': True}, True)])

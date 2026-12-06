@@ -101,10 +101,14 @@ def pair_tool_calls(tools_called: Optional[list]) -> Optional[list]:
             if tc.get("is_error"):
                 target["status"] = "error"
                 target["error"] = str(tc.get("error_type") or tc.get("content") or "tool_error")[:500]
-            elif target["tool_name"] == "db_safe_write" and target["status"] == "success":
+            if target["tool_name"] == "db_safe_write":
                 fingerprint = target.pop("_db_write_fingerprint", None)
-                if (fingerprint and isinstance(started, (int, float)) and started > 0
-                        and (tc.get("db_write_committed") is True or db_write_committed(tc.get("content")))):
+                if not fingerprint or not isinstance(started, (int, float)) or started <= 0:
+                    continue
+                if target["status"] == "error":
+                    target.setdefault("metadata", {})["failed_db_write"] = fingerprint
+                elif (target["status"] == "success" and
+                      (tc.get("db_write_committed") is True or db_write_committed(tc.get("content")))):
                     target.setdefault("metadata", {})["confirmed_db_write"] = fingerprint
             continue
         row = {
