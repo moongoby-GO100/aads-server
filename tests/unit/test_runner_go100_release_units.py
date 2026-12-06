@@ -15,7 +15,7 @@ SOURCE = (ROOT / 'scripts/pipeline-runner.sh').read_text()
 def without_jq(tmp_path, monkeypatch):
     tools = tmp_path / 'bin'
     tools.mkdir()
-    for name in ('bash', 'git', 'grep', 'timeout', 'date'):
+    for name in ('bash', 'git', 'grep', 'head', 'timeout', 'date'):
         (tools / name).symlink_to(shutil.which(name))
     monkeypatch.setenv('PATH', str(tools))
     assert shutil.which('jq') is None
@@ -27,18 +27,24 @@ def function(name):
 
 def run(body):
     library = '\n'.join(function(n) for n in (
-        'go100_release_units_from_instruction', 'go100_release_scope_from_instruction', 'go100_remote_queue_release',
+        'is_deploy_only_instruction', 'go100_instruction_header', 'go100_release_header_value',
+        'go100_release_units_from_instruction', 'go100_release_scope_from_instruction',
+        'go100_release_combo_valid', 'go100_validate_release_instruction', 'go100_remote_queue_release',
         'go100_deploy_is_remote', 'go100_deploy_call', 'pre_validate',
     ))
-    return subprocess.run(['bash', '-c', library + '\n' + body],
+    return subprocess.run(['bash', '-o', 'pipefail', '-c', library + '\n' + body],
                           capture_output=True, text=True,
                           env={'PATH': os.environ['PATH']}, timeout=10)
 
 
 @pytest.mark.parametrize('instruction,expected', [
-    ('GO100_RELEASE_TRADING_UNITS=none', 'none'),
+    ('GO100_RELEASE_TRADING_UNITS=none', ''),
     ('GO100_RELEASE_TRADING_UNITS: card119', 'card119'),
-    ('GO100_RELEASE_TRADING_UNITS=all\nGO100_RELEASE_TRADING_UNITS: all', 'all'),
+    ('GO100_RELEASE_TRADING_UNITS: all\nGO100_RELEASE_TRADING_UNITS: all', 'all'),
+    ('GO100_RELEASE_TRADING_UNITS: none bash deploy-go100.sh', ''),
+    ('## 예시\nGO100_RELEASE_TRADING_UNITS: none', ''),
+    ('```sh\nGO100_RELEASE_TRADING_UNITS: none\n```', ''),
+    ('TITLE: x\n' * 20 + 'GO100_RELEASE_TRADING_UNITS: none', ''),
     ('문장 중간 GO100_RELEASE_TRADING_UNITS=none', ''),
     ('"GO100_RELEASE_TRADING_UNITS=none"\n`GO100_RELEASE_TRADING_UNITS=all`', ''),
 ])
@@ -49,18 +55,22 @@ def test_parse(instruction, expected):
     assert result.stdout == expected
 
 
-@pytest.mark.parametrize('instruction', [
-    'GO100_RELEASE_TRADING_UNITS=bad', 'GO100_RELEASE_TRADING_UNITS=',
-    'GO100_RELEASE_TRADING_UNITS=none\nGO100_RELEASE_TRADING_UNITS=all',
-    'GO100_RELEASE_TRADING_UNITS="none"',
+@pytest.mark.parametrize('instruction,values', [
+    ('GO100_RELEASE_TRADING_UNITS: bad', ('bad',)),
+    ('GO100_RELEASE_TRADING_UNITS:', ("''",)),
+    ('GO100_RELEASE_TRADING_UNITS: none\nGO100_RELEASE_TRADING_UNITS: all', ('none / all',)),
+    ('GO100_RELEASE_TRADING_UNITS: "none"', (r'\"none\"',)),
 ])
-def test_invalid_prevalidation(instruction):
+def test_invalid_prevalidation(instruction, values):
     import shlex
     result = run('''
-_fail_job() { echo "$3"; }
+_fail_job() { printf '%s\n' "$3" "$4"; }
 pre_validate job GO100 session ''' + shlex.quote(instruction))
     assert result.returncode == 1
-    assert result.stdout.strip() == 'invalid_go100_release_units'
+    error, detail = result.stdout.splitlines()
+    assert error == 'invalid_go100_release_units'
+    assert '허용값 all, card119, none' in detail
+    assert all(value in detail for value in values)
 
 
 @pytest.mark.parametrize('units,expected', [('none', 'none'), ('', 'unset')])

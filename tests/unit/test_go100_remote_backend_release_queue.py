@@ -27,7 +27,7 @@ def test_dispatch_queue_result_and_no_restart(rc):
     end = TEXT.index('            # GO100 Frontend:', start)
     api = TEXT[start:end]
     helpers = '\n'.join(function(n) for n in (
-        'go100_deploy_is_remote', 'go100_queue_backend_release'))
+        'go100_deploy_is_remote', 'go100_release_combo_valid', 'go100_queue_backend_release'))
     r = run(helpers + f'''
 GO100_DEPLOY_SSH_HOST=mock GO100_REPO_DIR=/runtime
 session_id=s job_id=j
@@ -60,7 +60,7 @@ def test_remote_script_gate(tmp_path, matching, mode, expected):
                       '*) exit 9;;\nesac\n')
     script.chmod(0o755)
     actual = BLOB if matching else 'c' * 40
-    r = run(function('go100_remote_queue_release') + f'''
+    r = run(function('go100_release_combo_valid') + '\n' + function('go100_remote_queue_release') + f'''
 git() {{ echo {actual}; }}
 go100_remote_queue_release '{tmp_path}' {SHA} {BLOB}
 ''')
@@ -93,7 +93,7 @@ def test_blob_mismatch_never_invokes_queue_command(tmp_path):
     script.write_text('#!/bin/bash\ncase "$1" in\nqueue-release) echo REGISTERED;;\nesac\n')
     script.chmod(0o755)
     helpers = '\n'.join(function(n) for n in (
-        'go100_remote_queue_release', 'go100_queue_backend_release'))
+        'go100_release_combo_valid', 'go100_remote_queue_release', 'go100_queue_backend_release'))
     r = run(helpers + f'''
 GO100_REPO_DIR='{tmp_path}'
 session_id=s job_id=j

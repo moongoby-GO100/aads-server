@@ -2685,7 +2685,7 @@ _intent_to_add_nul() {
 is_deploy_only_instruction() {
     local instruction="${1:-}"
     # DEPLOY_ONLY_HEADER_SQL 과 같은 규칙이다 — 한쪽만 고치지 마라.
-    printf '%s' "$instruction" | head -20 | grep -qE '^[[:space:]]*DEPLOY_ONLY[[:space:]]*:[[:space:]]*true([^[:alnum:]_]|$)'
+    head -20 <<< "$instruction" | grep -E '^[[:space:]]*DEPLOY_ONLY[[:space:]]*:[[:space:]]*true([^[:alnum:]_]|$)' >/dev/null
 }
 
 # VERIFY_ONLY:true — 읽기 전용 검증 작업. 헤더만 인정한다: 지시서 맨 앞부터 첫 빈 줄 또는
@@ -5170,7 +5170,7 @@ GO100_DEPLOY_ENV_PASS_RE='^(GO100_INTRADAY_[A-Z0-9_]+|GO100_ALLOW_INTRADAY_DEPLO
 GO100_DEPLOY_REMOTE_FUNCS=(
     _go100_path_in_use _go100_remove_release_worktree go100_prune_release_worktrees
     go100_create_frontend_release_worktree go100_active_frontend_color verify_go100_bundle_fresh
-    go100_runtime_has_sha go100_remote_queue_release
+    go100_runtime_has_sha go100_release_combo_valid go100_remote_queue_release
 )
 GO100_DEPLOY_REMOTE_VARS=(
     GO100_REPO_DIR GO100_NGINX_CONF GO100_RELEASE_WORKTREE_ROOT GO100_RELEASE_WORKTREE_KEEP
@@ -5211,7 +5211,7 @@ go100_deploy_call() {
         *) return 3 ;;
     esac
     case "${_go100_release_scope:-}" in
-        api_only|background_only|full) export GO100_RELEASE_SCOPE="$_go100_release_scope" ;;
+        api_only|background_only|full|card119_only) export GO100_RELEASE_SCOPE="$_go100_release_scope" ;;
         "") ;;
         *) return 3 ;;
     esac
@@ -5401,33 +5401,83 @@ go100_remote_api_restart() {
     return 0
 }
 
-# GO100 지시서는 실행하지 않고 줄 첫머리의 범위 선언만 읽는다.
-go100_release_units_from_instruction() {
-    local _line _value _units=""
-    while IFS= read -r _line || [[ -n "$_line" ]]; do
-        if [[ "$_line" =~ ^GO100_RELEASE_TRADING_UNITS[=:][[:space:]]*(.*)$ ]]; then
-            _value="${BASH_REMATCH[1]}"
-            _value="${_value%"${_value##*[![:space:]]}"}"
-            case "$_value" in all|card119|none) ;; *) return 1 ;; esac
-            [[ -z "$_units" || "$_units" == "$_value" ]] || return 1
-            _units="$_value"
+# DEPLOY_ONLY 와 같은 첫 20개 물리 줄에서 GO100 메타데이터를 읽는다.
+go100_instruction_header() {
+    local _line _number=0 _fence="" _marker
+    local _fence_pattern='^[[:space:]]*(`{3,}|~{3,})(.*)$'
+    while (( _number < 20 )) && IFS= read -r _line; do
+        _number=$((_number + 1))
+        if [[ "$_line" =~ $_fence_pattern ]]; then
+            _marker="${BASH_REMATCH[1]}"
+            if [[ -z "$_fence" ]]; then
+                _fence="$_marker"
+            elif [[ "${_marker:0:1}" == "${_fence:0:1}" && "${BASH_REMATCH[2]}" =~ ^[[:space:]]*$ ]] &&
+                 (( ${#_marker} >= ${#_fence} )); then
+                _fence=""
+            fi
+            continue
         fi
-    done <<< "${1:-}"
-    printf '%s' "$_units"
+        [[ -z "$_fence" ]] || continue
+        [[ "$_line" =~ ^[[:space:]]*#{2,6}[[:space:]] ]] && break
+        printf '%s\n' "$_line"
+    done <<< "$1"
+    return 0
+}
+
+# KEY: 값 단독 줄만 선언으로 인정한다. 미지정은 빈 값, 잘못된 선언은 stderr 로 설명한다.
+go100_release_header_value() {
+    local _instruction="$1" _key="$2" _allowed="$3" _line _value _selected=""
+    local _pattern="^[[:space:]]*${_key}[[:space:]]*:[[:space:]]*([^[:space:]]*)[[:space:]]*$"
+    while IFS= read -r _line; do
+        [[ "$_line" =~ $_pattern ]] || continue
+        _value="${BASH_REMATCH[1]}"
+        if ! [[ "$_value" =~ ^(${_allowed})$ ]]; then
+            printf '%s 값 %q 오류 (허용값 %s)\n' "$_key" "$_value" "${_allowed//|/, }" >&2
+            return 1
+        fi
+        if [[ -n "$_selected" && "$_selected" != "$_value" ]]; then
+            printf '%s 값 %q / %q 충돌 (허용값 %s)\n' "$_key" "$_selected" "$_value" "${_allowed//|/, }" >&2
+            return 1
+        fi
+        _selected="$_value"
+    done < <(go100_instruction_header "$_instruction")
+    printf '%s' "$_selected"
+}
+
+go100_release_units_from_instruction() {
+    go100_release_header_value "${1:-}" GO100_RELEASE_TRADING_UNITS 'all|card119|none'
 }
 
 go100_release_scope_from_instruction() {
-    local _line _value _units=""
-    while IFS= read -r _line || [[ -n "$_line" ]]; do
-        if [[ "$_line" =~ ^GO100_RELEASE_SCOPE[=:][[:space:]]*(.*)$ ]]; then
-            _value="${BASH_REMATCH[1]}"
-            _value="${_value%"${_value##*[![:space:]]}"}"
-            case "$_value" in api_only|background_only|full) ;; *) return 1 ;; esac
-            [[ -z "$_units" || "$_units" == "$_value" ]] || return 1
-            _units="$_value"
-        fi
-    done <<< "${1:-}"
-    printf '%s' "$_units"
+    go100_release_header_value "${1:-}" GO100_RELEASE_SCOPE 'api_only|background_only|full|card119_only'
+}
+
+go100_release_combo_valid() {
+    case "$1" in
+        card119_only) [[ "$2" == card119 ]] ;;
+        ""|full) return 0 ;;
+        *) [[ "$2" != card119 ]] ;;
+    esac
+}
+
+go100_validate_release_instruction() {
+    local _job_id="$1" _session_id="$2" _instruction="$3" _scope _units
+    local -n _units_out="$4" _scope_out="$5"
+    if ! _units=$(go100_release_units_from_instruction "$_instruction" 2>&1); then
+        _fail_job "$_job_id" "$_session_id" "invalid_go100_release_units" "$_units"
+        return 1
+    fi
+    if ! _scope=$(go100_release_scope_from_instruction "$_instruction" 2>&1); then
+        _fail_job "$_job_id" "$_session_id" "invalid_go100_release_scope" "$_scope"
+        return 1
+    fi
+    if ! go100_release_combo_valid "$_scope" "$_units"; then
+        _fail_job "$_job_id" "$_session_id" "invalid_go100_release_combo" \
+            "GO100 scope=${_scope:-미지정}, units=${_units:-미지정} 조합 오류. card119_only는 card119가 필수이며, card119는 scope 미지정, full, card119_only에서만 허용됩니다."
+        return 1
+    fi
+    _units_out="$_units"
+    _scope_out="$_scope"
 }
 
 # 운영 작업트리는 읽기만 한다. 기대 blob 은 작업 호스트의 릴리스 SHA 객체에서 구한다.
@@ -5435,8 +5485,8 @@ go100_release_scope_from_instruction() {
 go100_remote_queue_release() {
     local _repo="$1" _sha="$2" _expected="$3" _units="${4:-}" _scope="${5:-}" _actual="" _script="$1/deploy-go100.sh"
     case "$_units" in ""|all|card119|none) ;; *) return 3 ;; esac
-    case "$_scope" in ""|api_only|background_only|full) ;; *) return 3 ;; esac
-    [[ -z "$_scope" || "$_scope" == full || "$_units" != card119 ]] || return 3
+    case "$_scope" in ""|api_only|background_only|full|card119_only) ;; *) return 3 ;; esac
+    go100_release_combo_valid "$_scope" "$_units" || return 3
     [[ "$_sha" =~ ^[0-9a-f]{40}$ && "$_expected" =~ ^[0-9a-f]{40}$ ]] || return 3
     [[ -f "$_script" && ! -L "$_script" && -x "$_script" ]] || return 4
     _actual=$(git -C "$_repo" hash-object --no-filters -- "$_script") || return 4
@@ -5457,8 +5507,8 @@ go100_remote_queue_release() {
 go100_queue_backend_release() {
     local _sha="$1" _source_repo="$2" _units="${3:-}" _scope="${4:-}" _expected="" _rc=0 _reason=""
     case "$_units" in ""|all|card119|none) ;; *) return 3 ;; esac
-    case "$_scope" in ""|api_only|background_only|full) ;; *) return 3 ;; esac
-    [[ -z "$_scope" || "$_scope" == full || "$_units" != card119 ]] || return 3
+    case "$_scope" in ""|api_only|background_only|full|card119_only) ;; *) return 3 ;; esac
+    go100_release_combo_valid "$_scope" "$_units" || return 3
     GO100_RELEASE_QUEUE_LABEL="go100-api:release_queue_unavailable"
     if [[ "$_sha" =~ ^[0-9a-f]{40}$ ]]; then
         _expected=$(git -C "$_source_repo" rev-parse "${_sha}:deploy-go100.sh" 2>/dev/null) || _rc=$?
@@ -5633,21 +5683,16 @@ mark_codex_account_revoked() {
 pre_validate() {
     local job_id="$1" project="$2" session_id="$3"
     local instruction="${4:-}"
-    if [[ "$project" == "GO100" ]] && ! go100_release_units_from_instruction "$instruction" >/dev/null; then
-        _fail_job "$job_id" "$session_id" "invalid_go100_release_units" "GO100 릴리스 범위가 잘못되었거나 충돌합니다"
-        return 1
-    fi
     if [[ "$project" == "GO100" ]]; then
-        local _scope _units
-        if ! _scope=$(go100_release_scope_from_instruction "$instruction"); then
-            _fail_job "$job_id" "$session_id" "invalid_go100_release_scope" "GO100 release scope 값이 잘못되었거나 충돌합니다"
+        local _header _validated_units _validated_scope
+        _header=$(go100_instruction_header "$instruction")
+        if ! is_deploy_only_instruction "$_header" &&
+            grep -qE '^[[:space:]]*CEO_APPROVED_DEPLOYMENT[[:space:]]*:[[:space:]]*true[[:space:]]*$' <<< "$_header"; then
+            _fail_job "$job_id" "$session_id" "deploy_requires_deploy_only_header" \
+                "GO100 릴리스 작업은 DEPLOY_ONLY: true 헤더로 재제출하세요."
             return 1
         fi
-        _units=$(go100_release_units_from_instruction "$instruction") || return 1
-        if [[ -n "$_scope" && "$_scope" != full && "$_units" == card119 ]]; then
-            _fail_job "$job_id" "$session_id" "invalid_go100_release_combo" "GO100 scope 와 card119 조합이 모순입니다"
-            return 1
-        fi
+        go100_validate_release_instruction "$job_id" "$session_id" "$instruction" _validated_units _validated_scope || return 1
     fi
     local workdir
     if ! workdir=$(resolve_project_workdir "$project" "$instruction"); then
@@ -9826,8 +9871,49 @@ aads_live_slot_snapshot() {
 
 # A remote ancestor is complete only if the routed API is serving a certified
 # release that contains it.  A successful push alone says nothing about deploy.
+dashboard_approved_sha_is_live() {
+    local repo="$1" approved_sha="$2" job_id="${3:-}"
+    local row sha failed route route_after container info running img tag live_sha release_sha rc
+    # The delimiter distinguishes an empty success set from a failed DB query.
+    row=$(db_exec "SELECT COALESCE((SELECT release_sha FROM deploy_runs WHERE project='AADS' AND component='dashboard' AND target_env='production' AND status='success' ORDER BY id DESC LIMIT 1), '') || '|' || CASE WHEN EXISTS (SELECT 1 FROM deploy_runs WHERE project='AADS' AND component='dashboard' AND target_env='production' AND status='failed') THEN 't' ELSE 'f' END;" 2>/dev/null) || return 2
+    IFS='|' read -r sha failed <<< "$row"
+    [[ "$failed" == t || "$failed" == f ]] || return 2
+    route=$(dashboard_live_route) || return 2
+    case "$route" in 3100) container=aads-dashboard ;; 3101) container=aads-dashboard-green ;; *) return 2 ;; esac
+    info=$(timeout 5 docker inspect --format '{{.State.Running}}|{{.Config.Image}}' "$container" 2>/dev/null) || return 2
+    IFS='|' read -r running img <<< "$info"
+    [[ "$running" == true && "$img" =~ ^aads-dashboard:([0-9a-f]{7,40})$ ]] || return 2
+    tag="${BASH_REMATCH[1]}"
+    live_sha=$(git -C "$repo" rev-parse --verify "${tag}^{commit}" 2>/dev/null) || return 2
+    route_after=$(dashboard_live_route) || return 2
+    [[ "$route" == "$route_after" ]] || return 2
+    if [[ -n "$sha" ]]; then
+        [[ "$sha" =~ ^[0-9a-f]{7,40}$ ]] || return 2
+        release_sha=$(git -C "$repo" rev-parse --verify "${sha}^{commit}" 2>/dev/null) || return 2
+        [[ "$release_sha" == "$live_sha" ]] || return 2
+    else
+        [[ "$failed" == t ]] || return 2
+        [[ -z "$job_id" ]] || record_runner_event "$job_id" "dashboard_live_evidence" "info" "deploying" "" "" "" "" "{\"source\":\"running_container_failed_runs_only\",\"container\":\"${container}\",\"live_sha\":\"${live_sha}\"}"
+    fi
+    git -C "$repo" rev-parse --verify "${approved_sha}^{commit}" >/dev/null 2>&1 || return 2
+    git -C "$repo" merge-base --is-ancestor "$approved_sha" "$live_sha" 2>/dev/null && return 0
+    rc=$?
+    [[ "$rc" == 1 ]] && return 1
+    return 2
+}
+
+dashboard_live_route() {
+    local config="${AADS_DASHBOARD_NGINX_UPSTREAM:-/etc/nginx/conf.d/aads-upstream.conf}"
+    [[ -r "$config" ]] || return 1
+    awk '/^[[:space:]]*upstream[[:space:]]+aads_dashboard[[:space:]]*\{/ { in_block=1; next } in_block && /^[[:space:]]*\}/ { in_block=0 } in_block && /^[[:space:]]*server[[:space:]]+127\.0\.0\.1:310[01][[:space:]]/ && $0 !~ /[[:space:]](backup|down)[[:space:];]/ { if (match($0, /127\.0\.0\.1:310[01]/)) { p=substr($0, RSTART+10, 4); n++ } } END { if (n == 1) print p; else exit 1 }' "$config"
+}
+
 approved_sha_is_live() {
     local repo="$1" approved_sha="$2" state_dir="$3"
+    if [[ "${state_dir%/}" == */aads-dashboard || "${repo%/}" == */aads-dashboard ]]; then
+        dashboard_approved_sha_is_live "$repo" "$approved_sha" "${4:-}"
+        return $?
+    fi
     local release_row="" release_sha="" release_digest="" release_port=""
     local resolved_sha="" active_port="" active_container="" active_digest="" live_slot="" active_id="" active_img=""
     release_row=$(db_exec "SELECT release_sha || '|' || image_digest || '|' || current_slot
@@ -9851,6 +9937,8 @@ already_present_decision() {
     local instruction="${1:-}" live="${2:-no}"
     if [[ "$live" == "yes" ]]; then
         echo done
+    elif [[ "$live" == "unknown" ]]; then
+        echo fail
     elif is_deploy_only_instruction "$instruction"; then
         echo proceed
     else
@@ -10386,24 +10474,9 @@ deploy_job() {
     _job_instruction=$(get_job_instruction "$job_id")
     local _go100_release_units="" _go100_release_scope=""
     if [[ "$project" == "GO100" ]]; then
-        if ! _go100_release_units=$(go100_release_units_from_instruction "$_job_instruction"); then
-            _fail_job "$job_id" "$session_id" "invalid_go100_release_units" "GO100 릴리스 범위가 잘못되었거나 충돌합니다"
-            return 1
-        fi
+        go100_validate_release_instruction "$job_id" "$session_id" "$_job_instruction" \
+            _go100_release_units _go100_release_scope || return 1
     fi
-    if [[ "$project" == "GO100" ]]; then
-        local _scope _units
-        if ! _scope=$(go100_release_scope_from_instruction "$_job_instruction"); then
-            _fail_job "$job_id" "$session_id" "invalid_go100_release_scope" "GO100 release scope 값이 잘못되었거나 충돌합니다"
-            return 1
-        fi
-        _units=$(go100_release_units_from_instruction "$_job_instruction") || return 1
-        if [[ -n "$_scope" && "$_scope" != full && "$_units" == card119 ]]; then
-            _fail_job "$job_id" "$session_id" "invalid_go100_release_combo" "GO100 scope 와 card119 조합이 모순입니다"
-            return 1
-        fi
-    fi
-    _go100_release_scope="${_scope:-}"
     local workdir
     if ! workdir=$(resolve_project_workdir "$project" "$_job_instruction"); then
         fail_invalid_aads_target "$job_id" "$session_id"
@@ -10617,13 +10690,16 @@ deploy_job() {
     if [[ "$project" == "AADS" && "$push_state" == "already_present" ]]; then
         already_present_remote_sha=$(git -C "$worktree_dir" ls-remote origin refs/heads/main 2>/dev/null | awk 'NR==1 {print $1}') || already_present_remote_sha=""
     fi
-    local _ap_diverged="false" _ap_decision="" _ap_live="no" _ap_instruction="" _ap_deploy_only_proceed="false"
+    local _ap_diverged="false" _ap_decision="" _ap_live="no" _ap_instruction="" _ap_deploy_only_proceed="false" _ap_live_rc=0
     if [[ "$project" == "AADS" && "$push_state" == "already_present" \
         && "$already_present_remote_sha" != "$expected_sha" \
         && "$already_present_remote_sha" =~ ^[0-9a-f]{40}$ ]]; then
         _ap_diverged="true"
         _ap_instruction=$(read_job_instruction_strict "$job_id") || _ap_instruction=""
-        approved_sha_is_live "$worktree_dir" "$expected_sha" "$main_workdir" && _ap_live="yes"
+        approved_sha_is_live "$worktree_dir" "$expected_sha" "$main_workdir" "$job_id" && _ap_live="yes" || _ap_live_rc=$?
+        if [[ "${main_workdir%/}" == */aads-dashboard && "$_ap_live_rc" -eq 2 ]]; then
+            _ap_live="unknown"
+        fi
         _ap_decision=$(already_present_decision "$_ap_instruction" "$_ap_live")
         if [[ "$_ap_decision" == "proceed" ]]; then
             # DEPLOY_ONLY 는 승인 SHA 가 정의상 origin 에 있다 — 미반영이면 실패가 아니라 배포 대상이다.
