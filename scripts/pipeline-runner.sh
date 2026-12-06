@@ -3273,8 +3273,9 @@ instruction_forbids_deploy() {
     local LC_ALL=C.UTF-8
     local text="$1" lowered="" scrubbed="" line="" clause="" rest="" gap="" trigger="" sep="" nl=$'\n'
     # 릴리스 잡 예외. is_deploy_only_instruction 과 같은 규칙(앞 20줄, 줄 시작, 대소문자 구분)을 쓴다 — 한쪽만 고치지 마라.
-    local rel_n=0 rel_line="" rel_low="" rel_deploy_only=0 rel_conflict=0
+    local rel_n=0 rel_line="" rel_low="" rel_deploy_only=0 rel_conflict=0 rel_stop=0
     local re_rel_deploy_only='^[[:space:]]*DEPLOY_ONLY[[:space:]]*:[[:space:]]*true([^[:alnum:]_]|$)'
+    local re_rel_stop='^[[:space:]>*#-]*(no_auto_deploy|stop_at_awaiting_approval)([[:space:]]*:[[:space:]]*(true|yes|1|on))?[[:space:]]*$'
     # push_only 는 `push_only: true` 류 대입이거나 그 줄에 단어 하나만 있을 때만 선언이다.
     # 뒤에 한국어/영어 부정어가 붙은 줄("push_only 아님")은 선언이 아니다(runner.push_only_negation_misread).
     local re_rel_push_decl='^[[:space:]>*#-]*push[_[:space:]-]?only[[:space:]*`]*([:=][[:space:]*`]*(true|yes|1|on)([^[:alnum:]_]|$)|[[:space:][:punct:]]*$)'
@@ -3294,6 +3295,9 @@ instruction_forbids_deploy() {
             rel_deploy_only=1
         fi
         rel_low="${rel_line,,}"
+        if (( rel_n <= 20 )) && [[ "$rel_low" =~ $re_rel_stop ]]; then
+            rel_stop=1
+        fi
         if [[ "$rel_low" =~ $re_policy_decl ]]; then
             local pol_val="${BASH_REMATCH[3]}"
             if [[ "$pol_val" =~ $re_push_until ]]; then
@@ -3318,6 +3322,9 @@ instruction_forbids_deploy() {
     done <<< "$text"
     if (( rel_deploy_only && ! rel_conflict )); then
         return 1
+    fi
+    if (( ! rel_deploy_only && rel_stop )); then
+        return 0
     fi
     # DEPLOY_POLICY가 있으면 기존 게이트의 판정 입력을 선언 관련 줄로만 좁힌다.
     local policy_input="" policy_scan="" policy_line="" has_policy_line=0 has_forbidden_policy=0

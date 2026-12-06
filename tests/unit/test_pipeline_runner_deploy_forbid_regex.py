@@ -58,6 +58,46 @@ def _decide(fn_file: Path, text: str) -> str:
     return proc.stdout.strip()
 
 
+@pytest.fixture(params=SCRIPTS)
+def header_gate_fn(request, tmp_path):
+    fn_file = tmp_path / "fn.sh"
+    fn_file.write_text(
+        "set -eo pipefail\n" + _extract_function(_read_script(request.param), "instruction_forbids_deploy"),
+        encoding="utf-8",
+    )
+    return fn_file
+
+
+@pytest.mark.parametrize("name", ["NO_AUTO_DEPLOY", "STOP_AT_AWAITING_APPROVAL"])
+@pytest.mark.parametrize("value", ["", ": true", ": yes", ": 1", ": on"])
+def test_stop_headers_forbid(header_gate_fn, name, value):
+    assert _decide(header_gate_fn, f"  >*#- {name.lower()}{value.upper()}  ") == "FORBID"
+
+
+@pytest.mark.parametrize("name", ["NO_AUTO_DEPLOY", "STOP_AT_AWAITING_APPROVAL"])
+@pytest.mark.parametrize("value", ["false", "no", "0", "off"])
+def test_disabled_stop_headers_keep_existing_verdict(header_gate_fn, name, value):
+    assert _decide(header_gate_fn, f"{name}: {value}") == "ALLOW"
+
+
+@pytest.mark.parametrize("name", ["NO_AUTO_DEPLOY", "STOP_AT_AWAITING_APPROVAL"])
+def test_stop_headers_scope_and_release_priority(header_gate_fn, name):
+    assert _decide(header_gate_fn, "제목\n" * 19 + name) == "FORBID"
+    assert _decide(header_gate_fn, "제목\n" * 20 + name) == "ALLOW"
+    # 기존 deploy + 않는다 산문 규칙은 NO_AUTO_DEPLOY 문장에 그대로 적용된다.
+    prose_verdict = "FORBID" if name == "NO_AUTO_DEPLOY" else "ALLOW"
+    assert _decide(header_gate_fn, f"본문에서 {name} 를 쓰지 않는다") == prose_verdict
+    assert _decide(header_gate_fn, f"{name}: true 뒤에 설명") == "ALLOW"
+    assert _decide(header_gate_fn, f"DEPLOY_ONLY: true\n{name}") == "ALLOW"
+    assert _decide(header_gate_fn, f"DEPLOY_ONLY: true\n{name}\nPUSH_ONLY: true") == "FORBID"
+
+
+def test_go100_stop_header_combination(header_gate_fn):
+    text = ("WORKER_SCOPE_EXEMPT: a\nNO_AUTO_DEPLOY\nSTOP_AT_AWAITING_APPROVAL\n"
+            "NO_DB_MIGRATION_APPLY\nDEPLOY_POLICY 사유: x")
+    assert _decide(header_gate_fn, text) == "FORBID"
+
+
 @pytest.mark.parametrize(
     "text",
     [
