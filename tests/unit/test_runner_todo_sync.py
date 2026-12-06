@@ -759,6 +759,81 @@ async def test_card_without_runner_ids_matches_prefix_after_decision(db, instruc
         assert row['already_submitted_job_id'] == 'runner-2733ed87'
 
 
+@pytest.mark.parametrize('prefix,instruction', [
+    ('ac820d6f', 'APPROVAL: 대표님 승인 카드 ac820d6f (2026-12-04 KST), GO100 relay 651112ec'),
+    ('a9451611', '## 배경 (대표님 승인 카드 a9451611)'),
+    ('784ccdf6', '배경: 대표님이 운영 동기화 배포(카드 784ccdf6)를 승인했다.'),
+    ('eb0106ef', 'DEPLOY_POLICY: push_only (대표님 승인 카드 eb0106ef, 2026-12-04 16:4x KST: 러너 제출·push 까지)'),
+    ('d5d76baf', 'DEPLOY_POLICY: push_only (사유: 플래그 기본 0. CEO 승인 카드 cb03d95f·d5d76baf, 12-05 09:37 KST)'),
+    ('8e2dc156', 'APPROVAL: CEO 카드 8e2dc156 (2026-12-05 02:37 KST 승인)'),
+    ('4e518739', 'DEPLOY_POLICY: push_only (CEO 승인 카드 4e518739 범위: 러너 제출·push 까지)'),
+    ('41a10ed0', '## 배경 (CEO 승인 2026-12-04, 카드 41a10ed0)'),
+    ('02a8b3ad', 'APPROVAL: 대표 승인 카드 02a8b3ad (12/05 08:33 KST)'),
+    ('ddc23f2e', 'DEPLOY_POLICY_REASON: 대표님 승인 카드 ddc23f2e(2026-12-04 13:0x KST, 범위는 러너 구현과 push까지)'),
+    ('9ccd6369', 'DEPLOY_POLICY_REASON: 대표님 승인 카드 9ccd6369 범위가 push까지. 릴리스 폴더(7914280e8)'),
+    ('3219f4ba', 'DEPLOY_POLICY_REASON: 대표님 승인 범위는 "러너 1회 제출"(카드 3219f4ba, 2026-12-04 KST)'),
+    ('84da7417', 'APPROVAL_CARD: bada86dc·2b9cdab0·84da7417'),
+    ('84da7417', '재현:\n- 인용\nAPPROVAL_CARD_ID: 84da7417'),
+    ('84da7417', '원인:\n- 승인 카드 84da7417\n\n승인 카드 84da7417'),
+    ('84da7417', '승인 카드 84da7417, relay aaaaaaaa 및 commit bbbbbbbb'),
+    ('84da7417', '승인 카드 bada86dc·2b9cdab0·39a746d5 및 카드 84da7417'),
+])
+@run_async
+async def test_card_reference_accepts_operational_directives(db, prefix, instruction):
+    permission = {'id': prefix + '-1234-4321-8234-123456789abc', 'unique_prefix': True,
+                  'decided_at': DECIDED, 'tenant_id': TENANT}
+    db.jobs = [job(instruction=instruction, created_at=DECIDED + timedelta(seconds=1))]
+    result = await sync._card_successor(db, SID, permission, set(), NOW)
+    assert result[None]['job_id'] == 'runner-1234abcd'
+
+
+@pytest.mark.parametrize('historical', [False, True])
+@pytest.mark.parametrize('prefix,instruction', [
+    (prefix, '재현(12/05 10:00 KST): pipeline_runner_submit 카드 3건(bada86dc·2b9cdab0·39a746d5)이 pending 으로 남음. 3건은 session_policy 로 자동승인됨.')
+    for prefix in ('bada86dc', '2b9cdab0', '39a746d5')
+] + [
+    ('39a746d5', '재현(12/06 운영 DB):\n- 승인 카드 39a746d5([P0/S] 진단)의 TODO 가 잘못 연결됐다.'),
+    ('84da7417', 'DEPLOY_POLICY_REASON: bada86dc·2b9cdab0·84da7417'),
+    ('84da7417', '승인 카드 bada86dc, 2b9cdab0 / 84da7417'),
+    ('84da7417', '* 증상: 승인 카드 84da7417'),
+    ('84da7417', '원인:\n- 승인 카드 84da7417'),
+])
+@run_async
+async def test_card_reference_rejects_quoted_evidence(db, prefix, instruction, historical):
+    permission = {'id': prefix + '-1234-4321-8234-123456789abc', 'unique_prefix': True,
+                  'decided_at': DECIDED, 'tenant_id': TENANT}
+    db.jobs = [job(job_id='runner-4bf1fe54', instruction=instruction,
+                   created_at=DECIDED + timedelta(seconds=1))]
+    result = await sync._card_successor(db, SID, permission, set(), NOW,
+                                        historical_job='runner-4bf1fe54' if historical else None)
+    assert result == {}
+
+
+@pytest.mark.parametrize('unique_prefix,instruction,expected', [
+    (True, 'TITLE: 카드 18e6235c 후속 검증', True),
+    (False, 'TITLE: 카드 18e6235c 후속 검증', False),
+    (False, 'TITLE: 카드 18e6235c-1234-4321-8234-123456789abc 후속 검증', True),
+    (True, 'TITLE: 카드 x18e6235c 후속 검증', False),
+])
+@run_async
+async def test_historical_card_reference_keeps_token_boundaries(db, unique_prefix, instruction, expected):
+    permission = {'id': '18e6235c-1234-4321-8234-123456789abc', 'unique_prefix': unique_prefix,
+                  'decided_at': DECIDED, 'tenant_id': TENANT}
+    db.jobs = [job(instruction=instruction, created_at=DECIDED + timedelta(seconds=1))]
+    result = await sync._card_successor(db, SID, permission, set(), NOW, historical_job='runner-1234abcd')
+    assert bool(result) is expected
+
+
+@run_async
+async def test_card_with_runner_id_keeps_existing_reference_rules(db):
+    permission = {'id': '84da7417-1234-4321-8234-123456789abc', 'unique_prefix': True,
+                  'decided_at': DECIDED, 'tenant_id': TENANT}
+    db.jobs = [job(job_id='runner-4bf1fe54', instruction='재현: 승인 카드 84da7417',
+                   created_at=DECIDED + timedelta(seconds=1))]
+    result = await sync._card_successor(db, SID, permission, {'runner-1234abcd'}, NOW)
+    assert result['runner-1234abcd']['job_id'] == 'runner-4bf1fe54'
+
+
 @run_async
 async def test_existing_submission_and_prompt(db):
     successor = job()

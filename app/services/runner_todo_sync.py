@@ -148,6 +148,48 @@ async def _save(conn, *, session_id, key, value, title, status, source, metadata
             old['id'], title, status, json.dumps(merged, ensure_ascii=False))
 
 
+def _eligible_card_reference(instruction, card_ref, historical_ref, *, historical):
+    """Match card references outside quoted lists and reproduction sections."""
+    declaration = re.compile(
+        r'^[ \t]*(APPROVAL_CARD|APPROVAL_CARD_ID|APPROVAL|CEO_APPROVAL|DEPLOY_POLICY|'
+        r'DEPLOY_POLICY_REASON|CARD_ID)[ \t]*:', re.IGNORECASE)
+    card_label = re.compile(r'카드[ \t]*(?:ID[ \t]*)?[:#]?[ \t]*\(?[ \t]*$', re.IGNORECASE)
+    hex_token = re.compile(r'(?<![\w-])[0-9a-f]{8}(?![\w-])', re.IGNORECASE)
+    separator = re.compile(r'[·,/\s]+')
+    in_reproduction = False
+    for line in instruction.splitlines():
+        if not line.strip():
+            in_reproduction = False
+            continue
+        key = declaration.match(line)
+        reproduction_line = line.lstrip(' \t-*').startswith(('재현', '원인', '증상'))
+        if reproduction_line and line.rstrip().endswith(':'):
+            in_reproduction = True
+        if not key and (in_reproduction or reproduction_line):
+            continue
+
+        # Only consecutive runs count; unrelated hex tokens elsewhere do not.
+        list_spans = []
+        tokens = list(hex_token.finditer(line))
+        start = 0
+        for index in range(1, len(tokens) + 1):
+            if index < len(tokens) and separator.fullmatch(line[tokens[index - 1].end():tokens[index].start()]):
+                continue
+            if index - start >= 3:
+                list_spans.append((tokens[start].start(), tokens[index - 1].end()))
+            start = index
+
+        old_refs = list(card_ref.finditer(line))
+        for match in historical_ref.finditer(line):
+            if not (key and key.group(1).upper() == 'APPROVAL_CARD') and any(
+                    start <= match.start() and match.end() <= end for start, end in list_spans):
+                continue
+            if (key or historical or ('승인' in line and card_label.search(line[:match.start()]))
+                    or any(ref.start() <= match.start() and ref.end() == match.end() for ref in old_refs)):
+                return True
+    return False
+
+
 async def _card_successor(conn, session_id, permission, ids, evidence_end, *, historical_job=None,
                           allow_card_ref=True, now=None, started_ids=()):
     """Find the latest eligible attempt for each explicitly linked approval target."""
@@ -182,7 +224,10 @@ async def _card_successor(conn, session_id, permission, ids, evidence_end, *, hi
         targets = {roots[parent] for parent in LINK.findall(instruction)
                    if parent in roots and (in_window or parent in started)}
         if not targets and in_window and allow_card_ref and len(ids) <= 1 and (
-            card_ref.search(instruction) or (job_id == historical_job and historical_ref.search(instruction))
+            (ids and (card_ref.search(instruction) or
+                      (job_id == historical_job and historical_ref.search(instruction))))
+            or (not ids and _eligible_card_reference(instruction, card_ref, historical_ref,
+                                                     historical=job_id == historical_job))
         ):
             targets = ids or {None}
         if len(targets) != 1:
