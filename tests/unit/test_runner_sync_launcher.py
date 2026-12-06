@@ -24,6 +24,7 @@ SYNC = ROOT / "scripts" / "sync_pipeline_runner_remote.sh"
 # 런처가 export 하는 파일(런처의 REQUIRED_FILES + 유닛 파일 글롭)
 SUPPORT_FILES = [
     "scripts/sync_pipeline_runner_remote.sh",
+    "scripts/runner_hold_gate.sh",
     "scripts/runner_busy_lib.sh",
     "scripts/claude_model_contract.py",
     "scripts/runner_cli_usage.py",
@@ -227,6 +228,24 @@ def _need_tools():
     for tool in ("bash", "git", "flock", "tar", "timeout"):
         if shutil.which(tool) is None:
             pytest.skip(f"{tool} 미설치 환경")
+
+
+def test_launcher_exports_every_shell_file_sourced_by_sync_script():
+    launcher_text = LAUNCHER.read_text(encoding="utf-8")
+    required_block = re.search(r"(?ms)^REQUIRED_FILES=\(\s*(.*?)^\)", launcher_text)
+    assert required_block, "REQUIRED_FILES array not found"
+    required_files = set(re.findall(r"(?m)^\s*(scripts/[^\s]+\.sh)\s*$", required_block.group(1)))
+
+    sync_text = SYNC.read_text(encoding="utf-8")
+    sourced_files = {
+        f"scripts/{name}"
+        for name in re.findall(r'^\s*source\s+"\$\{SCRIPT_DIR\}/([^"/]+\.sh)"', sync_text, re.MULTILINE)
+    }
+
+    assert sourced_files <= required_files, (
+        f"sync script sources shell files missing from REQUIRED_FILES: "
+        f"{sorted(sourced_files - required_files)}"
+    )
 
 
 def test_installs_origin_main_not_the_dirty_stale_shared_checkout(tmp_path):

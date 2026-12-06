@@ -40,6 +40,7 @@ REQUIRED_FILES=(
     scripts/pipeline-runner.sh
     scripts/claude_model_contract.py
     scripts/sync_pipeline_runner_remote.sh
+    scripts/runner_hold_gate.sh
     scripts/runner_busy_lib.sh
     scripts/runner_cli_usage.py
     scripts/runner_handover_write.py
