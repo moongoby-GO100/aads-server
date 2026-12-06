@@ -1,0 +1,29 @@
+{
+  "version": "m18-ko-v1",
+  "project": "AADS",
+  "visibility": "shared-file-documents",
+  "selection": "검색 전에 저장소의 파일 색인 대상 문서에서 해당 질문에 직접 답하는 절을 골랐다. 운영 검색 결과를 선정에 사용하지 않았다.",
+  "documents": {
+    "D01": ["reports/20261003_doc_search_tenant_guard_RESULT.md", "9fc6ccc2e780a21ae433a7b0afef97bd98b08012d28c5855248bd9780bc69d03"],
+    "D02": ["reports/20261002_doc_search_canonical_include_RESULT.md", "031e8182ad5a06fc0ac8c2b694b0f2b010984bb907860ac1f32316686df0fec1"],
+    "D03": ["docs/reports/20261014_AADS_목업검토_백엔드_통합테스트_증거와_PRD_M01-M18_계약갭.md", "714d4e77afec02c1f41834236eaa9dd7aa2a3bce290d5517d31962109a56769f"],
+    "D04": ["docs/prd/20261130_목업_필수_제출_승인_요구사항_명확화_rdoc-mockup-review-prd.md", "b1c51b85e507a7afa6058671f7f1bf080b7b90db90e725f9c6c19b71b0f9ad3f"],
+    "D05": ["docs/specs/goal-retry-accounting/20261014_AADS_재작업한도회계_개선수용기준명세.md", "fa1def2dc0498e639f526a8a3d4d10d79c9f18ecf5660e8b945e6d65f2718529"],
+    "D06": ["docs/reports/goal-retry-accounting/20261014_AADS_재작업후보소진_실행횟수오표시_진단보고.md", "e3bfb3c2fe970e3a67994ac888ce52b15714d3c99f3e6ea34f2cfeebef666eac"],
+    "D07": ["docs/specs/rdoc-storage-rule/20261201_AADS_문서_저장_규칙_효력구분_개정판-rdoc-storage-rule-spec.md", "cf5c0d50115af6faee3f9d94849b2775e3420e27fa471405133d30f2dfb7fa19"],
+    "D08": ["docs/plans/20261130_목업_필수_제출_승인_기획_rdoc-mockup-review-plan.md", "9cb464013c8f4bb40a0d4dedc78839c0dc5235c9968298dc93d3c3a793483e4b"],
+    "D09": ["docs/operations/BLUEGREEN_RELEASE_GATES.md", "b7886cfaf4d1e380ae0434b2317754120cd5407641d102405bf369d6cbb2bccf"]
+  },
+  "queries": [
+    {"id": "Q01", "query": "정본 자료가 검색 색인에 들어왔는데 다른 조직에서도 보일 수 있다고 판단한 초기 근거가 무엇인가요?", "relevant": {"D02": "테넌트 경계 판정"}},
+    {"id": "Q02", "query": "문서 읽기 권한을 회수하면 색인을 다시 만들기 전에도 검색에서 사라지나요?", "relevant": {"D01": "가시성 규칙"}},
+    {"id": "Q03", "query": "정본 문서를 내용 검색에 포함한 뒤 조직별 가시성을 어떻게 보강했나요?", "relevant": {"D01": "가시성 규칙", "D02": "보안 / 테넌트 경계"}},
+    {"id": "Q04", "query": "같은 목업 수정 요청을 재전송하면 수정 이벤트가 또 쌓여야 하나요?", "relevant": {"D03": "3.1 change-intake 재전송", "D04": "AC-M18"}},
+    {"id": "Q05", "query": "재작업 순번을 기다리거나 승인만 받은 경우 실제 실행 한도를 차감하나요?", "relevant": {"D05": "목표 동작 4"}},
+    {"id": "Q06", "query": "종결된 실패 작업 ID가 자동 재작업 지시에 들어 있으면 배달 과정에서 왜 생략되나요?", "relevant": {"D05": "목표 동작 8", "D06": "2.6 원인 C"}},
+    {"id": "Q07", "query": "문서 제목과 저장 파일 이름에 쓰는 언어는 어떻게 정하고 문서 키는 어디에 쓰나요?", "relevant": {"D07": "이번 판본의 규범 효력과 변경 허용 목록 N-1"}},
+    {"id": "Q08", "query": "목업 미제출을 막는 기능을 되돌려도 이전 승인 기록과 기존 승인 동선은 남나요?", "relevant": {"D08": "롤백"}},
+    {"id": "Q09", "query": "정본 문서를 등록할 때 어떤 작업에서 만들었는지와 이번 변경 이유는 어떤 항목에 남기나요?", "relevant": {"D07": "AC-REGISTER-1 및 변경 허용 목록 N-3"}},
+    {"id": "Q10", "query": "API 전환 직후 라우팅 상태를 확인할 때 상류 잠금은 언제 잡고 언제 풀어야 하나요?", "relevant": {"D09": "Required sequence 4"}}
+  ]
+}
