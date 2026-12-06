@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
+from app.core.ssh_options import run_ssh
 from app.services import mockup_gate_rules as _mockup_rules
 from app.services.tool_registry import (
     CLEAR_SITE_SESSION_DESCRIPTION,
@@ -3263,15 +3264,13 @@ async def _run_remote_command_core(project: str, command: str) -> Any:
         workdir = get_workdir("AADS") or "/root"
         full_cmd = f"cd {shlex.quote(workdir)} && {command}"
         try:
-            proc = await asyncio.create_subprocess_exec(
-                "ssh", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=no",
-                "root@host.docker.internal", full_cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+            proc = await run_ssh(
+                ["-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=no",
+                 "root@host.docker.internal", full_cmd],
+                timeout=_SSH_CMD_TIMEOUT,
             )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=_SSH_CMD_TIMEOUT)
-            out = stdout.decode("utf-8", errors="replace")
-            err_out = stderr.decode("utf-8", errors="replace")
+            out = proc.stdout.decode("utf-8", errors="replace")
+            err_out = proc.stderr.decode("utf-8", errors="replace")
             if len(out.encode("utf-8")) > _SSH_MAX_RESULT_BYTES:
                 out = out[:_SSH_MAX_RESULT_BYTES] + "\n...(50KB 초과, 잘림)"
             result_parts = [f"[AADS 명령 실행 — exit={proc.returncode}]", f"$ {command}"]
@@ -3285,21 +3284,7 @@ async def _run_remote_command_core(project: str, command: str) -> Any:
                 "text": "\n".join(result_parts),
             }
         except asyncio.TimeoutError:
-            # 좀비 SSH 프로세스 방지 — 타임아웃 시 즉시 kill
-            try:
-                proc.kill()
-                await proc.wait()
-            except Exception:
-                pass
             return f"[ERROR] AADS 호스트 명령 타임아웃 ({_SSH_CMD_TIMEOUT}초)"
-        except asyncio.CancelledError:
-            # MCP 브릿지 타임아웃으로 취소된 경우에도 프로세스 정리
-            try:
-                proc.kill()
-                await proc.wait()
-            except Exception:
-                pass
-            raise
         except Exception as e:
             return f"[ERROR] AADS 호스트 명령 실행 실패: {e}"
 
@@ -3320,16 +3305,13 @@ async def _run_remote_command_core(project: str, command: str) -> Any:
     )
 
     try:
-        proc = await asyncio.create_subprocess_exec(
-            "ssh", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=no",
-            "-p", ssh_port,
-            f"root@{server}", full_cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        proc = await run_ssh(
+            ["-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=no",
+             "-p", ssh_port, f"root@{server}", full_cmd],
+            timeout=_SSH_CMD_TIMEOUT,
         )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=_SSH_CMD_TIMEOUT)
-        out = stdout.decode("utf-8", errors="replace")
-        err_out = stderr.decode("utf-8", errors="replace")
+        out = proc.stdout.decode("utf-8", errors="replace")
+        err_out = proc.stderr.decode("utf-8", errors="replace")
 
         # 결과 크기 제한
         if len(out.encode("utf-8")) > _SSH_MAX_RESULT_BYTES:
@@ -3354,19 +3336,7 @@ async def _run_remote_command_core(project: str, command: str) -> Any:
         }
 
     except asyncio.TimeoutError:
-        try:
-            proc.kill()
-            await proc.wait()
-        except Exception:
-            pass
         return f"[ERROR] SSH 명령 타임아웃 ({_SSH_CMD_TIMEOUT}초): {server}"
-    except asyncio.CancelledError:
-        try:
-            proc.kill()
-            await proc.wait()
-        except Exception:
-            pass
-        raise
     except Exception as e:
         return f"[ERROR] SSH 명령 실행 실패: {e}"
 

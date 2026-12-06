@@ -12,6 +12,7 @@ from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, List, Optional
 import structlog
 import asyncpg
+from app.core.ssh_options import ssh_mux_opts
 from app.services.server_registry import get_server_config, get_server_host, is_health_monitored
 
 logger = structlog.get_logger()
@@ -107,7 +108,8 @@ async def _run_local_cmd(cmd: str, timeout: float = 5.0) -> str:
 async def _run_ssh_cmd(server_key: str, cmd: str, timeout: float = 5.0) -> str:
     """SSH 명령 실행. 실패 시 빈 문자열."""
     ip = SSH_SERVERS.get(server_key, server_key)
-    ssh_cmd = f"ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=no root@{ip} {repr(cmd)}"
+    ssh_prefix = shlex.join(["ssh", *ssh_mux_opts()])
+    ssh_cmd = f"{ssh_prefix} -o ConnectTimeout=5 -o StrictHostKeyChecking=no root@{ip} {repr(cmd)}"
     return await _run_local_cmd(ssh_cmd, timeout=timeout)
 
 

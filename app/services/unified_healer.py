@@ -14,12 +14,15 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shlex
 import subprocess
 import time
 from datetime import datetime, timezone
 from typing import Optional
 
 import structlog
+
+from app.core.ssh_options import run_ssh, ssh_mux_opts
 
 logger = structlog.get_logger("unified_healer")
 
@@ -329,6 +332,8 @@ _SERVER_ALIASES = {
 _SSH_KEY_HINTS = {
     "cafe24_114": "/root/.ssh/id_ed25519_newtalk",
 }
+_LOCAL_SSH_SERVERS = {"contabo116", "68"}
+_SSH_COMMAND_TIMEOUT = 120
 
 
 async def _resolve_server(target_server: str) -> dict:
@@ -366,11 +371,22 @@ async def _resolve_server(target_server: str) -> dict:
     return info
 
 
+def _healer_ssh_args(target_server: str, info: dict) -> tuple[list[str], bool]:
+    options = ["-o", "StrictHostKeyChecking=no"]
+    if target_server in _LOCAL_SSH_SERVERS:
+        return [*options, "-o", "ConnectTimeout=5", "root@localhost"], True
+
+    key = _SSH_KEY_HINTS.get(_SERVER_ALIASES.get(target_server, target_server), "")
+    key_args = ["-i", key] if key and os.path.exists(key) else []
+    # %C does not distinguish identity files.
+    return [*key_args, *options, "-o", "ConnectTimeout=10", f"{info.get('user', 'root')}@{info['ip']}"], not key_args
+
+
 async def _execute_command(command: str, target_server: str = "contabo116") -> dict:
     """명령 실행. contabo116 docker 명령은 Unix Socket API로, 그 외=SSH."""
     command = _redirect_aads_core_restart(command, target_server)
     try:
-        if target_server in {"contabo116", "68"}:
+        if target_server in _LOCAL_SSH_SERVERS:
             # docker 명령은 Docker Engine API로 직접 실행
             if command.strip().startswith("docker "):
                 action, container = _parse_docker_command(command)
@@ -386,13 +402,15 @@ async def _execute_command(command: str, target_server: str = "contabo116") -> d
 
             # systemctl, supervisorctl 등은 호스트에서 실행 불가 → SSH로 fallback
             # contabo116 자신에게 SSH (localhost)
-            ssh_cmd = f'ssh -o StrictHostKeyChecking=no -o ConnectTimeout=5 root@localhost "{command}"'
+            args, multiplex = _healer_ssh_args(target_server, {})
+            ssh_prefix = shlex.join(["ssh", *(ssh_mux_opts() if multiplex else []), *args])
+            ssh_cmd = f'{ssh_prefix} "{command}"'
             proc = await asyncio.create_subprocess_shell(
                 ssh_cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=_SSH_COMMAND_TIMEOUT)
             return {
                 "success": proc.returncode == 0,
                 "output": (stdout.decode()[:500] + stderr.decode()[:500]).strip(),
@@ -413,27 +431,21 @@ async def _execute_command(command: str, target_server: str = "contabo116") -> d
                     "output": f"server_registry 에 '{target_server}' 가 없다",
                 }
 
-            user = info.get("user", "root")
-            key = _SSH_KEY_HINTS.get(
-                _SERVER_ALIASES.get(target_server, target_server), ""
-            )
-            key_opt = f"-i {key} " if key and os.path.exists(key) else ""
-            ssh_cmd = (
-                f'ssh {key_opt}-o StrictHostKeyChecking=no -o ConnectTimeout=10 '
-                f'{user}@{host} "{command}"'
-            )
+            args, multiplex = _healer_ssh_args(target_server, info)
+            ssh_prefix = shlex.join(["ssh", *(ssh_mux_opts() if multiplex else []), *args])
+            ssh_cmd = f'{ssh_prefix} "{command}"'
             proc = await asyncio.create_subprocess_shell(
                 ssh_cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=_SSH_COMMAND_TIMEOUT)
             return {
                 "success": proc.returncode == 0,
                 "output": (stdout.decode()[:500] + stderr.decode()[:500]).strip(),
             }
     except asyncio.TimeoutError:
-        return {"success": False, "output": "Command timed out (120s)"}
+        return {"success": False, "output": f"Command timed out ({_SSH_COMMAND_TIMEOUT}s)"}
     except Exception as e:
         return {"success": False, "output": str(e)[:500]}
 
@@ -544,6 +556,50 @@ async def healing_cycle():
 
 # ── Phase 1: 서비스 헬스체크 ─────────────────────────────────────────────────
 
+async def _check_ssh_batch(server: str, services: list[tuple[int, str]]) -> dict[int, str]:
+    """Collect one exit status per probe in a single SSH session."""
+    marker = "AADS_HEALTH_STATUS"
+    script = ["command -v timeout >/dev/null 2>&1 || exit 1"]
+    for index, (_, command) in enumerate(services):
+        script.extend((
+            "rc=0",
+            f'timeout -k 1 {_SSH_COMMAND_TIMEOUT} "${{SHELL:-/bin/sh}}" -c {shlex.quote(command)} '
+            "</dev/null >/dev/null 2>&1 || rc=$?",
+            f"printf '{marker} {index} %s\\n' \"$rc\"",
+        ))
+
+    try:
+        info = {} if server in _LOCAL_SSH_SERVERS else await _resolve_server(server)
+        if server not in _LOCAL_SSH_SERVERS and not info.get("ip"):
+            return {}
+        args, multiplex = _healer_ssh_args(server, info)
+        result = await run_ssh(
+            [*args, "\n".join(script)],
+            timeout=10 + (_SSH_COMMAND_TIMEOUT + 1) * len(services),
+            multiplex=multiplex,
+        )
+        if result.returncode != 0:
+            return {}
+        records = [
+            line.split() for line in result.stdout.decode(errors="replace").splitlines()
+            if line.startswith(f"{marker} ")
+        ]
+        if len(records) != len(services):
+            return {}
+
+        statuses = {}
+        for index, ((service_id, _), record) in enumerate(zip(services, records)):
+            _, record_index, exit_code = record
+            code = int(exit_code)
+            if record_index != str(index) or not 0 <= code <= 255:
+                return {}
+            statuses[service_id] = "ok" if code == 0 else "fail"
+        return statuses
+    except Exception as exc:
+        logger.debug("service_ssh_batch_failed", server=server, error=str(exc))
+        return {}
+
+
 async def _phase1_service_check(conn):
     """monitored_services 순회 → 상태 체크 → 실패 시 자동복구."""
     rows = await conn.fetch("""
@@ -553,10 +609,34 @@ async def _phase1_service_check(conn):
         WHERE enabled = true
     """)
 
+    groups: dict[tuple[bool, str], list[tuple[int, str]]] = {}
+    group_by_id = {}
+    for svc in rows:
+        target = svc["check_target"]
+        if svc["check_type"] != "ssh_command" or not isinstance(target, str) or not target.strip():
+            continue
+        # Keep commands that rely on the individual path's local shell expansion there.
+        if any(char in target for char in '"$`\\\x00'):
+            continue
+        server = svc["server"]
+        local = server in _LOCAL_SSH_SERVERS
+        if local and (target.strip().startswith("docker ") or _redirect_aads_core_restart(target, server) != target):
+            continue
+        key = (local, _SERVER_ALIASES.get(server, server))
+        service_id = svc["id"]
+        groups.setdefault(key, []).append((service_id, target))
+        group_by_id[service_id] = key
+
+    batch_statuses = {}
     for svc in rows:
         svc_dict = dict(svc)
         service_key = f"{svc['server']}:{svc['service_name']}"
-        status = await _check_service(svc_dict)
+        group = groups.pop(group_by_id.get(svc["id"]), [])
+        if len(group) > 1:
+            batch_statuses.update(await _check_ssh_batch(svc["server"], group))
+        status = batch_statuses.pop(svc["id"], None)
+        if status is None:
+            status = await _check_service(svc_dict)
 
         if status == "ok":
             # 성공: 연속실패 카운트 리셋
