@@ -38,6 +38,7 @@ ARCHIVED_JOB_FIELDS = """job_id,project,status,created_at,row_data->>'instructio
     row_data->>'commit_hash' AS commit_hash,(row_data->>'completed_at')::timestamptz AS completed_at"""
 CARD_FAILURES = {'error', 'review_failed', 'failed', 'rolling_back', 'rolled_back', 'rollback'}
 CARD_CANCELLATIONS = {'rejected', 'rejected_done', 'cancelled'}
+COMPLETED_JOB_STATES = ('done', 'push_only_by_directive')
 VERIFY_ONLY = re.compile(r'^[ \t]*VERIFY_ONLY[ \t]*:[ \t]*true[ \t\r]*$', re.IGNORECASE | re.MULTILINE)
 DEPLOY_REQUEST = re.compile(
     r'^[ \t]*(?:DEPLOY(?:_ONLY)?[ \t]*:[ \t]*true[ \t\r]*$|'
@@ -83,7 +84,7 @@ def state_of(job, jobs, now, *, completed_successor=None):
     phase = job.get('phase')
     state = _job_state(job)
     reason = ''
-    if state in ('done', 'push_only_by_directive'):
+    if state in COMPLETED_JOB_STATES:
         return 'completed', '완료', reason
     if state in ('rejected_done', 'cancelled'):
         return 'skipped', '반려' if state == 'rejected_done' else '취소', state
@@ -116,6 +117,9 @@ async def _save(conn, *, session_id, key, value, title, status, source, metadata
         uuid.UUID(str(session_id)), key, value)
     old = dict(row) if row else None
     merged = _normalize_metadata(old.get('metadata') if old else {})
+    if (source == 'approved_card' and old and old['status'] == 'completed'
+            and merged.get('manual_override') is True):
+        return
     if (preserve_terminal and old and old['status'] in ('completed', 'skipped', 'failed')
             and (scanned_card is None or merged.get('updated_from') == 'todo_write'
                  or any(old[key] != scanned_card[key] for key in ('status', 'updated_at', 'metadata', 'title')))):
@@ -128,6 +132,10 @@ async def _save(conn, *, session_id, key, value, title, status, source, metadata
     if (preserve_manual_terminal and old and old['status'] in ('completed', 'skipped', 'failed')
             and merged.get('updated_from') == 'todo_write'):
         return
+    if scanned_card is not None and 'approval_runner_id' not in metadata:
+        scanned_anchor = _normalize_metadata(scanned_card['metadata']).get('approval_runner_id')
+        if scanned_anchor and merged.get('approval_runner_id') == scanned_anchor:
+            merged.pop('approval_runner_id')
     merged.update(metadata)
     if old and old['status'] != status:
         merged = _append_audit(merged, action='status_change', source='runner_todo_sync',
@@ -536,7 +544,8 @@ async def _legacy_card_outcome(conn, session_id, permission, scope, meta, eviden
     push_only = _card_push_only(permission, scope)
     verify_only = bool(VERIFY_ONLY.search(text) and not DEPLOY_REQUEST.search(text))
     approve_job = tool == 'pipeline_runner_approve' and not retry
-    anchor = meta.get('approval_runner_id') or historical_job
+    saved_anchor = meta.get('approval_runner_id')
+    anchor = saved_anchor or historical_job
     jobs = {}
     if not retry and tool != 'pipeline_runner_submit':
         decided_at = permission['decided_at']
@@ -547,6 +556,13 @@ async def _legacy_card_outcome(conn, session_id, permission, scope, meta, eviden
     successors = await _card_successor(conn, session_id, permission, ids, evidence_end,
                                        historical_job=anchor, allow_card_ref=not approve_job,
                                        now=now, started_ids=jobs)
+    if saved_anchor and not successors and (not isinstance(saved_anchor, str) or saved_anchor not in ids):
+        meta.pop('approval_runner_id')
+        meta.update(_append_audit(meta, action='anchor_revalidate', source='anchor_revalidate',
+                                  detail={'runner_id': saved_anchor}))
+        anchor = historical_job = None
+        successors = await _card_successor(conn, session_id, permission, ids, evidence_end,
+                                           allow_card_ref=not approve_job, now=now, started_ids=jobs)
     if historical_job and historical_job not in ids and not successors:
         jobs = {}
     for target_id, attempt in successors.items():
@@ -623,6 +639,7 @@ async def _handoff_outcome(conn, card, meta, now):
         return None
     scope = _normalize_metadata(row['approval_scope'])
     execution = _normalize_metadata(scope.get('approval_execution'))
+    saved_anchor = meta.get('approval_runner_id')
     decided_at, expires_at = row['decided_at'], row['expires_at']
     evidence_end = min(end for end in (now, expires_at, row['replacement_at']) if end is not None)
     if row['decision'] == 'approved' and decided_at:
@@ -641,7 +658,8 @@ async def _handoff_outcome(conn, card, meta, now):
                                                      historical_job=historical_job)
         if outcome:
             return outcome
-    if card['status'] in ('completed', 'skipped', 'failed'):
+    if (card['status'] in ('completed', 'skipped', 'failed')
+            and (not saved_anchor or 'approval_runner_id' in meta)):
         return None
     if row['replacement']:
         return 'skipped', f"새 카드로 대체됨: {row['replacement']}"
@@ -925,6 +943,7 @@ async def sync_runner_todos(*, lookback_hours=48) -> dict:
             """, SUBMISSION_CLOSURE)
             for card in cards:
                 meta = _normalize_metadata(card['metadata'])
+                saved_anchor = meta.get('approval_runner_id')
                 try:
                     uuid.UUID(meta['card_id'])
                     decided_at = datetime.fromisoformat(meta['decided_at'])
@@ -933,7 +952,9 @@ async def sync_runner_todos(*, lookback_hours=48) -> dict:
                 except (KeyError, TypeError, ValueError, AttributeError):
                     continue
                 outcome = await _handoff_outcome(conn, card, meta, now)
+                anchor_removed = saved_anchor and 'approval_runner_id' not in meta
                 if (outcome and card['status'] == 'completed'
+                        and (not saved_anchor or meta.get('approval_runner_id') == saved_anchor)
                         and str(meta.get('reason') or '').startswith('실행 근거 · ')
                         and outcome[0] == 'in_progress'
                         and re.fullmatch(r'검증 대기 · 작업 runner-[0-9a-f]{8}( · 커밋 [0-9a-f]{40})?'
@@ -944,9 +965,11 @@ async def sync_runner_todos(*, lookback_hours=48) -> dict:
                     status, meta['reason'] = outcome
                     label = {'completed': '완료', 'skipped': '건너뜀', 'failed': '실패',
                              'in_progress': '실행·검증 대기'}[status]
-                elif card['status'] == 'pending':
+                elif card['status'] == 'pending' or anchor_removed:
                     status = 'pending'
                     label = '승인됨·미제출 2h+' if now - decided_at >= timedelta(hours=2) else '승인됨·미제출'
+                    if anchor_removed:
+                        meta['reason'] = ''
                 else:
                     continue
                 await _save(conn, session_id=card['session_id'], key='card_id', value=meta['card_id'],

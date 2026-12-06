@@ -1448,6 +1448,7 @@ class ToolExecutor:
     async def _todo_write(self, inp: Dict[str, Any]) -> Any:
         """Manage the current chat session TODO list from tool-use."""
         from app.services.chat_todo_service import (
+            SystemManagedTodoStatus,
             TODO_ACTIVE_STATUSES,
             TODO_STATUS_COMPLETED,
             TODO_STATUS_FAILED,
@@ -1476,11 +1477,15 @@ class ToolExecutor:
             return {"error": "invalid_action", "allowed": ["list", "create", "start", "complete", "fail", "skip", "update"]}
 
         reason = str(inp.get("reason") or "")[:500]
-        if (action == "complete" or (action in {"update", "create"} and str(inp.get("status") or "").strip() == TODO_STATUS_COMPLETED)) and len(re.sub(r"\s+", "", reason)) < 10:
-            return {
-                "error": "evidence_required",
-                "message": "완료 근거(커밋 SHA·runner id·DB 조회·명령 결과)를 reason 에 적어 다시 호출하라",
-            }
+        requested_status = str(inp.get("status") or "").strip()
+        missing_evidence = (
+            (action == "complete" or (action in {"update", "create"} and requested_status == TODO_STATUS_COMPLETED))
+            and len(re.sub(r"\s+", "", reason)) < 10
+        )
+        evidence_error = {
+            "error": "evidence_required",
+            "message": "완료 근거(커밋 SHA·runner id·DB 조회·명령 결과)를 reason 에 적어 다시 호출하라",
+        }
 
         async def _promote_next_if_needed() -> Optional[Dict[str, Any]]:
             active = await list_todo_items(
@@ -1493,13 +1498,16 @@ class ToolExecutor:
             pending = next((item for item in active if item.get("status") == TODO_STATUS_PENDING), None)
             if not pending:
                 return None
-            return await update_session_todo_item(
-                session_id=session_id,
-                todo_id=str(pending["id"]),
-                status=TODO_STATUS_IN_PROGRESS,
-                metadata={"promoted_by": "todo_write"},
-                source="assistant_tool",
-            )
+            try:
+                return await update_session_todo_item(
+                    session_id=session_id,
+                    todo_id=str(pending["id"]),
+                    status=TODO_STATUS_IN_PROGRESS,
+                    metadata={"promoted_by": "todo_write"},
+                    source="assistant_tool",
+                )
+            except SystemManagedTodoStatus:
+                return None
 
         async def _resolve_target() -> Optional[Dict[str, Any]]:
             todo_id = str(inp.get("todo_id") or "").strip()
@@ -1536,6 +1544,8 @@ class ToolExecutor:
             return {"session_id": session_id, "count": len(items), "items": items[:50]}
 
         if action == "create":
+            if missing_evidence:
+                return evidence_error
             titles = inp.get("titles")
             if not isinstance(titles, list):
                 titles = []
@@ -1545,31 +1555,52 @@ class ToolExecutor:
                 prepared_titles.insert(0, single_title)
             if not prepared_titles:
                 return {"error": "missing_title", "message": "create requires title or titles"}
-            rows = await create_todo_items(
-                session_id=session_id,
-                titles=prepared_titles,
-                source="assistant_tool",
-                metadata={
-                    "created_from": "todo_write",
-                    "reason": reason,
-                },
-            )
-            requested_status = str(inp.get("status") or "").strip()
-            if requested_status and requested_status in TODO_VALID_STATUSES:
-                updated_rows = []
-                for row in rows:
-                    updated = await update_session_todo_item(
-                        session_id=session_id,
-                        todo_id=str(row["id"]),
-                        status=requested_status,
-                        metadata={"status_set_by": "todo_write"},
-                        source="assistant_tool",
-                    )
-                    updated_rows.append(updated or row)
-                rows = updated_rows
+            async def _create(conn=None):
+                return await create_todo_items(
+                    session_id=session_id,
+                    titles=prepared_titles,
+                    source="assistant_tool",
+                    metadata={
+                        "created_from": "todo_write",
+                        "reason": reason,
+                    },
+                    conn=conn,
+                )
+
+            if requested_status in TODO_VALID_STATUSES:
+                from app.core.db_pool import get_pool
+
+                # Creating by title can reuse an existing TODO. Roll back the batch if that TODO rejects the status.
+                try:
+                    async with get_pool().acquire() as conn, conn.transaction():
+                        rows = await _create(conn)
+                        updated_rows = []
+                        for row in rows:
+                            updated = await update_session_todo_item(
+                                session_id=session_id,
+                                todo_id=str(row["id"]),
+                                status=requested_status,
+                                metadata={"status_set_by": "todo_write", "reason": reason},
+                                source="assistant_tool",
+                                conn=conn,
+                            )
+                            updated_rows.append(updated or row)
+                        rows = updated_rows
+                except SystemManagedTodoStatus as exc:
+                    return {"error": "system_managed_status", "message": str(exc)}
+            else:
+                rows = await _create()
             return {"session_id": session_id, "action": action, "count": len(rows), "items": rows}
 
-        target = await _resolve_target()
+        try:
+            target = await _resolve_target()
+        except RuntimeError:
+            # Keep input validation available when TODO lookup is unavailable.
+            if missing_evidence:
+                return evidence_error
+            raise
+        if missing_evidence and (not target or target.get("source") != "approved_card"):
+            return evidence_error
         if not target:
             return {
                 "error": "todo_not_found",
@@ -1579,7 +1610,6 @@ class ToolExecutor:
 
         next_status = status_map.get(action)
         if action == "update":
-            requested_status = str(inp.get("status") or "").strip()
             next_status = requested_status or None
             if next_status and next_status not in TODO_VALID_STATUSES:
                 return {"error": "invalid_status", "allowed": sorted(TODO_VALID_STATUSES)}
@@ -1588,18 +1618,21 @@ class ToolExecutor:
         if action != "update":
             next_title = None
 
-        updated = await update_session_todo_item(
-            session_id=session_id,
-            todo_id=str(target["id"]),
-            status=next_status,
-            title=next_title,
-            metadata={
-                "updated_from": "todo_write",
-                "reason": reason,
-                "action": action,
-            },
-            source="assistant_tool",
-        )
+        try:
+            updated = await update_session_todo_item(
+                session_id=session_id,
+                todo_id=str(target["id"]),
+                status=next_status,
+                title=next_title,
+                metadata={
+                    "updated_from": "todo_write",
+                    "reason": reason,
+                    "action": action,
+                },
+                source="assistant_tool",
+            )
+        except SystemManagedTodoStatus as exc:
+            return {"error": "system_managed_status", "message": str(exc)}
         promoted = None
         if updated and updated.get("status") in TODO_TERMINAL_STATUSES:
             promoted = await _promote_next_if_needed()

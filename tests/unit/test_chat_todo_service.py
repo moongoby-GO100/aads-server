@@ -6,6 +6,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -35,6 +36,38 @@ async def test_assistant_cannot_finalize_approved_card_todo(source, status, expe
     updated = await svc.update_todo_item(todo_id=str(current['id']), status=status, source=source, conn=conn)
     assert updated['status'] == expected
     assert conn.fetchrow.await_count == (1 if source == 'assistant_tool' else 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status,phase,expected', [
+    ('running', 'push_only_by_directive', True),
+    ('done', 'done', True),
+    ('done', 'cancelled', False),
+    ('review_failed', 'review_failed', False),
+])
+async def test_approved_card_commit_evidence_uses_tenant_scope_and_runner_state(status, phase, expected):
+    session_id = uuid.uuid4()
+    decided_at = _utcnow()
+    conn = AsyncMock()
+    conn.fetch.return_value = [{'job_id': 'runner-abc123ef', 'status': status, 'phase': phase,
+                                'commit_hash': 'ABC1234' + '0' * 33}]
+
+    result = await svc._approved_card_completion_evidence(conn, session_id, 'ABC1234', decided_at.isoformat())
+
+    sql, *args = conn.fetch.await_args.args
+    assert 's.tenant_id = j.tenant_id' in sql and 's.id = $1' in sql
+    assert 'j.created_at > $4' in sql
+    assert args == [session_id, [], ['abc1234%'], decided_at]
+    assert result == ({'kind': 'commit_sha', 'value': 'abc1234', 'job_id': 'runner-abc123ef'} if expected else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('decided_at', [None, '잘못된 시각', '2026-12-06T00:00:00'])
+async def test_approved_card_completion_evidence_requires_approval_timestamp(decided_at):
+    conn = AsyncMock()
+
+    assert await svc._approved_card_completion_evidence(conn, uuid.uuid4(), 'runner-abc123ef', decided_at) is None
+    conn.fetch.assert_not_awaited()
 
 
 class _TodoConn:

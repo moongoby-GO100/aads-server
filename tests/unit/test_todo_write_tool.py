@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -122,3 +124,94 @@ async def test_todo_write_allows_valid_evidence_and_short_skip_reason(payload, s
         current_chat_session_id.reset(token)
     assert result["item"]["status"] == status
     assert update.await_args.kwargs["metadata"]["reason"] == payload["reason"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action,reason,job_status,offset,same_tenant", [
+    ("complete", "실행 완료를 직접 확인했습니다", None, 1, True),
+    ("complete", "", None, 1, True),
+    ("complete", "runner-0123abcd", None, 1, True),
+    ("complete", "runner-0123abcd", "review_failed", 1, True),
+    ("complete", "runner-0123abcd", "done", -1, True),
+    ("complete", "runner-0123abcd", "done", 0, True),
+    ("complete", "runner-0123abcd", "done", 1, False),
+    ("skip", "수동으로 건너뜀", None, 1, True),
+])
+async def test_todo_write_reports_blocked_approved_card_without_writing(
+    monkeypatch, action, reason, job_status, offset, same_tenant,
+):
+    from app.services import chat_todo_service as todo_svc
+    from app.services.tool_executor import ToolExecutor, current_chat_session_id
+
+    session_id = uuid.uuid4()
+    decided_at = datetime.now(timezone.utc)
+    created_at = decided_at + timedelta(seconds=offset)
+    item = {"id": uuid.uuid4(), "session_id": session_id, "title": "승인 카드",
+            "source": "approved_card", "status": "in_progress",
+            "metadata": {"audit": [], "decided_at": decided_at.isoformat()}}
+
+    @asynccontextmanager
+    async def connection():
+        yield conn
+
+    async def fetch(sql, sid, ids, prefixes, approval_time):
+        assert 's.tenant_id = j.tenant_id' in sql and 'j.created_at > $4' in sql
+        assert (sid, ids, prefixes, approval_time) == (session_id, ["runner-0123abcd"], [], decided_at)
+        if job_status and same_tenant and created_at > approval_time:
+            return [{"job_id": "runner-0123abcd", "status": job_status,
+                     "phase": job_status, "commit_hash": None}]
+        return []
+
+    conn = AsyncMock()
+    conn.fetchrow.return_value = item
+    conn.fetch.side_effect = fetch
+    conn.acquire = connection
+    conn.transaction = connection
+    monkeypatch.setattr(todo_svc, "get_pool", lambda: conn)
+    monkeypatch.setattr(todo_svc, "list_todo_items", AsyncMock(return_value=[item]))
+    token = current_chat_session_id.set(str(session_id))
+    try:
+        result = json.loads(await ToolExecutor().execute("todo_write", {"action": action, "reason": reason}))
+    finally:
+        current_chat_session_id.reset(token)
+
+    assert result["error"] == "system_managed_status"
+    assert "승인 카드" in result["message"] and "reason" in result["message"]
+    assert item["status"] == "in_progress" and item["metadata"]["audit"] == []
+    assert all(call.args[0].lstrip().startswith("SELECT") for call in conn.fetchrow.await_args_list)
+    conn.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_todo_write_cannot_complete_another_sessions_approved_card(monkeypatch):
+    from app.services import chat_todo_service as todo_svc
+    from app.services.tool_executor import ToolExecutor, current_chat_session_id
+
+    todo_id = uuid.uuid4()
+    session_id = uuid.uuid4()
+    foreign_item = {"id": todo_id, "session_id": uuid.uuid4(), "source": "approved_card", "status": "pending"}
+    conn = AsyncMock()
+
+    @asynccontextmanager
+    async def acquire():
+        yield conn
+
+    conn.acquire = acquire
+    conn.transaction = acquire
+    conn.fetchrow.return_value = None
+    monkeypatch.setattr(todo_svc, "get_pool", lambda: conn)
+    monkeypatch.setattr(todo_svc, "list_todo_items", AsyncMock(return_value=[foreign_item]))
+    token = current_chat_session_id.set(str(session_id))
+    try:
+        result = await ToolExecutor()._todo_write(
+            {"action": "complete", "todo_id": str(todo_id), "reason": "runner-0123abcd"},
+        )
+    finally:
+        current_chat_session_id.reset(token)
+
+    assert result["item"] is None
+    conn.fetchrow.assert_awaited_once()
+    sql, *args = conn.fetchrow.await_args.args
+    assert "session_id = $2" in sql and args == [todo_id, session_id]
+    conn.fetch.assert_not_awaited()
+    conn.execute.assert_not_awaited()

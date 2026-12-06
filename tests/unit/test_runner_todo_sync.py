@@ -81,6 +81,18 @@ class Connection:
         return True
 
     async def fetchrow(self, sql, *args):
+        if sql == 'SELECT * FROM chat_todo_items WHERE id = $1':
+            return next((copy.deepcopy(todo) for todo in self.todos if todo['id'] == args[0]), None)
+        if sql in ('SELECT * FROM chat_todo_items WHERE id = $1 AND session_id = $2',
+                   'SELECT * FROM chat_todo_items WHERE id = $1 AND session_id = $2 FOR UPDATE'):
+            todo_id, sid = args
+            return next((copy.deepcopy(todo) for todo in self.todos
+                         if todo['id'] == todo_id and todo['session_id'] == sid), None)
+        if sql.lstrip().startswith('UPDATE chat_todo_items'):
+            todo_id, title, status, metadata, completed_at = args
+            todo = next(todo for todo in self.todos if todo['id'] == todo_id)
+            todo.update(title=title, status=status, metadata=json.loads(metadata), completed_at=completed_at)
+            return copy.deepcopy(todo)
         if 'FROM agent_permission_requests a' in sql:
             assert 'a.tenant_id=s.tenant_id' in sql
             permission = self.approval_cards.get((args[0], args[1]))
@@ -91,6 +103,14 @@ class Connection:
                      and t['metadata'].get(key) == value), None)
 
     async def fetch(self, sql, *args):
+        if 'FROM pipeline_jobs j JOIN chat_sessions s ON s.tenant_id = j.tenant_id' in sql:
+            sid, ids, prefixes, decided_at = args
+            assert str(sid) == SID
+            assert 'j.created_at > $4' in sql
+            return [copy.deepcopy(job) for job in self.jobs if job['tenant_id'] == TENANT
+                    and job['created_at'] > decided_at and (
+                        job['job_id'] in ids or any((job.get('commit_hash') or '').lower().startswith(prefix[:-1])
+                                                    for prefix in prefixes))]
         if "t.source IN ('policy_broadcast','expired_approval')" in sql:
             return []
         if 'FROM deploy_runs' in sql:
@@ -353,6 +373,107 @@ async def ensure_card(db, _session_id, rows):
             'created_at': DECIDED - timedelta(hours=2), **row,
         })
     await sync.ensure_approved_card_todos(db, SID, rows)
+
+
+@pytest.mark.parametrize('successor,expired', [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize('initial_status', ['in_progress', 'completed'])
+@run_async
+async def test_revalidates_saved_runner_quoted_in_reproduction(db, successor, expired, initial_status):
+    row = {**card(), 'id': '39a746d5-1234-4321-8234-123456789abc', 'action_summary': 'TITLE: 자동 승인 작업'}
+    db.jobs = []
+    await ensure_card(db, SID, [row])
+    todo = db.todos[0]
+    todo.update(status=initial_status, title='[실행·검증 대기] 자동 승인 작업')
+    todo['metadata'].update(approval_runner_id='runner-4bf1fe54', reason='실행 근거 · 작업 runner-4bf1fe54')
+    db.jobs.append(job(job_id='runner-4bf1fe54', created_at=DECIDED + timedelta(seconds=1),
+                       instruction='재현(12/06 운영 DB): 카드 3건(bada86dc·2b9cdab0·39a746d5)이 남음.'))
+    if successor:
+        db.jobs.append(job(job_id='runner-abcdef12', created_at=DECIDED + timedelta(seconds=2),
+                           instruction='APPROVAL_CARD: 39a746d5'))
+    if expired:
+        db.approval_cards[row['id'], SID]['expires_at'] = NOW - timedelta(seconds=1)
+
+    await sync.sync_runner_todos()
+    await sync.sync_runner_todos()
+
+    if successor:
+        assert todo['metadata']['approval_runner_id'] == 'runner-abcdef12'
+        assert todo['status'] == 'in_progress'
+    else:
+        assert 'approval_runner_id' not in todo['metadata']
+        assert todo['status'] == ('skipped' if expired else 'pending')
+        assert todo['metadata']['reason'] == ('승인 카드 만료' if expired else '')
+    audit = [entry for entry in todo['metadata']['audit'] if entry['action'] == 'anchor_revalidate']
+    assert len(audit) == 1
+    assert audit[0]['source'] == 'anchor_revalidate'
+    assert audit[0]['runner_id'] == 'runner-4bf1fe54'
+    if not successor and not expired:
+        db.jobs.append(job(job_id='runner-abcdef12', created_at=DECIDED + timedelta(seconds=2),
+                           instruction='APPROVAL_CARD: 39a746d5'))
+        await sync.sync_runner_todos()
+        assert todo['metadata']['approval_runner_id'] == 'runner-abcdef12'
+
+
+@run_async
+async def test_keeps_valid_saved_runner_with_historical_title_reference(db):
+    row = {**card(), 'id': '18e6235c-1234-4321-8234-123456789abc', 'action_summary': 'TITLE: 자동 승인 작업'}
+    db.jobs = []
+    await ensure_card(db, SID, [row])
+    todo = db.todos[0]
+    todo.update(status='in_progress', title='[실행·검증 대기] 자동 승인 작업')
+    todo['metadata'].update(approval_runner_id='runner-4bf1fe54',
+                            reason='검증 대기 · 작업 runner-4bf1fe54 · queued/queued')
+    db.jobs.append(job(job_id='runner-4bf1fe54', created_at=DECIDED + timedelta(seconds=1),
+                       instruction='TITLE: 카드 18e6235c 후속 검증'))
+    before = copy.deepcopy(todo)
+
+    await sync.sync_runner_todos()
+
+    assert todo == before
+
+
+@pytest.mark.parametrize('initial_status,reason,kind,value', [
+    ('pending', 'runner-abc123ef', 'runner_id', 'runner-abc123ef'),
+    ('in_progress', '제출됨: runner-abc123ef', 'runner_id', 'runner-abc123ef'),
+    ('skipped', 'runner-abc123ef', 'runner_id', 'runner-abc123ef'),
+    ('in_progress', 'AAAAAAA', 'commit_sha', 'aaaaaaa'),
+])
+@run_async
+async def test_manual_runner_completion_survives_next_sync(db, monkeypatch, initial_status, reason, kind, value):
+    from unittest.mock import AsyncMock
+
+    from app.services import chat_todo_service as todo_svc
+    from app.services.tool_executor import ToolExecutor, current_chat_session_id
+
+    row = card()
+    db.jobs = []
+    await ensure_card(db, SID, [row])
+    todo = db.todos[0]
+    todo['status'] = initial_status
+    if initial_status == 'skipped':
+        db.approval_cards[row['id'], SID]['expires_at'] = NOW - timedelta(seconds=1)
+        todo['metadata']['reason'] = '승인 카드 만료'
+    db.jobs = [job('done', job_id='runner-abc123ef', chat_session_id=SID2, commit_hash=SHA,
+                   created_at=DECIDED + timedelta(seconds=1)),
+               job('running', created_at=DECIDED + timedelta(seconds=1))]
+    monkeypatch.setattr(todo_svc, 'get_pool', lambda: db)
+    monkeypatch.setattr(todo_svc, 'list_todo_items', AsyncMock(side_effect=[[copy.deepcopy(todo)], []]))
+    token = current_chat_session_id.set(SID)
+    try:
+        result = await ToolExecutor()._todo_write({'action': 'complete', 'todo_id': str(todo['id']), 'reason': reason})
+    finally:
+        current_chat_session_id.reset(token)
+
+    assert result['item']['status'] == 'completed'
+    assert todo['metadata']['manual_override'] is True
+    evidence = {'kind': kind, 'value': value, 'job_id': 'runner-abc123ef'}
+    assert todo['metadata']['completion_evidence'] == evidence
+    assert todo['metadata']['audit'][-1]['completion_evidence'] == evidence
+    before = copy.deepcopy(todo)
+
+    await sync.sync_runner_todos()
+
+    assert todo == before
 
 
 @pytest.mark.parametrize('case', ['completed', 'expired', 'failed', 'unexpired', 'missing', 'new_tool'])

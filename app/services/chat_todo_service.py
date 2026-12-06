@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import uuid
+from contextlib import nullcontext
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any, Iterable, Optional
@@ -33,6 +34,7 @@ _MAX_STALE_PROMOTIONS = 3
 _completion_evidence: ContextVar[dict[str, str | list[str]]] = ContextVar(
     "todo_completion_evidence", default={}
 )
+_todo_update_session: ContextVar[uuid.UUID | None] = ContextVar("todo_update_session", default=None)
 
 _ACTION_HINTS = (
     "확인", "점검", "검증", "분석", "조사", "수정", "추가", "삭제", "생성", "작성",
@@ -1015,6 +1017,56 @@ async def cleanup_stale_in_progress_todos(
         return await _cleanup(active_conn)
 
 
+class SystemManagedTodoStatus(ValueError):
+    def __init__(self) -> None:
+        super().__init__(
+            "승인 카드 TODO 상태는 실행 결과에 따라 관리됩니다. 대기·진행 중이거나 승인 카드 만료로 "
+            "건너뛴 항목을 완료하려면 승인 이후 같은 테넌트에서 생성되어 완료된 runner ID 또는 커밋 SHA를 "
+            "reason에 넣으세요."
+        )
+
+
+async def _approved_card_completion_evidence(
+    conn: Any, session_id: uuid.UUID, reason: str, decided_at: Any,
+) -> dict[str, str] | None:
+    from app.services.runner_todo_sync import (
+        CARD_CANCELLATIONS, CARD_FAILURES, COMPLETED_JOB_STATES, RUNNER_ID, _job_state,
+    )
+
+    try:
+        approval_time = datetime.fromisoformat(decided_at)
+    except (TypeError, ValueError):
+        return None
+    if approval_time.tzinfo is None:
+        return None
+
+    runner_ids = RUNNER_ID.findall(reason)
+    shas = re.findall(r"(?<![\w-])[0-9a-f]{7,40}(?![\w-])", reason.lower())
+    if not (runner_ids or shas):
+        return None
+    rows = await conn.fetch(
+        """
+        SELECT j.job_id, j.status, j.phase, j.commit_hash
+        FROM pipeline_jobs j JOIN chat_sessions s ON s.tenant_id = j.tenant_id
+        WHERE s.id = $1 AND j.created_at > $4
+          AND (j.job_id = ANY($2::text[]) OR lower(j.commit_hash) LIKE ANY($3::text[]))
+        ORDER BY j.created_at DESC, j.job_id
+        """,
+        session_id, runner_ids, [sha + "%" for sha in shas], approval_time,
+    )
+    rejected_states = CARD_FAILURES | CARD_CANCELLATIONS
+    completed = [row for row in rows if _job_state(row) in COMPLETED_JOB_STATES
+                 and row["status"] not in rejected_states and row["phase"] not in rejected_states]
+    for row in completed:
+        if row["job_id"] in runner_ids:
+            return {"kind": "runner_id", "value": row["job_id"], "job_id": row["job_id"]}
+    for row in completed:
+        commit_hash = (row["commit_hash"] or "").lower()
+        if sha := next((sha for sha in shas if commit_hash.startswith(sha)), None):
+            return {"kind": "commit_sha", "value": sha, "job_id": row["job_id"]}
+    return None
+
+
 async def update_todo_item(
     *,
     todo_id: str,
@@ -1027,34 +1079,57 @@ async def update_todo_item(
     if status and status not in TODO_VALID_STATUSES:
         raise ValueError(f"invalid todo status: {status}")
     todo_uuid = uuid.UUID(str(todo_id))
+    sid = _todo_update_session.get() if source == "assistant_tool" else None
 
     async def _update(active_conn: Any) -> Optional[dict[str, Any]]:
-        current = await active_conn.fetchrow(
-            "SELECT * FROM chat_todo_items WHERE id = $1",
-            todo_uuid,
-        )
+        if sid is not None:
+            current = await active_conn.fetchrow(
+                "SELECT * FROM chat_todo_items WHERE id = $1 AND session_id = $2 FOR UPDATE",
+                todo_uuid,
+                sid,
+            )
+        else:
+            current = await active_conn.fetchrow(
+                "SELECT * FROM chat_todo_items WHERE id = $1",
+                todo_uuid,
+            )
         if not current:
             return None
         current_dict = dict(current)
-        if (source == 'assistant_tool' and current_dict.get('source') == 'approved_card'
-                and (status in TODO_TERMINAL_STATUSES or current_dict['status'] in TODO_TERMINAL_STATUSES)):
-            # Approval outcomes come from the durable execution, not the tool's report.
-            return _normalize_todo_row(current)
         merged_metadata = _normalize_metadata(current_dict.get("metadata"))
         incoming_metadata = _normalize_metadata(metadata)
+        evidence = None
+        if (source == 'assistant_tool' and current_dict.get('source') == 'approved_card'
+                and (status in TODO_TERMINAL_STATUSES or current_dict['status'] in TODO_TERMINAL_STATUSES)):
+            if sid is None:
+                return _normalize_todo_row(current)
+            if status == TODO_STATUS_COMPLETED and (
+                current_dict["status"] in TODO_ACTIVE_STATUSES
+                or (current_dict["status"] == TODO_STATUS_SKIPPED
+                    and merged_metadata.get("reason") == "승인 카드 만료")
+            ):
+                evidence = await _approved_card_completion_evidence(
+                    active_conn, sid, str(incoming_metadata.get("reason") or ""), merged_metadata.get("decided_at"),
+                )
+            if evidence is None:
+                raise SystemManagedTodoStatus()
+            incoming_metadata.update(manual_override=True, completion_evidence=evidence, updated_from="todo_write")
         if incoming_metadata.get("auto_judged") and str(merged_metadata.get("reason") or "").strip():
             incoming_metadata.pop("reason", None)
         merged_metadata.update(incoming_metadata)
+        audit_detail = {"status": status or current_dict.get("status", "")}
+        if evidence:
+            audit_detail["completion_evidence"] = evidence
         merged_metadata = _append_audit(
             merged_metadata,
             action="update",
             source=source,
-            detail={"status": status or current_dict.get("status", "")},
+            detail=audit_detail,
         )
         next_status = status or current_dict["status"]
         completed_at = current_dict.get("completed_at")
         if next_status in TODO_TERMINAL_STATUSES:
-            completed_at = completed_at or _utcnow()
+            completed_at = _utcnow() if evidence else completed_at or _utcnow()
         elif next_status in TODO_ACTIVE_STATUSES:
             completed_at = None
         row = await active_conn.fetchrow(
@@ -1105,14 +1180,21 @@ async def update_session_todo_item(
         )
         if not current:
             return None
-        return await update_todo_item(
-            todo_id=str(todo_uuid),
-            status=status,
-            title=title,
-            metadata=metadata,
-            source=source,
-            conn=active_conn,
-        )
+        # Keep the existing updater interface while binding the locked tool update to this session.
+        token = _todo_update_session.set(sid)
+        try:
+            transaction = active_conn.transaction() if source == "assistant_tool" else nullcontext()
+            async with transaction:
+                return await update_todo_item(
+                    todo_id=str(todo_uuid),
+                    status=status,
+                    title=title,
+                    metadata=metadata,
+                    source=source,
+                    conn=active_conn,
+                )
+        finally:
+            _todo_update_session.reset(token)
 
     if conn is not None:
         return await _update(conn)
