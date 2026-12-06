@@ -25,6 +25,7 @@ logger = structlog.get_logger(__name__)
 _FLAG = "stuck_work_patrol"
 _QUERY_SECONDS = 5
 _CYCLE_SECONDS = 30
+_OUTCOME_SECONDS = 10
 _MAX_PER_CYCLE = 20
 _RETRY_AFTER = timedelta(hours=24)
 _NUDGE_COOLDOWN = timedelta(hours=1)
@@ -299,6 +300,63 @@ SELECT DISTINCT ON (tenant_id, item_key) tenant_id, item_key, fingerprint, creat
  ORDER BY tenant_id, item_key, created_at DESC, wake_at DESC
 """
 
+_OUTCOME = r"""
+WITH notices AS (
+    SELECT m.id, m.created_at FROM chat_messages m
+     WHERE m.tenant_id = $1::uuid AND m.session_id = $3::uuid
+       AND m.created_at >= $6::timestamptz - interval '2 days'
+       AND m.role = 'user' AND m.intent IN ('system_trigger', 'auto_reaction')
+       AND position($2::text IN m.content) > 0 AND m.content LIKE '%[멈춘 일] %'
+), jobs AS (
+    SELECT j.status, j.review_verdict, j.job_id
+      FROM pipeline_jobs j
+     WHERE j.tenant_id = $1::uuid AND j.project = $4::text
+       AND j.chat_session_id = ($3::uuid)::text
+       AND j.instruction ~* ('(^|[^[:alnum:]_])' || $5::text || '([^[:alnum:]_]|$)')
+       AND j.created_at >= (SELECT min(created_at) FROM notices)
+     ORDER BY j.created_at DESC, j.job_id DESC LIMIT 1
+), approval AS (
+    SELECT a.decision FROM agent_permission_requests a
+      JOIN chat_turn_executions e ON a.source_message_id IN (e.user_message_id, e.assistant_message_id)
+      JOIN notices n ON n.id = e.user_message_id
+     WHERE a.tenant_id = $1::uuid
+       AND concat_ws(' ', a.action_summary, a.approval_scope::text)
+           ~* ('(^|[^[:alnum:]_])' || $5::text || '([^[:alnum:]_]|$)')
+     ORDER BY a.created_at DESC, a.id DESC LIMIT 1
+), turn_state AS (
+    SELECT e.status FROM chat_turn_executions e JOIN notices n ON n.id = e.user_message_id
+     ORDER BY n.created_at DESC LIMIT 1
+)
+SELECT (SELECT row_to_json(jobs) FROM jobs) AS job,
+       (SELECT row_to_json(approval) FROM approval) AS approval,
+       (SELECT status FROM turn_state) AS turn_status
+"""
+
+
+def _outcome(record):
+    if not record:
+        return None, None
+    def unpack(value):
+        return json.loads(value) if isinstance(value, str) else value
+    job, approval = unpack(record['job']), unpack(record['approval'])
+    if job:
+        status = (job['status'] or '').lower()
+        verdict = (job['review_verdict'] or '').upper()
+        evidence = (job['job_id'], status, verdict)
+        if status in ('error', 'failed', 'rejected', 'rejected_done', 'cancelled', 'canceled') or verdict == 'REQUEST_CHANGES':
+            return 'failed', evidence
+        if status == 'done' and verdict == 'APPROVE':
+            return 'verified', evidence
+        if status in ('queued', 'claimed', 'running', 'deploying', 'rolling_back'):
+            return 'running', evidence
+    if record['turn_status'] in ('running', 'retrying'):
+        return 'running', None
+    if job:
+        return (status if status in ('awaiting_approval', 'approved') else 'unknown'), evidence
+    if approval and approval['decision'] in ('pending', 'approved'):
+        return ('awaiting_approval' if approval['decision'] == 'pending' else 'approved'), None
+    return None, None
+
 # 우회 라우팅까지 끝낸 실제 수신 세션으로 주기당 상한을 적용한다.
 _RECIPIENTS = """
 SELECT n.position, COALESCE(direct.id, owner.id)::text AS session_id
@@ -351,6 +409,9 @@ def _message(row, now):
     evidence = row["item_id"]
     if row.get("failed_followup_id"):
         evidence += f", 마지막 후속 {row['failed_followup_id']}"
+    if row.get("patrol_failure"):
+        job_id, status, verdict = row["patrol_failure"]
+        evidence += f", 순찰 후속 {job_id} ({status}, 검토 {verdict or '없음'})"
     if row["kind"] == "milestone":
         goal_title = " ".join(row["goal_title"].split())[:120]
         title = f"{goal_title} / {title}"
@@ -582,11 +643,38 @@ async def _prepare(conn, rows, now, *, limit, nudge_sessions):
 
     bundles = {}
     selected = set()
+    deadline = asyncio.get_running_loop().time() + _OUTCOME_SECONDS
     for (row, session_id), item_keys in zip(enabled, keys):
         history_key = (row["tenant_id"], item_keys[0])
         if history_key in selected:
             continue
-        key = _available_key(item_keys, history.get(history_key), now)
+        previous = history.get(history_key)
+        # UUID만 결과 연계한다. 러너 job_id와 숫자형 ID의 부분 일치는 오탐할 수 있다.
+        try:
+            safe_id = row["kind"] != "runner_job" and str(UUID(row["item_id"])) == row["item_id"].lower()
+        except (ValueError, TypeError, AttributeError):
+            safe_id = False
+        if previous and safe_id:
+            if deadline - asyncio.get_running_loop().time() < _QUERY_SECONDS:
+                continue
+            try:
+                async with conn.transaction(), asyncio.timeout(_QUERY_SECONDS):
+                    result = await conn.fetch(_OUTCOME, row["tenant_id"], item_keys[0], UUID(session_id),
+                                              row["project"], row["item_id"], now)
+                state, evidence = _outcome(result[0] if result else None)
+            except Exception as exc:
+                logger.warning("stuck_work_patrol_outcome_lookup_failed", item_key=item_keys[0],
+                               error=str(exc) or type(exc).__name__)
+                continue
+            if state in ("running", "verified"):
+                continue
+            if state == "failed":
+                fingerprint = hashlib.sha256(json.dumps(evidence).encode()).hexdigest()
+                item_keys = (item_keys[0], fingerprint)
+                if previous["fingerprint"] == fingerprint:
+                    continue
+                row = {**row, "patrol_failure": evidence}
+        key = _available_key(item_keys, previous, now)
         if key is None:
             continue
         if session_id not in bundles:

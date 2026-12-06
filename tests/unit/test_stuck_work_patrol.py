@@ -66,6 +66,7 @@ class Connection:
         self.rows = {}
         self.sql = []
         self.history = []
+        self.outcomes = {}
         self.messages = []
         self.alerts = {}
         self.settings = {}
@@ -119,6 +120,12 @@ class Connection:
 
     async def fetch(self, sql, *params):
         self.sql.append(sql)
+        if sql == patrol._OUTCOME:
+            assert isinstance(params[0], UUID) and isinstance(params[2], UUID)
+            result = self.outcomes.get(params[4])
+            if isinstance(result, Exception):
+                raise result
+            return [result] if result else []
         if sql == patrol._HISTORY:
             latest = {}
             for row in sorted(self.history, key=lambda row: (row["created_at"], row["wake_at"])):
@@ -930,3 +937,106 @@ async def test_bundle_defers_whole_items_when_utf8_budget_fills(conn, delivery):
     assert len(content.encode()) <= 8192
     evidence_ids = re.findall(r"^근거 ([a-f0-9-]{36})$", content, re.MULTILINE)
     assert evidence_ids == [row["item_id"] for row in conn.rows[patrol._MILESTONES][:shown]]
+
+
+def outcome(status=None, verdict=None, *, job_id="followup", turn=None, decision=None, updated=None):
+    return {"job": {"job_id": job_id, "status": status, "review_verdict": verdict, "updated_at": updated}
+            if status else None, "approval": {"decision": decision} if decision else None, "turn_status": turn}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result, suppressed", [
+    (outcome("queued"), True), (outcome("running"), True),
+    (outcome("done", "APPROVE"), True), (outcome(turn="retrying"), True),
+    (outcome("approved", turn="running"), True),
+    (outcome("approved"), False), (outcome("awaiting_approval"), False),
+    (outcome("done"), False), (outcome("review_hold"), False),
+    (outcome(decision="pending"), False), (outcome(decision="approved"), False),
+])
+async def test_outcome_suppression_and_daily_reminders(conn, result, suppressed):
+    row = item("todo", item_id=str(UUID(int=123)))
+    conn.record_history([patrol._message_keys(row)], NOW - timedelta(hours=25))
+    conn.outcomes[row["item_id"]] = result
+    async with conn.transaction():
+        notices, _ = await patrol._prepare(conn, [row], NOW, limit=1, nudge_sessions=set())
+    assert bool(notices) is not suppressed
+
+
+@pytest.mark.asyncio
+async def test_failure_fingerprint_ignores_updated_at_and_reports_changed_evidence(conn):
+    row = item("todo", item_id=str(UUID(int=123)))
+    conn.record_history([patrol._message_keys(row)], NOW - timedelta(hours=1))
+    async def prepare():
+        async with conn.transaction():
+            notices, _ = await patrol._prepare(conn, [row], NOW, limit=1, nudge_sessions=set())
+        return notices
+    for job_id, status, verdict in [("a", "error", None), ("b", "error", None),
+                                    ("b", "failed", None), ("b", "failed", "REQUEST_CHANGES")]:
+        conn.outcomes[row["item_id"]] = outcome(status, verdict, job_id=job_id, updated="first")
+        notice, = await prepare()
+        conn.record_history(notice.evidence, NOW)
+        conn.outcomes[row["item_id"]] = outcome(status, verdict, job_id=job_id, updated="later")
+        assert not await prepare()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [RuntimeError("query failed"), TimeoutError()])
+async def test_outcome_failure_isolates_item(conn, error):
+    old = item("todo", item_id=str(UUID(int=123)))
+    new = item("todo", item_id=str(UUID(int=124)))
+    conn.record_history([patrol._message_keys(old)], NOW - timedelta(hours=25))
+    conn.outcomes[old["item_id"]] = error
+    async with conn.transaction():
+        notices, _ = await patrol._prepare(conn, [old, new], NOW, limit=1, nudge_sessions=set())
+    assert len(notices) == 1 and new["item_id"] in notices[0].message
+    assert old["item_id"] not in notices[0].message
+
+
+@pytest.mark.asyncio
+async def test_outcome_actual_timeout_keeps_new_item(conn, monkeypatch):
+    old = item("todo", item_id=str(UUID(int=123)))
+    new = item("todo", item_id=str(UUID(int=124)))
+    conn.record_history([patrol._message_keys(old)], NOW - timedelta(hours=25))
+    fetch = conn.fetch
+    async def slow_fetch(sql, *params):
+        if sql == patrol._OUTCOME:
+            await asyncio.Event().wait()
+        return await fetch(sql, *params)
+    monkeypatch.setattr(conn, "fetch", slow_fetch)
+    monkeypatch.setattr(patrol, "_QUERY_SECONDS", 0.01)
+    async with conn.transaction():
+        notices, _ = await patrol._prepare(conn, [old, new], NOW, limit=1, nudge_sessions=set())
+    assert len(notices) == 1 and new["item_id"] in notices[0].message
+
+
+@pytest.mark.asyncio
+async def test_short_and_runner_ids_do_not_enter_outcome_lookup(conn):
+    rows = [item("todo", item_id="123"), item("runner_job", item_id=str(UUID(int=123)))]
+    for row in rows:
+        conn.record_history([patrol._message_keys(row)], NOW - timedelta(hours=25))
+    async with conn.transaction():
+        notices, _ = await patrol._prepare(conn, rows, NOW, limit=1, nudge_sessions=set())
+    assert len(notices) == 1 and patrol._OUTCOME not in conn.sql
+
+
+@pytest.mark.asyncio
+async def test_existing_concurrency_guards(conn):
+    conn.locks[patrol._FLAG] = False
+    assert await patrol.run_stuck_work_patrol_cycle() == 0
+    assert conn.messages == []
+    row = item("todo", item_id=str(UUID(int=123)))
+    patrol._send_tasks[SESSION] = object()
+    async with conn.transaction():
+        assert (await patrol._prepare(conn, [row], NOW, limit=1, nudge_sessions=set()))[0] == []
+    patrol._send_tasks.clear()
+    async with conn.transaction():
+        first, _ = await patrol._prepare(conn, [row], NOW, limit=1, nudge_sessions=set())
+        second, _ = await patrol._prepare(conn, [row], NOW, limit=1, nudge_sessions=set())
+    assert first[0].idempotency_key == second[0].idempotency_key
+
+
+def test_outcome_sql_types_and_history_windows():
+    assert not re.search(r"j\.chat_session_id\s*=\s*\$\d", patrol._OUTCOME)
+    assert "j.chat_session_id = ($3::uuid)::text" in patrol._OUTCOME
+    for query in (patrol._HISTORY, patrol._OUTCOME):
+        assert re.search(r"m\.created_at\s*>=\s*\$\d::timestamptz\s*-\s*interval '2 days'", query)
