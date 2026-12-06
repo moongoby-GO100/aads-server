@@ -604,10 +604,19 @@ async def _phase1_service_check(conn):
     """monitored_services 순회 → 상태 체크 → 실패 시 자동복구."""
     rows = await conn.fetch("""
         SELECT id, server, service_name, check_type, check_target,
-               timeout, auto_recovery_command, consecutive_failures, enabled
+               timeout, auto_recovery_command, consecutive_failures, enabled,
+               check_interval, last_check
         FROM monitored_services
         WHERE enabled = true
     """)
+
+    now = datetime.now(timezone.utc)
+    rows = [
+        svc for svc in rows
+        if not svc.get("last_check") or not svc.get("check_interval")
+        or svc["check_interval"] <= 0
+        or (now - svc["last_check"]).total_seconds() >= svc["check_interval"]
+    ]
 
     groups: dict[tuple[bool, str], list[tuple[int, str]]] = {}
     group_by_id = {}
