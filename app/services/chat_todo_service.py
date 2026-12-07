@@ -515,10 +515,14 @@ def evaluate_todo_completion(
             line for line in (_normalize_text(line) for line in response_text.splitlines())
             if (title and title in line) or sum(1 for term in terms if term in line) >= need
         ]
-        has_ready_line = any(
-            not any(marker in line for marker in _NOT_DONE_MARKERS)
-            for line in relevant_lines
-        )
+        has_ready_line = False
+        for line in relevant_lines:
+            for own_term in sorted([title, *terms], key=len, reverse=True):
+                if own_term:
+                    line = line.replace(own_term, " ")
+            if not any(marker in line for marker in _NOT_DONE_MARKERS):
+                has_ready_line = True
+                break
         if evidence_policy == "evidence_required":
             matched = matched and has_ready_line
         elif relevant_lines and not has_ready_line:

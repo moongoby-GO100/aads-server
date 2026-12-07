@@ -184,6 +184,23 @@ def test_unfinished_markers_block_relevant_line(marker):
     assert evaluate("현황 조사", {}, f"현황 조사 {marker}")["completed_ids"] == []
 
 
+_OWN_TERM_TITLE = "보류건 취소 처리"
+_OWN_TERM_META = {"match_terms": ["보류건", "취소"]}
+
+
+def test_marker_inside_own_title_or_terms_does_not_block_completion():
+    result = evaluate(_OWN_TERM_TITLE, _OWN_TERM_META, "말씀하신 보류건을 취소했습니다.")
+    assert result["completed_ids"] == ["todo-1"]
+
+
+@pytest.mark.parametrize("title,metadata,response", [
+    (_OWN_TERM_TITLE, _OWN_TERM_META, "| 보류건 취소 | 대기 | 아직 하지 않음 |"),
+    ("현황 조사", {}, "현황 조사 대기"),
+])
+def test_marker_outside_own_title_or_terms_still_blocks(title, metadata, response):
+    assert evaluate(title, metadata, response)["completed_ids"] == []
+
+
 class _CompletionConn:
     def __init__(self, item):
         self.item = item
