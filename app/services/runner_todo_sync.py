@@ -874,18 +874,42 @@ async def _expire_stale_todos(conn, now):
     # workspace using the same mapping as the broadcast producer.
     from app.services.chat_service import _workspace_project_key_from_context
 
-    handovers = await conn.fetch("""
-        SELECT t.id AS todo_id, h.status, h.project_key, w.name, w.settings
-        FROM chat_todo_items t
-        JOIN chat_sessions s ON s.id=t.session_id
-        JOIN chat_workspaces w ON w.id=s.workspace_id AND w.tenant_id=s.tenant_id
-        JOIN project_handover_entries h ON h.tenant_id=s.tenant_id
-          AND ((COALESCE(t.metadata->>'handover_entry_id', t.metadata->>'entry_id') IS NOT NULL
-                AND h.id::text=COALESCE(t.metadata->>'handover_entry_id', t.metadata->>'entry_id'))
-               OR (COALESCE(t.metadata->>'handover_entry_id', t.metadata->>'entry_id') IS NULL
-                   AND h.entry_key=COALESCE(t.metadata->>'handover_entry_key', t.metadata->>'entry_key')))
-        WHERE t.id=ANY($1::uuid[]) AND t.source='policy_broadcast'
-    """, [r['id'] for r in rows])
+    ids, keys = [], []
+    for row in rows:
+        if row['source'] != 'policy_broadcast':
+            continue
+        meta = _normalize_metadata(row['metadata'])
+        entry_id = meta.get('handover_entry_id')
+        if entry_id is None:
+            entry_id = meta.get('entry_id')
+        if entry_id is not None:
+            try:
+                parsed = uuid.UUID(str(entry_id))
+            except (ValueError, TypeError, AttributeError):
+                continue
+            # The previous text comparison matched only canonical UUID strings.
+            if str(parsed) == str(entry_id):
+                ids.append((row['id'], parsed))
+        else:
+            key = meta.get('handover_entry_key')
+            if key is None:
+                key = meta.get('entry_key')
+            if key is not None:
+                keys.append((row['id'], str(key)))
+
+    handovers = []
+    for candidates, cast, column in ((ids, 'uuid', 'id'), (keys, 'text', 'entry_key')):
+        if not candidates:
+            continue
+        handovers.extend(await conn.fetch(f"""
+            SELECT refs.todo_id, h.status, h.project_key, w.name, w.settings
+            FROM unnest($1::uuid[], $2::{cast}[]) AS refs(todo_id, entry_ref)
+            JOIN chat_todo_items t ON t.id=refs.todo_id
+            JOIN chat_sessions s ON s.id=t.session_id
+            JOIN chat_workspaces w ON w.id=s.workspace_id AND w.tenant_id=s.tenant_id
+            JOIN project_handover_entries h ON h.tenant_id=s.tenant_id
+              AND h.{column}=refs.entry_ref
+        """, [item[0] for item in candidates], [item[1] for item in candidates]))
     handover_status = {r['todo_id']: r['status'] for r in handovers
                        if r['project_key'] == _workspace_project_key_from_context(
                            r['name'], _normalize_metadata(r['settings']))}
@@ -937,7 +961,11 @@ async def sync_runner_todos(*, lookback_hours=48) -> dict:
     async with get_pool().acquire() as conn:
         async with conn.transaction():
             await _lock(conn)
-            await _expire_stale_todos(conn, now)
+            try:
+                async with conn.transaction():
+                    await _expire_stale_todos(conn, now)
+            except Exception:
+                logger.warning('runner_todo_expiry_failed', exc_info=True)
             jobs = [dict(r) for r in await conn.fetch(
                 "SELECT j.job_id,j.chat_session_id,j.instruction,j.status,j.phase,j.updated_at,j.created_at "
                 "FROM pipeline_jobs j JOIN chat_sessions s ON s.id::text=j.chat_session_id AND s.tenant_id=j.tenant_id "

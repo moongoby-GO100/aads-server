@@ -1384,6 +1384,8 @@ async def test_expiring_sources_boundaries_and_audit(monkeypatch):
     policy_old, policy_new, resolved, superseded, other = [
         todo('policy_broadcast', 72), todo('policy_broadcast', 71.999),
         todo('policy_broadcast', 1), todo('policy_broadcast', 1, 'in_progress'), todo('runner_job', 100)]
+    resolved['metadata']['handover_entry_id'] = str(uuid4())
+    superseded['metadata']['entry_key'] = 'policy-key'
     approval_old, approval_new, missing, pending, decided = [todo('expired_approval', 1) for _ in range(5)]
     rows = [policy_old, policy_new, resolved, superseded, approval_old, approval_new, missing, pending, decided]
     approval_id = str(uuid4())
@@ -1397,7 +1399,8 @@ async def test_expiring_sources_boundaries_and_audit(monkeypatch):
                 return rows
             if 'project_handover_entries' in sql:
                 return [dict(todo_id=row['id'], status=state, project_key='AADS', name='AADS', settings={})
-                        for row, state in ((resolved, 'resolved'), (superseded, 'superseded'))]
+                        for row, state in ((resolved, 'resolved'), (superseded, 'superseded'))
+                        if row['id'] in args[0]]
             assert 'agent_permission_requests' in sql
             return [dict(todo_id=row['id'], approval_id=approval_id, decision=state,
                          decided_at=when, expires_at=expires)
@@ -1423,6 +1426,80 @@ async def test_expiring_sources_boundaries_and_audit(monkeypatch):
         assert metadata['original'] is True
         assert metadata['audit'][-1]['source'] == 'runner_todo_sync'
         assert metadata['audit'][-1]['to'] == 'skipped'
+
+
+@run_async
+async def test_expiry_timeout_rolls_back_savepoint_and_continues(db, monkeypatch, caplog):
+    transactions = []
+
+    @asynccontextmanager
+    async def transaction():
+        transactions.append('begin')
+        try:
+            yield db
+        except Exception:
+            transactions.append('rollback')
+            raise
+        else:
+            transactions.append('commit')
+
+    async def timeout(conn, now):
+        raise TimeoutError('expiry timed out')
+
+    monkeypatch.setattr(db, 'transaction', transaction)
+    monkeypatch.setattr(sync, '_expire_stale_todos', timeout)
+    db.jobs = [job()]
+    result = await sync.sync_runner_todos()
+    assert transactions == ['begin', 'begin', 'rollback', 'commit']
+    assert result['jobs'] == 1 and len(runner_todos(db)) == 1
+    assert 'expiry timed out' in caplog.text
+
+
+@run_async
+async def test_expiry_handover_identifiers_and_project_isolation(monkeypatch):
+    from app.services import chat_service
+    monkeypatch.setattr(chat_service, '_workspace_project_key_from_context', lambda name, settings: name)
+    entry_id = uuid4()
+    def todo(metadata):
+        return dict(id=uuid4(), source='policy_broadcast', status='pending',
+                    created_at=NOW, metadata=metadata)
+    by_id = todo({'handover_entry_id': str(entry_id)})
+    by_key = todo({'entry_key': 'shared'})
+    wrong_project = todo({'handover_entry_key': 'other-project'})
+    invalid = todo({'handover_entry_id': 'not-a-uuid', 'entry_key': 'shared'})
+    rows = [by_id, by_key, wrong_project, invalid]
+
+    class ExpiryConnection:
+        def __init__(self):
+            self.updates = {}
+            self.queries = []
+        async def fetch(self, sql, *args):
+            if 'SELECT t.*' in sql:
+                return rows
+            if 'project_handover_entries' in sql:
+                self.queries.append((sql, args))
+                assert 'h.id::text' not in sql and 'h.tenant_id=s.tenant_id' in sql
+                if 'h.id=refs.entry_ref' in sql:
+                    assert args == ([by_id['id']], [entry_id])
+                    return [dict(todo_id=by_id['id'], status='resolved', project_key='AADS',
+                                 name='AADS', settings={})]
+                assert 'h.entry_key=refs.entry_ref' in sql
+                assert args == ([by_key['id'], wrong_project['id']], ['shared', 'other-project'])
+                return [dict(todo_id=by_key['id'], status='superseded', project_key='AADS',
+                             name='AADS', settings={}),
+                        dict(todo_id=wrong_project['id'], status='resolved', project_key='OTHER',
+                             name='AADS', settings={})]
+            assert 'agent_permission_requests' in sql
+            return []
+        async def execute(self, sql, row_id, metadata):
+            self.updates[row_id] = json.loads(metadata)
+
+    conn = ExpiryConnection()
+    assert await sync._expire_stale_todos(conn, NOW) == 2
+    assert set(conn.updates) == {by_id['id'], by_key['id']}
+    assert 'resolved' in conn.updates[by_id['id']]['reason']
+    assert 'superseded' in conn.updates[by_key['id']]['reason']
+    assert len(conn.queries) == 2
 
 
 @pytest.mark.parametrize('terminal', ['review_failed', 'cancelled', 'rejected_done'])
