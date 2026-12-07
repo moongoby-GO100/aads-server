@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.unit.test_runner_pre_review_self_verify import run
+from tests.unit.test_runner_pre_review_self_verify import isolated_verify_path, run
 
 FOO_TEST = "tests/unit/test_foo.py"
 
@@ -227,7 +227,8 @@ def test_unavailable_interpreter_and_failure_feedback_tail(repo, tmp_path, missi
     stub.write_text(f"#!/bin/bash\n{output}\nexit 1\n")
     stub.chmod(0o755)
 
-    result, _ = repo.gate(PIPELINE_SELF_VERIFY_PYTHON=str(stub))
+    env = {"PATH": str(isolated_verify_path(tmp_path))} if missing_pytest else {}
+    result, _ = repo.gate(PIPELINE_SELF_VERIFY_PYTHON=str(stub), **env)
 
     if missing_pytest:
         assert result.returncode == 0

@@ -5897,6 +5897,51 @@ self_verify_rewrite_argv() {
     printf '%s\0' "$@"
 }
 
+# Keep the requested/project interpreter first when one was selected. For a
+# plain pytest command the host executable comes before the Python module.
+self_verify_run_pytest() {
+    local secs="$1" out="$2" executor_file="$3"; shift 3
+    local runner rc remaining output
+    local deadline=$((SECONDS + secs))
+    local -a runners=("$1") launch=()
+    if [[ "$1" == pytest ]]; then
+        shift
+    else
+        shift 3
+        runners+=(pytest)
+    fi
+    [[ "${runners[0]}" == python3 ]] || runners+=(python3)
+    if [[ "${1:-}" != --review-evidence-isolated && -r scripts/run_unit_tests.sh && -f scripts/run_unit_tests.sh ]] \
+        && command -v docker >/dev/null 2>&1; then
+        runners+=(scripts/run_unit_tests.sh)
+    fi
+    for runner in "${runners[@]}"; do
+        case "$runner" in
+            pytest) launch=(pytest) ;;
+            scripts/run_unit_tests.sh) launch=(bash "$runner") ;;
+            *) launch=("$runner" -m pytest) ;;
+        esac
+        command -v "${launch[0]}" >/dev/null 2>&1 || continue
+        remaining=$((deadline - SECONDS))
+        (( remaining > 0 )) || return 124
+        printf '%s\n' "${launch[*]}" >"$executor_file"
+        rc=0
+        timeout "$remaining" "${launch[@]}" "$@" </dev/null >"$out" 2>&1 || rc=$?
+        if [[ "$runner" == scripts/run_unit_tests.sh ]]; then
+            return "$rc"
+        fi
+        (( rc == 126 || rc == 127 )) && continue
+        if (( rc == 1 )) && [[ "$runner" != pytest ]]; then
+            output=$(<"$out")
+            [[ "$output" == *": No module named pytest" && "$output" != *$'\n'* ]] && continue
+        fi
+        return "$rc"
+    done
+    : >"$executor_file"
+    printf '%s\n' "pytest 실행기 없음 (pytest, python3 -m pytest, Docker 단위 테스트)" >"$out"
+    return 127
+}
+
 # 작업트리($1) 기준으로 argv(3번째 인자부터)의 glob 메타문자(* ? [)를 포함한 비옵션 인자를 확장한다.
 # 셸을 거치지 않고 python glob.glob(root_dir=..., recursive=False) + sorted 로 안전하게 처리한다.
 # 옵션 인자(-k 등) 및 .. 또는 절대경로는 확장하지 않고 원문을 유지한다.
@@ -6114,6 +6159,7 @@ pre_review_self_verify() {
     local jid="$1" sid="$2" dir="$3" inst="$4" base="${5:-}"
     local kind cmd rc verdict count=0 summary="" out feedback secs lock_wait unsafe_count=0 unsafe_examples="" metadata glob_meta glob_summary line
     SELF_VERIFY_PREFIX=""
+    SELF_VERIFY_NOTICE=""
     # VERIFY_ONLY 종결 판정용: 실제 실행해 pass 한 명령 수 / pass 가 아닌(skipped·unavailable·lock 등) 건수
     SELF_VERIFY_RAN=0
     SELF_VERIFY_BAD=0
@@ -6207,8 +6253,11 @@ pre_review_self_verify() {
             python|python3|python3.[0-9]*|pytest) interp="$(command -v "${argv[0]}" 2>/dev/null || echo "${argv[0]}") (시스템 python)" ;;
             *) interp="${argv[0]:-?}" ;;
         esac
-        local is_tsc=0 has_project=0 run_cwd rel_cwd cwd_suffix binary
+        local is_tsc=0 has_project=0 is_pytest=0 run_cwd rel_cwd cwd_suffix binary
         local -a run_dirs=() run_argv=()
+        if [[ "${argv[0]:-}" == pytest || ( "${argv[1]:-}" == -m && "${argv[2]:-}" == pytest ) ]]; then
+            is_pytest=1
+        fi
         if [[ "${argv[0]:-}" == tsc || ( "${argv[0]:-}" == npx && "${argv[1]:-}" == tsc ) ]]; then
             is_tsc=1
             for line in "${argv[@]}"; do
@@ -6265,7 +6314,7 @@ for path in paths:
             fi
         fi
         out=$(mktemp)
-        local acquired="${out}.acquired" dir_ready="${out}.dir-ready"
+        local acquired="${out}.acquired" dir_ready="${out}.dir-ready" executor_file="${out}.executor"
         rc=0
         lock_start=$SECONDS
         lock_attempts=0
@@ -6293,7 +6342,11 @@ for path in paths:
                     echo "TypeScript compiler unavailable"
                     exit 127
                 fi
-                timeout "$secs" "${run_argv[@]}" </dev/null
+                if (( is_pytest )); then
+                    self_verify_run_pytest "$secs" "$out" "$executor_file" "${run_argv[@]}"
+                else
+                    timeout "$secs" "${run_argv[@]}" </dev/null
+                fi
             ) >"$out" 2>&1 || rc=$?
             [[ -f "$dir_ready" && ! -f "$acquired" ]] || break
             lock_left=$(( lock_budget - (SECONDS - lock_start) ))
@@ -6317,9 +6370,21 @@ for path in paths:
             rm -f "$out"
             break
         fi
-        rm -f "$acquired"
+        local classify_cmd="$cmd" executor="" feedback_head=""
+        if [[ -f "$executor_file" ]]; then
+            executor=$(<"$executor_file")
+            if [[ "$executor" == 'bash scripts/run_unit_tests.sh' ]]; then
+                classify_cmd="$executor"
+                interp="$executor"
+            elif [[ -z "$executor" ]]; then
+                interp="unavailable"
+            elif [[ "$executor" != "${run_argv[0]}" && "$executor" != "${run_argv[0]} -m pytest" ]]; then
+                interp="$executor (시스템 python)"
+            fi
+        fi
+        rm -f "$acquired" "$executor_file"
         output_tail=$(tail -n "$tail_lines" "$out")
-        verdict=$(self_verify_classify "$cmd" "$rc" "$(cat "$out")" "$kind")
+        verdict=$(self_verify_classify "$classify_cmd" "$rc" "$(cat "$out")" "$kind")
         feedback="[Runner self-verify] $related_label$cmd rc=$rc interpreter=$interp$cwd_suffix"$'\n'"$output_tail"
         rm -f "$out"
         summary+="[Runner self-verify] $related_label$cmd rc=$rc interpreter=$interp$cwd_suffix"
@@ -6348,7 +6413,11 @@ for path in paths:
         record_runner_event "$jid" "self_verify_${verdict}" || true
         if [[ "$verdict" == pass ]]; then SELF_VERIFY_RAN=$((SELF_VERIFY_RAN + 1)); else SELF_VERIFY_BAD=1; fi
         if [[ "$verdict" == unavailable ]]; then
-            db_update "UPDATE pipeline_jobs SET review_feedback=COALESCE(review_feedback,'') || E'\n' || $(sql_escape "$feedback"), updated_at=NOW() WHERE job_id=$(sql_escape "$jid");"
+            if [[ -z "$SELF_VERIFY_NOTICE" && ( "$rc" == 127 || "$executor" == 'bash scripts/run_unit_tests.sh' ) ]]; then
+                SELF_VERIFY_NOTICE="테스트 미실행 — 실행할 수 없는 자가검증 명령이 있습니다."
+                feedback_head="$(sql_escape "$SELF_VERIFY_NOTICE") || E'\n' || "
+            fi
+            db_update "UPDATE pipeline_jobs SET review_feedback=${feedback_head}COALESCE(review_feedback,'') || E'\n' || $(sql_escape "$feedback"), updated_at=NOW() WHERE job_id=$(sql_escape "$jid");"
         fi
         done
     done < <(
@@ -9045,10 +9114,13 @@ $(printf '%s\n' "$_dirty_status" | head -20)
             local changed_files=""
             changed_files=$(job_diff_changed_files "$git_diff")
 
-            # 리뷰 입력 = (잘렸을 때만) 절단 고지 앞머리 + git_diff. git_diff 자체는 그대로 저장된다.
+            # 미실행·절단 고지는 리뷰 입력 앞에 붙인다. 저장되는 git_diff 는 원본을 유지한다.
             local review_diff="$git_diff"
+            if [[ -n "$SELF_VERIFY_NOTICE" ]]; then
+                review_diff="${SELF_VERIFY_NOTICE}"$'\n'"${review_diff}"
+            fi
             if [[ -n "$review_diff_prefix" ]]; then
-                review_diff="${review_diff_prefix}"$'\n'"${git_diff}"
+                review_diff="${review_diff_prefix}"$'\n'"${review_diff}"
             fi
 
             if [[ -n "$SELF_VERIFY_PREFIX" ]]; then

@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -11,7 +12,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 SRC = (ROOT / 'scripts/pipeline-runner.sh').read_text()
 NAMES = ('self_verify_extract', 'self_verify_classify', 'self_verify_project_python',
-         'self_verify_rewrite_argv', 'self_verify_expand_argv', 'self_verify_pytest_targets',
+         'self_verify_rewrite_argv', 'self_verify_run_pytest', 'self_verify_expand_argv', 'self_verify_pytest_targets',
          'resolve_job_base_sha', 'self_verify_related_tests', 'pre_review_self_verify', 'pre_review_build_verify')
 
 
@@ -78,6 +79,27 @@ def gate(tmp_path, instruction, raw=False, **env):
                DIR=str(tmp_path), INST=instruction, RUNNER_HEAVY_DIR=str(tmp_path / 'lane'), **env)
 
 
+def isolated_verify_path(tmp_path, module_rc=1):
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    for name in ('bash', 'cat', 'flock', 'git', 'grep', 'mkdir', 'mktemp', 'rm', 'sed', 'tail', 'timeout', 'tr'):
+        (bin_dir / name).symlink_to(shutil.which(name))
+    python = bin_dir / 'python3'
+    python.write_text(
+        f'#!{sys.executable}\n'
+        'import os, sys\n'
+        'if sys.argv[1:3] == ["-m", "pytest"]:\n'
+        '    with open("attempts", "ab") as calls:\n'
+        '        calls.write(b"module\\0" + b"".join(os.fsencode(arg) + b"\\0" for arg in sys.argv[3:]))\n'
+        f'    if {module_rc} == 1:\n'
+        '        print(f"{sys.argv[0]}: No module named pytest", file=sys.stderr)\n'
+        f'    sys.exit({module_rc})\n'
+        'os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n'
+    )
+    python.chmod(0o755)
+    return bin_dir
+
+
 def test_no_commands(tmp_path):
     result = gate(tmp_path, '설명만 있음')
     assert result.returncode == 0
@@ -98,12 +120,11 @@ def test_instruction_opt_out(tmp_path):
                                                    (127, 'self_verify_unavailable', True),
                                                    (1, 'self_verify_failed', False)])
 def test_execution_and_failure_gate(tmp_path, rc, event, success):
-    bin_dir = tmp_path / 'bin'
-    bin_dir.mkdir()
+    bin_dir = isolated_verify_path(tmp_path)
     executable = bin_dir / 'pytest'
     executable.write_text(f'#!/bin/bash\npwd\necho test-output\nexit {rc}\n')
     executable.chmod(0o755)
-    result = gate(tmp_path, 'pytest target', PATH=f'{bin_dir}:{os.environ["PATH"]}')
+    result = gate(tmp_path, 'pytest target', PATH=str(bin_dir))
     assert (result.returncode == 0) == success
     assert event in result.stdout
     if success:
@@ -112,6 +133,49 @@ def test_execution_and_failure_gate(tmp_path, rc, event, success):
         assert 'test-output' in result.stdout
         assert str(tmp_path) in result.stdout
         assert '[Runner self-verify]' in result.stdout
+
+
+@pytest.mark.parametrize(('cli', 'module_rc', 'docker', 'wrapper_rc', 'calls', 'event', 'rc'), [
+    ('ok', 0, True, 0, ['cli'], 'pass', 0),
+    ('broken', 0, True, 0, ['module'], 'pass', 0),
+    (None, 0, True, 0, ['module'], 'pass', 0),
+    (None, 1, True, 0, ['module', 'wrapper'], 'pass', 0),
+    (None, 1, True, 1, ['module', 'wrapper'], 'failed', 1),
+    (None, 1, True, 2, ['module', 'wrapper'], 'unavailable', 2),
+    (None, 1, False, 0, ['module'], 'unavailable', 127),
+])
+def test_pytest_executor_fallback(tmp_path, cli, module_rc, docker, wrapper_rc, calls, event, rc):
+    bin_dir = isolated_verify_path(tmp_path, module_rc)
+    if cli is not None:
+        entry = bin_dir / 'pytest'
+        entry.write_text(
+            '#!/does-not-exist/runner-python\n' if cli == 'broken'
+            else '#!/bin/bash\nprintf "%s\\0" cli "$@" >> attempts\n'
+        )
+        entry.chmod(0o755)
+    if docker:
+        daemon = bin_dir / 'docker'
+        daemon.write_text('#!/bin/bash\nexit 0\n')
+        daemon.chmod(0o755)
+    scripts = tmp_path / 'scripts'
+    scripts.mkdir()
+    (scripts / 'run_unit_tests.sh').write_text(
+        f'#!/bin/bash\nprintf "%s\\0" wrapper "$@" >> attempts\nexit {wrapper_rc}\n'
+    )
+
+    result = gate(tmp_path, 'pytest -k "one or two" "test file.py::test_one"', PATH=str(bin_dir))
+
+    assert result.returncode == (1 if event == 'failed' else 0), result.stderr
+    assert f'self_verify_{event}' in result.stdout
+    assert f'rc={rc}' in result.stdout
+    attempts = (tmp_path / 'attempts').read_bytes().decode().split('\0')[:-1]
+    assert attempts == [part for call in calls for part in (call, '-k', 'one or two', 'test file.py::test_one')]
+    if event == 'unavailable':
+        assert "SET review_feedback='테스트 미실행" in result.stdout
+        assert 'self_verify_pass' not in result.stdout
+        assert 'self_verify_failed' not in result.stdout
+    else:
+        assert '테스트 미실행' not in result.stdout
 
 
 def test_unsafe_is_not_executed(tmp_path):
@@ -220,19 +284,16 @@ def test_prose_noise_and_unsafe_aggregation(tmp_path):
     assert 'x3;' not in result.stdout
 
 
-@pytest.mark.parametrize('enabled', ['1', '0'])
+@pytest.mark.parametrize('status', ['skipped', 'disabled', 'unavailable'])
 @pytest.mark.parametrize('diff_prefix', ['', 'diff truncated'])
-def test_output_and_review_instruction_preserved(tmp_path, enabled, diff_prefix):
+def test_output_and_review_instruction_preserved(tmp_path, status, diff_prefix):
     (tmp_path / 'target').touch()
     # Execute the production gate and request construction, with transport/DB stubbed.
     start = SRC.index('            if ! pre_review_self_verify')
     end = SRC.index('            # 정확한 되돌리기(REVERT_OF)', start)
     section = SRC[start:end]
-    bin_dir = tmp_path / 'bin'
-    bin_dir.mkdir()
-    executable = bin_dir / 'pytest'
-    executable.write_text('#!/bin/bash\nexit 0\n')
-    executable.chmod(0o755)
+    bin_dir = isolated_verify_path(tmp_path)
+    instruction = '## 검증\npytest target' if status == 'unavailable' else 'pytest target'
     # Only emulate the two production jq -n request constructors; no host jq needed.
     jq = bin_dir / 'jq'
     jq.write_text(f'#!{sys.executable}\n' + """
@@ -255,7 +316,7 @@ print(json.dumps(body))
 review_fixture() {
 output=$'원문 RESULT\n끝\n'
 original="$output"
-instruction='pytest target'
+instruction="$INSTRUCTION"
 job_id=job; session_id=session; worktree_dir="$DIR"; project=test; pre_exec_sha=""
 parallel_group=''; git_diff=$'diff --git a/a b/a\n+addition'; review_diff_prefix="$DIFF_PREFIX"
 get_job_status() { echo running; }
@@ -266,16 +327,24 @@ printf 'BODY:%s\n' "$review_body"
 }
 review_fixture
 ''', DIR=str(tmp_path), RUNNER_HEAVY_DIR=str(tmp_path / 'lane'),
-                 PATH=f'{bin_dir}:{os.environ["PATH"]}',
-                 PIPELINE_SELF_VERIFY=enabled, DIFF_PREFIX=diff_prefix)
+                 PATH=str(bin_dir), INSTRUCTION=instruction,
+                 PIPELINE_SELF_VERIFY='0' if status == 'disabled' else '1', DIFF_PREFIX=diff_prefix)
     assert result.returncode == 0, result.stderr
     body = json.loads(result.stdout.split('BODY:', 1)[1])
-    assert body['instruction'] == 'pytest target'
-    expected = (diff_prefix + '\n' if diff_prefix else '') + 'diff --git a/a b/a\n+addition'
-    if enabled == '0':
-        assert body['diff'].encode() == expected.encode()
+    assert body['instruction'] == instruction
+    expected = 'diff --git a/a b/a\n+addition'
+    diff = body['diff']
+    if diff_prefix:
+        prefix, diff = diff.split('\n', 1)
+        assert prefix == diff_prefix
+    if status == 'disabled':
+        assert diff.encode() == expected.encode()
     else:
-        tail = body['diff'][len(expected):]
+        if status == 'unavailable':
+            notice, diff = diff.split('\n', 1)
+            assert notice.startswith('테스트 미실행')
+        assert diff.startswith(expected)
+        tail = diff[len(expected):]
         assert tail.startswith('\n\n[Runner self-verify]')
         assert not re.search(r'^[+-]', tail, re.M)
         assert all(line.startswith('[Runner self-verify]') for line in tail.splitlines() if line)
