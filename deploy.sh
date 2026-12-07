@@ -2394,6 +2394,29 @@ notify() {
     fi
 }
 
+# Keep the entire scan and summary under one deadline; notification stays in
+# this shell so it uses the existing deploy Telegram path.
+workdir_drift_hook() {
+    local _drift_dir _drift_rc=0 _drift_message
+    _drift_dir="$(mktemp -d)" || { echo "[deploy.sh] workdir_drift_check status=error rc=mktemp" >&2; return 0; }
+    timeout 180 bash -c '
+        bash "$1" >"$2/results"; rc=$?
+        cat "$2/results"
+        bash "$1" --summarize "$2/results" "$3" >"$2/message" || exit $?
+        exit "$rc"
+    ' _ "${COMPOSE_DIR}/scripts/workdir_drift_check.sh" "$_drift_dir" \
+        "${AADS_WORKDIR_DRIFT_STATE_FILE:-/var/tmp/aads-workdir-drift-state.json}" || _drift_rc=$?
+    if [[ "$_drift_rc" != 0 ]]; then
+        echo "[deploy.sh] workdir_drift_check status=error rc=${_drift_rc}" >&2
+    fi
+    if [[ -s "$_drift_dir/message" ]]; then
+        _drift_message="$(cat "$_drift_dir/message")"
+        notify "$_drift_message"
+    fi
+    rm -rf "$_drift_dir"
+    return 0
+}
+
 # ── P0/P1 모니터 판정 (Phase 7) ──
 # Phase 7 은 트래픽 전환 뒤에 돈다. 그래서 감시가 걸려도 이전 슬롯으로 자동
 # 롤백하지 않는다(정책 B): 전환 직후 standby 동기화(⑤)가 이전 슬롯을 같은 신규
@@ -4663,6 +4686,11 @@ if [[ "$FINAL_DEPLOY_STATUS" == "success" ]] \
         --project "AADS" \
         --component "api" \
         --release-ref "HEAD" || echo "[deploy.sh] ⚠️ release provenance not recorded (non-fatal)"
+fi
+
+# Drift checks are non-fatal and run after release provenance is recorded.
+if [[ "$FINAL_DEPLOY_STATUS" == "success" ]]; then
+    workdir_drift_hook
 fi
 
 # Host executable sync is best effort, after certification and outside nginx lock.
