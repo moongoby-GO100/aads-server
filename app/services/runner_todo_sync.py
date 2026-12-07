@@ -1,6 +1,7 @@
 """Synchronize durable runner work and approved proposals with session TODOs."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -955,6 +956,17 @@ async def _expire_stale_todos(conn, now):
 
 
 async def sync_runner_todos(*, lookback_hours=48) -> dict:
+    from app.services.session_auto_approve_policy import sweep_spent_policies
+
+    async def sweep():
+        async with get_pool().acquire() as conn:
+            async with conn.transaction():
+                await sweep_spent_policies(conn)
+
+    try:
+        await asyncio.wait_for(sweep(), timeout=3)
+    except Exception:
+        logger.warning('auto_approve_expiry_sweep_failed', exc_info=True)
     if not enabled():
         return {'enabled': False}
     now = datetime.now(timezone.utc)

@@ -103,6 +103,8 @@ class Connection:
                      and t['metadata'].get(key) == value), None)
 
     async def fetch(self, sql, *args):
+        if 'FROM session_auto_approve_policies p' in sql:
+            return []
         if 'FROM pipeline_jobs j JOIN chat_sessions s ON s.tenant_id = j.tenant_id' in sql:
             sid, ids, prefixes, decided_at = args
             assert str(sid) == SID
@@ -1450,9 +1452,42 @@ async def test_expiry_timeout_rolls_back_savepoint_and_continues(db, monkeypatch
     monkeypatch.setattr(sync, '_expire_stale_todos', timeout)
     db.jobs = [job()]
     result = await sync.sync_runner_todos()
-    assert transactions == ['begin', 'begin', 'rollback', 'commit']
+    assert transactions == ['begin', 'commit', 'begin', 'begin', 'rollback', 'commit']
     assert result['jobs'] == 1 and len(runner_todos(db)) == 1
     assert 'expiry timed out' in caplog.text
+
+
+@run_async
+async def test_auto_approve_sweep_failure_does_not_stop_sync(db, monkeypatch, caplog):
+    from app.services import session_auto_approve_policy
+
+    async def fail(conn):
+        raise TimeoutError('policy sweep timed out')
+
+    monkeypatch.setattr(session_auto_approve_policy, 'sweep_spent_policies', fail)
+    result = await sync.sync_runner_todos()
+    assert result['jobs'] == 1 and len(runner_todos(db)) == 1
+    assert 'policy sweep timed out' in caplog.text
+
+
+@run_async
+async def test_auto_approve_sweep_timeout_does_not_stop_sync(db, monkeypatch, caplog):
+    from app.services import session_auto_approve_policy
+
+    wait_for = asyncio.wait_for
+
+    async def slow(conn):
+        await asyncio.sleep(10)
+
+    async def short_wait(coro, timeout):
+        assert timeout == 3
+        return await wait_for(coro, timeout=0.01)
+
+    monkeypatch.setattr(session_auto_approve_policy, 'sweep_spent_policies', slow)
+    monkeypatch.setattr(sync.asyncio, 'wait_for', short_wait)
+    result = await sync.sync_runner_todos()
+    assert result['jobs'] == 1 and len(runner_todos(db)) == 1
+    assert 'auto_approve_expiry_sweep_failed' in caplog.text
 
 
 @run_async

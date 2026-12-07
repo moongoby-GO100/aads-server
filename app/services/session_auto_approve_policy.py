@@ -322,6 +322,25 @@ def _renew_payload(row):
     }
 
 
+async def sweep_spent_policies(conn, *, limit=50):
+    """Find a bounded batch; disable_spent remains the transition authority."""
+    rows = await conn.fetch(
+        """SELECT p.tenant_id, p.session_id FROM session_auto_approve_policies p
+           WHERE p.enabled AND ((p.expires_at IS NOT NULL AND p.expires_at <= now())
+             OR (p.max_count IS NOT NULL AND p.used_count >= p.max_count AND NOT EXISTS (
+                 SELECT 1 FROM agent_permission_requests a
+                 WHERE a.tenant_id = p.tenant_id AND a.requested_by = p.session_id::text
+                   AND a.decided_by = 'policy:' || p.id::text AND a.decision = 'approved'
+                   AND a.expires_at > now()
+                   AND a.approval_scope->'approval_execution'->>'direct_allowed' = 'true'
+                   AND a.approval_scope->'approval_execution'->>'status' IN ('pending', 'claimed', 'retry')
+             ))) ORDER BY p.expires_at NULLS LAST, p.id LIMIT $1""",
+        limit,
+    )
+    for row in rows:
+        await disable_spent(conn, row['tenant_id'], row['session_id'])
+
+
 async def disable_spent(conn, tenant_id, session_id):
     # The update and message are one transaction, including when called inside
     # an approval transaction. Only the writer that changes enabled gets a row.

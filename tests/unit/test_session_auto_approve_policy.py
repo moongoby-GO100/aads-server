@@ -1355,6 +1355,49 @@ def test_manual_disable_creates_no_card():
     assert db.db.execute('SELECT count(*) FROM chat_messages').fetchone()[0] == 0
 
 
+def test_sweep_disables_spent_once_and_preserves_other_policies():
+    db = DB()
+    expired = db.grant(expires=NOW-1)
+    spent = db.grant(session=OTHER_SESSION, used=20)
+    live_session, manual_session = str(uuid4()), str(uuid4())
+    live = db.grant(session=live_session)
+    manual = db.grant(session=manual_session, expires=NOW-1)
+    run(policy.delete_policy(db, TENANT, manual_session))
+
+    run(policy.sweep_spent_policies(db))
+    assert db.grant_state(expired)['disabled_reason'] == 'expired'
+    assert db.grant_state(spent)['disabled_reason'] == 'count_exhausted'
+    assert db.grant_state(live)['enabled']
+    assert db.grant_state(manual)['disabled_reason'] == 'manual'
+    keys = {row[0] for row in db.db.execute('SELECT idempotency_key FROM chat_messages')}
+    assert keys == {f'auto-approve-expired:{expired}', f'auto-approve-expired:{spent}'}
+    run(policy.sweep_spent_policies(db))
+    assert db.db.execute('SELECT count(*) FROM chat_messages').fetchone()[0] == 2
+
+
+def test_sweep_batch_limit():
+    db = DB()
+    grants = [db.grant(session=str(uuid4()), expires=NOW-1) for _ in range(3)]
+    run(policy.sweep_spent_policies(db, limit=2))
+    assert sum(not db.grant_state(grant)['enabled'] for grant in grants) == 2
+    run(policy.sweep_spent_policies(db, limit=2))
+    assert all(not db.grant_state(grant)['enabled'] for grant in grants)
+
+
+def test_sweep_runs_in_runner_sync_cycle(monkeypatch):
+    from app.services import runner_todo_sync
+
+    db = DB()
+    expired = db.grant(expires=NOW-1)
+    monkeypatch.setattr(runner_todo_sync, 'get_pool', lambda: db)
+    monkeypatch.setenv('RUNNER_TODO_SYNC_ENABLED', '0')
+    run(runner_todo_sync.sync_runner_todos())
+    assert not db.grant_state(expired)['enabled']
+    assert db.db.execute('SELECT count(*) FROM chat_messages').fetchone()[0] == 1
+    run(runner_todo_sync.sync_runner_todos())
+    assert db.db.execute('SELECT count(*) FROM chat_messages').fetchone()[0] == 1
+
+
 def test_renew_and_already_enabled(monkeypatch):
     db = DB()
     db.grant(used=20)
