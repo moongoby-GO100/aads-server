@@ -36,6 +36,26 @@ from app.services.model_switch_banner import (
 from app.core.project_config import normalize_project_label, resolve_project, get_display_name
 
 logger = logging.getLogger(__name__)
+
+
+async def _has_public_final_answer(conn: Any, session_id: Any, execution_id: Any) -> bool:
+    if not execution_id:
+        return False
+    try:
+        async with conn.transaction():
+            return bool(await conn.fetchval(
+                """SELECT EXISTS (
+                    SELECT 1 FROM chat_messages
+                     WHERE session_id = $1 AND execution_id = $2::uuid
+                       AND role = 'assistant' AND is_hidden = false AND deleted_at IS NULL
+                       AND length(translate(content, E' \\t\\n\\r\\f' || chr(11), '')) > 0
+                )""", session_id, uuid.UUID(str(execution_id)),
+            ))
+    except Exception as exc:
+        logger.warning("interrupt_public_answer_check_failed session=%s execution=%s error=%s", session_id, execution_id, str(exc)[:160])
+        return False
+
+
 from app.services import model_roles as _mr  # noqa: E402
 
 _AUTO_ROUTED_DB_DEFAULT_MODELS = _mr.live_set("auto_routed_db_default_models")
@@ -7942,8 +7962,11 @@ async def with_background_completion(
                     reason="completion_guard_marked_completed",
                 )
                 try:
-                    await _interrupt_lifecycle.promote_applied_messages_completed(conn, exec_row["session_id"], str(execution_uuid))
-                    await _interrupt_lifecycle.mark_done(conn, exec_row["session_id"], str(execution_uuid))
+                    if await _has_public_final_answer(conn, exec_row["session_id"], execution_uuid):
+                        await _interrupt_lifecycle.promote_applied_messages_completed(conn, exec_row["session_id"], str(execution_uuid), include_legacy=False)
+                        await _interrupt_lifecycle.mark_done(conn, exec_row["session_id"], str(execution_uuid), include_legacy=False)
+                    else:
+                        logger.warning("interrupt_done_deferred_no_public_answer session=%s execution=%s", exec_row["session_id"], execution_uuid)
                 except Exception as _done_err:
                     logger.warning("interrupt_done_state_failed session=%s error=%s", str(exec_row["session_id"])[:8], str(_done_err)[:160])
                 logger.info(
@@ -13232,10 +13255,13 @@ async def _save_and_update_session(
                 # Only 'interrupt_applied' is promoted: a still-queued interrupt may
                 # belong to the next turn and must keep waiting.
                 try:
-                    await _interrupt_lifecycle.promote_applied_messages_completed(
-                        conn, sid, str(_execution_uuid) if _execution_uuid else None
-                    )
-                    await _interrupt_lifecycle.mark_done(conn, sid, str(_execution_uuid) if _execution_uuid else None)
+                    if await _has_public_final_answer(conn, sid, _execution_uuid):
+                        await _interrupt_lifecycle.promote_applied_messages_completed(
+                            conn, sid, str(_execution_uuid), include_legacy=False
+                        )
+                        await _interrupt_lifecycle.mark_done(conn, sid, str(_execution_uuid), include_legacy=False)
+                    else:
+                        logger.warning("interrupt_done_deferred_no_public_answer session=%s execution=%s", sid, _execution_uuid)
                 except Exception as _done_err:
                     logger.warning("interrupt_done_state_failed session=%s error=%s", str(sid)[:8], str(_done_err)[:160])
             else:

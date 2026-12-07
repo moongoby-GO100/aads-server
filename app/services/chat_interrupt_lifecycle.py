@@ -393,7 +393,7 @@ async def mark_working(conn: Any, session_id: Any, execution_id: Optional[str] =
     )
 
 
-async def promote_applied_messages_completed(conn: Any, session_id: Any, execution_id: Optional[str]) -> int:
+async def promote_applied_messages_completed(conn: Any, session_id: Any, execution_id: Optional[str], *, include_legacy: bool = True) -> int:
     """Complete messages applied by this execution, including legacy messages."""
     return await _execute_state(
         conn,
@@ -402,19 +402,19 @@ async def promote_applied_messages_completed(conn: Any, session_id: Any, executi
         UPDATE chat_messages m SET intent = 'interrupt_completed', edited_at = NOW()
          WHERE m.session_id = $1 AND m.role = 'user'
            AND COALESCE(m.intent, '') = 'interrupt_applied'
-           AND ($2::uuid IS NULL
+           AND (($3::boolean AND $2::uuid IS NULL)
                 OR EXISTS (SELECT 1 FROM chat_interrupt_states s
                             WHERE s.message_id = m.id AND s.session_id = $1
                               AND s.state IN ('APPLIED', 'WORKING')
                               AND COALESCE(to_jsonb(s)->>'followup_status', '') <> 'FAILED'
-                              AND (s.applied_execution_id IS NULL OR s.applied_execution_id = $2::uuid))
-                OR NOT EXISTS (SELECT 1 FROM chat_interrupt_states s WHERE s.message_id = m.id))
+                              AND (s.applied_execution_id = $2::uuid OR ($3::boolean AND s.applied_execution_id IS NULL)))
+                OR ($3::boolean AND NOT EXISTS (SELECT 1 FROM chat_interrupt_states s WHERE s.message_id = m.id)))
         """,
-        session_id, _uuid(execution_id),
+        session_id, _uuid(execution_id), include_legacy,
     )
 
 
-async def mark_done(conn: Any, session_id: Any, execution_id: Optional[str] = None) -> int:
+async def mark_done(conn: Any, session_id: Any, execution_id: Optional[str] = None, *, include_legacy: bool = True) -> int:
     """턴 저장 완료 시점. 이 실행이 반영한 지시만 DONE 으로 올린다."""
     return await _execute_state(
         conn,
@@ -424,10 +424,11 @@ async def mark_done(conn: Any, session_id: Any, execution_id: Optional[str] = No
            SET state = 'DONE', done_at = clock_timestamp(), wait_reason = 'none', updated_at = NOW()
          WHERE session_id = $1 AND state IN ('APPLIED', 'WORKING')
            AND COALESCE(to_jsonb(chat_interrupt_states)->>'followup_status', '') <> 'FAILED'
-           AND ($2::uuid IS NULL OR applied_execution_id IS NULL OR applied_execution_id = $2::uuid)
+           AND (applied_execution_id = $2::uuid OR ($3::boolean AND ($2::uuid IS NULL OR applied_execution_id IS NULL)))
         """,
         session_id,
         _uuid(execution_id),
+        include_legacy,
     )
 
 

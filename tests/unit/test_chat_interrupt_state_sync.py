@@ -141,16 +141,20 @@ async def test_execution_scope_and_legacy():
 
 
 @pytest.mark.asyncio
-async def test_completion_guard_promotes():
+@pytest.mark.parametrize('has_answer', [True, False])
+async def test_completion_guard_promotes(has_answer):
     conn = Conn()
     mid = add(conn, B)
     namespace = dict(uuid=uuid, re=re, state=dict(execution_id=str(B), owner_epoch=1, content='answer', saw_done_event=True),
                      session_id=str(SID), get_pool=lambda: conn, _EXECUTION_OWNER_INSTANCE='owner',
                      _strip_streaming_progress_markers=lambda x: x, _interrupt_lifecycle=ilc,
                      _archive_interrupted_siblings_for_completed_execution=AsyncMock(), logger=logging.getLogger(__name__),
-                     _diagnostic_token=str)
+                     _diagnostic_token=str, _has_public_final_answer=AsyncMock(return_value=has_answer))
     await extract('_ensure_execution_completed_in_db', namespace, nested=True)()
-    assert (conn.messages[mid]['intent'], conn.states[mid]['state']) == ('interrupt_completed', 'DONE')
+    if has_answer:
+        assert (conn.messages[mid]['intent'], conn.states[mid]['state']) == ('interrupt_completed', 'DONE')
+    else:
+        assert (conn.messages[mid]['intent'], conn.states[mid]['state']) == ('interrupt_applied', 'APPLIED')
 
 
 @pytest.mark.asyncio
