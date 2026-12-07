@@ -661,6 +661,19 @@ def _card_policy_metadata(step: Dict[str, Any]) -> Dict[str, Any]:
         metadata["policy_manual_kinds"] = ["approval_gate_change"]
     elif reason == "destructive_or_db_write":
         metadata["policy_manual_kinds"] = ["destructive_delete"]
+    if not tool:
+        text = unicodedata.normalize("NFKC", str(
+            step.get("source_text") or f"{step.get('title', '')}\n{step.get('detail', '')}"
+        )).lower()
+        if any(marker in text for marker in (
+            "삭제", "지우", "제거", "delete", "remove", "drop", "truncate", "detach",
+            "rm ", "force push", "force-push", "--force", "강제 푸시", "강제푸시",
+        )):
+            kinds = metadata.setdefault("policy_manual_kinds", [])
+            if "destructive_delete" not in kinds:
+                kinds.append("destructive_delete")
+            if reason == "auto_class":
+                metadata["policy_class_reason"] = "destructive_delete"
     inp = step.get("tool_input")
     if tool == "db_safe_write":
         if fingerprint := db_write_fingerprint(inp):

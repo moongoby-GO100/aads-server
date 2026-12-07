@@ -123,6 +123,37 @@ def propose(step, **kwargs):
     return asyncio.run(nsp.propose('session', [step], tenant_id='tenant', **kwargs))
 
 
+@pytest.mark.parametrize('title,detail,destructive', [
+    ('빌드 잔여물 삭제', '', True),
+    ('파티션 정리', 'DETACH→DROP', True),
+    ('force push', '', True),
+    ('캐시 정리', 'TRUNCATE 후 확인', True),
+    ('파일 정리', 'rm -rf /tmp/cache', True),
+    ('강제 푸시', '', True),
+    ('결과 확인', '상태를 조회한다', False),
+])
+def test_toolless_card_persists_destructive_manual_policy(monkeypatch, title, detail, destructive):
+    from app.services import session_auto_approve_policy as policy
+
+    conn = Conn()
+    monkeypatch.setattr(policy, 'try_apply_policy', AsyncMock(return_value=None))
+    step = nsp._normalize({'title': title, 'detail': detail}, 0)
+    asyncio.run(nsp._create_or_reuse_card(conn, 'tenant', 'session', step, '', '', 'AADS'))
+    scope = json.loads(conn.inserts[0][1][8])
+    card = {'action_type': 'next_step', 'gate_source': 'next_step', 'tier': 'approve',
+            'risk_level': step['risk'], 'approval_scope': scope}
+    categories = policy._card_categories(card)
+    any_only = {'opt_in:any'}
+    if destructive:
+        assert scope['policy_manual_kinds'] == ['destructive_delete']
+        assert scope['policy_class_reason'] in ('destructive_delete', 'force_push')
+        assert policy._policy_decision(card, any_only, categories) == (None, [])
+        assert policy._policy_decision(card, any_only | {'opt_in:manual:destructive_delete'}, categories) == (
+            'destructive_delete', ['destructive_delete'])
+    else:
+        assert policy._policy_decision(card, any_only, categories) == ('any', ['any'])
+
+
 @pytest.mark.parametrize('instruction,push_only,deploy_policy,mentions_migration', [
     ('  PUSH_ONLY: true  \n\tDEPLOY_POLICY: push_only\nDEPLOY_POLICY: bluegreen', True, 'push_only', False),
     ('메모 PUSH_ONLY: true\nPUSH_ONLY: true # 주석\nDEPLOY_POLICY: push_only', False, 'push_only', False),
