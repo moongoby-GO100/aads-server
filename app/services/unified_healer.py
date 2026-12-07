@@ -600,6 +600,43 @@ async def _check_ssh_batch(server: str, services: list[tuple[int, str]]) -> dict
         return {}
 
 
+async def _runner_stopped_by_disk_guard(server: str) -> bool:
+    """Confirm the guard stop belongs to the runner's latest execution."""
+    command = (
+        "timeout 5 journalctl --boot --no-pager --lines=1 --output=json "
+        "--output-fields=MESSAGE --grep='\\bSTOP_REASSERT\\b' "
+        "_SYSTEMD_UNIT=go100-disk-guard.service + _UID=0 SYSLOG_IDENTIFIER=go100-disk-guard"
+        " && timeout 5 systemctl show aads-pipeline-runner.service "
+        "--property=LoadState,ActiveState,Result,ExecMainCode,ExecMainStatus,"
+        "ExecMainStartTimestampMonotonic"
+    )
+    try:
+        info = await _resolve_server(server)
+        if not info.get("ip"):
+            return False
+        args, multiplex = _healer_ssh_args(server, info)
+        result = await run_ssh(
+            ["-o", "BatchMode=yes", *args, command], timeout=15, multiplex=multiplex,
+        )
+        if result.returncode != 0:
+            return False
+
+        journal_line, _, unit_output = result.stdout.decode().partition("\n")
+        event_time = int(json.loads(journal_line)["__MONOTONIC_TIMESTAMP"])
+        properties = dict(line.split("=", 1) for line in unit_output.splitlines())
+        return (
+            properties.get("LoadState") == "loaded"
+            and properties.get("ActiveState") == "inactive"
+            and properties.get("Result") == "success"
+            and properties.get("ExecMainCode") == "1"  # CLD_EXITED
+            and properties.get("ExecMainStatus") == "0"
+            and 0 < int(properties["ExecMainStartTimestampMonotonic"]) <= event_time
+        )
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        logger.debug("runner_disk_guard_probe_failed", server=server, error=str(exc))
+        return False
+
+
 async def _phase1_service_check(conn):
     """monitored_services 순회 → 상태 체크 → 실패 시 자동복구."""
     rows = await conn.fetch("""
@@ -646,6 +683,21 @@ async def _phase1_service_check(conn):
         status = batch_statuses.pop(svc["id"], None)
         if status is None:
             status = await _check_service(svc_dict)
+
+        if (
+            status == "fail"
+            and svc["check_type"] == "ssh_command"
+            and _SERVER_ALIASES.get(svc["server"], svc["server"]) == "contabo14"
+            and svc["service_name"] == "aads-pipeline-runner"
+            and await _runner_stopped_by_disk_guard(svc["server"])
+        ):
+            await conn.execute("""
+                UPDATE monitored_services
+                SET last_status='disk_guard_stop', consecutive_failures=0, last_check=NOW()
+                WHERE id=$1
+            """, svc["id"])
+            _circuit_record_success(service_key)
+            continue
 
         if status == "ok":
             # 성공: 연속실패 카운트 리셋

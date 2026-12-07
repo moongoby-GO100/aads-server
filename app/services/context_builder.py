@@ -289,21 +289,27 @@ async def _build_layer2_dynamic(
         try:
             # **최근에 검사한 것만 본다.** 오래된 행을 그대로 읽으면 낡은
             # 판정을 현재처럼 말하게 된다 — 고치려던 문제를 그대로 되풀이한다.
-            down = await db_conn.fetch(
+            observations = await db_conn.fetch(
                 """
-                SELECT server, service_name, consecutive_failures,
-                       to_char(last_check AT TIME ZONE 'Asia/Seoul', 'HH24:MI') AS at
-                FROM monitored_services
-                WHERE enabled AND last_status = 'fail'
-                  AND last_check > NOW() - interval '15 minutes'
+                WITH recent AS (
+                    SELECT server, service_name, consecutive_failures, last_status
+                    FROM monitored_services
+                    WHERE enabled AND last_status IN ('fail', 'disk_guard_stop')
+                      AND last_check > NOW() - interval '15 minutes'
+                )
+                (SELECT * FROM recent WHERE last_status = 'fail'
+                 ORDER BY server, service_name LIMIT 12)
+                UNION ALL
+                SELECT * FROM recent WHERE last_status = 'disk_guard_stop'
                 ORDER BY server, service_name
-                LIMIT 12
                 """
             )
             checked = await db_conn.fetchval(
                 "SELECT to_char(max(last_check) AT TIME ZONE 'Asia/Seoul', 'HH24:MI') "
                 "FROM monitored_services WHERE enabled"
             )
+            intentional = [r for r in observations if r["last_status"] == "disk_guard_stop"]
+            down = [r for r in observations if r["last_status"] == "fail"]
             if down:
                 # **연속 실패가 아주 많으면 방금 죽은 게 아니다.**
                 # 감시 주기가 30초이므로 1,000회는 8시간, 100,000회는 35일이다.
@@ -330,7 +336,14 @@ async def _build_layer2_dynamic(
                         "감시 항목 설정이 틀렸을 가능성이 높다. 단정하지 말고 "
                         "필요하면 직접 확인해라."
                     )
-            elif checked:
+            if intentional:
+                items = "\n".join(
+                    f"- {r['server']}:{r['service_name']} — "
+                    "의도 정지(go100-disk-guard STOP_REASSERT, 정상 종료)"
+                    for r in intentional
+                )
+                parts.append(f"\n## 의도 정지 서비스 ({checked} 검사)\n{items}")
+            if not observations and checked:
                 parts.append(f"\n## 서비스 상태\n{checked} 검사 기준 전부 정상")
         except Exception as e:
             logger.debug(f"context_builder 서비스 상태 조회 실패: {e}")
