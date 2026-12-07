@@ -112,6 +112,24 @@ def test_awk_comparisons_and_output_redirects(command, expected, relaxed, monkey
     assert tier == expected
 
 
+@pytest.mark.parametrize("command", [
+    r'''bash -c 'awk "{print}" f > backend/app/services/go100/live_trading/live_engine.py' ''',
+    r'''sh -c "echo x > backend/app/services/go100/live_trading/live_engine.py"''',
+    r'''ssh mesh-92 'echo x > backend/app/services/go100/live_trading/live_engine.py' ''',
+    r'''eval "echo x > backend/app/services/go100/live_trading/live_engine.py"''',
+    "awk --file /tmp/x.awk backend/app/services/go100/live_trading/live_engine.py",
+    "awk -E /tmp/x.awk backend/app/services/go100/live_trading/live_engine.py",
+])
+@pytest.mark.parametrize("relaxed", [False, True])
+def test_shell_code_and_awk_script_redirects_stay_blocked(command, relaxed, monkeypatch):
+    monkeypatch.setattr(live_trading_guard, "approval_relax_enabled", lambda: relaxed)
+    tier, risk, _ = asyncio.run(live_trading_guard.classify_execution_tier(
+        "run_remote_command", {"command": command, "project": "GO100"},
+    ))
+    assert tier == "approve"
+    assert risk in {"high", "critical"}
+
+
 @pytest.mark.parametrize("project,command", [
     ("GO100", r'''cd /opt/go100/backend-releases/c3649931a/backend/app/services/go100/live_trading && awk 'NR>=4082 && NR<=4220 && /executor\.place_buy_order|account_integrity_order_gate\(|memquote\.enabled|^    (async )?def /{print NR": "$0}' live_engine.py | cut -c1-140'''),
     ("GO100", r'''cd /root/kis-autotrade-v4 && git show c3649931a:backend/app/services/go100/live_trading/live_engine.py | awk 'NR>=4082 && NR<=4320 && /async def |place_buy_order|account_integrity_order_gate\(|memquote\.enabled|return |_submit_at|_ack_at|datetime\.now/ {print NR": "$0}' '''.rstrip()),
