@@ -11,7 +11,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 SRC = (ROOT / 'scripts/pipeline-runner.sh').read_text()
 NAMES = ('self_verify_extract', 'self_verify_classify', 'self_verify_project_python',
-         'self_verify_rewrite_argv', 'self_verify_expand_argv', 'pre_review_self_verify', 'pre_review_build_verify')
+         'self_verify_rewrite_argv', 'self_verify_expand_argv', 'self_verify_pytest_targets',
+         'resolve_job_base_sha', 'self_verify_related_tests', 'pre_review_self_verify', 'pre_review_build_verify')
 
 
 def function(source, name):
@@ -255,7 +256,7 @@ review_fixture() {
 output=$'원문 RESULT\n끝\n'
 original="$output"
 instruction='pytest target'
-job_id=job; session_id=session; worktree_dir="$DIR"; project=test
+job_id=job; session_id=session; worktree_dir="$DIR"; project=test; pre_exec_sha=""
 parallel_group=''; git_diff=$'diff --git a/a b/a\n+addition'; review_diff_prefix="$DIFF_PREFIX"
 get_job_status() { echo running; }
 job_diff_changed_files() { echo a; }

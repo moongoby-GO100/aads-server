@@ -2799,7 +2799,8 @@ verify_only_no_changes_outcome() {
 verify_only_decide_no_changes() {
     local inst="${1:-}" dir="${2:-}" jid="${3:-verify-only}" sid="${4:-}" svrc=1 n=0 dis=0 dup=0 outcome
     is_verify_only_instruction "$inst" || return 0
-    SELF_VERIFY_NO_FAIL_JOB=1 pre_review_self_verify "$jid" "$sid" "$dir" "$inst" && svrc=0 || svrc=$?
+    # 변경 없음 분기는 지시서에 명시된 검증 명령의 결과만 센다.
+    SELF_VERIFY_NO_FAIL_JOB=1 PIPELINE_SELF_VERIFY_RELATED_MAX=0 pre_review_self_verify "$jid" "$sid" "$dir" "$inst" && svrc=0 || svrc=$?
     read -r n dis dup < <(printf '%s\n' "$inst" | verify_only_count_detail) || true
     outcome=$(verify_only_no_changes_outcome 1 "$svrc" "${SELF_VERIFY_RAN:-0}" "${SELF_VERIFY_BAD:-1}" "${n:-0}" "${SELF_VERIFY_UNSAFE:-0}" "${dis:-0}" "${dup:-0}")
     printf '%s|%s|%s' "$outcome" "${n:-0}" "${SELF_VERIFY_RAN:-0}"
@@ -6000,7 +6001,17 @@ self_verify_classify() {
     if [[ "${3:-}" == *"This is not the tsc command you are looking for"* ]] && [[ "$1" =~ ^(npx[[:space:]]+)?tsc([[:space:]]|$) ]]; then
         printf unavailable; return
     fi
-    if [[ "$1" == *"--review-evidence-isolated"* && "$2" != 0 ]]; then
+    if [[ "${4:-}" == related_tests ]]; then
+        case "$2" in
+            2|3|4|5) printf unavailable; return ;;
+            1)
+                # python -m pytest uses rc=1 when pytest itself is missing.
+                if [[ "${3:-}" == *": No module named pytest" && "$3" != *$'\n'* ]] \
+                    || [[ "${3:-}" == *"ImportError: Error importing plugin "*": No module named "* ]]; then
+                    printf unavailable; return
+                fi ;;
+        esac
+    elif [[ "$1" == *"--review-evidence-isolated"* && "$2" != 0 ]]; then
         printf fail; return
     fi
     case "$2" in
@@ -6011,8 +6022,96 @@ self_verify_classify() {
     esac
 }
 
+# Receive expanded, pre-rewrite argv and emit only pytest positional targets.
+self_verify_pytest_targets() {
+    case "$1" in
+        pytest|scripts/run_unit_tests.sh) shift ;;
+        bash) [[ "${2:-}" == scripts/run_unit_tests.sh ]] || return 0; shift 2 ;;
+        python|python3)
+            [[ "${2:-}" == -m && "${3:-}" == pytest ]] || return 0
+            shift 3 ;;
+        *) return 0 ;;
+    esac
+    local arg skip_next=0 end_options=0
+    for arg in "$@"; do
+        if (( skip_next )); then
+            skip_next=0
+        elif (( ! end_options )) && [[ "$arg" == -- ]]; then
+            end_options=1
+        elif (( ! end_options )) && [[ "$arg" == -* ]]; then
+            case "$arg" in
+                -k|--keyword|-m|--mark|-c|--config|--config-file|-o|--override-ini|-p|-r|--report|-W|--warning|-n|--numprocesses|--rootdir|--ignore|--ignore-glob|--deselect|--import-mode|--capture|--tb|--color|--maxfail) skip_next=1 ;;
+            esac
+        else
+            printf '%s\0' "${arg%%::*}"
+        fi
+    done
+}
+
+self_verify_related_tests() {
+    local dir="$1" base="$2"; shift 2
+    git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
+    [[ -n "$base" ]] || base=$(resolve_job_base_sha "$dir")
+    python3 -c '
+import os, subprocess, sys
+from pathlib import Path
+
+os.chdir(sys.argv[1])
+base = sys.argv[2] or "HEAD"
+excluded = {Path(target).resolve() for target in sys.argv[3:] if target}
+scopes = ("app/", "tests/unit/")
+
+def paths(output):
+    return {os.fsdecode(path) for path in output.split(b"\0") if path}
+
+def matching_tests(patterns, tests):
+    if not patterns or not tests:
+        return set()
+    result = subprocess.run(
+        ["grep", "-F", "-l", "-Z", "-f", "-", "--", *tests],
+        input=os.fsencode("\n".join(sorted(patterns)) + "\n"),
+        stdout=subprocess.PIPE,
+    )
+    if result.returncode != 1:
+        result.check_returncode()
+    return paths(result.stdout)
+
+changed = paths(subprocess.check_output([
+    "git", "diff", "--no-renames", "--diff-filter=d", "--name-only", "-z", base, "--", *scopes,
+]))
+changed.update(paths(subprocess.check_output([
+    "git", "ls-files", "--others", "--exclude-standard", "-z", "--", *scopes,
+])))
+changed_tests = set()
+full_patterns = set()
+stems = set()
+for name in changed:
+    path = Path(name)
+    if path.suffix != ".py" or not path.is_file():
+        continue
+    if name.startswith("tests/unit/") and path.name.startswith("test_"):
+        changed_tests.add(name)
+    elif name.startswith("app/"):
+        full_patterns.update((name, ".".join(path.with_suffix("").parts)))
+        stems.add(path.stem)
+
+tests = set()
+if full_patterns:
+    tests = {str(path) for path in Path("tests/unit").glob("test_*.py") if path.is_file()}
+tests.difference_update(changed_tests)
+full_matches = matching_tests(full_patterns, tests)
+stem_matches = matching_tests(stems, tests - full_matches)
+
+# Preserve changed tests and precise references under the file limit.
+for group in (changed_tests, full_matches, stem_matches):
+    for name in sorted(group):
+        if Path(name).resolve() not in excluded:
+            sys.stdout.buffer.write(os.fsencode(name) + b"\0")
+' "$dir" "$base" "$@"
+}
+
 pre_review_self_verify() {
-    local jid="$1" sid="$2" dir="$3" inst="$4"
+    local jid="$1" sid="$2" dir="$3" inst="$4" base="${5:-}"
     local kind cmd rc verdict count=0 summary="" out feedback secs lock_wait unsafe_count=0 unsafe_examples="" metadata glob_meta glob_summary line
     SELF_VERIFY_PREFIX=""
     # VERIFY_ONLY 종결 판정용: 실제 실행해 pass 한 명령 수 / pass 가 아닌(skipped·unavailable·lock 등) 건수
@@ -6027,7 +6126,10 @@ pre_review_self_verify() {
     [[ "$lock_wait" =~ ^[0-9]{1,6}$ ]] || lock_wait=180
     local lock_budget="${PIPELINE_SELF_VERIFY_LOCK_BUDGET_SEC:-900}" lock_try lock_attempts=0 lock_waited=0 lock_start lock_left
     [[ "$lock_budget" =~ ^[0-9]{1,6}$ ]] || lock_budget=900
-    local -a argv=()
+    local related_max="${PIPELINE_SELF_VERIFY_RELATED_MAX:-10}" no_section=0 related_attempted=0 related_out related_label output_tail tail_lines
+    [[ "$related_max" =~ ^[0-9]{1,6}$ ]] || related_max=10
+    related_max=$((10#$related_max))
+    local -a argv=() targets=() covered_tests=() related=()
     while IFS=$'\t' read -r kind cmd; do
         [[ -n "$kind" ]] || continue
         if [[ "$kind" == trimmed_prose ]]; then
@@ -6035,11 +6137,8 @@ pre_review_self_verify() {
             continue
         fi
         if [[ "$kind" == no_section ]]; then
-            record_runner_event "$jid" "self_verify_skipped_no_section" || true
-            SELF_VERIFY_BAD=1
-            summary+="[Runner self-verify] skipped: 지시서에 '## 검증 명령' 또는 '## 검증' 절 없음 — AI 검수 진행"$'\n'
-            SELF_VERIFY_PREFIX="$summary"
-            return 0
+            no_section=1
+            continue
         fi
         if [[ "$kind" == skipped_missing_path || "$kind" == skipped_no_target ]]; then
             record_runner_event "$jid" "self_verify_${kind}" || true
@@ -6047,27 +6146,58 @@ pre_review_self_verify() {
             summary+="[Runner self-verify] $kind: $cmd; AI 검수 진행"$'\n'
             continue
         fi
-        if [[ "$kind" != command ]]; then
+        if [[ "$kind" != command && "$kind" != related_tests ]]; then
             unsafe_count=$((unsafe_count + 1))
             SELF_VERIFY_UNSAFE=$unsafe_count
             SELF_VERIFY_BAD=1
             if (( unsafe_count <= 3 )); then unsafe_examples+="$cmd"$'\n'; fi
             continue
         fi
-        (( count < 3 )) || break
-        mapfile -d '' -t argv < <(python3 -c 'import shlex,sys; sys.stdout.buffer.write(b"".join(x.encode()+b"\0" for x in shlex.split(sys.argv[1])))' "$cmd")
-        glob_meta=$(mktemp)
         glob_summary=""
-        mapfile -d '' -t argv < <(self_verify_expand_argv "$dir" "$glob_meta" "${argv[@]}")
-        if [[ -f "$glob_meta" ]]; then
-            while IFS= read -r line; do
-                if [[ "$line" == EVENT:self_verify_glob_expanded:* ]]; then
-                    record_runner_event "$jid" "self_verify_glob_expanded" "" "" "" "" "" "" "${line#EVENT:self_verify_glob_expanded:}" || true
-                elif [[ -n "$line" ]]; then
-                    glob_summary+="$line"$'\n'
-                fi
-            done < "$glob_meta"
-            rm -f "$glob_meta"
+        related_label=""
+        tail_lines=80
+        if [[ "$kind" == related_tests ]]; then
+            (( related_max > 0 )) || continue
+            related_out=$(mktemp)
+            if ! self_verify_related_tests "$dir" "$base" "${covered_tests[@]}" >"$related_out"; then
+                rm -f "$related_out"
+                record_runner_event "$jid" "self_verify_related_discovery_unavailable" || true
+                SELF_VERIFY_BAD=1
+                summary+="[Runner self-verify] related tests unavailable: 시험 탐색 실패; AI 검수 진행"$'\n'
+                continue
+            fi
+            mapfile -d '' -t related < "$related_out"
+            rm -f "$related_out"
+            (( ${#related[@]} > 0 )) || continue
+            if (( ${#related[@]} > related_max )); then
+                metadata="{\"omitted_count\":$(( ${#related[@]} - related_max ))}"
+                record_runner_event "$jid" "self_verify_related_limit" "" "" "" "" "" "" "$metadata" || true
+            fi
+            argv=(pytest -q "${related[@]:0:related_max}")
+            printf -v cmd '%q ' "${argv[@]}"
+            cmd="${cmd% }"
+            related_label="related tests: "
+            tail_lines=20
+            related_attempted=1
+        else
+            (( count < 3 )) || continue
+            mapfile -d '' -t argv < <(python3 -c 'import shlex,sys; sys.stdout.buffer.write(b"".join(x.encode()+b"\0" for x in shlex.split(sys.argv[1])))' "$cmd")
+            glob_meta=$(mktemp)
+            mapfile -d '' -t argv < <(self_verify_expand_argv "$dir" "$glob_meta" "${argv[@]}")
+            if [[ -f "$glob_meta" ]]; then
+                while IFS= read -r line; do
+                    if [[ "$line" == EVENT:self_verify_glob_expanded:* ]]; then
+                        record_runner_event "$jid" "self_verify_glob_expanded" "" "" "" "" "" "" "${line#EVENT:self_verify_glob_expanded:}" || true
+                    elif [[ -n "$line" ]]; then
+                        glob_summary+="$line"$'\n'
+                    fi
+                done < "$glob_meta"
+                rm -f "$glob_meta"
+            fi
+            if (( related_max > 0 )); then
+                mapfile -d '' -t targets < <(self_verify_pytest_targets "${argv[@]}")
+                covered_tests+=("${targets[@]}")
+            fi
         fi
         local vpy interp
         vpy=$(self_verify_project_python "$dir")
@@ -6116,8 +6246,10 @@ for path in paths:
             run_dirs=(.)
         fi
         for rel_cwd in "${run_dirs[@]}"; do
-        (( count < 3 )) || break
-        count=$((count + 1))
+        if [[ "$kind" == command ]]; then
+            (( count < 3 )) || break
+            count=$((count + 1))
+        fi
         run_cwd="$dir/$rel_cwd"
         cwd_suffix=""
         run_argv=("${argv[@]}")
@@ -6161,7 +6293,7 @@ for path in paths:
                     echo "TypeScript compiler unavailable"
                     exit 127
                 fi
-                timeout "$secs" "${run_argv[@]}"
+                timeout "$secs" "${run_argv[@]}" </dev/null
             ) >"$out" 2>&1 || rc=$?
             [[ -f "$dir_ready" && ! -f "$acquired" ]] || break
             lock_left=$(( lock_budget - (SECONDS - lock_start) ))
@@ -6186,10 +6318,15 @@ for path in paths:
             break
         fi
         rm -f "$acquired"
-        verdict=$(self_verify_classify "$cmd" "$rc" "$(cat "$out")")
-        feedback="[Runner self-verify] $cmd rc=$rc interpreter=$interp$cwd_suffix"$'\n'"$(tail -n 80 "$out")"
+        output_tail=$(tail -n "$tail_lines" "$out")
+        verdict=$(self_verify_classify "$cmd" "$rc" "$(cat "$out")" "$kind")
+        feedback="[Runner self-verify] $related_label$cmd rc=$rc interpreter=$interp$cwd_suffix"$'\n'"$output_tail"
         rm -f "$out"
-        summary+="[Runner self-verify] $cmd rc=$rc interpreter=$interp$cwd_suffix"$'\n'
+        summary+="[Runner self-verify] $related_label$cmd rc=$rc interpreter=$interp$cwd_suffix"
+        if [[ "$kind" == related_tests && "$verdict" == unavailable ]]; then
+            summary+=" — unavailable; AI 검수 진행"
+        fi
+        summary+=$'\n'
         if [[ -n "$glob_summary" ]]; then
             summary+="$glob_summary"
             feedback+=$'\n'"$glob_summary"
@@ -6202,7 +6339,10 @@ for path in paths:
             # VERIFY_ONLY no_changes 분기는 실패를 error 가 아니라 cancelled/no_changes(unverified)로 종결한다.
             if [[ "${SELF_VERIFY_NO_FAIL_JOB:-0}" == 1 ]]; then return 1; fi
             db_update "UPDATE pipeline_jobs SET review_feedback=COALESCE(review_feedback,'') || E'\n' || $(sql_escape "$feedback"), updated_at=NOW() WHERE job_id=$(sql_escape "$jid");"
-            _fail_job "$jid" "$sid" "self_verify_failed" "$cmd rc=$rc — $(printf '%s\n' "$feedback" | tail -n 20)"
+            if [[ "$kind" != related_tests ]]; then
+                output_tail=$(printf '%s\n' "$feedback" | tail -n 20)
+            fi
+            _fail_job "$jid" "$sid" "self_verify_failed" "$related_label$cmd rc=$rc — $output_tail"
             return 1
         fi
         record_runner_event "$jid" "self_verify_${verdict}" || true
@@ -6211,12 +6351,23 @@ for path in paths:
             db_update "UPDATE pipeline_jobs SET review_feedback=COALESCE(review_feedback,'') || E'\n' || $(sql_escape "$feedback"), updated_at=NOW() WHERE job_id=$(sql_escape "$jid");"
         fi
         done
-    done < <(printf '%s\n' "$inst" | self_verify_extract "$dir")
+    done < <(
+        printf '%s\n' "$inst" | self_verify_extract "$dir"
+        printf 'related_tests\n'
+    )
     if (( unsafe_count > 0 )); then
         metadata=$(python3 -c 'import json,sys; print(json.dumps({"count":int(sys.argv[1]), "examples":sys.argv[2].splitlines()[:3]}))' "$unsafe_count" "$unsafe_examples")
         record_runner_event "$jid" "skipped_unsafe" "" "" "" "" "" "" "$metadata" || true
     fi
-    if [[ "$count" == 0 ]]; then record_runner_event "$jid" "self_verify_skipped_no_cmd" || true; SELF_VERIFY_BAD=1; fi
+    if (( count == 0 && ! related_attempted )); then
+        SELF_VERIFY_BAD=1
+        if (( no_section )); then
+            record_runner_event "$jid" "self_verify_skipped_no_section" || true
+            summary+="[Runner self-verify] skipped: 지시서에 '## 검증 명령' 또는 '## 검증' 절 없음 — AI 검수 진행"$'\n'
+        else
+            record_runner_event "$jid" "self_verify_skipped_no_cmd" || true
+        fi
+    fi
     SELF_VERIFY_PREFIX="$summary"
     return 0
 }
@@ -8877,7 +9028,7 @@ $(printf '%s\n' "$_dirty_status" | head -20)
     if [[ -n "$git_diff" && ${#git_diff} -gt 10 ]]; then
         if looks_like_git_diff "$git_diff"; then
             log "  AI_REVIEW job=$job_id"
-            if ! pre_review_self_verify "$job_id" "$session_id" "$worktree_dir" "$instruction"; then
+            if ! pre_review_self_verify "$job_id" "$session_id" "$worktree_dir" "$instruction" "$pre_exec_sha"; then
                 _release_work_lock "$project" "$job_id" "$parallel_group"
                 promote_next_queued "$project"
                 return 1
