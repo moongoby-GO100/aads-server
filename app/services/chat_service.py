@@ -9,11 +9,13 @@ import json
 import logging
 import os
 import re
+import time
 import uuid
+from contextlib import aclosing
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, List, Optional
+from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, Iterable, List, Optional
 
 import asyncpg
 from anthropic import APIStatusError
@@ -36,6 +38,54 @@ from app.services.model_switch_banner import (
 from app.core.project_config import normalize_project_label, resolve_project, get_display_name
 
 logger = logging.getLogger(__name__)
+
+
+def _log_interrupt_first_text(session_id: str, event: dict, started: float) -> None:
+    elapsed = time.monotonic() - started
+    try:
+        applied_at = datetime.fromisoformat(event.get("applied_at") or "")
+        if applied_at.tzinfo is not None:
+            elapsed = (datetime.now(timezone.utc) - applied_at).total_seconds()
+    except ValueError:
+        pass
+    logger.info(
+        "interrupt_first_text_ms session=%s message_id=%s ms=%d",
+        session_id[:8], event.get("message_id", ""), max(0, int(elapsed * 1000)),
+    )
+
+
+async def _interrupt_first_text_stream(
+    events: AsyncGenerator[dict, None], session_id: str, applied_events: Iterable[dict] = (),
+) -> AsyncGenerator[dict, None]:
+    """Give the caller a public ACK before advancing a tool-first provider stream."""
+    pending = [(event, time.monotonic()) for event in applied_events]
+    async with aclosing(events):
+        async for event in events:
+            kind = event.get("type")
+            if kind == "interrupt_applied" and not event.get("relay_wait"):
+                pending.append((event, time.monotonic()))
+            elif pending and (
+                kind == "tool_use" or (kind == "delta" and str(event.get("content") or "").strip())
+            ):
+                for applied, started in pending:
+                    _log_interrupt_first_text(session_id, applied, started)
+                if kind == "tool_use":
+                    summary = _interrupt_lifecycle.build_summary(pending[-1][0].get("content"))[:40]
+                    ack = _interrupt_lifecycle.INTERRUPT_SERVER_ACK_PREFIX
+                    if summary:
+                        ack = f"{ack} — {summary}"
+                    yield {"type": "interrupt_server_ack", "content": ack}
+                pending.clear()
+            yield event
+
+
+def _interrupt_ack_delta(event: dict, response: str) -> str:
+    prefix = "\n\n" if response.strip() else ""
+    return f"{prefix}{event['content']}\n\n"
+
+
+def _interrupt_ack_sse(delta: str) -> str:
+    return f"data: {json.dumps({'type': 'delta', 'content': delta}, ensure_ascii=False)}\n\n"
 
 
 async def _has_public_final_answer(conn: Any, session_id: Any, execution_id: Any) -> bool:
@@ -83,7 +133,11 @@ def _has_interrupt_reply_body(answer: str, before: str, replacement: Optional[st
         reply = _clean_assistant_final_content(replacement)
     else:
         return False
-    reply = "\n".join(line for line in reply.splitlines() if line.strip() not in server_replies).strip()
+    reply = "\n".join(
+        line for line in reply.splitlines()
+        if line.strip() not in server_replies
+        and not line.lstrip().startswith((_interrupt_lifecycle.INTERRUPT_SERVER_ACK_PREFIX, "⏳"))
+    ).strip()
     paragraphs = re.split(r"\n[ \t]*\n", reply)
     for index, paragraph in enumerate(paragraphs):
         if re.match(r"^[ \t>*_#]*추가 지시 반영[ \t*_]*:", paragraph):
@@ -121,7 +175,7 @@ async def _complete_applied_interrupts(
         initial_ids = state.get("initial_interrupt_ids", ()) if same_producer else ()
         server_replies = {row["public_reply"] for row in rows if row["public_reply"]}
         server_replies.update((
-            "추가 지시를 받았습니다. 현재 작업을 정리한 뒤 반영합니다.",
+            _interrupt_lifecycle.INTERRUPT_RELAY_WAIT_NOTICE,
             "추가 지시를 받았습니다. 지금 작업을 마치는 대로 반영합니다.",
         ))
         answer = _clean_assistant_final_content(rows[0]["answer"] or "")
@@ -2924,6 +2978,7 @@ async def _apply_deferred_interrupts_to_state(
 
         # 빠른 재작성(call_llm_with_fallback)은 텍스트 전용이라 이미지를 못 본다 — 이미지가 있으면 스트림 경로로 간다.
         if fast_revision and not interrupt_image_blocks:
+            started = time.monotonic()
             fast_prompt = (
                 "[기존 AI 답변]\n"
                 f"{previous_response.strip() or '(아직 최종 답변 없음)'}\n\n"
@@ -2969,6 +3024,8 @@ async def _apply_deferred_interrupts_to_state(
                     reply_state, applied_events, previous_response, replacement=revised_response,
                 )
                 yield f"data: {json.dumps({'type': 'stream_reset', 'reason': 'interrupt_applied'})}\n\n"
+                for applied in applied_events:
+                    _log_interrupt_first_text(session_id, applied, started)
                 for idx in range(0, len(revised_response), 600):
                     yield f"data: {json.dumps({'type': 'delta', 'content': revised_response[idx:idx + 600]})}\n\n"
             else:
@@ -2976,24 +3033,35 @@ async def _apply_deferred_interrupts_to_state(
             continue
 
         interrupt_response = ""
+        pending_ack = ""
         reset_sent = False
         try:
-            async for event in call_stream(
+            events = call_stream(
                 intent_result=intent_result,
                 system_prompt=system_prompt,
                 messages=interrupt_messages,
                 tools=tools_for_api,
                 model_override=model_override,
                 session_id=session_id,
-            ):
+            )
+            async for event in _interrupt_first_text_stream(events, session_id, applied_events):
                 etype = event.get("type", "")
-                if etype == "heartbeat":
+                if etype == "interrupt_server_ack":
+                    if reset_sent:
+                        delta = _interrupt_ack_delta(event, interrupt_response)
+                        interrupt_response += delta
+                    else:
+                        delta = _interrupt_ack_delta(event, previous_response + pending_ack)
+                        pending_ack += delta
+                        state["full_response"] = previous_response + pending_ack
+                    yield _interrupt_ack_sse(delta)
+                elif etype == "heartbeat":
                     yield f"data: {json.dumps({'type': 'heartbeat'})}\n\n"
                 elif etype == "model_info":
                     state["model_used"] = event.get("model", state.get("model_used"))
                     yield f"data: {json.dumps({'type': 'model_info', 'model': state.get('model_used')})}\n\n"
                 elif etype == "interrupt_applied":
-                    _remember_interrupt_reply_boundaries(reply_state, [event], interrupt_response)
+                    _remember_interrupt_reply_boundaries(reply_state, [event], pending_ack + interrupt_response)
                     yield _interrupt_lifecycle.applied_sse(event)
                 elif etype == "delta":
                     if not reset_sent:
@@ -3008,8 +3076,11 @@ async def _apply_deferred_interrupts_to_state(
                             yield f"data: {json.dumps({'type': 'partial_preserved', 'message': preserved_message})}\n\n"
                         yield f"data: {json.dumps({'type': 'stream_reset', 'reason': 'interrupt_applied'})}\n\n"
                         reset_sent = True
-                    interrupt_response += event.get("content", "")
-                    yield f"data: {json.dumps({'type': 'delta', 'content': event['content']})}\n\n"
+                    # Keep ACKs in the replacement bubble after the client clears the draft.
+                    delta = pending_ack.lstrip("\n") + event["content"]
+                    pending_ack = ""
+                    interrupt_response += delta
+                    yield f"data: {json.dumps({'type': 'delta', 'content': delta})}\n\n"
                 elif etype == "thinking":
                     state["thinking_summary"] = str(state.get("thinking_summary") or "") + event.get("thinking", "")
                     yield f"data: {json.dumps({'type': 'thinking', 'thinking': event['thinking']})}\n\n"
@@ -3031,7 +3102,8 @@ async def _apply_deferred_interrupts_to_state(
                     yield f"data: {json.dumps({'type': 'yellow_limit', 'content': event.get('content', ''), 'tool_name': event.get('tool_name', ''), 'consecutive_count': event.get('consecutive_count', 0)})}\n\n"
                 elif etype in ("complete", "max_iterations", "cost_limit"):
                     if event.get("content") and not interrupt_response:
-                        interrupt_response = event.get("content", "")
+                        interrupt_response = pending_ack.lstrip("\n") + event["content"]
+                        pending_ack = ""
                 elif etype == "done":
                     state["model_used"] = event.get("model", state.get("model_used"))
                     state["cost_usd"] = Decimal(str(state.get("cost_usd", "0"))) + Decimal(str(event.get("cost", "0")))
@@ -3054,7 +3126,7 @@ async def _apply_deferred_interrupts_to_state(
                 str(deferred_exc)[:120],
             )
 
-        state["full_response"] = interrupt_response.strip() and interrupt_response or previous_response
+        state["full_response"] = interrupt_response if interrupt_response.strip() else previous_response + pending_ack
         if interrupt_response.strip():
             _remember_interrupt_reply_boundaries(
                 reply_state, applied_events, previous_response, replacement=interrupt_response,
@@ -8167,7 +8239,7 @@ async def with_background_completion(
                         if _t:
                             state["last_event_type"] = _t
                         # APPLIED 이후 첫 실제 출력이 나오면 WORKING 으로 올린다.
-                        if _t == "interrupt_applied":
+                        if _t == "interrupt_applied" and not _d.get("relay_wait"):
                             state["_interrupt_work_pending"] = True
                         elif _t in ("delta", "tool_use") and state.get("_interrupt_work_pending"):
                             state["_interrupt_work_pending"] = False
@@ -8179,6 +8251,8 @@ async def with_background_completion(
                         elif _t == "delta":
                             state["content"] += _d.get("content", "")
                             state["first_response_at"] = state.get("first_response_at") or _bg_time.monotonic()
+                        elif _t == "stream_reset" and _d.get("reason") == "interrupt_applied":
+                            state["content"] = ""
                         elif _t == "tool_use":
                             state["tool_count"] += 1
                             state["last_tool"] = _d.get("tool_name", "")
@@ -17140,7 +17214,7 @@ async def send_message_stream(
                 _stall_first, _stall_idle = stream_stall_limits(grace=60.0)
                 if _user_pinned:
                     _stall_first = _pinned_first_response_timeout(_timer.prompt_chars, _stall_first)
-                async for event in iter_with_stall_timeout(
+                events = iter_with_stall_timeout(
                     call_stream(
                         intent_result=intent_result,
                         system_prompt=system_prompt,
@@ -17154,7 +17228,8 @@ async def send_message_stream(
                     label=_attempt_effective_model or "llm",
                     first_output_sec=_stall_first,
                     idle_sec=_stall_idle,
-                ):
+                )
+                async for event in _interrupt_first_text_stream(events, session_id):
                     etype = event.get("type", "")
                     # 하트비트는 첫 토큰이 아니다. 모델이 아직 아무것도
                     # 내놓지 않았는데 체감 시간을 짧게 적으면 계측이 거짓말을 한다.
@@ -17193,7 +17268,11 @@ async def send_message_stream(
                             "interrupt_seen_midstream session=%s model=%s",
                             session_id[:8], model_used or "?",
                         )
-                    if etype == "heartbeat":
+                    if etype == "interrupt_server_ack":
+                        _ack_delta = _interrupt_ack_delta(event, full_response)
+                        full_response += _ack_delta
+                        yield _interrupt_ack_sse(_ack_delta)
+                    elif etype == "heartbeat":
                         yield f"data: {json.dumps(event)}\n\n"
                     elif etype == "model_info":
                         model_used = event.get("model", model_used)
@@ -17627,24 +17706,35 @@ async def send_message_stream(
             })
 
             _interrupt_response = ""
+            _pending_ack = ""
             _reset_sent = False
-            async for event in call_stream(
+            events = call_stream(
                 intent_result=intent_result,
                 system_prompt=system_prompt,
                 messages=_interrupt_messages,
                 tools=tools_for_api,
                 model_override=model_override,
                 session_id=session_id,
-            ):
+            )
+            async for event in _interrupt_first_text_stream(events, session_id, _applied_events):
                 etype = event.get("type", "")
-                if etype == "heartbeat":
+                if etype == "interrupt_server_ack":
+                    if _reset_sent:
+                        _ack_delta = _interrupt_ack_delta(event, _interrupt_response)
+                        _interrupt_response += _ack_delta
+                    else:
+                        _ack_delta = _interrupt_ack_delta(event, _previous_response + _pending_ack)
+                        _pending_ack += _ack_delta
+                        full_response = _previous_response + _pending_ack
+                    yield _interrupt_ack_sse(_ack_delta)
+                elif etype == "heartbeat":
                     yield f"data: {json.dumps({'type': 'heartbeat'})}\n\n"
                 elif etype == "model_info":
                     model_used = event.get("model", model_used)
                     actual_model_used = event.get("actual_model", actual_model_used or model_used)
                     yield f"data: {json.dumps({'type': 'model_info', 'model': model_used})}\n\n"
                 elif etype == "interrupt_applied":
-                    _remember_interrupt_reply_boundaries(_prefill_state, [event], _interrupt_response)
+                    _remember_interrupt_reply_boundaries(_prefill_state, [event], _pending_ack + _interrupt_response)
                     yield _interrupt_lifecycle.applied_sse(event)
                 elif etype == "delta":
                     if not _reset_sent:
@@ -17657,8 +17747,10 @@ async def send_message_stream(
                             yield f"data: {json.dumps({'type': 'partial_preserved', 'message': _preserved_message})}\n\n"
                         yield f"data: {json.dumps({'type': 'stream_reset', 'reason': 'interrupt_applied'})}\n\n"
                         _reset_sent = True
-                    _interrupt_response += event.get("content", "")
-                    yield f"data: {json.dumps({'type': 'delta', 'content': event['content']})}\n\n"
+                    _delta_chunk = _pending_ack.lstrip("\n") + event["content"]
+                    _pending_ack = ""
+                    _interrupt_response += _delta_chunk
+                    yield f"data: {json.dumps({'type': 'delta', 'content': _delta_chunk})}\n\n"
                 elif etype == "thinking":
                     thinking_summary += event.get("thinking", "")
                     yield f"data: {json.dumps({'type': 'thinking', 'thinking': event['thinking']})}\n\n"
@@ -17697,7 +17789,7 @@ async def send_message_stream(
                     _prefill_state, _applied_events, _previous_response, replacement=_interrupt_response,
                 )
             else:
-                full_response = _previous_response
+                full_response = _previous_response + _pending_ack
 
         # 9.5 Layer ④: Output Validator — 빈 약속 응답 감지 및 재시도 (AADS-188C Phase 3)
         from app.services.output_validator import (

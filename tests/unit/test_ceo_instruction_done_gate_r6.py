@@ -168,6 +168,17 @@ async def test_post_application_body_completes(body):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("body,expected", [("", "QUEUED"), ("\n\n승인 시각은 오후 2시입니다.", "DONE")])
+@pytest.mark.parametrize("server_ack", ["", f"\n\n{lifecycle.INTERRUPT_SERVER_ACK_PREFIX} — 새 기준"])
+async def test_progress_eta_after_ack_requires_a_real_answer(body, expected, server_ack):
+    db = InterruptStore()
+    mid = db.add_instruction()
+    await db.finish(f"{OLD_BODY}{server_ack}\n\n{MODEL_ACK}\n\n⏳ 확인 후 답변: 2분{body}")
+    assert db.instructions[mid]["state"] == expected
+    assert bool(db.queue) == (expected == "QUEUED")
+
+
+@pytest.mark.asyncio
 async def test_instruction_with_missing_or_later_boundary_cannot_share_done():
     db = InterruptStore()
     earlier_body = f"{OLD_BODY}\n\n{MODEL_ACK}\n\n승인 시각은 오후 2시입니다."
@@ -199,7 +210,10 @@ async def test_server_appended_artifact_does_not_turn_ack_into_answer():
 async def test_deferred_replacement_still_requires_reply_body(body, expected):
     db = InterruptStore()
     mid = db.add_instruction()
-    rewritten = f"{MODEL_ACK}{body}"
+    rewritten = (
+        f"{lifecycle.INTERRUPT_SERVER_ACK_PREFIX} — 새 기준\n\n{MODEL_ACK}\n"
+        f"⏳ 확인 후 답변: 2분{body}"
+    )
     event = lifecycle.applied_event(lifecycle._item(db.instructions[mid]))
     chat._remember_interrupt_reply_boundaries(db.state, [event], OLD_BODY, replacement=rewritten)
     await db.finish(rewritten)

@@ -4339,7 +4339,8 @@ async def _stream_cli_relay_once(
                                 logger.info("cli_relay_interrupt_pending session=%s", session_id[:8])
                                 yield {
                                     "type": "interrupt_applied",
-                                    "content": "추가 지시를 받았습니다. 현재 작업을 정리한 뒤 반영합니다.",
+                                    "content": _interrupt_lifecycle.INTERRUPT_RELAY_WAIT_NOTICE,
+                                    "relay_wait": True,
                                 }
                         except Exception as _iq_err:
                             logger.debug("interrupt peek failed: %s", str(_iq_err)[:100])
