@@ -407,6 +407,22 @@ def _awk_segment_is_readonly(words: list) -> bool:
     return bool(rest) and _awk_program_is_safe(rest[0])
 
 
+def _has_unsafe_awk(cmd: str) -> bool:
+    masked = _mask_quoted(cmd)
+    if masked is None:
+        return False
+    for match in re.finditer(r"[^;&|\n]+", masked):
+        try:
+            words = shlex.split(cmd[match.start():match.end()])
+        except ValueError:
+            continue
+        while words and _ENV_ASSIGN.match(words[0]):
+            words.pop(0)
+        if words and words[0] in _AWK_CMDS and not _awk_segment_is_readonly(words):
+            return True
+    return False
+
+
 def _approval_path_read_only(cmd: str) -> bool:
     masked = _mask_quoted(cmd)
     if masked is None or any(t in masked for t in ("<<", "$(", "`", "(", ")")):
@@ -1002,9 +1018,10 @@ def _classify_legacy(tool_name: str, tool_input: dict[str, Any]) -> tuple[str, s
 
     if tool_name in _COMMAND_TOOLS:
         cmd = str(tool_input.get("command") or "")
-        if on_approval_path and not is_critical and not on_guarded_path and _approval_path_read_only(cmd):
+        if not is_critical and (on_approval_path or on_guarded_path) and _approval_path_read_only(cmd):
             return TIER_PASS, "", ""
-        if not (_MUTATING_CMD.search(cmd) or _has_write_redirect(cmd)):
+        if not (_MUTATING_CMD.search(cmd) or _has_write_redirect(cmd)
+                or (on_guarded_path and _has_unsafe_awk(cmd))):
             # 조회 명령(cat, grep, ls, tail, psql SELECT…)은 통과.
             return TIER_PASS, "", ""
         if is_critical:

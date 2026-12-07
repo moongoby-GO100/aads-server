@@ -16,6 +16,7 @@ AGENTS.md: "에이전트는 자기가 쓴 규칙도 어긴다. 두 번 이상 �
 3. 게이트가 고장 나면 **막는 쪽**으로 실패한다.
 4. 승인은 **사람만** 할 수 있다. 에이전트 도구로 노출되면 게이트가 없는 것과 같다.
 """
+import asyncio
 import inspect
 
 import pytest
@@ -60,6 +61,24 @@ def test_write_to_live_trading_is_blocked(tool, inp):
 def test_reads_and_non_trading_paths_pass(tool, inp):
     blocked, _ = classify(tool, inp)
     assert not blocked, f"통과했어야 한다 — 정상 작업을 막으면 우회한다: {tool} {inp}"
+
+
+@pytest.mark.parametrize("command,expected", [
+    ("awk 'NR>=4082 && NR<=4220 && /foo/ {print NR\": \"$0}' /opt/go100/backend-releases/x/backend/app/services/go100/live_trading/live_engine.py", ""),
+    ("git show c3649931a:backend/app/services/go100/live_trading/live_engine.py | awk 'NR>=10 && NR<=20'", ""),
+    ('grep -n "a|sed -i|b" backend/app/services/go100/live_trading/live_engine.py', ""),
+    ('''awk '{print > "/root/x"}' backend/app/services/go100/live_trading/live_engine.py''', "approve"),
+    ('''awk 'BEGIN{system("rm x")}' backend/app/services/go100/live_trading/x.py''', "approve"),
+    ("sed -i s/a/b/ backend/app/services/go100/live_trading/live_engine.py", "approve"),
+    ("cat backend/app/services/go100/live_trading/x.py > /root/y", "approve"),
+    ("systemctl restart go100-kiwoom-scalping", "approve"),
+    ("echo x > backend/app/services/execution/order_executor.py", "approve"),
+])
+def test_live_trading_command_execution_tier(command, expected):
+    tier, _, _ = asyncio.run(live_trading_guard.classify_execution_tier(
+        "run_remote_command", {"command": command},
+    ))
+    assert tier == expected
 
 
 def test_gate_fails_closed():
