@@ -96,7 +96,7 @@ async def test_first_text_precedes_tool_without_duplicate_ack(path, first, chat_
         yield {"type": "tool_use", "tool_name": "check", "tool_use_id": "tool-1", "tool_input": {}}
         await execute_tool()
         if first == "tool_use" and path == "deferred_helper":
-            # Exercise ACK replay after the existing deferred reset, with an ETA only.
+            # Exercise the saved ACK followed by an ETA in the same bubble.
             yield {"type": "delta", "content": ETA}
         yield done
 
@@ -117,12 +117,14 @@ async def test_first_text_precedes_tool_without_duplicate_ack(path, first, chat_
                 continue
             payload = json.loads(data)
             if payload["type"] == "stream_reset":
+                assert payload["reason"] != "interrupt_applied"
                 shown = ""
             elif payload["type"] == "delta":
                 delta = payload["content"]
-                if delta.startswith(f"\n\n{lifecycle.INTERRUPT_SERVER_ACK_PREFIX}"):
+                text = delta.removeprefix(lifecycle.INTERRUPT_APPEND_SEPARATOR).strip()
+                if text.startswith(lifecycle.INTERRUPT_SERVER_ACK_PREFIX):
                     order.append("ack_sse")
-                elif delta.strip() == REPLY:
+                elif text == REPLY:
                     order.append("reply_sse")
                 shown += delta
             elif payload["type"] == "tool_use":
@@ -135,8 +137,7 @@ async def test_first_text_precedes_tool_without_duplicate_ack(path, first, chat_
     if first == "tool_use":
         assert order == ["ack_sse", "tool_use_sse", "execute_tool"]
         assert saved.count(lifecycle.INTERRUPT_SERVER_ACK_PREFIX) == 1
-        before, replacement = (OLD_BODY, saved) if path == "deferred_helper" else (OLD_BODY, None)
-        assert not chat._has_interrupt_reply_body(saved.strip(), before, replacement, set())
+        assert not chat._has_interrupt_reply_body(saved.strip(), OLD_BODY, None, set())
     else:
         assert order == ["reply_sse", "tool_use_sse", "execute_tool"]
         assert lifecycle.INTERRUPT_SERVER_ACK_PREFIX not in saved

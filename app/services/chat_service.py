@@ -129,16 +129,17 @@ def _has_interrupt_reply_body(answer: str, before: str, replacement: Optional[st
         and answer.startswith(_clean_assistant_final_content(replacement))
         and not before.startswith(answer)
     ):
-        # A deferred rewrite explicitly replaces the previous bubble.
+        # Replacement callers supply the text that superseded the previous bubble.
         reply = _clean_assistant_final_content(replacement)
     else:
         return False
     reply = "\n".join(
         line for line in reply.splitlines()
         if line.strip() not in server_replies
+        and line.strip() != _interrupt_lifecycle.INTERRUPT_APPEND_HEADING
         and not line.lstrip().startswith((_interrupt_lifecycle.INTERRUPT_SERVER_ACK_PREFIX, "⏳"))
     ).strip()
-    paragraphs = re.split(r"\n[ \t]*\n", reply)
+    paragraphs = re.split(r"\n(?:[ \t]*\n)+", reply)
     for index, paragraph in enumerate(paragraphs):
         if re.match(r"^[ \t>*_#]*추가 지시 반영[ \t*_]*:", paragraph):
             del paragraphs[index]
@@ -2968,7 +2969,7 @@ async def _apply_deferred_interrupts_to_state(
                 (
                     "[CEO 추가 지시]\n"
                     "방금 스트리밍 중 CEO가 아래 추가 지시를 보냈습니다. "
-                    "이미 작성한 답변을 그대로 반복하지 말고, 추가 지시를 반영해 최종 답변을 다시 작성하세요. "
+                    f"{_interrupt_lifecycle.INTERRUPT_APPEND_INSTRUCTION} "
                     "추가 지시가 기존 답변과 충돌하면 CEO의 추가 지시를 우선합니다.\n\n"
                     f"{interrupt_text}{attachment_note}{_interrupt_lifecycle.INTERRUPT_REPLY_INSTRUCTION}"
                 ),
@@ -2984,8 +2985,8 @@ async def _apply_deferred_interrupts_to_state(
                 f"{previous_response.strip() or '(아직 최종 답변 없음)'}\n\n"
                 "[CEO 추가 지시]\n"
                 f"{interrupt_text}{attachment_note}\n\n"
-                "CEO 추가 지시를 우선하여 최종 답변만 다시 작성하세요. "
-                "기존 답변과 충돌하는 내용은 제거하고, 추가 지시가 요구한 형식과 결론을 반드시 반영하세요."
+                f"{_interrupt_lifecycle.INTERRUPT_APPEND_INSTRUCTION} "
+                "추가 지시가 기존 답변과 충돌하면 CEO의 추가 지시를 우선합니다."
                 f"{_interrupt_lifecycle.INTERRUPT_REPLY_INSTRUCTION}"
             )
             revised_response = ""
@@ -3004,9 +3005,10 @@ async def _apply_deferred_interrupts_to_state(
                 ) or ""
             except Exception as fast_exc:
                 logger.warning(
-                    "deferred_interrupt_fast_revision_failed session=%s error=%s",
+                    "deferred_interrupt_fast_revision_failed session=%s error_type=%s error=%s",
                     session_id[:8],
-                    str(fast_exc)[:120],
+                    type(fast_exc).__name__,
+                    repr(fast_exc)[:160],
                 )
 
             if revised_response.strip():
@@ -3014,27 +3016,23 @@ async def _apply_deferred_interrupts_to_state(
                     session_id,
                     previous_response,
                     reason="interrupt_fast_revision",
+                    continuation_reason="interrupt_applied",
                     tokens_in=int(state.get("input_tokens") or 0),
                     tokens_out=int(state.get("output_tokens") or 0),
                 )
                 if preserved_message:
                     yield f"data: {json.dumps({'type': 'partial_preserved', 'message': preserved_message})}\n\n"
-                state["full_response"] = revised_response
-                _remember_interrupt_reply_boundaries(
-                    reply_state, applied_events, previous_response, replacement=revised_response,
-                )
-                yield f"data: {json.dumps({'type': 'stream_reset', 'reason': 'interrupt_applied'})}\n\n"
+                appended_response = _interrupt_lifecycle.INTERRUPT_APPEND_SEPARATOR + revised_response
+                state["full_response"] = previous_response + appended_response
                 for applied in applied_events:
                     _log_interrupt_first_text(session_id, applied, started)
-                for idx in range(0, len(revised_response), 600):
-                    yield f"data: {json.dumps({'type': 'delta', 'content': revised_response[idx:idx + 600]})}\n\n"
-            else:
-                state["full_response"] = previous_response
-            continue
+                for idx in range(0, len(appended_response), 600):
+                    yield f"data: {json.dumps({'type': 'delta', 'content': appended_response[idx:idx + 600]})}\n\n"
+                continue
 
         interrupt_response = ""
-        pending_ack = ""
-        reset_sent = False
+        append_started = False
+        response = previous_response
         try:
             events = call_stream(
                 intent_result=intent_result,
@@ -3046,41 +3044,40 @@ async def _apply_deferred_interrupts_to_state(
             )
             async for event in _interrupt_first_text_stream(events, session_id, applied_events):
                 etype = event.get("type", "")
-                if etype == "interrupt_server_ack":
-                    if reset_sent:
-                        delta = _interrupt_ack_delta(event, interrupt_response)
-                        interrupt_response += delta
+                if etype in ("complete", "max_iterations", "cost_limit") and not interrupt_response and event.get("content"):
+                    etype = "delta"
+                if etype in ("interrupt_server_ack", "delta"):
+                    if etype == "interrupt_server_ack":
+                        delta = _interrupt_ack_delta(event, response if append_started else "")
                     else:
-                        delta = _interrupt_ack_delta(event, previous_response + pending_ack)
-                        pending_ack += delta
-                        state["full_response"] = previous_response + pending_ack
-                    yield _interrupt_ack_sse(delta)
+                        delta = event["content"]
+                        if not delta:
+                            continue
+                        interrupt_response += delta
+                    if not append_started:
+                        preserved_message = await _save_interrupted_partial_message(
+                            session_id,
+                            previous_response,
+                            reason="interrupt_stream_revision",
+                            continuation_reason="interrupt_applied",
+                            tokens_in=int(state.get("input_tokens") or 0),
+                            tokens_out=int(state.get("output_tokens") or 0),
+                        )
+                        if preserved_message:
+                            yield f"data: {json.dumps({'type': 'partial_preserved', 'message': preserved_message})}\n\n"
+                        delta = _interrupt_lifecycle.INTERRUPT_APPEND_SEPARATOR + delta
+                        append_started = True
+                    response += delta
+                    state["full_response"] = response
+                    yield f"data: {json.dumps({'type': 'delta', 'content': delta}, ensure_ascii=False)}\n\n"
                 elif etype == "heartbeat":
                     yield f"data: {json.dumps({'type': 'heartbeat'})}\n\n"
                 elif etype == "model_info":
                     state["model_used"] = event.get("model", state.get("model_used"))
                     yield f"data: {json.dumps({'type': 'model_info', 'model': state.get('model_used')})}\n\n"
                 elif etype == "interrupt_applied":
-                    _remember_interrupt_reply_boundaries(reply_state, [event], pending_ack + interrupt_response)
+                    _remember_interrupt_reply_boundaries(reply_state, [event], response)
                     yield _interrupt_lifecycle.applied_sse(event)
-                elif etype == "delta":
-                    if not reset_sent:
-                        preserved_message = await _save_interrupted_partial_message(
-                            session_id,
-                            previous_response,
-                            reason="interrupt_stream_revision",
-                            tokens_in=int(state.get("input_tokens") or 0),
-                            tokens_out=int(state.get("output_tokens") or 0),
-                        )
-                        if preserved_message:
-                            yield f"data: {json.dumps({'type': 'partial_preserved', 'message': preserved_message})}\n\n"
-                        yield f"data: {json.dumps({'type': 'stream_reset', 'reason': 'interrupt_applied'})}\n\n"
-                        reset_sent = True
-                    # Keep ACKs in the replacement bubble after the client clears the draft.
-                    delta = pending_ack.lstrip("\n") + event["content"]
-                    pending_ack = ""
-                    interrupt_response += delta
-                    yield f"data: {json.dumps({'type': 'delta', 'content': delta})}\n\n"
                 elif etype == "thinking":
                     state["thinking_summary"] = str(state.get("thinking_summary") or "") + event.get("thinking", "")
                     yield f"data: {json.dumps({'type': 'thinking', 'thinking': event['thinking']})}\n\n"
@@ -3100,10 +3097,6 @@ async def _apply_deferred_interrupts_to_state(
                     yield f"data: {json.dumps({'type': 'retry_progress', 'attempt': event.get('attempt', 0), 'max_attempts': event.get('max_attempts', 0), 'content': event.get('content', '')})}\n\n"
                 elif etype == "yellow_limit":
                     yield f"data: {json.dumps({'type': 'yellow_limit', 'content': event.get('content', ''), 'tool_name': event.get('tool_name', ''), 'consecutive_count': event.get('consecutive_count', 0)})}\n\n"
-                elif etype in ("complete", "max_iterations", "cost_limit"):
-                    if event.get("content") and not interrupt_response:
-                        interrupt_response = pending_ack.lstrip("\n") + event["content"]
-                        pending_ack = ""
                 elif etype == "done":
                     state["model_used"] = event.get("model", state.get("model_used"))
                     state["cost_usd"] = Decimal(str(state.get("cost_usd", "0"))) + Decimal(str(event.get("cost", "0")))
@@ -3124,12 +3117,6 @@ async def _apply_deferred_interrupts_to_state(
                 session_id[:8],
                 len(interrupt_response),
                 str(deferred_exc)[:120],
-            )
-
-        state["full_response"] = interrupt_response if interrupt_response.strip() else previous_response + pending_ack
-        if interrupt_response.strip():
-            _remember_interrupt_reply_boundaries(
-                reply_state, applied_events, previous_response, replacement=interrupt_response,
             )
 
 
@@ -6872,8 +6859,11 @@ async def _save_interrupted_partial_message(
     tokens_in: int = 0,
     tokens_out: int = 0,
     continuing: bool = False,
+    continuation_reason: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Persist a partial answer as a visible assistant bubble before a reset."""
+    if continuation_reason == "interrupt_applied":
+        return None
     clean_partial = _strip_streaming_progress_markers(content or "")
     if not clean_partial or not _has_meaningful_partial_content(clean_partial):
         return None
@@ -13020,16 +13010,18 @@ async def _save_and_update_session(
     )
     produced_content = content
     intent = _normalize_final_assistant_intent(intent, content)
-    if _preserve_realtime_response_enabled():
-        content, thinking_summary = _separate_pre_tool_narration(content, thinking_summary)
-    else:
-        content = await _rewrite_incomplete_final_report_once(
-            content,
-            session_id=sid,
-            execution_id=_execution_uuid,
-            raw_messages=raw_messages,
-            tools_called=normalized_tools_called,
-        )
+    # Interrupt append keeps the streamed prefix in the final assistant row.
+    if _interrupt_lifecycle.INTERRUPT_APPEND_SEPARATOR not in content:
+        if _preserve_realtime_response_enabled():
+            content, thinking_summary = _separate_pre_tool_narration(content, thinking_summary)
+        else:
+            content = await _rewrite_incomplete_final_report_once(
+                content,
+                session_id=sid,
+                execution_id=_execution_uuid,
+                raw_messages=raw_messages,
+                tools_called=normalized_tools_called,
+            )
     async with get_pool().acquire() as conn:
         async with conn.transaction():
             _exec_generation_id = None
@@ -17654,7 +17646,7 @@ async def send_message_stream(
                 break
 
         # 도구 루프가 없는 긴 텍스트 스트림에서는 model_selector 내부 인터럽트 체크 지점이 없다.
-        # 이 경우 최종 저장 전에 남은 CEO 추가 지시를 한 번 더 반영해 현재 버블을 교체한다.
+        # 이 경우 최종 저장 전에 남은 CEO 추가 지시의 답변을 현재 버블에 이어 쓴다.
         for _deferred_interrupt_pass in range(2):
             _deferred_interrupts = await _collect_queued_interrupts(session_id, limit=INTERRUPT_COLLECT_LIMIT)
             if not _deferred_interrupts:
@@ -17697,7 +17689,7 @@ async def send_message_stream(
                         "[CEO 추가 지시]\n"
                         f"[원래 질문: {_original_q}]\n\n"
                         "방금 스트리밍 중 CEO가 아래 추가 지시를 보냈습니다. "
-                        "원래 질문의 맥락을 유지하면서, 추가 지시를 반영해 최종 답변을 다시 작성하세요. "
+                        f"{_interrupt_lifecycle.INTERRUPT_APPEND_INSTRUCTION} "
                         "추가 지시가 기존 답변과 충돌하면 CEO의 추가 지시를 우선합니다.\n\n"
                         f"{_interrupt_text}{_attachment_note}{_interrupt_lifecycle.INTERRUPT_REPLY_INSTRUCTION}"
                     ),
@@ -17706,8 +17698,7 @@ async def send_message_stream(
             })
 
             _interrupt_response = ""
-            _pending_ack = ""
-            _reset_sent = False
+            _append_started = False
             events = call_stream(
                 intent_result=intent_result,
                 system_prompt=system_prompt,
@@ -17718,15 +17709,27 @@ async def send_message_stream(
             )
             async for event in _interrupt_first_text_stream(events, session_id, _applied_events):
                 etype = event.get("type", "")
-                if etype == "interrupt_server_ack":
-                    if _reset_sent:
-                        _ack_delta = _interrupt_ack_delta(event, _interrupt_response)
-                        _interrupt_response += _ack_delta
+                if etype in ("interrupt_server_ack", "delta"):
+                    if etype == "interrupt_server_ack":
+                        _delta_chunk = _interrupt_ack_delta(event, full_response if _append_started else "")
                     else:
-                        _ack_delta = _interrupt_ack_delta(event, _previous_response + _pending_ack)
-                        _pending_ack += _ack_delta
-                        full_response = _previous_response + _pending_ack
-                    yield _interrupt_ack_sse(_ack_delta)
+                        _delta_chunk = event["content"]
+                        if not _delta_chunk:
+                            continue
+                        _interrupt_response += _delta_chunk
+                    if not _append_started:
+                        _preserved_message = await _save_interrupted_partial_message(
+                            session_id,
+                            _previous_response,
+                            reason="interrupt_stream_revision",
+                            continuation_reason="interrupt_applied",
+                        )
+                        if _preserved_message:
+                            yield f"data: {json.dumps({'type': 'partial_preserved', 'message': _preserved_message})}\n\n"
+                        _delta_chunk = _interrupt_lifecycle.INTERRUPT_APPEND_SEPARATOR + _delta_chunk
+                        _append_started = True
+                    full_response += _delta_chunk
+                    yield f"data: {json.dumps({'type': 'delta', 'content': _delta_chunk}, ensure_ascii=False)}\n\n"
                 elif etype == "heartbeat":
                     yield f"data: {json.dumps({'type': 'heartbeat'})}\n\n"
                 elif etype == "model_info":
@@ -17734,23 +17737,8 @@ async def send_message_stream(
                     actual_model_used = event.get("actual_model", actual_model_used or model_used)
                     yield f"data: {json.dumps({'type': 'model_info', 'model': model_used})}\n\n"
                 elif etype == "interrupt_applied":
-                    _remember_interrupt_reply_boundaries(_prefill_state, [event], _pending_ack + _interrupt_response)
+                    _remember_interrupt_reply_boundaries(_prefill_state, [event], full_response)
                     yield _interrupt_lifecycle.applied_sse(event)
-                elif etype == "delta":
-                    if not _reset_sent:
-                        _preserved_message = await _save_interrupted_partial_message(
-                            session_id,
-                            _previous_response,
-                            reason="interrupt_stream_revision",
-                        )
-                        if _preserved_message:
-                            yield f"data: {json.dumps({'type': 'partial_preserved', 'message': _preserved_message})}\n\n"
-                        yield f"data: {json.dumps({'type': 'stream_reset', 'reason': 'interrupt_applied'})}\n\n"
-                        _reset_sent = True
-                    _delta_chunk = _pending_ack.lstrip("\n") + event["content"]
-                    _pending_ack = ""
-                    _interrupt_response += _delta_chunk
-                    yield f"data: {json.dumps({'type': 'delta', 'content': _delta_chunk})}\n\n"
                 elif etype == "thinking":
                     thinking_summary += event.get("thinking", "")
                     yield f"data: {json.dumps({'type': 'thinking', 'thinking': event['thinking']})}\n\n"
@@ -17782,14 +17770,6 @@ async def send_message_stream(
                         str(event.get("content") or "")[:120],
                     )
                     break
-
-            if _interrupt_response.strip():
-                full_response = _interrupt_response
-                _remember_interrupt_reply_boundaries(
-                    _prefill_state, _applied_events, _previous_response, replacement=_interrupt_response,
-                )
-            else:
-                full_response = _previous_response + _pending_ack
 
         # 9.5 Layer ④: Output Validator — 빈 약속 응답 감지 및 재시도 (AADS-188C Phase 3)
         from app.services.output_validator import (

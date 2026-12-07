@@ -179,6 +179,17 @@ async def test_progress_eta_after_ack_requires_a_real_answer(body, expected, ser
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("body,expected", [("", "QUEUED"), ("\n\n승인 시각은 오후 2시입니다.", "DONE")])
+@pytest.mark.parametrize("notice", ["", "⏳ 확인 후 답변: 약 2분"])
+async def test_append_separator_and_eta_require_a_real_answer(body, expected, notice):
+    db = InterruptStore()
+    mid = db.add_instruction()
+    await db.finish(f"{OLD_BODY}{lifecycle.INTERRUPT_APPEND_SEPARATOR}{notice}{body}")
+    assert db.instructions[mid]["state"] == expected
+    assert bool(db.queue) == (expected == "QUEUED")
+
+
+@pytest.mark.asyncio
 async def test_instruction_with_missing_or_later_boundary_cannot_share_done():
     db = InterruptStore()
     earlier_body = f"{OLD_BODY}\n\n{MODEL_ACK}\n\n승인 시각은 오후 2시입니다."

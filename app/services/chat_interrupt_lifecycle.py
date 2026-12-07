@@ -46,6 +46,12 @@ _LEGACY_INTENT_STATE = {
 
 INTERRUPT_SERVER_ACK_PREFIX = "⏳ 추가 지시를 받았습니다"
 INTERRUPT_RELAY_WAIT_NOTICE = "추가 지시를 받았습니다. 현재 작업을 정리한 뒤 반영합니다."
+INTERRUPT_APPEND_HEADING = "**추가 지시 반영**"
+INTERRUPT_APPEND_SEPARATOR = f"\n\n---\n{INTERRUPT_APPEND_HEADING}\n\n"
+INTERRUPT_APPEND_INSTRUCTION = (
+    "이미 작성한 답변은 화면에 그대로 남습니다. 반복하지 말고 추가 지시에 대한 답과 바뀌는 점만 이어서 쓰세요. "
+    "기존 답의 결론이 바뀌면 무엇이 바뀌었는지 첫 줄에 밝히세요."
+)
 
 INTERRUPT_REPLY_INSTRUCTION = (
     "\n\n[응답 형식] 이 추가 지시를 읽은 직후 첫 문단은 한 줄로 "
