@@ -3286,6 +3286,8 @@ def accept_invite(payload: dict[str, Any], user: dict[str, Any]) -> dict[str, An
             "email": _email(user),
             "branch": target["branch"],
             "phone": payload.get("phone") or invite.get("phone") or "",
+            "resident_no": payload.get("resident_no"),
+            "require_resident_no": payload.get("require_resident_no", False),
             "memo": payload.get("memo") or "전화번호 초대 링크로 회원가입",
             "invite_id": invite.get("id"),
             "email_domain_confirmed": bool(payload.get("email_domain_confirmed")),
@@ -3295,7 +3297,12 @@ def accept_invite(payload: dict[str, Any], user: dict[str, Any]) -> dict[str, An
         requests_payloads.append(item)
 
     def _reject(exc: HTTPException, item: dict[str, Any]) -> HTTPException:
+        if exc.detail == JOIN_RESIDENT_NUMBER_REQUIRED_ERROR:
+            return HTTPException(status_code=400, detail=exc.detail)
         where = item.get("branch") or item.get("business_id") or ""
+        if item.get("resident_no"):
+            # A supplied branch in a legacy invite must never be reflected with the number.
+            return HTTPException(status_code=exc.status_code, detail=exc.detail)
         status = 409 if exc.status_code == 409 and item.get("phone") else 400
         return HTTPException(status_code=status, detail=f"초대 수락 실패({where}): {exc.detail}" if where else str(exc.detail))
 
@@ -3386,6 +3393,7 @@ def _list_join_requests(user: dict[str, Any]) -> list[dict[str, Any]]:
 JOIN_BRANCH_MISMATCH_ERROR = "직원의 사업자와 지점 연결이 일치하지 않습니다"
 JOIN_NAME_REQUIRED_ERROR = "직원 이름(실명)을 입력해 주십시오"
 JOIN_NAME_EMAIL_ERROR = "이름에 이메일 아이디를 넣지 말고 실명을 입력해 주십시오"
+JOIN_RESIDENT_NUMBER_REQUIRED_ERROR = "주민등록번호를 입력해 주십시오"
 
 
 E2E_BUSINESS_ID_PREFIX = "biz-e2e-"
@@ -3449,6 +3457,13 @@ def _prepare_join_request(
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
     """가입요청 레코드를 검증·구성만 한다(저장 없음). (record, scope_user, 기존 레코드)를 돌려준다."""
     _tenant_id(user)
+    rrn = payload.get("resident_no")
+    if isinstance(rrn, str):
+        rrn = rrn.strip()
+    identity = None
+    if rrn is not None and rrn != "":
+        identity = resident_number.parse(rrn)
+        resident_number.reject_duplicate({key: value for key, value in payload.items() if key != "resident_no"}, identity[0])
     email = str(payload.get("email") or _email(user)).strip().lower()
     if not email:
         raise HTTPException(status_code=400, detail="직원 이메일이 필요합니다")
@@ -3512,12 +3527,22 @@ def _prepare_join_request(
     legacy_birth = str(payload.get("birth_date") or "").strip()
     if legacy_birth and not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", legacy_birth):
         raise HTTPException(400, "생년월일 입력 형식을 확인하십시오")
-    rrn = payload.get("resident_no")
-    if rrn is not None and rrn != "":
-        number, birth = resident_number.parse(rrn)
-        resident_number.reject_duplicate({key: value for key, value in payload.items() if key != "resident_no"}, number)
+    self_signup = not _is_join_proxy_registration(user, email)
+    if payload.get("require_resident_no") and self_signup and not existing and identity is None:
+        raise HTTPException(400, JOIN_RESIDENT_NUMBER_REQUIRED_ERROR)
+    if identity:
+        number, birth = identity
         if birth > datetime.now(KST).date():
             raise HTTPException(400, "주민등록번호의 생년월일을 확인하십시오")
+        # Same employer scope and write lock as the phone uniqueness check. Multiple businesses
+        # can share the same employee account, and a mask alone does not identify a duplicate.
+        mask = number[:8] + "******"
+        for row in rows:
+            if (str(row.get("email") or "").strip().lower() != email
+                    and row.get("resident_no_masked") == mask
+                    and row.get("resident_no_enc")
+                    and resident_number.decrypt(row["resident_no_enc"]) == number):
+                raise HTTPException(409, "이미 다른 직원 계정에 등록된 주민등록번호입니다")
         record.update(resident_number.encrypt(number), birth_date=birth.isoformat())
     record.update(
         {
@@ -3551,7 +3576,7 @@ def _prepare_join_request(
         record["registered_by"] = requester_email
     _enforce_join_phone_rules(
         record, payload, existing, rows,
-        self_signup=not _is_join_proxy_registration(user, email),
+        self_signup=self_signup,
     )
     record = _owned_hr_record(record, scope_user)
     return record, scope_user, existing

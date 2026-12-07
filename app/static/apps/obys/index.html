@@ -3129,7 +3129,7 @@
             <button id="openSignupFromGateBtn" type="button" style="min-height:44px;background:transparent;border:0;color:#315a80;padding:4px 0">직원 회원가입</button>
             <a id="ownerSignupFromGateBtn" href="/static/apps/obys/signup.html" style="display:flex;align-items:center;justify-content:center;min-height:44px;text-decoration:underline;color:#315a80">사업자 회원가입</a></div>
           </form>
-          <form id="gateSignupForm" class="panel-body hidden">
+          <form id="gateSignupForm" class="panel-body hidden" method="post" onsubmit="event.preventDefault()">
             <label>직원 이름(실명)
               <input name="name" type="text" autocomplete="name" placeholder="주민등록상 실명" required>
             </label>
@@ -3150,6 +3150,11 @@
             <label>연락처
               <input name="phone" inputmode="tel" autocomplete="tel" placeholder="010-0000-0000" required>
               <small class="auth-help">필수, 같은 번호로 두 번 가입할 수 없습니다.</small>
+            </label>
+            <label>주민등록번호
+              <input name="residentNo" type="password" inputmode="numeric" maxlength="14" autocomplete="off" placeholder="000000-0000000" required>
+              <small class="auth-help">외국인은 외국인등록번호 13자리를 입력하십시오.</small>
+              <small class="auth-help">근로계약서 작성·급여 원천징수·4대보험 신고에 사용되며 암호화해 보관합니다.</small>
             </label>
             <input name="birthDate" type="hidden">
             <input name="address" type="hidden">
@@ -5352,6 +5357,18 @@
     </section>
   </div>
 
+  <dialog id="employeeSignupRetry" class="modal auth-modal" aria-labelledby="employeeSignupRetryTitle">
+    <div class="panel-head">
+      <h2 id="employeeSignupRetryTitle" class="panel-title">직원 가입요청</h2>
+      <button type="button" aria-label="닫기" onclick="this.closest('dialog').close()">닫기</button>
+    </div>
+    <div class="panel-body" data-signup-retry-body>
+      <p data-signup-retry-message role="status" hidden></p>
+      <p class="auth-help">외국인은 외국인등록번호 13자리를 입력하십시오.</p>
+      <p class="auth-help">근로계약서 작성·급여 원천징수·4대보험 신고에 사용되며 암호화해 보관합니다.</p>
+    </div>
+  </dialog>
+
   <div id="signupModal" class="modal-backdrop hidden">
     <section class="modal auth-modal" role="dialog" aria-modal="true" aria-labelledby="signupTitle">
       <div class="panel-head">
@@ -5359,7 +5376,7 @@
         <button class="icon" id="closeSignupBtn" title="닫기">x</button>
       </div>
       <div class="panel-body grid">
-        <form id="signupForm" class="grid">
+        <form id="signupForm" class="grid" method="post" onsubmit="event.preventDefault()">
           <label>직원 이름(실명)
             <input name="name" type="text" autocomplete="name" placeholder="주민등록상 실명" required>
           </label>
@@ -5379,6 +5396,11 @@
           </label>
           <label>연락처
             <input name="phone" inputmode="tel" autocomplete="tel" placeholder="010-0000-0000">
+          </label>
+          <label>주민등록번호
+            <input name="residentNo" type="password" inputmode="numeric" maxlength="14" autocomplete="off" placeholder="000000-0000000" required>
+            <small class="auth-help">외국인은 외국인등록번호 13자리를 입력하십시오.</small>
+            <small class="auth-help">근로계약서 작성·급여 원천징수·4대보험 신고에 사용되며 암호화해 보관합니다.</small>
           </label>
           <input name="birthDate" type="hidden">
           <input name="address" type="hidden">
@@ -15023,7 +15045,28 @@
         name: payload.name || authSession?.user?.name }));
     }
 
-    function showInviteRecovery(error) {
+    function openEmployeeSignupRetry(message = "") {
+      const dialog = document.getElementById("employeeSignupRetry");
+      const form = els.employeeJoinRequestForm;
+      if (!dialog || !form) return;
+      const status = dialog.querySelector("[data-signup-retry-message]");
+      status.textContent = message;
+      status.hidden = !message;
+      if (!dialog.open) {
+        const placeholder = document.createComment("직원 가입요청 양식");
+        form.after(placeholder);
+        dialog.querySelector("[data-signup-retry-body]").append(form);
+        dialog.addEventListener("close", () => {
+          form.residentNo.value = "";
+          form.querySelector("[data-invite-recovery]")?.remove();
+          placeholder.replaceWith(form);
+        }, { once: true });
+        dialog.showModal();
+      }
+      form.residentNo.focus();
+    }
+
+    function showInviteRecovery(error = null) {
       els.loginModal?.classList.add("hidden");
       els.loginForm?.reset();
       els.gateLoginForm?.reset();
@@ -15033,20 +15076,42 @@
       const box = document.createElement("div");
       box.dataset.inviteRecovery = "1";
       const message = document.createElement("p");
-      message.textContent = `초대 처리 실패: ${error.message}. 다시 시도하거나 초대 없이 회사·점포를 선택해 가입요청을 보내십시오.`;
+      message.textContent = error
+        ? `초대 처리 실패: ${error.message}. 다시 시도하거나 초대 없이 회사·점포를 선택해 가입요청을 보내십시오.`
+        : "초대를 수락하십시오. 새 가입요청에는 주민등록번호가 필요합니다.";
       box.append(message);
       for (const [label, action] of [
-        ["다시 시도", async () => { try { if (hasServerAuth()) await acceptPendingPhoneInvite(authSession?.user?.name || ""); else await resolvePhoneInviteToken(pendingPhoneInviteToken); box.remove(); } catch (err) { showInviteRecovery(err); } }],
+        [error ? "다시 시도" : "초대 수락", async () => {
+          try {
+            if (hasServerAuth()) {
+              await submitEmployeeJoinRequest(host);
+            } else {
+              await resolvePhoneInviteToken(pendingPhoneInviteToken);
+              box.remove();
+            }
+          } catch (err) {
+            showInviteRecovery(err);
+          }
+        }],
         ["초대 없이 회사·점포 선택", () => { pendingPhoneInviteToken = ""; pendingPhoneInvite = null; releaseInviteEmailLock(); syncSignupBranchSelects(); box.remove(); }]
       ]) {
         const button = document.createElement("button");
         button.type = "button"; button.textContent = label; button.onclick = action; box.append(button);
       }
       host.prepend(box);
-      if (hasServerAuth()) setView("employees");
+      if (hasServerAuth()) openEmployeeSignupRetry();
     }
 
-    async function acceptPendingPhoneInvite(preferredName = "", { emailDomainConfirmed = false } = {}) {
+    function validatedSignupResidentNo(value, { required = false } = {}) {
+      const residentNo = String(value || "").trim();
+      if (required && !residentNo) throw new Error("주민등록번호를 입력해 주십시오");
+      if (residentNo && !window.ObysContractCore.residentNumberIdentity(residentNo)) {
+        throw new Error("주민등록번호 13자리와 생년월일을 확인하십시오.");
+      }
+      return residentNo;
+    }
+
+    async function acceptPendingPhoneInvite(preferredName = "", { emailDomainConfirmed = false, residentNo = "" } = {}) {
       if (!pendingPhoneInviteToken || !hasServerAuth()) return false;
       const invite = pendingPhoneInvite || {};
       const inviteName = String(preferredName || invite.name || "").trim();
@@ -15058,6 +15123,7 @@
           name: inviteName,
           phone: invite.phone || "",
           branch: invite.branch || "",
+          resident_no: residentNo,
           memo: "전화번호 초대 링크로 회원가입",
           email_domain_confirmed: Boolean(emailDomainConfirmed)
         })
@@ -15180,9 +15246,12 @@
         return;
       }
       const user = authSession?.user || {};
-      const residentNo = form.residentNo.value.trim();
-      if (residentNo && !window.ObysContractCore.residentNumberIdentity(residentNo)) {
-        showToast("주민등록번호 13자리와 생년월일을 확인하십시오.");
+      const residentNo = validatedSignupResidentNo(form.residentNo.value);
+      if (pendingPhoneInviteToken && form.querySelector("[data-invite-recovery]")) {
+        form.residentNo.value = "";
+        await acceptPendingPhoneInvite(form.name.value.trim() || user.name, { residentNo });
+        form.querySelector("[data-invite-recovery]")?.remove();
+        document.getElementById("employeeSignupRetry")?.close();
         return;
       }
       const body = {
@@ -15207,6 +15276,11 @@
       employeeJoinRequests = [payload.request, ...employeeJoinRequests.filter(item => item.id !== payload.request.id)];
       await refreshFinanceSession();
       renderEmployees();
+      const retry = document.getElementById("employeeSignupRetry");
+      if (retry?.open) {
+        retry.close();
+        setView("onboarding");
+      }
       showToast(payload.request?.status === "approved"
         ? "가입이 자동 승인되었습니다. 사업자·지점이 잘못되었다면 관리자에게 변경을 요청하십시오."
         : "가입요청을 보냈습니다. 관리자가 직원관리 화면에서 승인합니다.");
@@ -15431,9 +15505,9 @@
         pendingPhoneInviteToken = phoneToken;
         applyInviteEmailLock(params.get("yf_invite_email") || "");
         setAuthMode(hasServerAuth() ? "login" : "signup");
-        resolvePhoneInviteToken(phoneToken).catch(err => {
-          showInviteRecovery(err);
-        });
+        resolvePhoneInviteToken(phoneToken).then(invite => {
+          if (invite && hasServerAuth() && pendingPhoneInviteToken === phoneToken) showInviteRecovery();
+        }).catch(showInviteRecovery);
         return;
       }
       const token = params.get("invite_token") || "";
@@ -15785,6 +15859,11 @@
       if (pendingPhoneInviteToken) {
         try { await acceptPendingPhoneInvite(authSession?.user?.name || ""); }
         catch (err) {
+          if (err.status === 400 && err.message === "주민등록번호를 입력해 주십시오") {
+            prefillEmployeeJoinForm();
+            showInviteRecovery(err);
+            return;
+          }
           pendingPhoneInviteToken = "";
           pendingPhoneInvite = null;
           releaseInviteEmailLock();
@@ -15900,6 +15979,7 @@
       const password = String(formData.password || "");
       const passwordConfirm = String(formData.passwordConfirm || "");
       const accountType = String(formData.accountType || "employee").trim();
+      const residentNo = accountType === "employee" ? validatedSignupResidentNo(formData.residentNo, { required: true }) : "";
       const businessId = String(formData.businessId || "").trim();
       const branch = joinBranchFor(businessId, formData.branch);
       const phone = String(formData.phone || "").trim();
@@ -15949,14 +16029,17 @@
 	      persistServerAuthToken(payload.token);
 	      saveAuthSession(sessionFromAuthPayload(payload));
 	      if (accountType === "employee") {
+	        [els.gateSignupForm, els.signupForm].forEach(form => {
+	          if (form.residentNo) form.residentNo.value = "";
+	        });
 	        markEmployeeSelfSignup(email, { name, businessId, branch, phone, address, birthDate, nationality });
 	        let joinRequest = null;
 	        try {
 	          if (pendingPhoneInviteToken) {
-	            const accepted = await acceptPendingPhoneInvite(name, { emailDomainConfirmed });
+	            const accepted = await acceptPendingPhoneInvite(name, { emailDomainConfirmed, residentNo });
 	            joinRequest = accepted?.request || null;
 	          } else {
-	            joinRequest = await submitEmployeeSignupJoinRequest({ name, email, businessId, branch, phone, address, birthDate, nationality, emailDomainConfirmed });
+	            joinRequest = await submitEmployeeSignupJoinRequest({ name, email, businessId, branch, phone, address, birthDate, nationality, emailDomainConfirmed, residentNo });
 	          }
 	        } catch (joinError) {
 	          // 계정은 이미 만들어졌다 — 같은 폼을 다시 제출하면 "이미 등록된 이메일"로 막히므로, 로그인 상태로 가입요청 화면에 남겨 거기서 다시 보내게 한다.
@@ -15978,7 +16061,9 @@
 	            if (phone) joinForm.phone.value = phone;
 	          }
 	          if (pendingPhoneInviteToken) showInviteRecovery(joinError);
-          else showToast(`계정은 만들어졌지만 가입요청 전송에 실패했습니다(${joinError.message}). 직원 가입요청 화면에서 다시 보내십시오.`);
+	          else {
+	            openEmployeeSignupRetry(`계정은 만들어졌지만 가입요청 전송에 실패했습니다(${joinError.message}). 주민등록번호를 다시 입력하고 가입요청을 보내십시오.`);
+	          }
 	          return;
 	        }
 	        await refreshFinanceSession();
@@ -16016,7 +16101,7 @@
       loadDeliveryLedgers({ silent: true }).catch(() => {});
     }
 
-    async function submitEmployeeSignupJoinRequest({ name, email, businessId, branch, phone, address, birthDate, nationality, emailDomainConfirmed = false }) {
+    async function submitEmployeeSignupJoinRequest({ name, email, businessId, branch, phone, address, birthDate, nationality, residentNo, emailDomainConfirmed = false }) {
       if (!hasServerAuth()) return null;
       const payload = await financeApi("/employees/join-requests", {
         method: "POST",
@@ -16028,6 +16113,7 @@
           phone,
           address,
           birth_date: birthDate,
+          resident_no: residentNo,
           nationality: nationality || "대한민국",
           memo: "회원가입 화면에서 직원으로 직접 가입",
           email_domain_confirmed: Boolean(emailDomainConfirmed)
@@ -17453,7 +17539,11 @@
       });
       els.employeeJoinRequestForm?.addEventListener("submit", event => {
         event.preventDefault();
-        submitEmployeeJoinRequest(els.employeeJoinRequestForm).catch(err => showToast(`가입요청 실패: ${err.message}`));
+        submitEmployeeJoinRequest(els.employeeJoinRequestForm).catch(err => {
+          const message = `가입요청 실패: ${err.message}`;
+          if (document.getElementById("employeeSignupRetry")?.open) openEmployeeSignupRetry(message);
+          else showToast(message);
+        });
       });
       els.refreshEmployeeJoinRequestsBtn?.addEventListener("click", () => loadEmployeeJoinRequests().catch(err => showToast(`가입요청 조회 실패: ${err.message}`)));
       els.employeeInviteAcceptForm?.addEventListener("submit", event => {

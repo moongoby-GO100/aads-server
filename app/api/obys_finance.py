@@ -247,6 +247,7 @@ class InviteAccept(BaseModel):
     name: str = ""
     phone: str = ""
     branch: str = ""
+    resident_no: str | None = None
     memo: str = ""
     email_domain_confirmed: bool = False
 
@@ -670,17 +671,24 @@ async def resolve_employee_invite(token: str, current_user: dict = Depends(get_c
 
 
 @router.post("/employees/invites/accept")
-async def accept_employee_invite(payload: InviteAccept, current_user: dict = Depends(get_current_user)) -> dict[str, Any]:
-    result = await svc.accept_invite_with_auto_approval(payload.model_dump(), current_user)
-    return {key: result[key] for key in (
+async def accept_employee_invite(request: Request, current_user: dict = Depends(get_current_user)) -> dict[str, Any]:
+    body = await _private_json_object(request)
+    try:
+        payload = InviteAccept.model_validate(body)
+    except ValueError:
+        raise HTTPException(400, "직원 정보 입력 형식을 확인하십시오") from None
+    result = await svc.accept_invite_with_auto_approval(
+        {**payload.model_dump(), "require_resident_no": True}, current_user
+    )
+    return resident_number.without_ciphertext({key: result[key] for key in (
         "request", "requests", "payroll_link", "auto_approve", "token", "tenant_id",
         "session_version", "user_id", "email", "name", "session_switch", "personal_tenant_archive", "message"
-    ) if key in result}
+    ) if key in result})
 
 
 @router.get("/employees/join-requests")
 async def list_employee_join_requests(current_user: dict = Depends(get_current_user)) -> dict[str, Any]:
-    return {"requests": await run_in_threadpool(svc.list_join_requests, current_user)}
+    return resident_number.without_ciphertext({"requests": await run_in_threadpool(svc.list_join_requests, current_user)})
 
 
 @router.post("/employees/join-requests")
@@ -691,15 +699,17 @@ async def create_employee_join_request(request: Request, current_user: dict = De
         payload = JoinRequestCreate.model_validate(body)
     except ValueError:
         raise HTTPException(400, "직원 정보 입력 형식을 확인하십시오") from None
-    return await svc.create_join_request_with_auto_approval(payload.model_dump(), current_user)
+    return resident_number.without_ciphertext(await svc.create_join_request_with_auto_approval(
+        {**payload.model_dump(), "require_resident_no": True}, current_user
+    ))
 
 
 @router.patch("/employees/join-requests/{request_id}")
 async def review_employee_join_request(request_id: str, payload: ReviewPayload, current_user: dict = Depends(get_current_user)) -> dict[str, Any]:
     # 승인 → 고용주 테넌트 member 연결, 반려 → 회수. 결과는 membership 에 담는다.
-    return await svc.review_join_request_with_membership(
+    return resident_number.without_ciphertext(await svc.review_join_request_with_membership(
         request_id, payload.action, payload.memo, current_user, duplicate_resolution=payload.duplicate_resolution
-    )
+    ))
 
 
 @router.get("/employees/approved")
