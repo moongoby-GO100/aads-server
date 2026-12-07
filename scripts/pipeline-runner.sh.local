@@ -7158,8 +7158,8 @@ dispatch_claimed_job() {
 #   - 승인·반려 작업을 가져가지 않는다(배포 호스트 러너가 가져간다).
 #   - DEPLOY_ONLY 릴리스 작업을 가져가지 않는다.
 #   - 승인 대기/승인 상태인 자기 작업의 커밋을 배포 호스트 저장소(refs/runner-handoff/<job>)로
-#     보내고, 같은 경로(/tmp/aads-wt-<job>)에 작업 폴더를 만들어 둔다. 배포 호스트의
-#     deploy_isolated_git_preflight 는 그 폴더가 등록돼 있어야 배포한다.
+#     보낸다. 승인 대기 중 작업 폴더는 실행 호스트에만 둔다. 배포 러너가 승인된 작업을
+#     클레임하면 deploy_restore_missing_handoff 에서 해당 SHA 의 작업 폴더를 복구한다.
 # RUNNER_CAPACITY_SCOPE=host
 #   MAX_CONCURRENT_SERVER·MAX_CONCURRENT_PER_PROJECT 를 프로젝트 전체가 아니라 이 서버가
 #   돌리는 작업 수로 센다. 없으면 기존처럼 프로젝트 전체 기준이다.
@@ -7312,10 +7312,10 @@ runner_claim_psi_ok() {
     return 0
 }
 
-# 한 작업의 커밋·작업 폴더를 배포 호스트로 넘긴다. 0 = 완료.
+# 한 작업의 커밋을 배포 호스트의 인계 ref로 보낸다. 0 = 완료.
 runner_deploy_handoff_one() {
     local job_id="$1" sha="$2" host="$RUNNER_DEPLOY_DELEGATE_HOST"
-    local wt="/tmp/aads-wt-${job_id}" head="" common="" main="" remote_head=""
+    local wt="/tmp/aads-wt-${job_id}" head="" common="" main=""
     [[ "$job_id" =~ ^[A-Za-z0-9_-]+$ && "$sha" =~ ^[0-9a-f]{40}$ && -n "$host" ]] || return 1
     [[ -d "$wt" ]] || { log "  DEPLOY_HANDOFF_SKIP job=$job_id — 작업 폴더 없음 $wt"; return 1; }
     head=$(git -C "$wt" rev-parse HEAD 2>/dev/null) || return 1
@@ -7326,10 +7326,6 @@ runner_deploy_handoff_one() {
     [[ "$main" =~ ^/[A-Za-z0-9._/-]+$ ]] || return 1
     timeout "${RUNNER_HANDOFF_PUSH_TIMEOUT:-300}" git -C "$wt" push -q "${host}:${main}" \
         "${sha}:refs/runner-handoff/${job_id}" 2>/dev/null || { log "  DEPLOY_HANDOFF_PUSH_FAILED job=$job_id host=$host"; return 1; }
-    remote_head=$(timeout "${RUNNER_HANDOFF_SSH_TIMEOUT:-120}" ssh -o BatchMode=yes "$host" \
-        "set -e; if [ ! -d '$wt' ]; then git -C '$main' worktree add -q --detach '$wt' '$sha'; fi; git -C '$wt' rev-parse HEAD" 2>/dev/null) \
-        || { log "  DEPLOY_HANDOFF_WORKTREE_FAILED job=$job_id host=$host"; return 1; }
-    [[ "$remote_head" == "$sha" ]] || { log "  DEPLOY_HANDOFF_WORKTREE_MISMATCH job=$job_id remote=${remote_head:0:12}"; return 1; }
     return 0
 }
 

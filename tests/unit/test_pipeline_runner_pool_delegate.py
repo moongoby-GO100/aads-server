@@ -1,9 +1,10 @@
 """러너 풀(2026-11-04): 배포 위임·서버 단위 상한·한가한 서버 우선.
 
 설정이 없으면 기존과 똑같아야 하고, 켜면 contabo42 같은 위임 러너가
-커밋·작업 폴더를 배포 호스트(116)에 넘긴 뒤 승인·반려·DEPLOY_ONLY 작업을 가져가지 않는다.
+커밋을 배포 호스트(116)에 넘긴 뒤 승인·반려·DEPLOY_ONLY 작업을 가져가지 않는다.
 """
 import os
+import shutil
 import subprocess
 import uuid
 from pathlib import Path
@@ -103,11 +104,35 @@ def test_handoff_pushes_commit_and_creates_worktree_on_deploy_host(tmp_path):
         ref = subprocess.run(["git", "rev-parse", f"refs/runner-handoff/{job}"], cwd=remote_main, capture_output=True, text=True).stdout.strip()
         assert ref == sha
         remote_wt = remote_root / "tmp" / f"aads-wt-{job}"
-        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=remote_wt, capture_output=True, text=True).stdout.strip()
-        assert head == sha
+        assert not remote_wt.exists()
     finally:
         subprocess.run(["git", "worktree", "remove", "--force", str(wt)], cwd=wt.parent, capture_output=True)
         subprocess.run(["rm", "-rf", str(wt)])
+
+
+def test_restore_missing_handoff_creates_worktree_from_real_ref(tmp_path):
+    job, wt, sha, remote_root, remote_main, env = _setup_repos(tmp_path)
+    restore = SCRIPT[SCRIPT.index("deploy_restore_missing_handoff() {"):SCRIPT.index("\ndeploy_job() {", SCRIPT.index("deploy_restore_missing_handoff() {"))]
+    try:
+        handoff = run(f'runner_deploy_handoff_one {job} {sha}', env)
+        assert handoff.returncode == 0, handoff.stderr
+        assert not (remote_root / "tmp" / wt.name).exists()
+        # Both hosts share /tmp in this test, so remove the source directory before
+        # simulating the deploy host's recovery at the required absolute path.
+        shutil.rmtree(wt)
+        body = f"""
+{restore}
+db_exec() {{ echo source-host; }}
+_fail_job() {{ echo "FAIL $*" >&2; }}
+deploy_restore_missing_handoff {job} session {remote_main} {wt} {sha}
+"""
+        result = run(body, env)
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=wt, check=True,
+                              capture_output=True, text=True).stdout.strip()
+        assert head == sha
+    finally:
+        shutil.rmtree(wt, ignore_errors=True)
 
 
 def test_handoff_refuses_when_head_differs(tmp_path):
