@@ -145,16 +145,25 @@ async def test_execution_scope_and_legacy():
 async def test_completion_guard_promotes(has_answer):
     conn = Conn()
     mid = add(conn, B)
+
+    async def complete(db, sid, execution, state, epoch, produced):
+        assert state['execution_id'] == str(execution) and epoch == 1 and produced == 'answer'
+        if has_answer:
+            await ilc.promote_applied_messages_completed(db, sid, str(execution), include_legacy=False, message_ids=[mid])
+            await ilc.mark_done(db, sid, str(execution), include_legacy=False, message_ids=[mid])
+        else:
+            db.states[mid]['state'] = 'QUEUED'
+
     namespace = dict(uuid=uuid, re=re, state=dict(execution_id=str(B), owner_epoch=1, content='answer', saw_done_event=True),
                      session_id=str(SID), get_pool=lambda: conn, _EXECUTION_OWNER_INSTANCE='owner',
                      _strip_streaming_progress_markers=lambda x: x, _interrupt_lifecycle=ilc,
                      _archive_interrupted_siblings_for_completed_execution=AsyncMock(), logger=logging.getLogger(__name__),
-                     _diagnostic_token=str, _has_public_final_answer=AsyncMock(return_value=has_answer))
+                     _diagnostic_token=str, _complete_applied_interrupts=complete)
     await extract('_ensure_execution_completed_in_db', namespace, nested=True)()
     if has_answer:
         assert (conn.messages[mid]['intent'], conn.states[mid]['state']) == ('interrupt_completed', 'DONE')
     else:
-        assert (conn.messages[mid]['intent'], conn.states[mid]['state']) == ('interrupt_applied', 'APPLIED')
+        assert (conn.messages[mid]['intent'], conn.states[mid]['state']) == ('interrupt_applied', 'QUEUED')
 
 
 @pytest.mark.asyncio

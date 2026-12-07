@@ -4,8 +4,8 @@ RECEIVED(원문 저장 성공) → QUEUED(현재 실행에 반영 대기) → AP
 → WORKING(반영 후 모델 출력 시작) → DONE(턴 저장 완료). 취소·만료는 CANCELLED/EXPIRED.
 
 ``chat_messages.intent`` 는 기존 값을 그대로 쓰고(호환), 상태·시각·대기 사유는
-``chat_interrupt_states`` 에 남긴다. 상태는 앞으로만 간다 — 이미 APPLIED 인 지시가
-다시 QUEUED 로 돌아가지 않는다. ``queued=true`` 는 APPLIED 가 아니다.
+``chat_interrupt_states`` 에 남긴다. 답변 없이 끝난 지시는 전용 재처리를 위해
+한 번 QUEUED 로 돌아갈 수 있다. ``queued=true`` 는 APPLIED 가 아니다.
 
 테이블이 아직 없는 배포 전환 구간에서는 상태 기록만 건너뛰고(접수 자체는 원문 행이
 durable 하다), 조회는 intent 로부터 상태를 유도한다.
@@ -320,6 +320,7 @@ async def _apply_one(
             -- ilc:apply_lock
             SELECT summary, wait_reason FROM chat_interrupt_states
              WHERE message_id = $1 AND session_id = $2 AND state IN ('RECEIVED', 'QUEUED')
+               AND COALESCE(to_jsonb(chat_interrupt_states)->>'followup_status', '') NOT IN ('SCHEDULED', 'FAILED')
                FOR UPDATE
             """,
             mid,
@@ -393,7 +394,10 @@ async def mark_working(conn: Any, session_id: Any, execution_id: Optional[str] =
     )
 
 
-async def promote_applied_messages_completed(conn: Any, session_id: Any, execution_id: Optional[str], *, include_legacy: bool = True) -> int:
+async def promote_applied_messages_completed(
+    conn: Any, session_id: Any, execution_id: Optional[str], *,
+    include_legacy: bool = True, message_ids: Optional[list] = None,
+) -> int:
     """Complete messages applied by this execution, including legacy messages."""
     return await _execute_state(
         conn,
@@ -402,6 +406,7 @@ async def promote_applied_messages_completed(conn: Any, session_id: Any, executi
         UPDATE chat_messages m SET intent = 'interrupt_completed', edited_at = NOW()
          WHERE m.session_id = $1 AND m.role = 'user'
            AND COALESCE(m.intent, '') = 'interrupt_applied'
+           AND ($4::uuid[] IS NULL OR m.id = ANY($4::uuid[]))
            AND (($3::boolean AND $2::uuid IS NULL)
                 OR EXISTS (SELECT 1 FROM chat_interrupt_states s
                             WHERE s.message_id = m.id AND s.session_id = $1
@@ -410,11 +415,14 @@ async def promote_applied_messages_completed(conn: Any, session_id: Any, executi
                               AND (s.applied_execution_id = $2::uuid OR ($3::boolean AND s.applied_execution_id IS NULL)))
                 OR ($3::boolean AND NOT EXISTS (SELECT 1 FROM chat_interrupt_states s WHERE s.message_id = m.id)))
         """,
-        session_id, _uuid(execution_id), include_legacy,
+        session_id, _uuid(execution_id), include_legacy, message_ids,
     )
 
 
-async def mark_done(conn: Any, session_id: Any, execution_id: Optional[str] = None, *, include_legacy: bool = True) -> int:
+async def mark_done(
+    conn: Any, session_id: Any, execution_id: Optional[str] = None, *,
+    include_legacy: bool = True, message_ids: Optional[list] = None,
+) -> int:
     """턴 저장 완료 시점. 이 실행이 반영한 지시만 DONE 으로 올린다."""
     return await _execute_state(
         conn,
@@ -423,12 +431,14 @@ async def mark_done(conn: Any, session_id: Any, execution_id: Optional[str] = No
         UPDATE chat_interrupt_states
            SET state = 'DONE', done_at = clock_timestamp(), wait_reason = 'none', updated_at = NOW()
          WHERE session_id = $1 AND state IN ('APPLIED', 'WORKING')
+           AND ($4::uuid[] IS NULL OR message_id = ANY($4::uuid[]))
            AND COALESCE(to_jsonb(chat_interrupt_states)->>'followup_status', '') <> 'FAILED'
            AND (applied_execution_id = $2::uuid OR ($3::boolean AND ($2::uuid IS NULL OR applied_execution_id IS NULL)))
         """,
         session_id,
         _uuid(execution_id),
         include_legacy,
+        message_ids,
     )
 
 

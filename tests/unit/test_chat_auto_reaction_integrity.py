@@ -149,6 +149,8 @@ class _SessionModelConn:
         return None
 
     async def fetchval(self, query, *args):
+        if "followup:priority" in query:
+            return False
         self.queries.append((query, args))
         value = self.values.pop(0) if len(self.values) > 1 else self.values[0]
         if isinstance(value, BaseException):

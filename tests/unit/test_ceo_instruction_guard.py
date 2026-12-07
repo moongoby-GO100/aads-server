@@ -5,6 +5,7 @@ import ast
 import asyncio
 import json
 import logging
+import re
 import sys
 import time
 import uuid
@@ -98,7 +99,7 @@ class DB:
 @pytest.fixture
 def harness():
     db = DB()
-    ns = dict(uuid=uuid, json=json, logger=logging.getLogger(__name__), get_pool=lambda: db,
+    ns = dict(uuid=uuid, json=json, re=re, logger=logging.getLogger(__name__), get_pool=lambda: db,
               _EXECUTION_OWNER_INSTANCE='test-owner', _EXECUTION_LEASE_SECONDS=60,
               _extract_runner_job_id=lambda _: None, _streaming_state={str(SID): dict(execution_id=str(OLD), content='원래 응답')},
               _heartbeat_asyncio=asyncio, _generation_contexts={}, _generation_tasks={}, _generation_heartbeat=AsyncMock(),
@@ -107,6 +108,7 @@ def harness():
               _AutoReactionDeferred=type('Deferred', (RuntimeError,), {}),
               _diag_tool_count_merge_sql=lambda _: '', _mr=SimpleNamespace(ensure_loaded=AsyncMock()))
     load_functions(ns, '_track_generation_stream', '_looks_like_runner_notification', '_is_automatic_turn_input',
+                   '_instruction_followup_ids',
                    '_defer_automatic_input_for_protected_turn', '_enqueue_deferred_reaction',
                    '_get_or_create_turn_execution', '_store_turn_continuation', 'send_message_stream', '_consume_internal_reaction_stream',
                    '_process_deferred_reactions_once')

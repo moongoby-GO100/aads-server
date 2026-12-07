@@ -56,6 +56,99 @@ async def _has_public_final_answer(conn: Any, session_id: Any, execution_id: Any
         return False
 
 
+def _remember_interrupt_reply_boundaries(
+    state: dict, events: list[dict], before: str, *, replacement: Optional[str] = None,
+) -> None:
+    boundaries = state.setdefault("interrupt_reply_boundaries", {})
+    for event in events:
+        if event.get("state") == "APPLIED" and event.get("applied_at"):
+            key = str(event["message_id"])
+            boundary = (event["applied_at"], before, replacement)
+            if replacement is not None:
+                boundaries[key] = boundary
+            else:
+                boundaries.setdefault(key, boundary)
+
+
+def _has_interrupt_reply_body(answer: str, before: str, replacement: Optional[str], server_replies: set) -> bool:
+    before = _clean_assistant_final_content(before)
+    if answer.startswith(before):
+        reply = answer[len(before):]
+    elif (
+        replacement
+        and answer.startswith(_clean_assistant_final_content(replacement))
+        and not before.startswith(answer)
+    ):
+        # A deferred rewrite explicitly replaces the previous bubble.
+        reply = _clean_assistant_final_content(replacement)
+    else:
+        return False
+    reply = "\n".join(line for line in reply.splitlines() if line.strip() not in server_replies).strip()
+    paragraphs = re.split(r"\n[ \t]*\n", reply)
+    for index, paragraph in enumerate(paragraphs):
+        if re.match(r"^[ \t>*_#]*추가 지시 반영[ \t*_]*:", paragraph):
+            del paragraphs[index]
+            break
+    body = "\n\n".join(paragraphs)
+    return any(char.isalnum() for char in body) and not _is_progress_or_interrupt_only(body)
+
+
+async def _complete_applied_interrupts(
+    conn: Any, session_id: Any, execution_id: Any, state: dict, owner_epoch: int, produced_content: str,
+) -> None:
+    async with conn.transaction():
+        rows = await conn.fetch(
+            """-- followup:completion
+            SELECT s.message_id, s.session_id, s.applied_at, s.public_reply,
+                   s.followup_attempts, s.followup_status, m.content, a.content AS answer
+            FROM chat_interrupt_states s
+            JOIN chat_messages m ON m.id = s.message_id
+            JOIN chat_turn_executions te ON te.id = s.applied_execution_id
+            LEFT JOIN chat_messages a ON a.id = te.assistant_message_id
+               AND a.session_id = s.session_id AND a.execution_id = te.id
+               AND a.role = 'assistant' AND a.is_hidden = false AND a.deleted_at IS NULL
+               AND COALESCE(a.intent, '') NOT IN ('interruption_notice', 'interrupted_partial', 'streaming_placeholder')
+            WHERE s.session_id = $1 AND s.applied_execution_id = $2::uuid
+              AND s.state IN ('APPLIED', 'WORKING')
+              AND COALESCE(s.followup_status, '') <> 'FAILED'
+            FOR UPDATE OF s""", session_id, execution_id,
+        )
+        if not rows:
+            return
+        # The reply boundary belongs to the producer that actually injected the prompt.
+        same_producer = str(state.get("execution_id")) == str(execution_id) and state.get("owner_epoch") == owner_epoch
+        boundaries = state.get("interrupt_reply_boundaries", {}) if same_producer else {}
+        initial_ids = state.get("initial_interrupt_ids", ()) if same_producer else ()
+        server_replies = {row["public_reply"] for row in rows if row["public_reply"]}
+        server_replies.update((
+            "추가 지시를 받았습니다. 현재 작업을 정리한 뒤 반영합니다.",
+            "추가 지시를 받았습니다. 지금 작업을 마치는 대로 반영합니다.",
+        ))
+        answer = _clean_assistant_final_content(rows[0]["answer"] or "")
+        produced = _clean_assistant_final_content(produced_content)
+        done_ids = []
+        for row in rows:
+            mid = str(row["message_id"])
+            boundary = boundaries.get(mid)
+            if mid in initial_ids:
+                boundary = (_interrupt_lifecycle.to_kst_iso(row["applied_at"]), "", None)
+            if (answer and boundary and boundary[0] == _interrupt_lifecycle.to_kst_iso(row["applied_at"])
+                    and _has_interrupt_reply_body(produced, boundary[1], boundary[2], server_replies)
+                    and _has_interrupt_reply_body(answer, boundary[1], boundary[2], server_replies)):
+                done_ids.append(row["message_id"])
+            elif row["followup_attempts"] >= 1:
+                await _fail_instruction_followups(conn, [row["message_id"]])
+            else:
+                await _schedule_instruction_followup(conn, row)
+        if done_ids:
+            await _interrupt_lifecycle.promote_applied_messages_completed(
+                conn, session_id, str(execution_id), include_legacy=False, message_ids=done_ids,
+            )
+            await _interrupt_lifecycle.mark_done(
+                conn, session_id, str(execution_id), include_legacy=False, message_ids=done_ids,
+            )
+
+
 from app.services import model_roles as _mr  # noqa: E402
 
 _AUTO_ROUTED_DB_DEFAULT_MODELS = _mr.live_set("auto_routed_db_default_models")
@@ -2805,10 +2898,13 @@ async def _apply_deferred_interrupts_to_state(
             interrupt_pass + 1,
             len(interrupts),
         )
-        for _applied_ev in await _interrupt_lifecycle.apply_interrupts(session_id, interrupts):
+        previous_response = str(state.get("full_response") or "")
+        reply_state = _streaming_state.get(session_id, {})
+        applied_events = await _interrupt_lifecycle.apply_interrupts(session_id, interrupts)
+        _remember_interrupt_reply_boundaries(reply_state, applied_events, previous_response)
+        for _applied_ev in applied_events:
             yield _interrupt_lifecycle.applied_sse(_applied_ev)
 
-        previous_response = str(state.get("full_response") or "")
         interrupt_messages = list(messages)
         if previous_response.strip():
             interrupt_messages.append({"role": "assistant", "content": previous_response.strip()})
@@ -2869,6 +2965,9 @@ async def _apply_deferred_interrupts_to_state(
                 if preserved_message:
                     yield f"data: {json.dumps({'type': 'partial_preserved', 'message': preserved_message})}\n\n"
                 state["full_response"] = revised_response
+                _remember_interrupt_reply_boundaries(
+                    reply_state, applied_events, previous_response, replacement=revised_response,
+                )
                 yield f"data: {json.dumps({'type': 'stream_reset', 'reason': 'interrupt_applied'})}\n\n"
                 for idx in range(0, len(revised_response), 600):
                     yield f"data: {json.dumps({'type': 'delta', 'content': revised_response[idx:idx + 600]})}\n\n"
@@ -2894,6 +2993,7 @@ async def _apply_deferred_interrupts_to_state(
                     state["model_used"] = event.get("model", state.get("model_used"))
                     yield f"data: {json.dumps({'type': 'model_info', 'model': state.get('model_used')})}\n\n"
                 elif etype == "interrupt_applied":
+                    _remember_interrupt_reply_boundaries(reply_state, [event], interrupt_response)
                     yield _interrupt_lifecycle.applied_sse(event)
                 elif etype == "delta":
                     if not reset_sent:
@@ -2955,6 +3055,10 @@ async def _apply_deferred_interrupts_to_state(
             )
 
         state["full_response"] = interrupt_response.strip() and interrupt_response or previous_response
+        if interrupt_response.strip():
+            _remember_interrupt_reply_boundaries(
+                reply_state, applied_events, previous_response, replacement=interrupt_response,
+            )
 
 
 def _normalize_interrupt_content(content: Any) -> str:
@@ -7962,11 +8066,9 @@ async def with_background_completion(
                     reason="completion_guard_marked_completed",
                 )
                 try:
-                    if await _has_public_final_answer(conn, exec_row["session_id"], execution_uuid):
-                        await _interrupt_lifecycle.promote_applied_messages_completed(conn, exec_row["session_id"], str(execution_uuid), include_legacy=False)
-                        await _interrupt_lifecycle.mark_done(conn, exec_row["session_id"], str(execution_uuid), include_legacy=False)
-                    else:
-                        logger.warning("interrupt_done_deferred_no_public_answer session=%s execution=%s", exec_row["session_id"], execution_uuid)
+                    await _complete_applied_interrupts(
+                        conn, exec_row["session_id"], execution_uuid, state, exec_epoch, stream_clean_content,
+                    )
                 except Exception as _done_err:
                     logger.warning("interrupt_done_state_failed session=%s error=%s", str(exec_row["session_id"])[:8], str(_done_err)[:160])
                 logger.info(
@@ -8179,6 +8281,9 @@ async def with_background_completion(
                 )
             )
             if _is_retryable and not state.get("user_pinned"):
+                # Regeneration rebuilds the prompt from history without the inline injections.
+                state.pop("interrupt_reply_boundaries", None)
+                state.pop("initial_interrupt_ids", None)
                 _max_retries = 30
                 _retry_delay_sec = 3
                 _retried = False
@@ -12839,6 +12944,7 @@ async def _save_and_update_session(
         and _context_execution_id == str(_execution_uuid)
         else None
     )
+    produced_content = content
     intent = _normalize_final_assistant_intent(intent, content)
     if _preserve_realtime_response_enabled():
         content, thinking_summary = _separate_pre_tool_narration(content, thinking_summary)
@@ -13248,20 +13354,10 @@ async def _save_and_update_session(
                     """,
                     cost, _execution_uuid, sid,
                 )
-                # The green "응답 포함 완료" badge was only ever set in the browser,
-                # so it vanished on reload and every consumed 추가 지시 fell back to
-                # the blue "응답 반영 중" forever.  The turn that injected them has
-                # just been saved, so record the terminal state where it is durable.
-                # Only 'interrupt_applied' is promoted: a still-queued interrupt may
-                # belong to the next turn and must keep waiting.
                 try:
-                    if await _has_public_final_answer(conn, sid, _execution_uuid):
-                        await _interrupt_lifecycle.promote_applied_messages_completed(
-                            conn, sid, str(_execution_uuid), include_legacy=False
-                        )
-                        await _interrupt_lifecycle.mark_done(conn, sid, str(_execution_uuid), include_legacy=False)
-                    else:
-                        logger.warning("interrupt_done_deferred_no_public_answer session=%s execution=%s", sid, _execution_uuid)
+                    await _complete_applied_interrupts(
+                        conn, sid, _execution_uuid, _streaming_state.get(str(sid), {}), _exec_epoch, produced_content,
+                    )
                 except Exception as _done_err:
                     logger.warning("interrupt_done_state_failed session=%s error=%s", str(sid)[:8], str(_done_err)[:160])
             else:
@@ -13513,15 +13609,19 @@ async def _defer_automatic_input_for_protected_turn(
                 """,
                 uuid.UUID(str(session_id)),
             )
-            if not turn:
-                return False
             # Persisted system_trigger is authoritative. Prefix fallback only
             # applies to old rows without an intent, never to an explicit intent.
-            human_turn = turn["role"] == "user" and not _is_automatic_turn_input(
+            protected = bool(turn and turn["role"] == "user" and not _is_automatic_turn_input(
                 turn["content"], turn["intent"],
-            )
-            protected = human_turn
-            if not protected:
+            ))
+            if not protected and not _instruction_followup_ids(content):
+                protected = bool(await conn.fetchval(
+                    """-- followup:priority
+                    SELECT EXISTS (SELECT 1 FROM chat_deferred_reactions q
+                    WHERE q.session_id = $1 AND q.dedupe_key LIKE 'ceo_followup:%'
+                      AND q.status IN ('pending', 'claimed'))""", uuid.UUID(str(session_id)),
+                ))
+            if turn and not protected:
                 interrupts = await conn.fetch(
                     """
                     SELECT m.id, s.state
@@ -13710,7 +13810,8 @@ async def _fail_instruction_followups(conn: Any, message_ids: list) -> int:
         """
         -- followup:fail
         UPDATE chat_interrupt_states SET followup_status = 'FAILED', updated_at = NOW()
-        WHERE message_id = ANY($1::uuid[]) AND state IN ('APPLIED', 'WORKING')
+        WHERE message_id = ANY($1::uuid[])
+          AND (state IN ('APPLIED', 'WORKING') OR (state = 'QUEUED' AND followup_status = 'SCHEDULED'))
           AND COALESCE(followup_status, '') <> 'FAILED'
         RETURNING message_id, session_id, followup_queue_id
         """, message_ids,
@@ -13735,6 +13836,35 @@ async def _fail_instruction_followups(conn: Any, message_ids: list) -> int:
     return len(rows)
 
 
+async def _schedule_instruction_followup(conn: Any, row: Any) -> bool:
+    changed = await conn.fetchval(
+        """-- followup:reserve
+        UPDATE chat_interrupt_states SET followup_status = 'SCHEDULED',
+            followup_attempts = followup_attempts + 1, followup_scheduled_at = NOW(),
+            state = 'QUEUED', queued_at = NOW(), updated_at = NOW()
+        WHERE message_id = $1 AND followup_status IS NOT DISTINCT FROM $2::text
+          AND followup_attempts = 0 AND state IN ('APPLIED', 'WORKING')
+        RETURNING message_id""", row["message_id"], row["followup_status"],
+    )
+    if not changed:
+        return False
+    message = (f"[시스템] [지시 재처리:{row['message_id']}]\n앞 턴에서 답하지 못한 지시\n"
+               + row["content"] + "\n\n이 지시만 처리하고 결과를 답하세요.")
+    queue_id = await conn.fetchval(
+        """-- followup:enqueue
+        INSERT INTO chat_deferred_reactions (session_id, system_message, dedupe_key)
+        VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING id""",
+        row["session_id"], message, f"ceo_followup:{row['message_id']}",
+    )
+    await conn.execute(
+        "UPDATE chat_interrupt_states SET followup_queue_id = $2 WHERE message_id = $1",
+        row["message_id"], queue_id,
+    )
+    if queue_id is None:
+        await _fail_instruction_followups(conn, [row["message_id"]])
+    return True
+
+
 async def _process_instruction_followups_once() -> int:
     """Reserve at most one dedicated followup per applied instruction on the active slot."""
     if not _is_local_active_api_slot():
@@ -13753,7 +13883,7 @@ async def _process_instruction_followups_once() -> int:
                 -- followup:stranded
                 SELECT s.message_id FROM chat_interrupt_states s
                 LEFT JOIN chat_deferred_reactions q ON q.id = s.followup_queue_id
-                WHERE s.state IN ('APPLIED', 'WORKING')
+                WHERE s.state IN ('QUEUED', 'APPLIED', 'WORKING')
                   AND s.followup_status = 'SCHEDULED'
                   AND s.followup_scheduled_at <= NOW() - INTERVAL '15 minutes'
                   AND (s.followup_execution_id IS NULL OR q.id IS NULL
@@ -13800,45 +13930,22 @@ async def _process_instruction_followups_once() -> int:
                 if row["followup_attempts"] >= 1:
                     await _fail_instruction_followups(conn, [row["message_id"]])
                     continue
-                changed = await conn.fetchval(
-                    """-- followup:reserve
-                    UPDATE chat_interrupt_states SET followup_status = 'SCHEDULED',
-                        followup_attempts = followup_attempts + 1, followup_scheduled_at = NOW(), updated_at = NOW()
-                    WHERE message_id = $1 AND followup_status IS NOT DISTINCT FROM $2::text
-                    RETURNING message_id""", row["message_id"], row["followup_status"],
-                )
-                if not changed:
-                    continue
-                message = (f"[시스템] [지시 재처리:{row['message_id']}]\n앞 턴에서 답하지 못한 지시\n"
-                           + row["content"] + "\n\n이 지시만 처리하고 결과를 답하세요.")
-                queue_id = await conn.fetchval(
-                    """-- followup:enqueue
-                    INSERT INTO chat_deferred_reactions (session_id, system_message, dedupe_key)
-                    VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING id""",
-                    row["session_id"], message, f"ceo_followup:{row['message_id']}",
-                )
-                await conn.execute(
-                    "UPDATE chat_interrupt_states SET followup_queue_id = $2 WHERE message_id = $1",
-                    row["message_id"], queue_id,
-                )
-                # A conflict without a row is a failed delivery, never a successful reservation.
-                if queue_id is None:
-                    await _fail_instruction_followups(conn, [row["message_id"]])
-                scheduled += 1
-                counts[sid] = counts.get(sid, 0) + 1
+                if await _schedule_instruction_followup(conn, row):
+                    scheduled += 1
+                    counts[sid] = counts.get(sid, 0) + 1
             return scheduled
 
 
 async def _create_instruction_followup_execution(
     conn: Any, session_id: Any, content: str, **kwargs: Any,
 ) -> str:
-    ids = [uuid.UUID(value) for value in re.findall(r"\[지시 재처리:([0-9a-fA-F-]{36})\]", content)]
+    ids = _instruction_followup_ids(content)
     async with conn.transaction():
         eligible = await conn.fetch(
             """-- followup:admit
             SELECT message_id FROM chat_interrupt_states
             WHERE session_id = $1 AND message_id = ANY($2::uuid[])
-              AND followup_status = 'SCHEDULED' AND state IN ('APPLIED', 'WORKING')
+              AND followup_status = 'SCHEDULED' AND state IN ('QUEUED', 'APPLIED', 'WORKING')
             FOR UPDATE""", session_id, ids,
         )
         if not ids or len(eligible) != len(set(ids)):
@@ -13849,7 +13956,7 @@ async def _create_instruction_followup_execution(
 
 
 async def _bind_instruction_followup(conn: Any, session_id: Any, execution_id: str, content: str) -> None:
-    ids = [uuid.UUID(value) for value in re.findall(r"\[지시 재처리:([0-9a-fA-F-]{36})\]", content)]
+    ids = _instruction_followup_ids(content)
     if not ids:
         return
     rows = await conn.fetch(
@@ -13859,7 +13966,7 @@ async def _bind_instruction_followup(conn: Any, session_id: Any, execution_id: s
             state = 'APPLIED', applied_at = clock_timestamp(), working_at = NULL,
             wait_reason = 'none', updated_at = NOW()
         WHERE session_id = $1 AND message_id = ANY($2::uuid[]) AND followup_status = 'SCHEDULED'
-          AND state IN ('APPLIED', 'WORKING') AND followup_attempts = 1
+          AND state IN ('QUEUED', 'APPLIED', 'WORKING') AND followup_attempts = 1
         RETURNING followup_queue_id""", session_id, ids, uuid.UUID(execution_id),
     )
     if len(rows) != len(set(ids)):
@@ -13878,6 +13985,16 @@ async def _bind_instruction_followup(conn: Any, session_id: Any, execution_id: s
                lease_expires_at = NULL, updated_at = NOW() WHERE id = ANY($1::uuid[])""",
         [row["followup_queue_id"] for row in rows],
     )
+
+
+def _instruction_followup_ids(content: str) -> list[uuid.UUID]:
+    match = re.match(r"\[시스템\] \[지시 재처리:([0-9a-fA-F-]{36})\]\n", content)
+    if not match:
+        return []
+    try:
+        return [uuid.UUID(match[1])]
+    except ValueError:
+        return []
 
 
 async def _enqueue_deferred_reaction(
@@ -14057,6 +14174,13 @@ async def _process_deferred_reactions_once(max_rows: int = 3) -> int:
                             AND (q.dedupe_key IS NULL OR q.dedupe_key NOT LIKE 'next_step:%'
                                  OR q.dedupe_key LIKE 'next_step:approval:%'))
                       )
+                      AND (COALESCE(q.dedupe_key, '') LIKE 'ceo_followup:%'
+                           OR NOT EXISTS (
+                               SELECT 1 FROM chat_deferred_reactions priority
+                               WHERE priority.session_id = q.session_id
+                                 AND priority.dedupe_key LIKE 'ceo_followup:%'
+                                 AND priority.status IN ('pending', 'claimed')
+                           ))
                       -- 그 대화가 지금 답하고 있으면 다시 집지 않는다.
                       --
                       -- 리스는 15분인데 긴 턴은 그보다 오래 간다. 2026-09-15
@@ -14104,7 +14228,8 @@ async def _process_deferred_reactions_once(max_rows: int = 3) -> int:
     ready = []
     for row in rows:
         sid = row["session_id"]
-        if str(row.get("dedupe_key") or "").startswith("next_step:auto:"):
+        dedupe_key = str(row.get("dedupe_key") or "")
+        if dedupe_key.startswith("next_step:auto:"):
             from app.services import next_step_proposals as _nsp
             from app.services.session_auto_approve_policy import REACTION_MARKER, reaction_reason
 
@@ -14135,7 +14260,7 @@ async def _process_deferred_reactions_once(max_rows: int = 3) -> int:
                     )
                 continue
         async with get_pool().acquire() as guard_conn:
-            stale_status = await _find_stale_approval_job_status(
+            stale_status = None if dedupe_key.startswith("ceo_followup:") else await _find_stale_approval_job_status(
                 guard_conn, row["runner_job_id"], row["system_message"]
             )
             if stale_status is not None:
@@ -14185,7 +14310,6 @@ async def _process_deferred_reactions_once(max_rows: int = 3) -> int:
         message = row["system_message"]
         # 대표님이 명시 승인한 실행 지시는 종결 잡의 결과를 근거로 할 수 있다.
         # 자동 다음단계 제안만 재검증한다. 완료·실패 보고도 종결 잡을 가리키는 게 정상이다.
-        dedupe_key = str(row.get("dedupe_key") or "")
         if dedupe_key.startswith("next_step:") and not dedupe_key.startswith("next_step:approval:"):
             from app.services.deferred_reaction_freshness import annotate_or_skip
 
@@ -14466,7 +14590,7 @@ async def trigger_ai_reaction(
                 """,
                 uuid.UUID(str(session_id)),
             )
-            if _recent_unanswered:
+            if _recent_unanswered and not _instruction_followup_ids(safe_message):
                 _defer_key = str(session_id)
                 _cnt = _deferred_consecutive_count.get(_defer_key, 0) + 1
                 _deferred_consecutive_count[_defer_key] = _cnt
@@ -14482,6 +14606,7 @@ async def trigger_ai_reaction(
                                    error_message = 'deferred_loop_auto_stop_ceo_gate',
                                    updated_at = NOW()
                                WHERE session_id = $1
+                                 AND COALESCE(dedupe_key, '') NOT LIKE 'ceo_followup:%'
                                  AND status IN ('pending', 'claimed')""",
                             uuid.UUID(_defer_key),
                         )
@@ -14951,6 +15076,8 @@ async def send_message_stream(
     if await _defer_automatic_input_for_protected_turn(session_id, content, intent_override):
         yield f'data: {json.dumps({"type": "deferred", "reason": "ceo_instruction_guard"})}\n\n'
         return
+    _followup_prompt = content
+    _followup_ids = _instruction_followup_ids(_followup_prompt) if intent_override else []
     await _mr.ensure_loaded()  # 루프 비차단 선적재(동기 role_* 조회 전)
     _reconciliation_request_override = model_override
     _reconciliation_intent_override = intent_override
@@ -15054,13 +15181,13 @@ async def send_message_stream(
             logger.info("ohvis_tier1_early_ack session=%s content_len=%d", session_id[:8], len(content))
 
         # AADS-FIX: 이전 턴에서 미소비된 인터럽트를 현재 user 메시지 앞에 주입
-        if has_pending_interrupts(session_id):
+        if not _followup_ids and has_pending_interrupts(session_id):
             _pending = pop_pending_interrupts(session_id)
             _pending_text = "\n".join(f"[이전 추가 지시] {p['content']}" for p in _pending)
             content = f"{_pending_text}\n\n{content}"
             logger.info(f"[PENDING_INTERRUPT] session={session_id[:8]} injected={len(_pending)} items")
 
-        promoted_content = _promote_actionable_quoted_instruction(content)
+        promoted_content = content if _followup_ids else _promote_actionable_quoted_instruction(content)
         if promoted_content != content:
             content = promoted_content
             logger.info("actionable_quoted_instruction_promoted session=%s", session_id[:8])
@@ -15344,6 +15471,10 @@ async def send_message_stream(
                           AND m.content LIKE '[추가 지시%%'
                           AND COALESCE(m.intent, '') <> 'recovered_interrupt'
                           AND NOT EXISTS (
+                              SELECT 1 FROM chat_deferred_reactions q
+                              WHERE q.dedupe_key = 'ceo_followup:' || m.id::text
+                          )
+                          AND NOT EXISTS (
                               SELECT 1
                               FROM chat_turn_executions te
                               WHERE te.user_message_id = m.id
@@ -15466,9 +15597,9 @@ async def send_message_stream(
                     uuid.UUID(branch_id),
                 )
 
-            if intent_override and "[지시 재처리:" in content:
+            if _followup_ids:
                 _execution_id_str = await _create_instruction_followup_execution(
-                    conn, sid, content, user_message_id=_saved_user_message_id,
+                    conn, sid, _followup_prompt, user_message_id=_saved_user_message_id,
                     requested_model=model_override, response_mode=response_mode,
                 )
             else:
@@ -15718,6 +15849,7 @@ async def send_message_stream(
         yield f"data: {json.dumps({'type': 'stream_start', 'stream_id': _stream_id, 'execution_id': _execution_id_str, 'html_context_used': _html_context_state.get('html_context_used', False)})}\n\n"
         # 첫 토큰 전 지연 구간에도 DB placeholder를 즉시 남겨 복구/세션복귀 시 버블이 보이도록 한다.
         _prefill_state = _bind_streaming_turn_execution(session_id, _execution_id_str)
+        _prefill_state["initial_interrupt_ids"] = {str(mid) for mid in _recovered_interrupt_ids + _followup_ids}
         await _interim_save_streaming(session_id, _prefill_state)
 
         # ★ Phase A 종료 — DB 커넥션 async with 블록 종료로 자동 반환 (LLM 스트리밍 중 점유 방지)
@@ -16503,6 +16635,8 @@ async def send_message_stream(
                             _et = _ev.get("type", "")
                             if _et == "sdk_session":
                                 _captured_sdk_sid = _ev.get("session_id")
+                            elif _et == "interrupt_applied":
+                                _remember_interrupt_reply_boundaries(_prefill_state, [_ev], full_response)
                             elif _et == "delta":
                                 full_response += _ev.get("content", "")
                             elif _et == "sdk_complete":
@@ -16626,6 +16760,7 @@ async def send_message_stream(
                                 )
                         yield f"data: {json.dumps({'type': 'error', 'content': 'SDK 실행이 중단되었습니다.', 'reason': _sdk_reason, 'terminal': True, 'recoverable': False})}\n\n"
                         return
+                _prefill_state.pop("interrupt_reply_boundaries", None)
 
         # 🔧 B안: auto_reaction 트리거 AI 응답 → intent='runner_response' (로그탭 이동)
         if intent_override == "auto_reaction":
@@ -16944,6 +17079,7 @@ async def send_message_stream(
                 user_pinned=_user_pinned,
             )
             if _stream_attempt > 0:
+                _prefill_state.pop("interrupt_reply_boundaries", None)
                 if not _failed_attempt_models:
                     _first_failure_reason = _attempt_failure_reason
                 if not _failed_attempt_models or _fallback_model_key(_failed_attempt_models[-1]) != _fallback_model_key(_prev_attempt_model):
@@ -17067,6 +17203,7 @@ async def send_message_stream(
                         # 공급사 요청 body 에 실제로 실은 값 기준 기록(적용 증거). 숨은 추론 본문은 싣지 않는다.
                         yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
                     elif etype == "interrupt_applied":
+                        _remember_interrupt_reply_boundaries(_prefill_state, [event], full_response)
                         yield _interrupt_lifecycle.applied_sse(event)
                     elif etype == "delta":
                         _delta_chunk = event.get("content", "")
@@ -17464,10 +17601,12 @@ async def send_message_stream(
                 _deferred_interrupt_pass + 1,
                 len(_deferred_interrupts),
             )
-            for _applied_ev in await _interrupt_lifecycle.apply_interrupts(session_id, _deferred_interrupts):
+            _previous_response = full_response
+            _applied_events = await _interrupt_lifecycle.apply_interrupts(session_id, _deferred_interrupts)
+            _remember_interrupt_reply_boundaries(_prefill_state, _applied_events, _previous_response)
+            for _applied_ev in _applied_events:
                 yield _interrupt_lifecycle.applied_sse(_applied_ev)
 
-            _previous_response = full_response
             _interrupt_messages = list(messages)
             if _previous_response.strip():
                 _interrupt_messages.append({"role": "assistant", "content": _previous_response.strip()})
@@ -17505,6 +17644,7 @@ async def send_message_stream(
                     actual_model_used = event.get("actual_model", actual_model_used or model_used)
                     yield f"data: {json.dumps({'type': 'model_info', 'model': model_used})}\n\n"
                 elif etype == "interrupt_applied":
+                    _remember_interrupt_reply_boundaries(_prefill_state, [event], _interrupt_response)
                     yield _interrupt_lifecycle.applied_sse(event)
                 elif etype == "delta":
                     if not _reset_sent:
@@ -17553,6 +17693,9 @@ async def send_message_stream(
 
             if _interrupt_response.strip():
                 full_response = _interrupt_response
+                _remember_interrupt_reply_boundaries(
+                    _prefill_state, _applied_events, _previous_response, replacement=_interrupt_response,
+                )
             else:
                 full_response = _previous_response
 
@@ -17800,6 +17943,8 @@ async def send_message_stream(
                                 )
                         yield f"data: {json.dumps({'type': 'error', 'content': '응답 재검증에 실패해 완료 처리하지 않았습니다. 중간 응답은 보존했고 같은 지시로 다시 이어서 처리할 수 있습니다.', 'recoverable': True, 'reason': _retry_validation.violation_type, 'model': model_used or intent_result.model, 'cost': str(cost_usd), 'input_tokens': input_tokens, 'output_tokens': output_tokens})}\n\n"
                         return
+                if _retry_response != _failed_response:
+                    _prefill_state.pop("interrupt_reply_boundaries", None)
                 full_response = _retry_response
             else:
                 logger.error(f"retry_also_empty_response: session={session_id[:8]}")
@@ -17925,6 +18070,7 @@ async def send_message_stream(
                     user_message=content,
                 )
                 if _critic_validation.is_valid:
+                    _prefill_state.pop("interrupt_reply_boundaries", None)
                     full_response = _critic_retry_response
 
         _completion_contract = None

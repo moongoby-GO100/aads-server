@@ -83,7 +83,7 @@ class DB:
             if row['followup_status'] != args[1]:
                 return None
             row.update(followup_status='SCHEDULED', followup_attempts=row['followup_attempts'] + 1,
-                       followup_scheduled_at=self.now)
+                       followup_scheduled_at=self.now, state='QUEUED')
             return args[0]
         if 'followup:enqueue' in sql:
             if self.ignore_insert:
@@ -96,7 +96,7 @@ class DB:
     async def fetch(self, sql, *args):
         if 'followup:stranded' in sql:
             return [row.copy() for row in self.instructions.values()
-                    if row['state'] in ('APPLIED', 'WORKING') and row['followup_status'] == 'SCHEDULED'
+                    if row['state'] in ('QUEUED', 'APPLIED', 'WORKING') and row['followup_status'] == 'SCHEDULED'
                     and row['followup_scheduled_at'] <= self.now - timedelta(minutes=15)
                     and (row['followup_execution_id'] is None or row['followup_queue_id'] not in self.queue)]
         if 'followup:candidates' in sql:
@@ -113,14 +113,15 @@ class DB:
             rows = []
             for mid in args[0]:
                 row = self.instructions[mid]
-                if row['state'] in ('APPLIED', 'WORKING') and row['followup_status'] != 'FAILED':
+                if (row['state'] in ('APPLIED', 'WORKING') and row['followup_status'] != 'FAILED'
+                        or row['state'] == 'QUEUED' and row['followup_status'] == 'SCHEDULED'):
                     row['followup_status'] = 'FAILED'
                     rows.append(row.copy())
             return rows
         if 'followup:admit' in sql:
             return [row.copy() for mid, row in self.instructions.items() if mid in args[1]
                     and row['session_id'] == args[0] and row['followup_status'] == 'SCHEDULED'
-                    and row['state'] in ('APPLIED', 'WORKING')]
+                    and row['state'] in ('QUEUED', 'APPLIED', 'WORKING')]
         if 'followup:bind' in sql:
             rows = []
             for mid in args[1]:
@@ -222,6 +223,7 @@ def harness():
               _execution_owner_epochs={}, _interim_save_streaming=AsyncMock(),
               _build_interruption_diagnostics=lambda **kw: {}, _diag_tool_count_merge_sql=lambda _: '')
     load(ns, '_followup_candidate_in_window', '_fail_instruction_followups', '_process_instruction_followups_once',
+         '_schedule_instruction_followup', '_instruction_followup_ids',
          '_bind_instruction_followup', '_create_instruction_followup_execution', 'normalize_tool_events',
          '_canonical_document_result_metadata', '_turn_continuation_payload', '_store_turn_continuation', '_load_turn_continuation',
          'cleanup_stale_streaming_placeholders', '_get_or_create_turn_execution')

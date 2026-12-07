@@ -15,16 +15,18 @@ ilc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ilc)
 
 
-def load_gate():
-    node = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == '_has_public_final_answer')
+def load_gate(name='_has_public_final_answer', **variables):
+    node = next(n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name)
     ns = {'Any': object, 'uuid': uuid, 'logger': logging.getLogger(__name__)}
+    ns.update(variables)
     exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])), str(SOURCE), 'exec'), ns)
-    return ns['_has_public_final_answer']
+    return ns[name]
 
 
 class DB:
     def __init__(self, answers, sid, eid, error=False):
         self.answers, self.sid, self.eid, self.error = answers, sid, eid, error
+        self.mid = uuid.uuid4()
         self.states = [{'execution': eid, 'state': 'APPLIED', 'intent': 'interrupt_applied'},
                        {'execution': None, 'state': 'WORKING', 'intent': 'interrupt_applied'},
                        {'execution': uuid.uuid4(), 'state': 'WORKING', 'intent': 'interrupt_applied'}]
@@ -48,8 +50,17 @@ class DB:
                    and not a.get('hidden', False) and not a.get('deleted', False)
                    and bool(a['content'].strip()) for a in self.answers)
 
-    async def execute(self, sql, sid, eid, include_legacy):
+    async def fetch(self, sql, sid, eid):
+        assert 'followup:completion' in sql and 'a.id = te.assistant_message_id' in sql
+        if self.error:
+            raise RuntimeError('query failed')
+        public = await load_gate()(self, sid, eid)
+        return [dict(message_id=self.mid, applied_at='boundary', public_reply=None,
+                     answer=self.answers[0]['content'] if public else None, followup_attempts=0)]
+
+    async def execute(self, sql, sid, eid, include_legacy, message_ids):
         assert not include_legacy and 'applied_execution_id = $2::uuid' in sql
+        assert message_ids == [self.mid]
         for state in self.states:
             if state['execution'] == eid:
                 if 'ilc:promote_completed' in sql:
@@ -60,9 +71,11 @@ class DB:
 
 
 def completion_blocks():
-    blocks = [n for n in ast.walk(tree) if isinstance(n, ast.If) and isinstance(n.test, ast.Await)
-              and isinstance(n.test.value, ast.Call) and isinstance(n.test.value.func, ast.Name)
-              and n.test.value.func.id == '_has_public_final_answer']
+    blocks = [n for n in ast.walk(tree) if isinstance(n, ast.Try)
+              and any(isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Await)
+                      and isinstance(stmt.value.value, ast.Call)
+                      and isinstance(stmt.value.value.func, ast.Name)
+                      and stmt.value.value.func.id == '_complete_applied_interrupts' for stmt in n.body)]
     assert len(blocks) == 2
     return blocks
 
@@ -70,9 +83,18 @@ def completion_blocks():
 async def run_block(block, db, sid, eid):
     fn = ast.AsyncFunctionDef(name='run', args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]),
                               body=[block], decorator_list=[])
+    async def requeue(*_args):
+        db.states[0]['state'] = 'QUEUED'
+
+    state = dict(execution_id=str(eid), owner_epoch=1, interrupt_reply_boundaries={str(db.mid): ('boundary', '', None)})
+    gate = load_gate('_complete_applied_interrupts', _interrupt_lifecycle=ilc,
+                     _clean_assistant_final_content=str.strip, _has_interrupt_reply_body=lambda *args: bool(args[0]),
+                     _schedule_instruction_followup=requeue)
     ns = {'conn': db, 'sid': sid, '_execution_uuid': eid, 'execution_uuid': eid,
-          'exec_row': {'session_id': sid}, '_has_public_final_answer': load_gate(),
-          '_interrupt_lifecycle': ilc, 'logger': logging.getLogger(__name__)}
+          'exec_row': {'session_id': sid}, '_complete_applied_interrupts': gate, 'state': state,
+          '_streaming_state': {str(sid): state}, 'exec_epoch': 1, '_exec_epoch': 1,
+          'produced_content': db.answers[0]['content'], 'stream_clean_content': db.answers[0]['content'],
+          'logger': logging.getLogger(__name__)}
     exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])), str(SOURCE), 'exec'), ns)
     await ns['run']()
 
@@ -98,7 +120,7 @@ async def test_completion_gate(block, case, expected):
         answer['content'] = ' \t\n\r\f\v'
     db = DB([answer], sid, eid, error=case == 'error')
     await run_block(block, db, sid, eid)
-    assert db.states[0]['state'] == ('DONE' if expected else 'APPLIED')
+    assert db.states[0]['state'] == ('DONE' if expected else 'APPLIED' if case == 'error' else 'QUEUED')
     assert db.states[0]['intent'] == ('interrupt_completed' if expected else 'interrupt_applied')
     assert db.states[1]['state'] == 'WORKING' and db.states[1]['intent'] == 'interrupt_applied'
     assert db.states[2]['state'] == 'WORKING' and db.states[2]['intent'] == 'interrupt_applied'
