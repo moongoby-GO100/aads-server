@@ -175,6 +175,47 @@ def test_proposal_stores_manual_kind_with_existing_classification(title, kind, c
     assert run(policy.apply_policy(db, card, TENANT, SESSION))['decision'] == 'approved'
 
 
+@pytest.mark.parametrize('title', [
+    'platform', 'dropdown', 'perform cleanup', 'format 변경',
+    '오탐 제거', '경고 제거', '중복 제거',
+    '경고 제거 진행', '오탐 제거 후 실행',
+])
+def test_toolless_non_destructive_marker_proposals_stay_auto(title):
+    step = proposals._normalize({'title': title}, 0)
+    assert proposals.approval_class(step) == ('auto', 'auto_class')
+    assert 'destructive_delete' not in proposals._card_policy_metadata(step).get('policy_manual_kinds', [])
+
+
+@pytest.mark.parametrize('title,reason', [
+    ('빌드 잔여물 삭제', 'destructive_delete'),
+    ('잔여 캐시 삭제', 'destructive_delete'),
+    ('p202608 DETACH→DROP', 'destructive_delete'),
+    ('rm -rf /tmp/x', 'destructive_delete'),
+    ('`rm -rf /tmp/x` 실행', 'destructive_delete'),
+    ('(rm -rf build)', 'destructive_delete'),
+    ('git push --force', 'force_push'),
+    ('git push -f origin main', 'force_push'),
+    ('main에 force push하기', 'force_push'),
+    ('force pushed', 'force_push'),
+    ('오래된 파티션 DROP하기', 'destructive_delete'),
+    ('로그 테이블 TRUNCATE한다', 'destructive_delete'),
+    ('old rows deleted', 'destructive_delete'),
+    ('dropping legacy table', 'destructive_delete'),
+    ('removing old index', 'destructive_delete'),
+    ('DELETE FROM x', 'destructive_delete'),
+    ('goal_task_links 중복 행 제거', 'destructive_delete'),
+    ('`cleanup.delete_expired_rows()` 실행', 'destructive_delete'),
+    ('drop_old_partitions 호출', 'destructive_delete'),
+    ('p202608_detach 스크립트', 'destructive_delete'),
+])
+def test_toolless_destructive_markers_require_manual_card(title, reason):
+    step = proposals._normalize({'title': title}, 0)
+    assert proposals.approval_class(step) == ('ceo', reason)
+    metadata = proposals._card_policy_metadata(step)
+    assert 'destructive_delete' in metadata['policy_manual_kinds']
+    assert metadata['policy_class_reason'] == reason
+
+
 @pytest.mark.parametrize('option', [{'allow_any': True}, {'allowed_always_manual': ['credentials']}])
 @pytest.mark.parametrize('missing', ['hours', 'max_count'])
 def test_extended_permissions_require_both_limits(monkeypatch, option, missing):

@@ -123,6 +123,13 @@ _ALWAYS_CARD_PATTERNS_COMPILED = tuple(
     (cat, re.compile(pat)) for cat, pat in ALWAYS_CARD_PATTERNS
 )
 
+# ``drop``/``delete``/``truncate`` are destructive verbs. Use the same ASCII
+# word boundary in both the destructive classifier and the broader DB-write
+# keyword classifier; underscores deliberately count as boundaries.
+_DB_WRITE_ASCII_MARKERS = (
+    re.compile(r"(?<![a-z0-9])(?:drop|delete|truncate)(?![a-z0-9])"),
+)
+
 
 def _normalize_text(text: str) -> str:
     return "".join(c for c in unicodedata.normalize("NFKC", text or "").lower() if c.isalnum())
@@ -205,6 +212,49 @@ def is_operational_change(title: str, detail: str = "", tool: str = "") -> bool:
     }
 
 
+# Tool-less proposals use the same destructive-marker check for their displayed
+# class and the manual-policy metadata persisted with the card.
+_DESTRUCTIVE_MARKERS = (
+    re.compile(r"(?<![a-z0-9])(?:delete(?:s|d)?|deleting)(?![a-z0-9])"),
+    re.compile(r"(?<![a-z0-9])(?:remove(?:s|d)?|removing)(?![a-z0-9])"),
+    re.compile(r"(?<![a-z0-9])drop(?:s|ped|ping)?(?![a-z0-9])"),
+    re.compile(r"(?<![a-z0-9])(?:truncate(?:s|d)?|truncating)(?![a-z0-9])"),
+    re.compile(r"(?<![a-z0-9])detach(?:es|ed|ing)?(?![a-z0-9])"),
+    re.compile(r"(?<![a-z0-9])rm\s"),
+)
+_FORCE_PUSH_MARKERS = (
+    re.compile(r"(?<![a-z0-9])force[\s-]*push(?:es|ed|ing)?(?![a-z0-9])"),
+    re.compile(r"(?<![a-z0-9])--force(?![a-z0-9])"),
+    re.compile(r"(?<![a-z0-9])push\s+(-f|--force)(?![a-z0-9])"),
+)
+_DB_TARGET_MARKER = re.compile(
+    r"테이블|(?<![가-힣])행(?![가-힣])|레코드|파티션|"
+    r"(?<![a-z0-9])(?:row|table|db)(?![a-z0-9])"
+)
+_REMOVAL_NOISE_MARKERS = ("오탐", "중복", "경고", "소음", "노이즈", "오류 표시")
+
+
+def _destructive_marker_reason(text: str) -> Optional[str]:
+    """Return the manual reason for destructive English/Korean text markers."""
+    raw = unicodedata.normalize("NFKC", text or "").lower()
+    if any(rx.search(raw) for rx in _FORCE_PUSH_MARKERS) or re.search(r"강제\s*푸시", raw):
+        return "force_push"
+    if any(rx.search(raw) for rx in _DESTRUCTIVE_MARKERS):
+        return "destructive_delete"
+
+    # A Korean "제거" can describe cleaning up a warning/noise in prose. Keep
+    # that exception local to its sentence, except when that sentence names DB data.
+    for sentence in re.split(r"[\n.;!?—()]", raw):
+        if "제거" not in sentence:
+            continue
+        if any(marker in sentence for marker in _REMOVAL_NOISE_MARKERS) and not _DB_TARGET_MARKER.search(sentence):
+            continue
+        return "destructive_delete"
+    if "삭제" in raw or "지우" in raw:
+        return "destructive_delete"
+    return None
+
+
 def approval_class(step: Dict[str, Any]) -> tuple[str, str]:
     """Classify the full proposal before display truncation or policy lookup."""
     raw = unicodedata.normalize("NFKC", "\n".join(
@@ -249,17 +299,15 @@ def approval_class(step: Dict[str, Any]) -> tuple[str, str]:
     active = "\n".join(clauses)
     if cleanup:
         return "auto", "auto_class"
-    if (any(marker in active for marker in ("삭제", "지우", "제거", "remove", "rm "))
-            or re.search(r"\b(?:delete|drop|truncate)\b", active)):
-        return "ceo", "destructive_delete"
+    destructive_reason = _destructive_marker_reason(active)
+    if destructive_reason:
+        return "ceo", destructive_reason
     compact = _normalize_text(active)
     if (any(_normalize_text(w) in compact for w in ALWAYS_CARD_KEYWORDS["process_stop"])
             or any(rx.search(active) for cat, rx in _ALWAYS_CARD_PATTERNS_COMPILED if cat == "process_stop")):
         return "ceo", "process_stop"
     if any(w in raw for w in ("자격증명", "비밀번호", "vault", "credential")):
         return "ceo", "credentials"
-    if re.search(r"force\s+push|--force", active):
-        return "ceo", "force_push"
     if tool in ALWAYS_CARD_TOOLS:
         inp = step.get("tool_input")
         sql = inp.get("sql") if isinstance(inp, dict) else None
@@ -272,7 +320,12 @@ def approval_class(step: Dict[str, Any]) -> tuple[str, str]:
             except SqlGuardError:
                 return "ceo", "invalid_db_write"
         return "ceo", f"tool={tool}"
-    if (any(_normalize_text(w) in compact for w in ALWAYS_CARD_KEYWORDS["db_write"])
+    db_write_keywords = tuple(
+        word for word in ALWAYS_CARD_KEYWORDS["db_write"]
+        if word not in ("drop", "delete", "truncate")
+    )
+    if (any(_normalize_text(w) in compact for w in db_write_keywords)
+            or any(rx.search(active) for rx in _DB_WRITE_ASCII_MARKERS)
             or any(rx.search(active) for cat, rx in _ALWAYS_CARD_PATTERNS_COMPILED if cat == "db_write")):
         return "ceo", "db_write"
     if re.search(r"마이그레이션\s*적용|alter\s+table", active):
@@ -665,10 +718,7 @@ def _card_policy_metadata(step: Dict[str, Any]) -> Dict[str, Any]:
         text = unicodedata.normalize("NFKC", str(
             step.get("source_text") or f"{step.get('title', '')}\n{step.get('detail', '')}"
         )).lower()
-        if any(marker in text for marker in (
-            "삭제", "지우", "제거", "delete", "remove", "drop", "truncate", "detach",
-            "rm ", "force push", "force-push", "--force", "강제 푸시", "강제푸시",
-        )):
+        if _destructive_marker_reason(text):
             kinds = metadata.setdefault("policy_manual_kinds", [])
             if "destructive_delete" not in kinds:
                 kinds.append("destructive_delete")
