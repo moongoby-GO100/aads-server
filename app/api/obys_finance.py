@@ -77,7 +77,7 @@ async def public_join_email_check(payload: JoinEmailCheck) -> dict[str, str]:
 
 @public_router.get("/join-workplaces")
 async def public_join_workplaces() -> dict[str, Any]:
-    return await svc.list_join_workplaces()
+    return resident_number.without_ciphertext(await svc.list_join_workplaces())
 
 
 async def _private_json_object(request: Request) -> dict[str, Any]:
@@ -661,7 +661,7 @@ def _limit_public_invite(request: Request) -> None:
 @signed_pdf_link_router.get("/employees/invites/public-resolve")
 async def public_resolve_employee_invite(request: Request, token: str = Query(max_length=256)) -> dict[str, Any]:
     _limit_public_invite(request)
-    return {"invite": await run_in_threadpool(svc.public_resolve_invite, token)}
+    return resident_number.without_ciphertext({"invite": await run_in_threadpool(svc.public_resolve_invite, token)})
 
 
 @router.get("/employees/invites/resolve")
@@ -1041,7 +1041,7 @@ async def create_signed_contract_pdf_link(
     client = summarize_client(request.headers.get("user-agent"))
     link = await run_in_threadpool(svc.issue_signed_pdf_link, contract_id, current_user, client)
     return Response(
-        content=json.dumps(link, ensure_ascii=False),
+        content=json.dumps(resident_number.without_ciphertext(link), ensure_ascii=False),
         media_type="application/json",
         headers={"Cache-Control": "no-store"},
     )
@@ -1143,7 +1143,7 @@ async def payroll_bulk_transfer_preview(
     current_user: dict = Depends(get_current_user),
 ) -> JSONResponse:
     result = await run_in_threadpool(bulk_transfer.load, current_user, business_id, month, include_draft)
-    return JSONResponse(result.preview(), headers={"Cache-Control": "no-store"})
+    return JSONResponse(resident_number.without_ciphertext(result.preview()), headers={"Cache-Control": "no-store"})
 
 
 @router.get("/payroll/bulk-transfer")

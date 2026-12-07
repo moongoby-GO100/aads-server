@@ -158,7 +158,8 @@ async def test_reveal_requires_admin_tenant_and_durable_audit(store, monkeypatch
         viewed = await request(OWNER, "POST", DETAIL + "/reveal")
         assert viewed.status_code == 200 and viewed.json() == {"resident_no": RRN}
         assert "no-store" in viewed.headers["cache-control"]
-    audit = svc._read_file_rows("resident_number_audit_logs")
+    audit = [r for r in svc._read_file_rows("resident_number_audit_logs")
+             if r["action"] == "employee.resident_number_viewed"]
     assert len(audit) == 2 and RRN not in json.dumps(audit)
     assert all(row["actor"] == OWNER["email"] and row["created_at"] and
                row["resource_id"] == REQUEST_ID and row["action"] == "employee.resident_number_viewed" for row in audit)
@@ -283,3 +284,94 @@ def test_payroll_memo_still_rejects_resident_numbers():
 
     errors = payroll_items_errors({"memo": "보류 " + RRN})
     assert errors and "주민등록번호" in errors[0] and RRN not in errors[0]
+
+
+def _rrn_audit_rows():
+    return svc._read_file_rows("resident_number_audit_logs")
+
+
+def test_rrn_register_and_change_write_audit_without_secrets(store):
+    svc.update_employee_resident_number(REQUEST_ID, RRN, OWNER, confirmed_birth_date="1980-01-01")
+    svc.update_employee_resident_number(REQUEST_ID, "900101-2345678", OWNER, confirmed_birth_date="1990-01-01")
+    rows = _rrn_audit_rows()
+    assert {r["action"] for r in rows} == {
+        "employee.resident_number_registered", "employee.resident_number_changed"}
+    assert all(r["actor"] == OWNER["email"] and r["resource_id"] == REQUEST_ID for r in rows)
+    dump = json.dumps(rows)
+    assert "1234567" not in dump and "2345678" not in dump and "1******" not in dump
+    assert "resident_no_enc" not in dump
+
+
+def test_rrn_save_refused_when_audit_fails(store, monkeypatch):
+    monkeypatch.setattr(svc, "_append_employment_audit", lambda **kw: False)
+    with pytest.raises(HTTPException) as exc:
+        svc.update_employee_resident_number(REQUEST_ID, RRN, OWNER, confirmed_birth_date="1980-01-01")
+    assert exc.value.status_code == 503
+    assert not svc._resident_number_employee(REQUEST_ID, OWNER).get("resident_no_enc")
+
+
+def test_rrn_same_number_resave_is_noop(store):
+    svc.update_employee_resident_number(REQUEST_ID, RRN, OWNER, confirmed_birth_date="1980-01-01")
+    before = svc._resident_number_employee(REQUEST_ID, OWNER)["resident_no_enc"]
+    result = svc.update_employee_resident_number(REQUEST_ID, RRN, OWNER, confirmed_birth_date="1980-01-01")
+    assert result["resident_no_masked"] == MASK
+    assert svc._resident_number_employee(REQUEST_ID, OWNER)["resident_no_enc"] == before
+    assert len(_rrn_audit_rows()) == 1
+
+
+def test_contract_rrn_setting_key_includes_tenant_and_legacy_fallback(monkeypatch):
+    stored = {}
+
+    class Conn:
+        async def execute(self, sql, key, enabled, actor):
+            stored[key] = enabled
+
+        async def fetchval(self, sql):
+            return json.dumps(stored)
+
+        async def close(self):
+            pass
+
+    async def connect(*a, **k):
+        return Conn()
+
+    import asyncpg
+    monkeypatch.setattr(asyncpg, "connect", connect)
+    monkeypatch.setattr(svc, "_db_url", lambda: "postgres://x")
+    asyncio.run(svc._db_set_contract_rrn_setting("biz-mia", False, "a@b.c", TENANT))
+    assert stored == {f"{TENANT}:biz-mia": False}
+    assert asyncio.run(svc._db_contract_show_full_rrn("biz-mia", TENANT)) is False
+    assert asyncio.run(svc._db_contract_show_full_rrn("biz-mia", OTHER_TENANT)) is True
+    stored.clear()
+    stored["biz-mia"] = False  # 예전 키
+    assert asyncio.run(svc._db_contract_show_full_rrn("biz-mia", TENANT)) is False
+
+
+def test_public_and_signed_link_routes_strip_ciphertext(monkeypatch):
+    leaked = {"invite": {"resident_no_enc": "x", "name": "n"}, "items": [{"resident_no_enc": "y"}]}
+    monkeypatch.setattr(svc, "public_resolve_invite", lambda token: leaked["invite"])
+
+    async def workplaces():
+        return leaked
+
+    monkeypatch.setattr(svc, "list_join_workplaces", workplaces)
+
+    async def call():
+        app = FastAPI()
+        app.include_router(api.public_router, prefix="/api/v1")
+        app.include_router(api.signed_pdf_link_router, prefix="/api/v1")
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+            a = await c.get(f"{BASE}/public/join-workplaces")
+            b = await c.get(f"{BASE}/employees/invites/public-resolve", params={"token": "t"})
+            return a.text + b.text
+
+    assert "resident_no_enc" not in asyncio.run(call())
+
+
+def test_settings_display_matches_applied_tenant_key(store):
+    svc.set_contract_rrn_setting("biz-mia", False, OWNER)
+    shown = {b["id"]: b["contract_show_full_rrn"] for b in svc.get_settings(OWNER)["settings"]["businesses"]}
+    assert shown["biz-mia"] is False and svc._contract_show_full_rrn("biz-mia", OWNER) is False
+    # 활성 멤버십이 없는 호출자도 설정 조회는 되며, 다른 테넌트 키는 적용되지 않는다.
+    bare = {"email": OWNER["email"], "is_admin": True}
+    assert all(b["contract_show_full_rrn"] for b in svc.get_settings(bare)["settings"]["businesses"])

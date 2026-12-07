@@ -10097,9 +10097,24 @@ def update_employee_resident_number(
         previous_birth = str(current.get("birth_date") or "")[:10]
         if previous_birth and previous_birth != birth.isoformat() and confirmed_birth_date != previous_birth:
             raise HTTPException(409, "기존 생년월일과 다릅니다. 직원 정보를 다시 불러와 확인하십시오")
+        existing = current.get("resident_no_enc")
+        if existing:
+            try:
+                if resident_number.decrypt(existing) == number:
+                    return False
+            except Exception:  # noqa: BLE001 — 복호화 불가한 기존 값은 변경으로 취급한다
+                pass
+        action = "employee.resident_number_changed" if existing else "employee.resident_number_registered"
+        if not _append_employment_audit(
+            tenant_id=_tenant_id(user), business_id=_record_business_id(current), actor=_email(user),
+            action=action, resource_type="employee", resource_id=str(current["id"]),
+            details={}, log_name="resident_number_audit_logs",
+        ):
+            raise HTTPException(503, "주민등록번호 등록 감사 기록을 저장할 수 없습니다")
         _write_hr_record("employee_join_requests", {
             **current, **identity, "birth_date": birth.isoformat(), "updated_at": _now(),
         }, user)
+        return True
 
     _serialized_employee_write(str(employee["email"]), write)
     return {"resident_no_masked": identity["resident_no_masked"], "birth_date": birth.isoformat()}
@@ -13304,23 +13319,27 @@ async def _db_contract_rrn_settings(conn: Any) -> dict[str, Any]:
     return _jsonb_object(value)
 
 
-async def _db_contract_show_full_rrn(business_id: str) -> bool:
+async def _db_contract_show_full_rrn(business_id: str, tenant_id: str = "") -> bool:
     import asyncpg
 
     conn = await asyncpg.connect(_db_url(), timeout=5)
     try:
-        return (await _db_contract_rrn_settings(conn)).get(business_id, True) is True
+        flags = await _db_contract_rrn_settings(conn)
+        key = f"{tenant_id}:{business_id}"
+        if key in flags:
+            return flags[key] is True
+        return flags.get(business_id, True) is True  # 예전 키(business_id 만) 하위 호환
     finally:
         await conn.close()
 
 
 def _contract_show_full_rrn(business_id: str, user: dict[str, Any]) -> bool:
     if _db_available():
-        return _run_db(_db_contract_show_full_rrn(business_id)) is True
+        return _run_db(_db_contract_show_full_rrn(business_id, _tenant_id(user))) is True
     return _read_json_object("contract_rrn_settings").get(f"{_tenant_id(user)}:{business_id}", True) is True
 
 
-async def _db_set_contract_rrn_setting(business_id: str, enabled: bool, actor: str) -> bool:
+async def _db_set_contract_rrn_setting(business_id: str, enabled: bool, actor: str, tenant_id: str = "") -> bool:
     import asyncpg
 
     conn = await asyncpg.connect(_db_url(), timeout=5)
@@ -13334,7 +13353,7 @@ async def _db_set_contract_rrn_setting(business_id: str, enabled: bool, actor: s
                                        || jsonb_build_object($1::text, $2::boolean)),
                       updated_by = EXCLUDED.updated_by,
                       updated_at = NOW()""",
-            business_id, enabled, actor,
+            f"{tenant_id}:{business_id}", enabled, actor,
         )
         return True
     finally:
@@ -13347,7 +13366,7 @@ def set_contract_rrn_setting(business_id: str, enabled: bool, user: dict[str, An
     business_id = _require_business_for_tenant(business_id, user)
     _require_onboarding_business_scope({"business_id": business_id, "tenant_id": _tenant_id(user)}, user)
     if _db_available():
-        if not _run_db(_db_set_contract_rrn_setting(business_id, enabled, _email(user))):
+        if not _run_db(_db_set_contract_rrn_setting(business_id, enabled, _email(user), _tenant_id(user))):
             raise HTTPException(503, "사업장의 계약서 설정을 저장할 수 없습니다")
     else:
         def write():
@@ -13359,6 +13378,14 @@ def set_contract_rrn_setting(business_id: str, enabled: bool, user: dict[str, An
     return {"contract_show_full_rrn": enabled}
 
 
+def _settings_rrn_tenant_id(user: dict[str, Any]) -> str:
+    """설정 조회용 테넌트 — 계약 적용과 같은 _tenant_id 판정. 활성 멤버십이 없으면 조회는 막지 않고 테넌트 키만 비운다."""
+    try:
+        return _tenant_id(user)
+    except HTTPException:
+        return ""
+
+
 def get_settings(user: dict[str, Any]) -> dict[str, Any]:
     data = _read_json_object("settings")
     ui_settings = data.get("ui_settings")
@@ -13366,8 +13393,9 @@ def get_settings(user: dict[str, Any]) -> dict[str, Any]:
         ui_settings = {}
     ui_settings = _canonicalize_ui_settings(ui_settings)
     rrn_settings = _read_json_object("contract_rrn_settings")
+    rrn_tenant = _settings_rrn_tenant_id(user)
     for item in ui_settings["businesses"]:
-        item["contract_show_full_rrn"] = rrn_settings.get(f"{user.get('tenant_id', '')}:{item['id']}", True) is True
+        item["contract_show_full_rrn"] = rrn_settings.get(f"{rrn_tenant}:{item['id']}", True) is True
     return {
         "settings": ui_settings,
         "meta": {
@@ -13434,10 +13462,11 @@ async def get_settings_persisted(user: dict[str, Any]) -> dict[str, Any]:
         stored_modes = extra.get("workplace_modes") if isinstance(extra.get("workplace_modes"), dict) else {}
         rrn_flags = extra.get("contract_show_full_rrn")
         rrn_flags = rrn_flags if isinstance(rrn_flags, dict) else {}
+        rrn_tenant = _settings_rrn_tenant_id(user)
         settings = {
             "businesses": [
                 {
-                    "contract_show_full_rrn": rrn_flags.get(row["id"], True) is True,
+                    "contract_show_full_rrn": rrn_flags.get(f"{rrn_tenant}:{row['id']}", rrn_flags.get(row["id"], True)) is True,
                     "workplaceMode": _clean_workplace_mode(stored_modes.get(row["id"])),
                     "id": row["id"],
                     "entityType": row["entity_type"],
