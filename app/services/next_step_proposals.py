@@ -652,10 +652,15 @@ def _card_policy_metadata(step: Dict[str, Any]) -> Dict[str, Any]:
     from app.services.approval_evidence import db_write_fingerprint
 
     tool = str(step.get("original_tool", step["tool"])).strip().lower()
+    reason = step.get("reason") or approval_class(step)[1]
     metadata: Dict[str, Any] = {
         "policy_tool_raw": tool,
-        "policy_class_reason": _policy_class_reason(step.get("reason") or approval_class(step)[1]),
+        "policy_class_reason": _policy_class_reason(reason),
     }
+    if reason == "approval_gate":
+        metadata["policy_manual_kinds"] = ["approval_gate_change"]
+    elif reason == "destructive_or_db_write":
+        metadata["policy_manual_kinds"] = ["destructive_delete"]
     inp = step.get("tool_input")
     if tool == "db_safe_write":
         if fingerprint := db_write_fingerprint(inp):
@@ -807,13 +812,16 @@ async def _create_or_reuse_card(
             card["decision"] = "approved"
             card["decided_by"] = approved["decided_by"]
             scope = _approval_scope(approved) or {}
+            review = scope.get("policy_review") or {}
             if (scope.get("approval_execution") or {}).get("direct_allowed"):
                 card["direct_execution"] = "1"
-            if (scope.get("policy_review") or {}).get("category") == GOAL_WORK_CATEGORY:
+            if review.get("allowances"):
+                card["policy_allowances"] = ",".join(review["allowances"])
+            if review.get("category") == GOAL_WORK_CATEGORY:
                 card["policy_category"] = GOAL_WORK_CATEGORY
-            if (scope.get("policy_review") or {}).get("category") == GOAL_STATE_CATEGORY:
+            if review.get("category") == GOAL_STATE_CATEGORY:
                 card["policy_category"] = GOAL_STATE_CATEGORY
-                card["execution_status"] = scope["policy_review"]["execution"]["status"]
+                card["execution_status"] = review["execution"]["status"]
     if reason:
         card["reason"] = reason
     return card
@@ -823,7 +831,7 @@ _NO_REACTION_INPUT = object()
 
 
 def _next_step_reaction_prompt(summary, tool, risk, *, card_id=None, approved_input=_NO_REACTION_INPUT,
-                               classified_input=_NO_REACTION_INPUT, goal_work=False):
+                               classified_input=_NO_REACTION_INPUT, goal_work=False, policy_allowances=""):
     prompt = (
         "[시스템] 사전 승인 범위에 포함된 다음 단계입니다. 지금 수행하세요.\n\n"
         f"{summary}\n\n"
@@ -832,7 +840,10 @@ def _next_step_reaction_prompt(summary, tool, risk, *, card_id=None, approved_in
         "**같은 항목을 propose_next_steps 로 다시 올리지 마세요** — 중복 실행이 됩니다."
     )
     if card_id:
-        prompt = REACTION_MARKER + card_id + "\n" + prompt
+        marker = REACTION_MARKER + card_id
+        if policy_allowances:
+            marker += " " + policy_allowances
+        prompt = marker + "\n" + prompt
     if approved_input is not _NO_REACTION_INPUT:
         prompt += ("\n\n승인된 도구와 입력을 그대로 사용하세요.\n"
                    + json.dumps({"tool": tool.strip().lower(), "tool_input": approved_input}))
@@ -866,6 +877,7 @@ async def enqueue_retroactive_approval(conn, card, tenant_id, session_id):
         card["risk_level"], card_id=card_id,
         approved_input=tool_input if isinstance(tool_input, dict) else _NO_REACTION_INPUT,
         goal_work=scope["policy_review"]["category"] == GOAL_WORK_CATEGORY,
+        policy_allowances=",".join(scope["policy_review"].get("allowances", ())),
     )
     queue_id = await conn.fetchval(
         """INSERT INTO chat_deferred_reactions (session_id, system_message, dedupe_key)
@@ -1075,6 +1087,7 @@ async def propose(
                 )
                 if card.get("decision") == "approved":
                     auto.append({**step, "reason": "session_policy", "approval_request_id": card["id"],
+                                 "policy_allowances": card.get("policy_allowances", ""),
                                  **({"policy_category": card["policy_category"]} if card.get("policy_category") else {}),
                                  **({"execution_status": card["execution_status"]} if card.get("execution_status")
                                     else {"execution_status": "pending"} if card.get("direct_execution") else {})})
@@ -1090,6 +1103,7 @@ async def propose(
     if auto:
         for item in auto:
             tool_input = item.pop("tool_input", None)
+            policy_allowances = item.pop("policy_allowances", "")
             if item.get("policy_category") == GOAL_STATE_CATEGORY:
                 continue  # The approval transaction recorded the final execution outcome.
             if item.get("execution_status") == "pending":
@@ -1105,6 +1119,7 @@ async def propose(
                 approved_input=tool_input if use_approved_input else _NO_REACTION_INPUT,
                 classified_input=tool_input if classified else _NO_REACTION_INPUT,
                 goal_work=goal_work,
+                policy_allowances=policy_allowances,
             )
             try:
                 from app.services.chat_service import enqueue_next_step_reaction

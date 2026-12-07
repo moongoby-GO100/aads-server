@@ -1,4 +1,4 @@
-"""Tenant-fenced, bounded session approval grants. Unknown actions fail closed."""
+"""Tenant-fenced session approval grants with explicit opt-ins for unknown actions."""
 from __future__ import annotations
 
 import json
@@ -16,6 +16,15 @@ GOAL_STATE_TOOLS = ("goal_update", "milestone_update", "work_item_update", "conf
 OPT_IN_CATEGORIES = ("runner_push_only", "doc_draft", GOAL_WORK_CATEGORY, GOAL_STATE_CATEGORY)
 OPT_IN_MARKER = "opt_in:v1"
 OPT_IN_V2_MARKER = "opt_in:v2"
+_ALLOW_ANY_MARKER = "opt_in:any"
+_MANUAL_MARKER_PREFIX = "opt_in:manual:"
+_ALWAYS_MANUAL_CATEGORIES = {
+    "critical_risk": "최고위험 작업",
+    "live_trading_order": "실매매 주문·자금·규칙",
+    "destructive_delete": "삭제·force push",
+    "credentials": "비밀번호·자격증명",
+    "approval_gate_change": "승인 게이트 자체 변경",
+}
 # Pre-existing v2 grants did not offer goal work, even when they allowed all categories.
 _GOAL_WORK_OPT_IN_MARKER = "opt_in:goal_work_registration"
 _GOAL_STATE_OPT_IN_MARKER = "opt_in:goal_state_verified"
@@ -231,13 +240,68 @@ def _effective_exclusions(exclusions):
     return exclusions
 
 
+def _manual_kinds(card, scope):
+    reason = scope.get("policy_class_reason")
+    stored = scope.get("policy_manual_kinds")
+    stored = stored if isinstance(stored, list) else []
+    kinds = set()
+    if card.get("risk_level") == "critical":
+        kinds.add("critical_risk")
+    if (card.get("gate_source") == "live_trading"
+            or isinstance(reason, str) and reason.startswith("live_trading:")):
+        kinds.add("live_trading_order")
+    if reason in ("destructive_delete", "force_push") or "destructive_delete" in stored:
+        kinds.add("destructive_delete")
+    if reason == "credentials":
+        kinds.add("credentials")
+    if "approval_gate_change" in stored:
+        kinds.add("approval_gate_change")
+    return [kind for kind in _ALWAYS_MANUAL_CATEGORIES if kind in kinds]
+
+
+def _policy_decision(card, exclusions, categories):
+    """Return the representative category and the opt-ins that authorized it."""
+    category = categories[0]
+    risk = card.get("risk_level")
+    if category != "unknown":
+        if risk == "high" and OPT_IN_V2_MARKER not in exclusions:
+            return None, []
+        if _effective_exclusions(exclusions).intersection(categories):
+            return None, []
+        return category, []
+
+    scope = _approval_scope(card)
+    if card.get("tier") != "approve" or risk not in ("low", "medium", "high", "critical") or scope is None:
+        return None, []
+    reason = scope.get("policy_class_reason")
+    stored_kinds = scope.get("policy_manual_kinds")
+    if not isinstance(stored_kinds, list) and (
+        scope.get("scope") == "single_call" and card.get("gate_source") in ("live_trading", "scheduled_job")
+    ):
+        # Old guard cards can target approval code without recording that fact.
+        return None, []
+    tools = (
+        card.get("action_type"), scope.get("policy_tool_raw"), scope.get("policy_tool"), scope.get("exec_tool"),
+    )
+    if (isinstance(reason, str) and (reason == "goal_state_change" or reason.startswith("goal_state_change:"))
+            or any(isinstance(tool, str) and (
+                tool in _NEXT_STEP_BLOCKED_TOOLS or tool in GOAL_WORK_TOOLS + GOAL_STATE_TOOLS
+            ) for tool in tools)):
+        return None, []
+
+    kinds = _manual_kinds(card, scope)
+    if reason == "approval_gate" and "approval_gate_change" not in kinds:
+        return None, []
+    if kinds:
+        if all(_MANUAL_MARKER_PREFIX + kind in exclusions for kind in kinds):
+            return kinds[0], kinds
+    elif _ALLOW_ANY_MARKER in exclusions:
+        return "any", ["any"]
+    return None, []
+
+
 def _allowed_category(card, exclusions):
-    categories = _card_categories(card)
-    if card.get("risk_level") == "high" and OPT_IN_V2_MARKER not in exclusions:
-        return None
-    if categories[0] == "unknown" or _effective_exclusions(exclusions).intersection(categories):
-        return None
-    return categories[0]
+    return _policy_decision(card, exclusions, _card_categories(card))[0]
 
 
 def is_excluded(card, exclusions):
@@ -601,12 +665,8 @@ async def apply_policy(conn, request_id, tenant_id, session_id, *, retroactive_p
         )
         if not policy or (retroactive_policy_id is not None and policy["id"] != retroactive_policy_id):
             return None
-        category = _allowed_category(card, policy["excluded_categories"])
-        if category is None:
-            return None
-        scope = _approval_scope(card)
-        verified = None
-        if category == GOAL_STATE_CATEGORY:
+        categories = _card_categories(card)
+        if categories[0] == GOAL_STATE_CATEGORY:
             policy = await conn.fetchrow(
                 """SELECT * FROM session_auto_approve_policies
                    WHERE tenant_id=$1::uuid AND session_id=$2::uuid AND id=$3::uuid AND enabled
@@ -614,8 +674,14 @@ async def apply_policy(conn, request_id, tenant_id, session_id, *, retroactive_p
                      AND (max_count IS NULL OR used_count < max_count) FOR UPDATE""",
                 tenant_id, session_id, policy["id"],
             )
-            if not policy or _allowed_category(card, policy["excluded_categories"]) != category:
+            if not policy:
                 return None
+        category, allowances = _policy_decision(card, policy["excluded_categories"], categories)
+        if category is None:
+            return None
+        scope = _approval_scope(card)
+        verified = None
+        if category == GOAL_STATE_CATEGORY:
             verified = await _prepare_verified_approval(conn, tenant_id, session_id, policy, scope)
             if verified is None:
                 return None
@@ -635,6 +701,8 @@ async def apply_policy(conn, request_id, tenant_id, session_id, *, retroactive_p
             "remaining_count": _policy_status(policy, datetime.now(timezone.utc))[1],
             "retroactive": retroactive_policy_id is not None,
         }
+        if allowances:
+            review["allowances"] = allowances
         if verified:
             review["verification"] = verified[1]
         row = await conn.fetchrow(
@@ -716,20 +784,33 @@ async def read_policy(conn, tenant_id, session_id):
         remaining_count=remaining, remaining_seconds=seconds,
         excluded_categories=[category for category in exclusions
                              if category not in (OPT_IN_MARKER, OPT_IN_V2_MARKER, _GOAL_WORK_OPT_IN_MARKER,
-                                                 _GOAL_STATE_OPT_IN_MARKER)],
+                                                 _GOAL_STATE_OPT_IN_MARKER, _ALLOW_ANY_MARKER)
+                             and not (isinstance(category, str) and category.startswith(_MANUAL_MARKER_PREFIX))],
         available_opt_in_categories=list(OPT_IN_CATEGORIES),
         allowed_opt_in=[category for category in OPT_IN_CATEGORIES if category in allowed],
         selectable_categories=[{"key": key, "label": label, "risk": risk}
                                for key, (label, risk) in SELECTABLE_CATEGORIES.items()],
         allowed_categories=allowed,
         allow_all=len(allowed) == len(SELECTABLE_CATEGORIES),
+        supports_allow_any=True,
+        allow_any=_ALLOW_ANY_MARKER in exclusions,
+        always_manual_categories=[{"key": key, "label": label} for key, label in _ALWAYS_MANUAL_CATEGORIES.items()],
+        allowed_always_manual=[key for key in _ALWAYS_MANUAL_CATEGORIES if _MANUAL_MARKER_PREFIX + key in exclusions],
         recent_auto_approvals=[dict(item) for item in recent],
     )
     return result
 
 
 async def put_policy(conn, tenant_id, session_id, user_id, *, enabled, hours, max_count,
-                     excluded_categories, allowed_opt_in=(), allow_all=False):
+                     excluded_categories, allowed_opt_in=(), allow_all=False,
+                     allow_any=False, allowed_always_manual=()):
+    if (allow_any or allowed_always_manual) and (hours is None or max_count is None):
+        from fastapi import HTTPException
+
+        raise HTTPException(
+            status_code=422,
+            detail="전부 자동승인 또는 수동 승인 항목 허용 시 시간과 승인 횟수 상한을 모두 지정해야 합니다.",
+        )
     # The unique session row serializes renewal against count reservations.
     selectable = set(SELECTABLE_CATEGORIES)
     exclusions = set(excluded_categories)
@@ -741,6 +822,9 @@ async def put_policy(conn, tenant_id, session_id, user_id, *, enabled, hours, ma
         exclusions.add(_GOAL_WORK_OPT_IN_MARKER)
     if GOAL_STATE_CATEGORY not in exclusions:
         exclusions.add(_GOAL_STATE_OPT_IN_MARKER)
+    if allow_any:
+        exclusions.add(_ALLOW_ANY_MARKER)
+    exclusions.update(_MANUAL_MARKER_PREFIX + key for key in allowed_always_manual)
     exclusions = sorted(exclusions | {OPT_IN_V2_MARKER})
     async with conn.transaction():
         await conn.execute(
@@ -793,16 +877,17 @@ async def delete_policy(conn, tenant_id, session_id):
 
 async def reaction_reason(conn, session_id, message, *, next_step_reason=None):
     """Respect the existing card revoke path before delivering a queued action."""
-    ids = [line[len(REACTION_MARKER):] for line in message.splitlines() if line.startswith(REACTION_MARKER)]
-    if not ids:
+    markers = [line[len(REACTION_MARKER):] for line in message.splitlines() if line.startswith(REACTION_MARKER)]
+    if not markers:
         return next_step_reason
-    from uuid import UUID
-
+    if len(markers) != 1:
+        return "invalid_policy_approval"
+    card_id, separator, marker_allowances = markers[0].partition(" ")
+    if separator and not marker_allowances:
+        return "invalid_policy_approval"
     try:
-        request_id = UUID(ids[0]) if len(ids) == 1 else None
+        request_id = UUID(card_id)
     except ValueError:
-        request_id = None
-    if request_id is None:
         return "invalid_policy_approval"
     card = await conn.fetchrow(
         """SELECT r.tenant_id::text AS tenant_id, r.action_type, r.gate_source, r.action_summary,
@@ -815,15 +900,22 @@ async def reaction_reason(conn, session_id, message, *, next_step_reason=None):
     )
     if not card:
         return "policy_approval_revoked"
-    review = (_approval_scope(card) or {}).get("policy_review")
-    if isinstance(review, dict) and review.get("category") == GOAL_STATE_CATEGORY:
+    scope = _approval_scope(card) or {}
+    review = scope.get("policy_review")
+    if not isinstance(review, dict):
+        review = {}
+    allowances = review.get("allowances", [])
+    if (marker_allowances.split(",") if marker_allowances else []) != allowances:
+        return "invalid_policy_approval"
+    if review.get("category") == GOAL_STATE_CATEGORY:
         return "goal_state_verified_already_processed"
     if not next_step_reason:
         return None
     if card["gate_source"] != "next_step" or card["action_type"] != "next_step":
         return next_step_reason
     category = excluded_category(card)
-    scope = _approval_scope(card)
+    if allowances and category == "unknown" and next_step_reason == review.get("class_reason"):
+        return None
     if category not in _NEXT_STEP_ELEVATED_CATEGORIES or _next_step_category({
         **scope, "policy_class_reason": next_step_reason,
     }, card) != category:

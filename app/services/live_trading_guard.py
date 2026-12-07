@@ -1049,7 +1049,8 @@ async def request_approval(
     """
     from app.core.db_pool import get_pool
 
-    summary = (_text_of(tool_input) or "")[:400]
+    text = _text_of(tool_input)
+    summary = text[:400]
     work_key = _work_key(session_id, tool_name, summary)
     if scheduled_scope is not None:
         # 요약 400자 절단과 무관하게 명령 전문·프로젝트·예약 조건을 묶는다.
@@ -1128,6 +1129,9 @@ async def request_approval(
                 # 소비 시점에 이 값과 비교해, 그 사이 파일이 바뀌면 재승인을
                 # 요구한다 (_file_fingerprint 참고).
                 "file_fp": _file_fingerprint(tool_input),
+                "policy_manual_kinds": (
+                    ["approval_gate_change"] if is_approval_protected_path(_code_relevant_text(text)) else []
+                ),
                 **({"schedule_guard": scheduled_scope} if scheduled_scope is not None else {}),
             }),
             risk_level,

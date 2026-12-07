@@ -1176,6 +1176,10 @@ class SessionAutoApprovePolicyIn(BaseModel):
         "runner_push_only", "doc_draft", "goal_work_registration", "goal_state_verified",
     ]] = Field(default_factory=list)
     allow_all: bool = False
+    allow_any: bool = False
+    allowed_always_manual: List[Literal[
+        "critical_risk", "live_trading_order", "destructive_delete", "credentials", "approval_gate_change",
+    ]] = Field(default_factory=list)
 
 
 async def _auto_approve_session(session_id, context):
