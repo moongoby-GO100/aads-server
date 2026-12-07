@@ -1564,3 +1564,62 @@ async def test_component_success_does_not_hide_partial_sibling_deploy(db):
     await sync.sync_runner_todos()
     assert todo['status'] == 'completed'
     assert all(f"배포 {row['id']}" in todo['metadata']['reason'] for row in db.deploys)
+
+
+@run_async
+async def test_push_runner_certified_deploy_provenance_cases():
+    task = '437604ebb61c27efe3e260fbe976ea5b158c0025'
+    release = '198c1dcafc8f97003e7f46c4937361b4b3ab6dbf'
+    short = '198c1dcafc8f'
+    base = dict(id=6389, project='AADS', target_env='production', created_at=NOW-timedelta(minutes=30),
+                release_sha=short, status='success', phase='completed', image_digest='digest', standby_digest='digest')
+
+    class EvidenceConnection:
+        def __init__(self, deploy, provenance):
+            self.deploy, self.provenance = deploy, provenance
+
+        @asynccontextmanager
+        async def transaction(self):
+            yield self
+
+        async def fetch(self, sql, sha, project, start, end):
+            assert 'p.deploy_run_id = d.id AND p.project = d.project AND p.task_sha = $1' in sql
+            assert "d.release_sha ~ '^[0-9a-fA-F]+$'" in sql
+            assert "p.release_sha LIKE d.release_sha || '%'" in sql
+            d, p = self.deploy, self.provenance
+            if not (d['project'] == project and d['target_env'] == 'production' and start < d['created_at'] < end):
+                return []
+            matched = (p and p['deploy_run_id'] == d['id'] and p['task_sha'] == sha and
+                       (p['release_sha'] == d['release_sha'] or
+                        (len(d['release_sha']) >= 12 and re.fullmatch('[0-9a-fA-F]+', d['release_sha'])
+                         and p['release_sha'].startswith(d['release_sha']))))
+            if not matched and d['release_sha'] != sha:
+                return []
+            return [{**d, 'deploy_release_sha': d['release_sha'],
+                     'task_sha': p['task_sha'] if matched else None,
+                     'release_sha': p['release_sha'] if matched else None,
+                     'relationship': p['relationship'] if matched else None}]
+
+    ancestor = dict(deploy_run_id=6389, task_sha=task, release_sha=release, relationship='ancestor')
+    exact = dict(deploy_run_id=6389, task_sha=release, release_sha=release, relationship='exact')
+    cases = [
+        (base, ancestor, task, True),
+        (base, exact, release, True),
+        (base, None, release, False),
+        (base, {**ancestor, 'release_sha': 'b' * 40}, task, False),
+        ({**base, 'status': 'failed'}, ancestor, task, False),
+        ({**base, 'standby_digest': 'different'}, ancestor, task, False),
+        ({**base, 'created_at': NOW-timedelta(hours=2)}, ancestor, task, False),
+        ({**base, 'release_sha': release}, None, release, True),
+        ({**base, 'release_sha': '198c1dcafc%_'}, ancestor, task, False),
+    ]
+    for deploy, provenance, commit, completed in cases:
+        attempt = job('done', phase='push_only_by_directive', commit_hash=commit, instruction=PUSH_ONLY)
+        result = await sync._job_outcome(EvidenceConnection(deploy, provenance), SID, TENANT, attempt, NOW, push_only=False)
+        assert (result[0] == 'completed') == completed
+        if completed:
+            assert '배포 6389' in result[1]
+    result = await sync._job_outcome(EvidenceConnection(base, None), SID, TENANT,
+                                     job('done', phase='push_only_by_directive', commit_hash=task,
+                                         instruction=PUSH_ONLY), NOW, push_only=True)
+    assert result[0] == 'completed' and '푸시 검증' in result[1]

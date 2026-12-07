@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import uuid
@@ -17,7 +18,9 @@ from app.services.approval_card_execution import (
 from app.services.chat_todo_service import _append_audit, _normalize_metadata, more_urgent, todo_priority
 from app.services.deploy_adapters.targets import get_execution_target
 from app.services.document_refs import RDOC_BLOCK_MARKER, with_rdoc_block
-from app.services.release_evidence import is_certified_deploy_row, normalize_full_sha
+from app.services.release_evidence import build_evidence_index, is_certified_deploy_row, normalize_full_sha
+
+logger = logging.getLogger(__name__)
 
 ACTIVE = ('queued', 'running', 'awaiting_approval', 'claude_code_work', 'ai_review',
           'revision', 'deploying', 'verifying')
@@ -361,6 +364,42 @@ def _deploy_run_outcome(project, row):
     return 'in_progress', f"검증 대기 · {ref} · {row['status']}/{row['phase']}"
 
 
+async def _included_in_certified_deploy(conn, job, sha, now):
+    try:
+        async with conn.transaction():
+            rows = await conn.fetch("""
+                SELECT d.id, d.status, d.phase, d.image_digest, d.standby_digest,
+                       d.release_sha AS deploy_release_sha,
+                       p.task_sha, p.release_sha, p.relationship
+                FROM deploy_runs d
+                LEFT JOIN deploy_release_provenance p
+                  ON p.deploy_run_id = d.id AND p.project = d.project AND p.task_sha = $1
+                 AND (p.release_sha = d.release_sha OR
+                      (length(d.release_sha) >= 12 AND d.release_sha ~ '^[0-9a-fA-F]+$'
+                       AND p.release_sha LIKE d.release_sha || '%'))
+                WHERE d.project = $2 AND d.target_env = 'production'
+                  AND d.created_at > $3 AND d.created_at < $4
+                  AND (p.task_sha IS NOT NULL OR d.release_sha = $1)
+                ORDER BY d.created_at DESC, d.id DESC
+            """, sha, job['project'], job['created_at'], now)
+            deploys, provenance = [], []
+            for row in rows:
+                row = dict(row)
+                deploys.append(row)
+                if row['task_sha']:
+                    provenance.append({'deploy_run_id': row['id'], 'task_sha': row['task_sha'],
+                                       'release_sha': row['release_sha'], 'relationship': row['relationship']})
+                elif normalize_full_sha(row['deploy_release_sha']) == sha:
+                    provenance.append({'deploy_run_id': row['id'], 'task_sha': sha,
+                                       'release_sha': sha, 'relationship': 'exact'})
+            evidence = build_evidence_index(provenance, deploys).get(sha)
+            if evidence:
+                return 'completed', f"실행 확인 · 작업 {job['job_id']} · 커밋 {sha} · 배포 {evidence['deploy_run_id']} · 릴리스 인증"
+    except Exception:
+        logger.warning('runner_todo_deploy_evidence_failed', exc_info=True)
+    return None
+
+
 async def _job_outcome(conn, session_id, tenant_id, job, now, *, push_only, verify_only=False):
     job_id, status, phase = job['job_id'], job['status'], job['phase']
     sha = normalize_full_sha(job.get('commit_hash'))
@@ -374,6 +413,9 @@ async def _job_outcome(conn, session_id, tenant_id, job, now, *, push_only, veri
             return 'completed', f'실행 확인 · {ref} · 검증 통과'
         if phase == 'push_only_by_directive' and push_only and sha and push_only_instruction(job['instruction'] or ''):
             return 'completed', f'실행 확인 · {ref} · 푸시 검증'
+        if phase == 'push_only_by_directive' and not push_only and job.get('project') and sha:
+            if deploy := await _included_in_certified_deploy(conn, job, sha, now):
+                return deploy
     if not push_only and job.get('project') and sha and phase != 'push_only_by_directive':
         deploy = await _deploy_outcome(conn, session_id, tenant_id, job_id, sha, job['created_at'], now,
                                        runner_bound=True, project=job['project'])
