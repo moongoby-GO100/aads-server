@@ -1195,6 +1195,28 @@ async def get_session_auto_approve_policy(
         return await read_policy(conn, _tenant_id(context), session_id)
 
 
+@router.get("/chat/sessions/{session_id}/auto-approvals", tags=["chat-session"])
+async def get_session_auto_approvals(
+    session_id: UUID,
+    scope: Literal["session", "all"] = "session",
+    limit: int = Query(50, ge=1, le=100),
+    before_decided_at: Optional[datetime] = None,
+    before_id: Optional[UUID] = None,
+    context: TenantContext = Depends(require_tenant_viewer),
+):
+    from app.core.db_pool import get_pool
+    from app.services.session_auto_approval_history import list_auto_approval_history
+
+    if before_decided_at is not None and (before_id is None or before_decided_at.utcoffset() is None):
+        raise HTTPException(status_code=422, detail="Cursor requires an ID and timezone-aware timestamp")
+    await _auto_approve_session(session_id, context)
+    async with get_pool().acquire() as conn:
+        return await list_auto_approval_history(
+            conn, _tenant_id(context), session_id, scope=scope, limit=limit,
+            before_decided_at=before_decided_at, before_id=before_id,
+        )
+
+
 @router.put("/chat/sessions/{session_id}/auto-approve-policy", tags=["chat-session"])
 async def put_session_auto_approve_policy(
     session_id: UUID, req: SessionAutoApprovePolicyIn,
