@@ -88,13 +88,14 @@ def route(monkeypatch):
            "metadata": {"execution_backend": "codex_cli"}}
     for name, value in {
         "_byok_owner_context": {"exempt": True},
-        "_get_db_key": "", "_prefer_codex_for_openai_pinned": None,
+        "_get_db_key": "",
         "_resolve_registered_model_alias": ("gpt-5.4-mini", row),
         "_record_ceiling_shadow": None, "get_available_model_ids": {"gpt-5.4-mini"},
         "_resolve_codex_project": "", "_codex_quota_exhausted": (False, ""),
         "_configured_llm_fallback_candidates": [],
     }.items():
         monkeypatch.setattr(ms, name, AsyncMock(return_value=value))
+    monkeypatch.setattr(ms, "_prefer_codex_for_openai_pinned", AsyncMock(side_effect=lambda provider, model: provider))
     monkeypatch.setattr(intent_router, "resolve_intent_temperature", AsyncMock(return_value=0.2))
     monkeypatch.setattr(tenant_usage_limits, "check_tenant_usage_limit", AsyncMock())
     calls = []
@@ -106,12 +107,23 @@ def route(monkeypatch):
     return calls
 
 
-async def run(pinned=True):
-    intent = IntentResult(intent="code_modify", model="gpt-5.4-mini", use_tools=False, tool_group="")
-    intent.turn_model_contract = SimpleNamespace(user_pinned=pinned, system_origin_intent=None)
+async def run(pinned=True, *, user_pinned=False):
+    model = "codex:gpt-5.4-mini" if pinned else "gpt-5.4-mini"
+    intent = IntentResult(intent="code_modify", model=model, use_tools=False, tool_group="")
+    intent.turn_model_contract = SimpleNamespace(user_pinned=user_pinned, system_origin_intent=None)
     return [e async for e in ms.call_stream(
-        intent, "", [], model_override="gpt-5.4-mini", session_id="test", tenant_id="unit-test",
+        intent, "", [], model_override=model, session_id="test", tenant_id="unit-test",
     )]
+
+
+@pytest.mark.asyncio
+async def test_user_pinned_turn_leaves_model_switch_to_chat_service(monkeypatch, route):
+    monkeypatch.setenv("AADS_CODEX_PINNED_FALLBACK", "1")
+    ms._codex_quota_exhausted.return_value = (True, "quota")
+    events = await run(user_pinned=True)
+    assert route == []
+    assert events[-1]["type"] == "error"
+    assert events[-1]["content"].startswith("provider=codex model=gpt-5.4-mini:")
 
 
 @pytest.mark.asyncio

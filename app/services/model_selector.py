@@ -2552,8 +2552,10 @@ async def call_stream(
     )
     system_prompt += _build_active_project_context(await _resolve_codex_project(session_id))
 
-    _antigravity_cli_route = model in _ANTIGRAVITY_MODELS and (
-        not _provider_pinned or _qualified_provider == "antigravity"
+    _registered_provider = (registered_row or {}).get("provider")
+    _antigravity_cli_route = (
+        _qualified_provider == "antigravity" or _registered_provider == "antigravity"
+        or (not _qualified_provider and not _registered_provider and model in _ANTIGRAVITY_MODELS)
     )
     if route_metadata and not _antigravity_cli_route:
         provider = str((registered_row or {}).get("provider") or "")
@@ -2741,6 +2743,28 @@ async def call_stream(
             return
 
     route_backend = str(route_metadata.get("execution_backend") or "").strip()
+
+    # Antigravity CLI 모델 → Relay /antigravity-stream 경유 (Google Pro OAuth, 실패 시 Codex CLI 폴백)
+    # 공급자 판정 후 Claude/Gemini 이름 기반 분기보다 먼저 처리한다.
+    if _antigravity_cli_route:
+        _had_error = False
+        async for event in _stream_antigravity_relay(model, system_prompt, messages, tools=tools, session_id=session_id):
+            if _pinned_no_switch or _provider_pinned:
+                yield event
+                continue
+            if event.get("type") == "error":
+                _had_error = True
+                logger.warning(f"antigravity_fallback: {model} failed, falling back to configured Codex model")
+                break
+            yield event
+        if _had_error:
+            fallback_model = await _get_codex_cli_fallback_model_from_db()
+            yield {"type": "delta", "content": f"\n\n[{model} (Antigravity) 오류 → Codex CLI {fallback_model} 전환]\n\n"}
+            async for event in _stream_codex_as_fallback(
+                model, fallback_model, system_prompt, messages, tools=tools, session_id=session_id,
+            ):
+                yield event
+        return
 
     # Claude 모델 → DB priority 기반 계정 교차 폴백 (rate limit은 계정별)
     #
@@ -3121,30 +3145,6 @@ async def call_stream(
                 "terminal": True,
                 "stream_status": "interrupted",
             }
-        return
-
-    # Antigravity CLI 모델 → Relay /antigravity-stream 경유 (Google Pro OAuth, 실패 시 Codex CLI 폴백)
-    # Gemini/LiteLLM 분기보다 먼저, model 정확 일치로만 판정한다.
-    if model in _ANTIGRAVITY_MODELS:
-        _had_error = False
-        async for event in _stream_antigravity_relay(model, system_prompt, messages, tools=tools, session_id=session_id):
-            if _pinned_no_switch:
-                if event.get("type") in {"model_info", "done"}:
-                    event = {**event, "actual_model": f"antigravity:{model}"}
-                yield event
-                continue
-            if event.get("type") == "error":
-                _had_error = True
-                logger.warning(f"antigravity_fallback: {model} failed, falling back to configured Codex model")
-                break
-            yield event
-        if _had_error:
-            fallback_model = await _get_codex_cli_fallback_model_from_db()
-            yield {"type": "delta", "content": f"\n\n[{model} (Antigravity) 오류 → Codex CLI {fallback_model} 전환]\n\n"}
-            async for event in _stream_codex_as_fallback(
-                model, fallback_model, system_prompt, messages, tools=tools, session_id=session_id,
-            ):
-                yield event
         return
 
     # Gemini 모델 → LiteLLM 경유 (실패 시 동급 Claude 우선 폴백)
@@ -5566,6 +5566,8 @@ async def _stream_antigravity_relay_once(
     messages: List[Dict[str, Any]],
     tools: Optional[List[Dict[str, Any]]] = None,
     session_id: Optional[str] = None,
+    *,
+    effort: Optional[str] = None,
 ) -> AsyncGenerator[Dict[str, Any], None]:
     """Antigravity CLI Relay (/antigravity-stream) 경유 스트리밍. Google Pro OAuth."""
     from app.core.antigravity_account import antigravity_enabled
@@ -5634,7 +5636,20 @@ async def _stream_antigravity_relay_once(
                         in_tok = event.get("input_tokens", 0)
                         out_tok = event.get("output_tokens", 0)
                         cost = _estimate_cost(model, in_tok, out_tok)
-                        yield {"type": "done", "model": display_model, "cost": str(cost),
+                        actual_model = str(event.get("agy_model") or model)
+                        if effort is not None and actual_model == model:
+                            decision = _session_effort.current_decision(session_id)
+                            note = "" if not decision or decision.requested_effort == effort else (
+                                f"{decision.requested_effort} 미지원 → 지원 최근접 {effort}"
+                            )
+                            effort_event = await _session_effort.record_applied(
+                                decision, path="antigravity_cli", model=model,
+                                resolution=_session_effort.Resolution(effort, _session_effort.APPLY_CLI_NEXT_RUN, note),
+                                sent=effort,
+                            )
+                            if effort_event:
+                                yield effort_event
+                        yield {"type": "done", "model": display_model, "actual_model": f"antigravity:{actual_model}", "cost": str(cost),
                                "input_tokens": in_tok, "output_tokens": out_tok}
                     elif evt_type == "system" and event.get("subtype") == "warning":
                         logger.warning(
@@ -5674,6 +5689,14 @@ async def _stream_antigravity_relay_once(
         yield {"type": "error", "content": str(e)}
 
 
+async def _available_agy_effort_models() -> set[str]:
+    return {
+        str(row["model_id"]) for row in await _list_registered_models(active_only=True)
+        if row.get("provider") == "antigravity" and row.get("is_executable") is True
+        and not row.get("retired_at")
+    }
+
+
 async def _stream_antigravity_relay(
     model: str,
     system_prompt: str,
@@ -5681,9 +5704,23 @@ async def _stream_antigravity_relay(
     tools: Optional[List[Dict[str, Any]]] = None,
     session_id: Optional[str] = None,
 ) -> AsyncGenerator[Dict[str, Any], None]:
+    from app.core.agy_effort import resolve_agy_effort
+
+    decision = _session_effort.current_decision(session_id)
+    effort = None
+    if decision:
+        try:
+            model, effort = resolve_agy_effort(
+                model, decision.requested_effort, await _available_agy_effort_models(),
+            )
+        except Exception:
+            logger.warning("agy_effort_catalog_unavailable model=%s", model)
     display_model = _ANTIGRAVITY_MODEL_DISPLAY.get(model, model)
     yield {"type": "model_info", "model": display_model}
-    async for event in _stream_antigravity_relay_once(model, system_prompt, messages, tools=tools, session_id=session_id):
+    kwargs = {"effort": effort} if effort is not None else {}
+    async for event in _stream_antigravity_relay_once(
+        model, system_prompt, messages, tools=tools, session_id=session_id, **kwargs,
+    ):
         yield event
 
 

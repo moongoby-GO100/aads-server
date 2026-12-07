@@ -371,3 +371,36 @@ async def test_relay_concurrent_requests_refresh_once(monkeypatch):
     monkeypatch.setattr(relay, "_fetch_antigravity_models_text", slow_fetch)
     await asyncio.gather(*[relay._refresh_antigravity_live_models_if_needed("gemini-5-new-medium") for _ in range(4)])
     assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("family", ["gemini-4-hydrogen", "claude-sonnet-5-5"])
+async def test_chat_agy_manual_effort_reaches_relay_as_native_model(monkeypatch, family):
+    from app.services import session_effort
+    from app.services.intent_router import IntentResult
+
+    available = {f"{family}-medium", f"{family}-xhigh", "gemini-4-neon-high"}
+    rows = [{"model_id": model, "provider": "antigravity", "is_active": True,
+             "is_executable": True, "metadata": {"execution_backend": "antigravity_cli"}}
+            for model in available]
+    monkeypatch.setattr(ms, "_list_registered_models", AsyncMock(return_value=rows))
+    monkeypatch.setattr(ms, "get_available_model_ids", AsyncMock(return_value=available))
+    monkeypatch.setattr(ms, "_ANTIGRAVITY_MODEL_DISPLAY", {})
+    captured = []
+
+    async def fake_relay(model, system_prompt, messages, tools, session_id, *, effort):
+        captured.append((model, effort))
+        yield {"type": "delta", "content": "OK"}
+
+    monkeypatch.setattr(ms, "_stream_antigravity_relay_once", fake_relay)
+    decision = session_effort.EffortDecision(mode="manual", requested_effort="xhigh", reason="test")
+    token = session_effort.set_current_decision(decision)
+    try:
+        selected = f"antigravity:{family}-medium"
+        intent = IntentResult(intent="code_modify", model=selected, use_tools=False, tool_group="")
+        events = [item async for item in ms.call_stream(intent, "", [], model_override=selected)]
+    finally:
+        session_effort.reset_current_decision(token)
+
+    assert captured == [(f"{family}-xhigh", "xhigh")]
+    assert events[-1]["content"] == "OK"

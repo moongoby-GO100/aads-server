@@ -131,10 +131,15 @@ async def model_support(selected_model: Any) -> Dict[str, Any]:
             path = PATH_OPENAI_CHAT
         elif not backend and model in router._GEMINI_MODELS:
             path = "litellm"
-        if path is None:
+        if row.get("provider") == "antigravity":
+            from app.core.agy_effort import agy_effort_variants
+            path = "antigravity_cli"
+            levels = tuple(agy_effort_variants(runtime_model, await router._available_agy_effort_models()))
+        elif path is not None:
+            levels = supported_levels(path, runtime_model)
+        else:
             out["reason"] = "unknown_path"
             return out
-        levels = supported_levels(path, runtime_model)
         out.update(path=path, supported=bool(levels), supported_levels=list(levels), reason=None)
         for level in POLICY_LEVELS:
             value, _ = clamp_to_supported(level, levels)
