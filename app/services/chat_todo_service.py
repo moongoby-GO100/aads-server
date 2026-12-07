@@ -45,6 +45,7 @@ _MULTI_STEP_MARKERS = (
 )
 _FOLLOWUP_MARKERS = ("계속", "이어서", "남은", "진행해", "후속", "마저", "계속해")
 _FAILURE_MARKERS = ("실패", "오류", "에러", "못했습니다", "불가", "중단", "재시도")
+_NOT_DONE_MARKERS = ("미실행", "미완료", "아직", "대기", "보류", "예정", "🟢자동", "🟡승인", "⏸보류")
 _GENERIC_STOPWORDS = {
     "및", "후", "전", "관련", "기존", "추가", "수정", "점검", "확인", "정리", "보고",
     "the", "and", "for", "with", "from", "into", "this", "that",
@@ -507,6 +508,21 @@ def evaluate_todo_completion(
         matched_by_tool = evidence_policy == "ordinary" and not matched and metadata.get("requires_tool") and tool_names and generic_success
         if matched_by_tool:
             matched = True
+        title = _normalize_text(str(item.get("title") or ""))
+        terms = [_normalize_text(str(term)) for term in match_terms if str(term).strip()]
+        need = 1 if len(terms) == 1 else max(2, (len(terms) + 1) // 2)
+        relevant_lines = [
+            line for line in (_normalize_text(line) for line in response_text.splitlines())
+            if (title and title in line) or sum(1 for term in terms if term in line) >= need
+        ]
+        has_ready_line = any(
+            not any(marker in line for marker in _NOT_DONE_MARKERS)
+            for line in relevant_lines
+        )
+        if evidence_policy == "evidence_required":
+            matched = matched and has_ready_line
+        elif relevant_lines and not has_ready_line:
+            matched = False
         if matched:
             todo_id = str(item.get("id"))
             completed_ids.append(todo_id)

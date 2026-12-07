@@ -136,6 +136,54 @@ def test_ordinary_failure_behavior_unchanged():
         assert result["has_failure_signal"] is True
 
 
+_PATROL_TITLE = "순찰 러너 runner-4f22b7f1 목표·마일스톤 연결"
+_PATROL_TERMS = ["순찰", "러너", "runner-4f22b7f1", "목표", "마일스톤", "연결"]
+_REPRO_RESPONSE = "\n".join([
+    "| 오연결 TODO 2건 교정 | 잘못된 연결이 자동으로 풀렸고, 실제 수행 러너 근거로 완료 처리 | `0fbb821c` ← `runner-5bdb861e`, `98734ab0` ← `runner-4dc6d7f9` |",
+    "| M18 한국어 문서 검색 평가 | 대기 | 대표님 push 결정 대기 (12/06 상신) |",
+    "| 순찰 러너를 목표에 연결 | 미실행 | 아직 하지 않음 |",
+    "| P1 🟢자동 | 순찰 러너 `runner-4f22b7f1`을 목표에 연결 | 12/06 승인받고 미실행 | — | 목표 연결 기록 확인 |",
+])
+
+
+@pytest.mark.parametrize("title,terms", [
+    (_PATROL_TITLE, _PATROL_TERMS),
+    ("M18 Qwen3 한국어 Recall@5 평가·격리 롤백 시험 — 러너 제출 및 검증",
+     ["m18", "qwen3", "한국어", "recall", "평가", "격리"]),
+])
+def test_unfinished_relevant_lines_do_not_borrow_other_completion_evidence(title, terms):
+    assert evaluate(title, {"match_terms": terms}, _REPRO_RESPONSE)["completed_ids"] == []
+
+
+def test_relevant_line_and_separate_completion_evidence_still_complete():
+    response = "순찰 러너 runner-4f22b7f1 을 목표 8cd14cd5 마일스톤에 연결했습니다.\nrunner-4f22b7f1 done 확인"
+    assert evaluate(_PATROL_TITLE, {"match_terms": _PATROL_TERMS}, response)["completed_ids"] == ["todo-1"]
+    assert evaluate("기능 구현", {}, "기능 구현 완료\n커밋 abc1234 테스트 통과")["completed_ids"] == ["todo-1"]
+
+
+def test_ordinary_pending_line_stays_open_and_failure_still_completes():
+    assert evaluate("현황 조사", {}, "| 현황 조사 | 대기 | 아직 하지 않음 |")["completed_ids"] == []
+    assert evaluate("현황 조사", {}, "현황 조사 실패")["completed_ids"] == ["todo-1"]
+
+
+@pytest.mark.parametrize("title,response", [
+    ("현황 조사", "현황 조사 대기\n현황 조사 실패"),
+    ("기능 구현", "기능 구현 예정\n기능 구현 완료\n커밋 abc1234 테스트 통과"),
+])
+def test_ready_relevant_line_preserves_existing_decision(title, response):
+    assert evaluate(title, {}, response)["completed_ids"] == ["todo-1"]
+
+
+def test_evidence_requires_at_least_one_relevant_line():
+    response = "알파 작업 완료\n베타 작업 완료\n커밋 abc1234 테스트 통과"
+    assert evaluate("알파 베타 기능 구현", {"match_terms": ["알파", "베타", "기능", "구현"]}, response)["completed_ids"] == []
+
+
+@pytest.mark.parametrize("marker", ["미실행", "미완료", "아직", "대기", "보류", "예정", "🟢자동", "🟡승인", "⏸보류"])
+def test_unfinished_markers_block_relevant_line(marker):
+    assert evaluate("현황 조사", {}, f"현황 조사 {marker}")["completed_ids"] == []
+
+
 class _CompletionConn:
     def __init__(self, item):
         self.item = item
