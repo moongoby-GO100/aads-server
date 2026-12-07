@@ -81,6 +81,31 @@ def test_live_trading_command_execution_tier(command, expected):
     assert tier == expected
 
 
+@pytest.mark.parametrize("command,expected", [
+    ('''awk '(NR>=3838&&NR<=3872)||(NR>=6015&&NR<=6036){print NR": "$0}' backend/app/services/go100/live_trading/live_engine.py''', ""),
+    ('''awk '(NR>=3838&&NR<=3872)||(NR>=6015&&NR<=6036){print NR": "$0}' backend/app/services/go100/live_trading/live_engine.py | wc -l''', ""),
+    ('''grep latency /var/log/go100/live_trading/kiwoom.log | awk '{g=$1; if(g>mx)mx=g; if(g>420)o++} END{printf "%s %s\\n", mx, o}' ''', ""),
+    ("awk 'NR>=10&&NR<=20' backend/app/services/go100/live_trading/live_engine.py", ""),
+    ("awk '$3>100{print $1}' backend/app/services/go100/live_trading/live_engine.py", ""),
+    ('''awk '{print > "/tmp/x"}' backend/app/services/go100/live_trading/live_engine.py''', "approve"),
+    ('''awk '{print >> "f"}' backend/app/services/go100/live_trading/live_engine.py''', "approve"),
+    ('''awk '{print | "sh"}' backend/app/services/go100/live_trading/live_engine.py''', "approve"),
+    ('''awk 'BEGIN{system("rm x")}' backend/app/services/go100/live_trading/live_engine.py''', "approve"),
+    ('''awk 'BEGIN{"date"|getline d}' backend/app/services/go100/live_trading/live_engine.py''', "approve"),
+    ('''awk '{print (a>b)}' backend/app/services/go100/live_trading/live_engine.py''', "approve"),
+    ('''awk '{getline x < "file"}' backend/app/services/go100/live_trading/live_engine.py''', "approve"),
+    ("sed -i s/a/b/ backend/app/services/go100/live_trading/live_engine.py", "approve"),
+    ("echo x > backend/app/services/go100/live_trading/live_engine.py", "approve"),
+])
+@pytest.mark.parametrize("relaxed", [False, True])
+def test_awk_comparisons_and_output_redirects(command, expected, relaxed, monkeypatch):
+    monkeypatch.setattr(live_trading_guard, "approval_relax_enabled", lambda: relaxed)
+    tier, _, _ = asyncio.run(live_trading_guard.classify_execution_tier(
+        "run_remote_command", {"command": command, "project": "GO100"},
+    ))
+    assert tier == expected
+
+
 @pytest.mark.parametrize("project,command", [
     ("GO100", r'''cd /opt/go100/backend-releases/c3649931a/backend/app/services/go100/live_trading && awk 'NR>=4082 && NR<=4220 && /executor\.place_buy_order|account_integrity_order_gate\(|memquote\.enabled|^    (async )?def /{print NR": "$0}' live_engine.py | cut -c1-140'''),
     ("GO100", r'''cd /root/kis-autotrade-v4 && git show c3649931a:backend/app/services/go100/live_trading/live_engine.py | awk 'NR>=4082 && NR<=4320 && /async def |place_buy_order|account_integrity_order_gate\(|memquote\.enabled|return |_submit_at|_ack_at|datetime\.now/ {print NR": "$0}' '''.rstrip()),

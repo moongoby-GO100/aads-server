@@ -129,11 +129,8 @@ _MUTATING_CMD = re.compile(
 # 리다이렉트 판정 (2026-10-15 오탐 실측: 따옴표 속 `<> ` 의 `>`, `> /tmp/x.log`;
 # 2026-09-15: `2>/dev/null` 이 쓰기로 판정됨).
 #
-# 1) 따옴표 안 글자는 **모든 명령이 읽기 전용 목록에 있을 때만** 가린다.
-#    따옴표 문자열은 `sh -c "…"`, `… | sh`, `eval`, `ssh`, `awk`, `xargs` 같은
-#    명령에게는 실행될 코드다. 그것들을 목록으로 따라잡지 않고(우회가 반드시
-#    나온다), 반대로 **아는 읽기 명령만** 면제한다. 모르는 명령이 하나라도
-#    있으면 원문 그대로 본다(= 예전 동작).
+# 1) 읽기 전용 명령의 따옴표 안 글자는 가린다. awk 프로그램은 별도로
+#    안전성을 검사한다. 그 밖의 명령은 따옴표 안 코드를 실행할 수 있다.
 # 2) 안전한 대상은 `/dev/null`, `&N`(fd 복제), 그리고 `/tmp/` 아래의 평문 경로 중
 #    실매매 경로(_GUARDED_PATH)가 아닌 것뿐이다. 따옴표·`$`·백틱·`~`·`..`·글롭이
 #    하나라도 있으면 쓰기로 본다. `cd /tmp/…` 는 상대경로 대상을 구해주지 않는다.
@@ -334,7 +331,11 @@ def _is_safe_redirect_target(token: str) -> bool:
 def _has_write_redirect(cmd: str) -> bool:
     """따옴표 안·버리는 리다이렉트·실매매 밖 /tmp 출력을 빼고 쓰기 리다이렉트를 찾는다."""
     masked = _mask_quoted(cmd)
-    if masked is None or not _only_readonly_commands(masked):
+    awk_masked = re.sub(r"(?<!\S)(?:awk|gawk|mawk)(?=\s)", "cat", masked) if masked else ""
+    if masked is None or not (
+        _only_readonly_commands(masked)
+        or (_only_readonly_commands(awk_masked) and _approval_path_read_only(cmd))
+    ):
         masked = cmd
     for m in _REDIRECT_OP.finditer(masked):
         start = m.end()
@@ -354,7 +355,7 @@ def _has_write_redirect(cmd: str) -> bool:
 # 승인 게이트 경로를 읽기만 하는 명령의 오탐을 줄인다.
 # /tmp 리다이렉트 허용의 심볼릭 링크 한계는 기존 판정과 같다.
 _AWK_CMDS = frozenset({"awk", "gawk", "mawk"})
-_AWK_UNSAFE = re.compile(r"[|@]|\bsystem\b|\bgetline\b|\bprintf?\b[^;}]*>")
+_AWK_UNSAFE = re.compile(r"@|\bsystem\b|\bgetline\b|\bprintf?\b[^;}]*>")
 _AWK_REGEX_PREV = frozenset("(,~!{};&|=")
 
 
@@ -386,7 +387,8 @@ def _awk_strip_literals(prog: str) -> Optional[str]:
 
 def _awk_program_is_safe(prog: str) -> bool:
     stripped = _awk_strip_literals(prog)
-    return stripped is not None and not _AWK_UNSAFE.search(stripped)
+    return (stripped is not None and not _AWK_UNSAFE.search(stripped)
+            and "|" not in stripped.replace("||", ""))
 
 
 def _is_scratch_path(token: str) -> bool:
