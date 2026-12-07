@@ -54,13 +54,15 @@ class DB:
             action_type TEXT, gate_source TEXT, risk_level TEXT, tier TEXT,
             approval_scope TEXT, action_summary TEXT DEFAULT 'ordinary', reason TEXT DEFAULT '',
             expires_at REAL, decided_by TEXT, decided_at REAL, updated_at REAL, created_at REAL DEFAULT (now()));
-        CREATE TABLE chat_sessions (id TEXT, tenant_id TEXT);
+        CREATE TABLE chat_sessions (id TEXT, tenant_id TEXT, message_count INT DEFAULT 0, updated_at REAL);
+        CREATE TABLE chat_messages (session_id TEXT, tenant_id TEXT, role TEXT, content TEXT, intent TEXT, attachments TEXT, idempotency_key TEXT UNIQUE);
         CREATE TABLE chat_deferred_reactions (
             id TEXT PRIMARY KEY DEFAULT (gen_random_uuid()), session_id TEXT, system_message TEXT, dedupe_key TEXT);
         CREATE TABLE pipeline_jobs (job_id TEXT, tenant_id TEXT, instruction TEXT);
         ''')
-        self.db.execute('INSERT INTO chat_sessions VALUES (?,?)', (SESSION, TENANT))
+        self.db.execute('INSERT INTO chat_sessions (id, tenant_id) VALUES (?,?)', (SESSION, TENANT))
         self.lock = asyncio.Lock()
+        self.transaction_owner = None
         self.fail_approval = False
         self.failed_queue_card = None
 
@@ -70,6 +72,7 @@ class DB:
         if self.failed_queue_card and 'INSERT INTO chat_deferred_reactions' in sql and self.failed_queue_card in args[3]:
             raise RuntimeError('simulated reaction write failure')
         sql = re.sub(r'::(?:uuid|int|text|jsonb|boolean)(?:\[\])?', '', sql)
+        sql = sql.replace('ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING', 'ON CONFLICT (idempotency_key) DO NOTHING')
         sql = sql.replace("jsonb_set(approval_scope, '{approval_execution}', $5)",
                           "json_set(approval_scope, '$.approval_execution', json($5))")
         sql = sql.replace("approval_scope - 'handoff_pipeline_target'",
@@ -97,8 +100,9 @@ class DB:
         result = dict(row)
         if 'excluded_categories' in result:
             result['excluded_categories'] = json.loads(result['excluded_categories'])
-            if result['expires_at'] is not None:
-                result['expires_at'] = datetime.fromtimestamp(result['expires_at'], timezone.utc)
+            for key in ('expires_at', 'created_at', 'disabled_at'):
+                if result.get(key) is not None:
+                    result[key] = datetime.fromtimestamp(result[key], timezone.utc)
         return result
 
     async def fetchval(self, sql, *args):
@@ -110,14 +114,24 @@ class DB:
 
     @asynccontextmanager
     async def transaction(self):
-        async with self.lock:
-            self.db.execute('BEGIN')
-            try:
-                yield
-                self.db.execute('COMMIT')
-            except BaseException:
-                self.db.execute('ROLLBACK')
-                raise
+        task = asyncio.current_task()
+        nested = self.transaction_owner is task
+        if not nested:
+            await self.lock.acquire()
+            self.transaction_owner = task
+        self.db.execute('SAVEPOINT nested' if nested else 'BEGIN')
+        try:
+            yield
+            self.db.execute('RELEASE SAVEPOINT nested' if nested else 'COMMIT')
+        except BaseException:
+            self.db.execute('ROLLBACK TO SAVEPOINT nested' if nested else 'ROLLBACK')
+            if nested:
+                self.db.execute('RELEASE SAVEPOINT nested')
+            raise
+        finally:
+            if not nested:
+                self.transaction_owner = None
+                self.lock.release()
 
     @asynccontextmanager
     async def acquire(self):
@@ -285,12 +299,12 @@ def test_g_existing_absolute_denials(tool, inp):
 def load_chat_handlers():
     """Execute production handler ASTs, excluding unrelated model SDK startup."""
     names = {'SessionAutoApprovePolicyIn', 'put_session_auto_approve_policy',
-             'get_session_auto_approve_policy', 'delete_session_auto_approve_policy', '_auto_approve_session'}
+             'get_session_auto_approve_policy', 'delete_session_auto_approve_policy', 'renew_session_auto_approve_policy', '_auto_approve_session'}
     tree = ast.parse(Path('app/routers/chat.py').read_text())
     nodes = [node for node in tree.body if isinstance(node, (ast.ClassDef, ast.AsyncFunctionDef)) and node.name in names]
     for node in nodes:
         node.decorator_list = []
-    ns = dict(BaseModel=BaseModel, Field=Field, Literal=Literal, List=List, Optional=Optional,
+    ns = dict(HTTPException=HTTPException, BaseModel=BaseModel, Field=Field, Literal=Literal, List=List, Optional=Optional,
               Depends=Depends, UUID=UUID, TenantContext=dict,
               require_tenant_admin=lambda: None, require_tenant_viewer=lambda: None,
               require_tenant_member=lambda: None,
@@ -322,6 +336,8 @@ def api_client(monkeypatch, db, user):
         app.dependency_overrides[dep] = authenticated_context
         app.add_api_route('/api/v1/chat/sessions/{session_id}/auto-approve-policy',
                           handlers[f'{verb}_session_auto_approve_policy'], methods=[verb.upper()])
+    app.add_api_route('/api/v1/chat/sessions/{session_id}/auto-approve-policy/renew',
+                      handlers['renew_session_auto_approve_policy'], methods=['POST'])
     class Client:
         def request(self, method, url, **kwargs):
             async def send():
@@ -1315,3 +1331,49 @@ def test_zero_remaining_count_does_not_retroactively_approve():
     assert run(policy.apply_policy_to_pending(db, TENANT, SESSION, grant)) == grant
     assert db.state(card)['decision'] == 'pending'
     assert db.grant_state(grant_id)['used_count'] == 20
+
+
+@pytest.mark.parametrize(('used', 'expires', 'reason'), [(0, NOW-1, 'expired'), (20, NOW+3600, 'count_exhausted')])
+def test_spent_transition_posts_one_card(used, expires, reason):
+    db = DB()
+    grant = db.grant(used=used, expires=expires)
+    run(policy.read_policy(db, TENANT, SESSION))
+    run(policy.read_policy(db, TENANT, SESSION))
+    cards = db.db.execute('SELECT * FROM chat_messages').fetchall()
+    assert len(cards) == 1
+    metadata = json.loads(cards[0]['attachments'])[0]['metadata']
+    assert metadata['kind'] == 'auto_approve_expired'
+    assert metadata['reason'] == reason and metadata['policy_id'] == grant
+    assert metadata['disabled_at_kst'].endswith('+09:00')
+    assert metadata['renew_payload']['max_count'] == 20
+
+
+def test_manual_disable_creates_no_card():
+    db = DB()
+    db.grant()
+    run(policy.delete_policy(db, TENANT, SESSION))
+    assert db.db.execute('SELECT count(*) FROM chat_messages').fetchone()[0] == 0
+
+
+def test_renew_and_already_enabled(monkeypatch):
+    db = DB()
+    db.grant(used=20)
+    client = api_client(monkeypatch, db, {'auth_type': 'human_session', 'user_id': 'ceo', 'is_admin': True})
+    url = f'/api/v1/chat/sessions/{SESSION}/auto-approve-policy/renew'
+    response = client.request('POST', url)
+    assert response.status_code == 200, response.text
+    assert response.json()['result'] == 'renewed'
+    assert response.json()['policy']['enabled'] and response.json()['policy']['used_count'] == 0
+    first_id = response.json()['policy']['id']
+    response = client.request('POST', url)
+    assert response.json()['result'] == 'already_enabled'
+    assert response.json()['policy']['id'] == first_id
+
+
+def test_renew_rejects_agent(monkeypatch):
+    db = DB()
+    db.grant(used=20)
+    client = api_client(monkeypatch, db, {'auth_type': 'agent', 'user_id': 'agent:1', 'is_admin': True})
+    response = client.request('POST', f'/api/v1/chat/sessions/{SESSION}/auto-approve-policy/renew')
+    assert response.status_code == 403
+    assert db.db.execute('SELECT count(*) FROM chat_messages').fetchone()[0] == 0

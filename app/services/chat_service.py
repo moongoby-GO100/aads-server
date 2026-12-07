@@ -19407,6 +19407,12 @@ def _row_to_dict(row: asyncpg.Record) -> Dict[str, Any]:
             except Exception:
                 pass
         result[key] = val
+    attachments = result.get("attachments")
+    if result.get("intent") == "runner_notification" and isinstance(attachments, list):
+        for attachment in attachments:
+            if isinstance(attachment, dict) and attachment.get("type") == "auto_approve_card":
+                result["metadata"] = attachment.get("metadata")
+                break
     return result
 
 

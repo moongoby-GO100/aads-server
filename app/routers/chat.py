@@ -1239,6 +1239,35 @@ async def put_session_auto_approve_policy(
         return await apply_policy_to_pending(conn, tenant_id, session_id, grant) if req.enabled else grant
 
 
+@router.post("/chat/sessions/{session_id}/auto-approve-policy/renew", tags=["chat-session"])
+async def renew_session_auto_approve_policy(
+    session_id: UUID, context: TenantContext = Depends(require_tenant_admin),
+):
+    from app.core.db_pool import get_pool
+    from app.services.session_auto_approve_policy import (
+        _renew_payload, apply_policy_to_pending, put_policy, read_policy, require_human_owner,
+    )
+
+    require_human_owner(context["user"])
+    await _auto_approve_session(session_id, context)
+    tenant_id = _tenant_id(context)
+    async with get_pool().acquire() as conn:
+        async with conn.transaction():
+            await read_policy(conn, tenant_id, session_id)
+            row = await conn.fetchrow(
+                "SELECT * FROM session_auto_approve_policies WHERE tenant_id=$1::uuid AND session_id=$2::uuid FOR UPDATE",
+                tenant_id, session_id,
+            )
+            if not row:
+                raise HTTPException(status_code=404, detail="Policy not found")
+            if row["enabled"]:
+                return {"result": "already_enabled", "policy": await read_policy(conn, tenant_id, session_id)}
+            req = SessionAutoApprovePolicyIn(**_renew_payload(row))
+            grant = await put_policy(conn, tenant_id, session_id, _user_id(context), **req.model_dump())
+        grant = await apply_policy_to_pending(conn, tenant_id, session_id, grant)
+        return {"result": "renewed", "policy": grant}
+
+
 @router.delete("/chat/sessions/{session_id}/auto-approve-policy", tags=["chat-session"])
 async def delete_session_auto_approve_policy(
     session_id: UUID, context: TenantContext = Depends(require_tenant_member),

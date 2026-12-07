@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from decimal import Decimal, InvalidOperation
 from uuid import UUID
 
@@ -308,10 +308,25 @@ def is_excluded(card, exclusions):
     return _allowed_category(card, exclusions) is None
 
 
+def _renew_payload(row):
+    exclusions = list(row["excluded_categories"] or [])
+    allowed = _selectable_allowed_categories(exclusions)
+    expires, created = row["expires_at"], row["created_at"]
+    hours = None if expires is None else round((expires - created).total_seconds() / 3600)
+    return {
+        "enabled": True, "hours": hours, "max_count": row["max_count"],
+        "excluded_categories": [x for x in exclusions if x in SELECTABLE_CATEGORIES or x == "read_only"],
+        "allowed_opt_in": allowed, "allow_all": len(allowed) == len(SELECTABLE_CATEGORIES),
+        "allow_any": _ALLOW_ANY_MARKER in exclusions,
+        "allowed_always_manual": [x for x in _ALWAYS_MANUAL_CATEGORIES if _MANUAL_MARKER_PREFIX + x in exclusions],
+    }
+
+
 async def disable_spent(conn, tenant_id, session_id):
-    # A reserved direct card can use the final approval while the grant remains
-    # enabled. consume_policy still refuses any new reservation at the cap.
-    await conn.execute(
+    # The update and message are one transaction, including when called inside
+    # an approval transaction. Only the writer that changes enabled gets a row.
+    async with conn.transaction():
+        row = await conn.fetchrow(
         """UPDATE session_auto_approve_policies AS p
            SET enabled=false, disabled_at=now(),
                disabled_reason=CASE WHEN expires_at IS NOT NULL AND expires_at <= now()
@@ -325,9 +340,30 @@ async def disable_spent(conn, tenant_id, session_id):
                         AND a.expires_at > now()
                         AND a.approval_scope->'approval_execution'->>'direct_allowed' = 'true'
                         AND a.approval_scope->'approval_execution'->>'status' IN ('pending', 'claimed', 'retry')
-                  )))""",
+                  ))) RETURNING *""",
         tenant_id, session_id,
-    )
+        )
+        if not row:
+            return
+        payload = _renew_payload(row)
+        metadata = {"kind": "auto_approve_expired", "policy_id": str(row["id"]),
+                    "reason": row["disabled_reason"],
+                    "disabled_at_kst": row["disabled_at"].astimezone(timezone(timedelta(hours=9))).isoformat(),
+                    "settings": payload, "renew_payload": payload}
+        reason = "만료" if row["disabled_reason"] == "expired" else "횟수 소진"
+        posted = await conn.fetchrow(
+            """INSERT INTO chat_messages (session_id,tenant_id,role,content,intent,attachments,idempotency_key)
+               VALUES ($1::uuid,$2::uuid,'assistant',$3,'runner_notification',$4::jsonb,$5)
+               ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING session_id""",
+            session_id, tenant_id, f"자동승인이 {reason}되어 꺼졌습니다. 같은 설정으로 다시 켤 수 있습니다.",
+            json.dumps([{"type": "auto_approve_card", "metadata": metadata}], ensure_ascii=False),
+            f"auto-approve-expired:{row['id']}",
+        )
+        if posted:
+            await conn.execute(
+                "UPDATE chat_sessions SET message_count=message_count+1,updated_at=now() WHERE id=$1::uuid AND tenant_id=$2::uuid",
+                session_id, tenant_id,
+            )
 
 
 async def consume_policy(conn, tenant_id, policy_id):
