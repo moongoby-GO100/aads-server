@@ -1021,7 +1021,7 @@ def _classify_legacy(tool_name: str, tool_input: dict[str, Any]) -> tuple[str, s
         if not is_critical and (on_approval_path or on_guarded_path) and _approval_path_read_only(cmd):
             return TIER_PASS, "", ""
         if not (_MUTATING_CMD.search(cmd) or _has_write_redirect(cmd)
-                or (on_guarded_path and _has_unsafe_awk(cmd))):
+                or ((on_guarded_path or on_approval_path) and _has_unsafe_awk(cmd))):
             # 조회 명령(cat, grep, ls, tail, psql SELECT…)은 통과.
             return TIER_PASS, "", ""
         if is_critical:

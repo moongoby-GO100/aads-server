@@ -81,6 +81,58 @@ def test_live_trading_command_execution_tier(command, expected):
     assert tier == expected
 
 
+@pytest.mark.parametrize("project,command", [
+    ("GO100", r'''cd /opt/go100/backend-releases/c3649931a/backend/app/services/go100/live_trading && awk 'NR>=4082 && NR<=4220 && /executor\.place_buy_order|account_integrity_order_gate\(|memquote\.enabled|^    (async )?def /{print NR": "$0}' live_engine.py | cut -c1-140'''),
+    ("GO100", r'''cd /root/kis-autotrade-v4 && git show c3649931a:backend/app/services/go100/live_trading/live_engine.py | awk 'NR>=4082 && NR<=4320 && /async def |place_buy_order|account_integrity_order_gate\(|memquote\.enabled|return |_submit_at|_ack_at|datetime\.now/ {print NR": "$0}' '''.rstrip()),
+    ("GO100", r'''cd /root/kis-autotrade-v4 && git show c3649931a:backend/app/services/go100/live_trading/live_engine.py | awk 'NR>=9880 && NR<=9960 && /_order_submit_at|handoff_stage|result *=|datetime\.now|_ack|broker_accepted|BROKER_ACCEPTED|order_no|time\./ {print NR": "$0}' '''.rstrip()),
+    ("GO100", r'''cd /opt/go100/backend-releases/c3649931a/backend/app/services/go100/live_trading && awk 'NR>=18100 && NR<=18320 && /def |bars_1m *=|bars_1m:|_c310_bars|read_lane|bars2/ {print NR": "$0}' live_engine.py | cut -c1-200 | head -20'''),
+    ("AADS", r'''cd /root/aads/aads-server && grep -nE "re\.compile|_WRITE|_MUTAT|redirect|>>|'>'|\">\"|awk|sed -i|def _is_|def classify|READ_ONLY|read_only" app/services/live_trading_guard.py | head -60'''),
+], ids=["13a911e7", "40ed0f37", "b3b4b597", "db962972", "ae7806db"])
+@pytest.mark.parametrize("relaxed", [False, True])
+def test_project_real_read_commands_pass(project, command, relaxed, monkeypatch):
+    from app.services import runner_repeat_guard
+
+    monkeypatch.setattr(live_trading_guard, "approval_relax_enabled", lambda: relaxed)
+    monkeypatch.setattr(runner_repeat_guard, "schedule_automatic_tier", lambda *args: None)
+    tool_input = {"command": command, "project": project}
+    assert asyncio.run(live_trading_guard.classify_execution_tier("run_remote_command", tool_input)) == ("", "", "")
+    assert asyncio.run(live_trading_guard.check("run_remote_command", tool_input)) is None
+
+
+@pytest.mark.parametrize("command", [
+    '''awk '{print > "/root/x"}' backend/app/services/go100/live_trading/live_engine.py''',
+    '''awk 'BEGIN{system("rm x")}' backend/app/services/go100/live_trading/x.py''',
+    "sed -i s/a/b/ backend/app/services/go100/live_trading/live_engine.py",
+    "cat backend/app/services/go100/live_trading/x.py > /root/y",
+    "systemctl restart go100-kiwoom-scalping",
+    "echo x > backend/app/services/execution/order_executor.py",
+])
+@pytest.mark.parametrize("relaxed", [False, True])
+def test_project_mutations_require_approval(command, relaxed, monkeypatch):
+    monkeypatch.setattr(live_trading_guard, "approval_relax_enabled", lambda: relaxed)
+    tier, risk, _ = asyncio.run(live_trading_guard.classify_execution_tier(
+        "run_remote_command", {"command": command, "project": "GO100"},
+    ))
+    assert tier == "approve"
+    assert risk in {"high", "critical"}
+    if "systemctl" in command or "order_executor" in command:
+        assert risk == "critical"
+
+
+@pytest.mark.parametrize("program,expected", [
+    ('''BEGIN{system("rm x")}''', "approve"),
+    ("{print NR}", ""),
+])
+@pytest.mark.parametrize("relaxed", [False, True])
+def test_approval_path_awk(program, expected, relaxed, monkeypatch):
+    monkeypatch.setattr(live_trading_guard, "approval_relax_enabled", lambda: relaxed)
+    command = f"awk '{program}' app/services/next_step_proposals.py"
+    tier, _, _ = asyncio.run(live_trading_guard.classify_execution_tier(
+        "run_remote_command", {"command": command, "project": "AADS"},
+    ))
+    assert tier == expected
+
+
 def test_gate_fails_closed():
     """게이트가 고장 나도 실매매 변경은 막혀야 한다.
 
