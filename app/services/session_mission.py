@@ -75,11 +75,12 @@ async def ensure_mission(conn, session_id, assignment=''):
 
 
 def scoped_todos(items, session_id=None, now=None, *, by_priority=False):
-    """최대 다섯 건과 누락 건수를 반환한다. 우선순위별 집계에서 None은 표시 없음이다."""
+    """일반 항목 최대 다섯 건과 열린 수동 항목, 누락 건수를 반환한다."""
     from app.services.chat_todo_service import priority_rank, todo_priority
 
     cutoff = (now or datetime.now(timezone.utc)) - timedelta(hours=48)
     eligible = []
+    manual = []
     omitted = Counter()
     for item in items:
         if item.get('status') not in ('pending', 'in_progress'):
@@ -92,13 +93,17 @@ def scoped_todos(items, session_id=None, now=None, *, by_priority=False):
             at = datetime.fromisoformat(at.replace('Z', '+00:00'))
         if at and at.tzinfo is None:
             at = at.replace(tzinfo=timezone.utc)
+        if item.get('source') == 'ceo_manual':
+            manual.append((at or datetime.min.replace(tzinfo=timezone.utc), item))
+            continue
         if priority in ('P0', 'P1') or (at and at >= cutoff):
             eligible.append((at or datetime.min.replace(tzinfo=timezone.utc), priority, item))
         else:
             omitted[priority] += 1
     eligible.sort(key=lambda entry: entry[0], reverse=True)
     eligible.sort(key=lambda entry: priority_rank(entry[2]))
-    selected = [item for _, _, item in eligible[:5]]
+    manual.sort(key=lambda entry: entry[0], reverse=True)
+    selected = [item for _, _, item in eligible[:5]] + [item for _, item in manual]
     if not by_priority:
         # Preserve the aggregate return value for existing callers.
         return selected, len(items) - len(selected)
@@ -125,12 +130,32 @@ def render_sections(mission=None, ledger=(), materials=(), todos=(), extra=0):
         sections.append(('responsibility_ledger', '\n'.join(ledger), 350))
     if materials:
         sections.append(('responsibility_materials', '\n'.join(materials), 300))
-    if todos or extra:
+    manual = [t for t in todos if t.get('source') == 'ceo_manual'
+              and t.get('status') in ('pending', 'in_progress')]
+    regular = [t for t in todos if t.get('source') != 'ceo_manual']
+    if regular or extra:
         overflow = format_todo_overflow(extra)
-        lines = '\n'.join(f"[{t['status']}] {t['title'][:20]}" for t in todos)
+        lines = '\n'.join(f"[{t['status']}] {t['title'][:20]}" for t in regular)
         if overflow:
             lines = '\n'.join(filter(None, (lines[:179 - len(overflow)], overflow)))
         sections.append(('responsibility_todos', lines, 180))
+    if manual:
+        def created_at(item):
+            at = item.get('created_at')
+            if isinstance(at, str):
+                at = datetime.fromisoformat(at.replace('Z', '+00:00'))
+            if at and at.tzinfo is None:
+                at = at.replace(tzinfo=timezone.utc)
+            return at or datetime.min.replace(tzinfo=timezone.utc)
+
+        manual.sort(key=created_at, reverse=True)
+        lines = ['대표님이 직접 추가한 항목',
+                 '이번 턴에 처리하거나, 못 하면 사유를 todo_write 로 적는다']
+        lines.extend(f"[{t['status']}] {t['title'][:200]}" for t in manual[:3])
+        if len(manual) > 3:
+            lines.append(f'외 {len(manual) - 3}건')
+        content = '\n'.join(lines)
+        sections.append(('responsibility_ceo_manual_todos', content, len(content)))
     blocks = []
     provenance = {}
     for name, content, budget in sections:
