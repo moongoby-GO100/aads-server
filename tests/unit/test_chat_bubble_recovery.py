@@ -106,7 +106,10 @@ async def test_superseded_resume_is_refused_even_with_budget_reset(monkeypatch):
 
     sid, eid = uuid4(), uuid4()
     conn = AsyncMock()
-    conn.fetchrow.return_value = {"execution_id": str(eid)}
+    conn.fetchrow.return_value = {
+        "execution_id": str(eid),
+        "resume_model_override": None,
+    }
 
     @asynccontextmanager
     async def acquire():
