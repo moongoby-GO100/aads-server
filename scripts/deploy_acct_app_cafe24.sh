@@ -724,9 +724,10 @@ check_deps_unchanged() {
     say "migrations changed in $base..${RELEASE_SHA:0:8}: $n file(s); only the $(( ${#ACCT_MIGRATION_ALLOWLIST[@]} + ${#ACCT_AUTH_MIGRATION_ALLOWLIST[@]} )) allowlisted OBYS migrations are ever applied"
 }
 
-snapshot_unrelated() { # all containers except the one this run creates
+snapshot_unrelated() { # exclude this run's candidate and transient unit-test containers
     local out
     out="$(rscript snapshot R_SNAPSHOT)" || return 1
+    out="$(grep -v '^/aads-ut-' <<<"$out" || true)"
     if [[ -n $NEW_CONTAINER ]]; then
         grep -v -E "^/${NEW_CONTAINER} " <<<"$out" || true
     else

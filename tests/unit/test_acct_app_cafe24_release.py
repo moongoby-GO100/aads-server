@@ -1209,6 +1209,35 @@ def test_marker_argument_is_checked_against_the_release_file(box):
     assert box.log() == []
 
 
+@pytest.mark.parametrize("before,after,changed", [
+    ("/aads-ut-123-456 id true t1\n", "", False),
+    ("", "/aads-ut-123-456 id true t1\n", False),
+    ("/acct-pg id true t1\n", "/acct-pg id false t1\n", True),
+    ("/acct-app-candidate-r8 id true t1\n", "", True),
+    ("", "/acct-app-candidate-r9 id true t1\n", False),
+    ("", "/aads-ut-other-service id true t1\n", False),
+    ("", "/other-aads-ut-123 id true t1\n", True),
+])
+def test_unrelated_snapshot_filters_only_unit_test_prefix(tmp_path, before, after, changed):
+    snapshot = tmp_path / "snapshot"
+    snapshot.write_text("/newtalk-a id true t1\n" + before)
+    command = r'''
+source "$1"
+SNAPSHOT_FILE=$2
+rscript() { cat "$SNAPSHOT_FILE"; }
+NEW_CONTAINER=acct-app-candidate-r9
+SNAPSHOT_BEFORE="$(snapshot_unrelated)"
+printf '%s' "$3" > "$2"
+if check_unrelated_unchanged; then exit 0; else exit 1; fi
+'''
+    proc = subprocess.run(
+        ["bash", "-c", command, "test", str(SCRIPT), str(snapshot),
+         "/newtalk-a id true t1\n" + after],
+        capture_output=True, text=True,
+    )
+    assert proc.returncode == int(changed), proc.stderr
+
+
 def test_unrelated_container_change_blocks_cutover(box):
     proc = box.run(env={"FAKE_MUTATE_OTHER": "1"})
     assert proc.returncode == 11, proc.stdout + proc.stderr
