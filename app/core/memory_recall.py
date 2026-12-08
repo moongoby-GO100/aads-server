@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 class FactRecallTurn:
     seen: set = field(default_factory=set)
     paths: dict = field(default_factory=dict)
+    pending: set = field(default_factory=set)
 
 
 _fact_recall_turn: ContextVar = ContextVar("fact_recall_turn", default=None)
@@ -59,8 +60,21 @@ def record_fact_recall(fact_ids, path, count: bool = True):
     주입되는 사실이 referenced_count 를 올리면 순위·GC 자기강화 고리가 생긴다.
     로그 전용 경로는 state.seen 을 채우지 않아 같은 턴 실제 회수의 카운트를 막지 않는다.
     """
+    if count:
+        return mark_referenced(fact_ids, path)
+    _record_fact_hits(fact_ids, path, count=False)
+
+
+def mark_referenced(fact_ids, path):
+    """Log fact hits and schedule a batched reference update for this turn."""
+    _record_fact_hits(fact_ids, path, count=True)
+
+
+def _record_fact_hits(fact_ids, path, *, count):
     try:
         ids = {uuid.UUID(str(fid)) for fid in fact_ids}
+        if not ids:
+            return
         state = _fact_recall_turn.get()
         if state is None:
             state = FactRecallTurn()
@@ -69,21 +83,26 @@ def record_fact_recall(fact_ids, path, count: bool = True):
         hits = ids - path_seen
         fresh = (ids - state.seen) if count else set()
         path_seen.update(ids)
-        if count:
-            state.seen.update(ids)
-        if not hits:
-            return
-        logger.info("memory_fact_recall_hit", path=path, hits=len(hits),
-                    unique_hits=len(fresh), counted=count)
+        if hits or fresh:
+            logger.info("memory_fact_hit", path=path, n=len(hits),
+                        unique_hits=len(fresh), counted=count)
         if fresh:
-            task = asyncio.create_task(_write_fact_references(fresh))
-            _fact_write_tasks.add(task)
-            task.add_done_callback(_fact_write_tasks.discard)
+            loop = asyncio.get_running_loop()
+            start_batch = not state.pending
+            state.pending.update(fresh)
+            state.seen.update(fresh)
+            if start_batch:
+                task = loop.create_task(_write_fact_references(state))
+                _fact_write_tasks.add(task)
+                task.add_done_callback(_fact_write_tasks.discard)
     except Exception as exc:
-        logger.warning("memory_fact_recall_failed", error=str(exc))
+        logger.warning("memory_fact_recall_failed", path=path, error=str(exc))
 
 
-async def _write_fact_references(ids):
+async def _write_fact_references(state):
+    # All paths recorded before the caller yields share one UPDATE.
+    ids = list(state.pending)
+    state.pending.clear()
     try:
         async with asyncio.timeout(2):
             async with _get_pool().acquire() as conn:
@@ -91,7 +110,7 @@ async def _write_fact_references(ids):
                     """UPDATE memory_facts
                        SET referenced_count = COALESCE(referenced_count, 0) + 1,
                            last_referenced_at = NOW()
-                       WHERE id = ANY($1::uuid[])""", list(ids))
+                       WHERE id = ANY($1::uuid[])""", ids)
     except Exception as exc:
         logger.warning("memory_fact_reference_write_failed", error=str(exc), hits=len(ids))
 

@@ -14,7 +14,7 @@ from typing import Optional
 
 import structlog
 
-from app.core.memory_recall import FactContext, record_fact_recall
+from app.core.memory_recall import FactContext
 
 logger = structlog.get_logger(__name__)
 
@@ -194,12 +194,7 @@ async def build_workspace_preload(
             "workspace_preload_injected",
             project=project, tokens=total, orchestrator=orchestrator, scope=scope,
         )
-        record_fact_recall(
-            [fid for part in parts for fid in getattr(part, "fact_ids", ())],
-            "prompt_inject",
-            count=False,
-        )
-        return block
+        return FactContext(block, (fid for part in parts for fid in getattr(part, "fact_ids", ())))
 
     except Exception as e:
         logger.debug("workspace_preload_error", error=str(e))
@@ -398,33 +393,43 @@ async def _get_project_change_digest() -> str:
                 by_project.setdefault(r["project"], []).append(r)
 
             project_blocks = []
-            fact_lines = []
+            fact_ends = []
+            content_len = 0
             for proj in _CORE_PROJECTS:
                 proj_rows = by_project.get(proj)
                 if not proj_rows:
                     continue
-                lines = []
+                lines = [f"[{proj}]"]
+                project_len = len(lines[0])
+                project_fact_ends = []
                 for r in proj_rows:
                     ts = r["created_at"].strftime("%m/%d") if r["created_at"] else ""
                     label = labels.get(r["category"], r["category"])
                     line = f"  - [{ts}][{label}] {r['subject']}"
                     lines.append(line)
-                    fact_lines.append((r["id"], line))
-                block = f"[{proj}]\n" + "\n".join(lines)
+                    project_len += 1 + len(line)
+                    project_fact_ends.append((r["id"], project_len))
+                block = "\n".join(lines)
+                project_cutoff = len(block)
                 if len(block) > _DIGEST_CHAR_BUDGET_PER_PROJECT:
                     block = block[:_DIGEST_CHAR_BUDGET_PER_PROJECT - 1] + "…"
+                    project_cutoff = len(block) - 1
+                fact_ends.extend((fid, content_len + end) for fid, end in project_fact_ends
+                                 if end <= project_cutoff)
                 project_blocks.append(block)
+                content_len += len(block) + 1
 
             if not project_blocks:
                 return ""
 
             content = "\n".join(project_blocks)
+            cutoff = len(content)
             if len(content) > _DIGEST_CHAR_BUDGET_TOTAL:
                 content = content[:_DIGEST_CHAR_BUDGET_TOTAL - 1] + "…"
+                cutoff = len(content) - 1
 
-            surviving = set(content.splitlines())
             return FactContext("## 최근 7일 프로젝트별 핵심 변경 요약:\n" + content,
-                               [fid for fid, line in fact_lines if line in surviving])
+                               (fid for fid, end in fact_ends if end <= cutoff))
     except Exception as e:
         logger.debug("workspace_preload_project_digest_error", error=str(e))
         return ""

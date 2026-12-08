@@ -521,9 +521,9 @@ async def _build_auto_rag_layer_bounded(
     **조용히 빼지 않는다.** 근거 없이 답한 것을 대표님이 모르시면 안 된다 —
     2026-09-14 하루 종일 고친 것이 전부 그런 종류였다.
     """
-    from app.core.memory_recall import record_fact_recall
+    from app.core.memory_recall import FactContext
+
     carried = _take_late_rag(session_id)
-    record_fact_recall(getattr(carried, "fact_ids", ()), "semantic_search")
     _rag_t0 = time.perf_counter()
 
     def _record_rag_ms() -> None:
@@ -544,8 +544,10 @@ async def _build_auto_rag_layer_bounded(
             logger.debug("auto_rag_failed: %s", str(exc)[:160])
             block = ""
         _record_rag_ms()
-        record_fact_recall(getattr(block, "fact_ids", ()), "semantic_search")
-        return (carried + block) if carried else block
+        if carried and block:
+            ids = set(getattr(carried, "fact_ids", ())) | set(getattr(block, "fact_ids", ()))
+            return FactContext(carried + block, ids)
+        return carried or block
 
     # 늦은 것은 백그라운드에서 끝내 다음 턴에 쓰도록 담아 둔다.
     def _stash(t: asyncio.Task) -> None:
@@ -570,7 +572,7 @@ async def _build_auto_rag_layer_bounded(
         "</auto_rag_context>"
     )
     _record_rag_ms()
-    return (carried + note) if carried else note
+    return FactContext(carried + note, getattr(carried, "fact_ids", ())) if carried else note
 
 
 async def _build_auto_rag_layer(
@@ -601,9 +603,10 @@ async def _build_workspace_preload_layer(
 ) -> str:
     """F6: Workspace Preloading — 프로젝트 컨텍스트 자동 주입 (Layer 2.5)."""
     try:
+        from app.core.memory_recall import FactContext
         from app.services.workspace_preloader import build_workspace_preload
         block = await build_workspace_preload(project=project, session_id=session_id)
-        return f"\n{block}" if block else ""
+        return FactContext(f"\n{block}", getattr(block, "fact_ids", ())) if block else ""
     except Exception as e:
         logger.debug(f"[PreLoad] context_builder Workspace Preload 주입 실패: {e}")
         return ""
@@ -862,10 +865,12 @@ async def build_messages_context(
     intent: str = "",
     apply_prompt_assets: bool = True,
     ledger_out: Optional[Dict[str, Any]] = None,
+    fact_hits_out: Optional[Dict[str, set]] = None,
 ) -> tuple[List[Dict[str, Any]], str]:
     """
     3+D 계층 컨텍스트 구성 → (messages, system_prompt) 반환.
     ledger_out: 주면 이 호출이 주입한 서버 원장 provenance 를 채운다(요청 단위 값).
+    fact_hits_out: 완성한 시스템 프롬프트의 fact ID를 경로별로 돌려준다.
     system_prompt: Layer 1 + Layer 2 + (Layer D: 임시 문서 컨텍스트)
     messages: Layer 3 대화 히스토리
     intent: 인텐트명 (Prompt Compression — 단순 인텐트 시 경량 프롬프트)
@@ -1068,6 +1073,12 @@ async def build_messages_context(
         if len(messages) > _EMERGENCY_KEEP:
             messages = [{"role": "system", "content": f"[이전 {len(messages) - _EMERGENCY_KEEP}개 메시지 자동 생략]"}] + messages[-_EMERGENCY_KEEP:]
 
+    if fact_hits_out is not None:
+        fact_hits_out.clear()
+        fact_hits_out.update(
+            prompt_inject=getattr(preload_layer, "fact_ids", set()),
+            semantic_search=getattr(auto_rag_layer, "fact_ids", set()),
+        )
     return messages, system_prompt
 
 

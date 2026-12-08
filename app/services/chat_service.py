@@ -9909,7 +9909,9 @@ async def _resume_single_stream(
                 resume_instruction = f"{resume_instruction}\n\n{recovery_instruction}"
 
             # 3. 컨텍스트 빌드
+            from app.core.memory_recall import mark_referenced, record_fact_recall
             from app.services.context_builder import build_messages_context
+            resume_fact_hits: dict[str, set] = {}
             # workspace에서 base_prompt 조회
             async with pool.acquire() as conn:
                 sp_row = await conn.fetchrow("""
@@ -9934,8 +9936,10 @@ async def _resume_single_stream(
                         raw_messages=raw_messages,
                         base_system_prompt=base_prompt,
                         db_conn=_ctx_conn,
+                        fact_hits_out=resume_fact_hits,
                     )
             except Exception as _ctx_err:
+                resume_fact_hits.clear()
                 # 조용히 떨어지면 안 된다. 여기로 오면 담당 역할 프롬프트,
                 # Auto-RAG, 메모리, 도구 안내가 **통째로** 빠진 채로 답한다.
                 # 겉으로는 멀쩡히 답하니 아무도 모른다.
@@ -10338,6 +10342,12 @@ async def _resume_single_stream(
                             _resume_model_attempt,
                             _resume_model_chain,
                         )
+                        for path, ids in resume_fact_hits.items():
+                            if ids and path == "prompt_inject":
+                                record_fact_recall(ids, path, count=False)
+                            elif ids and path == "semantic_search":
+                                mark_referenced(ids, path)
+                        resume_fact_hits.clear()
                         _resume_events = call_stream(
                             intent_result=intent_result,
                             system_prompt=system_prompt,
@@ -15792,7 +15802,9 @@ async def send_message_stream(
             _session_turns = int(_session_cost_row["message_count"] or 0) if _session_cost_row else 0
 
             # 4. 3계층 컨텍스트 빌드 (AADS-CRITICAL-FIX #7: fallback 방어)
+            from app.core.memory_recall import mark_referenced, record_fact_recall
             from app.services.context_builder import build_messages_context
+            turn_fact_hits: dict[str, set] = {}
             _timer.mark("ctx_start")
             # 서버 원장 provenance 는 **이 요청의 지역 변수**로만 받는다. 모듈 전역·
             # 세션 칸을 거치면 같은 세션의 다른 조립(이어쓰기·토론·동시 턴)과 섞인다.
@@ -15811,9 +15823,11 @@ async def send_message_stream(
                     document_context=_ephemeral_doc_context,
                     apply_prompt_assets=False,
                     ledger_out=_ledger_out,
+                    fact_hits_out=turn_fact_hits,
                 )
                 _turn_server_ledger = dict(_ledger_out)
             except Exception as _ctx_err:
+                turn_fact_hits.clear()
                 logger.error(f"context_builder failed, using raw fallback: {_ctx_err}")
                 # 예외 직전에 _ledger_out 이 채워졌어도 이 턴은 원장을 본 것이 아니다.
                 _turn_server_ledger = {
@@ -16033,6 +16047,14 @@ async def send_message_stream(
         if _contradiction_warning:
             system_prompt = system_prompt + "\n\n" + _contradiction_warning
             logger.info(f"contradiction_warning_injected session={session_id[:8]}")
+
+        def mark_prompt_facts() -> None:
+            for path, ids in turn_fact_hits.items():
+                if ids and path == "prompt_inject":
+                    record_fact_recall(ids, path, count=False)
+                elif ids and path == "semantic_search":
+                    mark_referenced(ids, path)
+            turn_fact_hits.clear()
 
         intent = intent_override if intent_override else intent_result.intent
         if (
@@ -16687,6 +16709,7 @@ async def send_message_stream(
                     except Exception as _sdk_prompt_err:
                         logger.warning(f"prompt_compiler_sdk_failed: {_sdk_prompt_err}")
 
+                    mark_prompt_facts()
                     async for sse_line in sdk_svc.execute_stream(
                         prompt=content,
                         session_id=sdk_session_id,
@@ -16969,6 +16992,7 @@ async def send_message_stream(
             output_tokens = 0
             tools_called: list = []
 
+            mark_prompt_facts()
             async for sse_line in auto_exec.execute_task(
                 task_description="",
                 tools=tools_for_api,
@@ -17206,6 +17230,7 @@ async def send_message_stream(
                 _stall_first, _stall_idle = stream_stall_limits(grace=60.0)
                 if _user_pinned:
                     _stall_first = _pinned_first_response_timeout(_timer.prompt_chars, _stall_first)
+                mark_prompt_facts()
                 events = iter_with_stall_timeout(
                     call_stream(
                         intent_result=intent_result,

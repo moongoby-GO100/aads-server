@@ -162,6 +162,7 @@ async def test_send_message_stream_applies_db_default_over_auto_routed_models(
     classified_model, model_override, mock_chat_background_models,
 ):
     captured = {}
+    preload_id, rag_id = uuid.uuid4(), uuid.uuid4()
     session_id = str(uuid.uuid4())
     execution_id = uuid.uuid4()
     conn = AsyncMock()
@@ -191,8 +192,15 @@ async def test_send_message_stream_applies_db_default_over_auto_routed_models(
     conn.fetch = AsyncMock(return_value=[])
     conn.fetchval = AsyncMock(return_value=execution_id)
 
+    async def _build_context(*, fact_hits_out, **kwargs):
+        fact_hits_out.update(prompt_inject={preload_id}, semantic_search={rag_id})
+        return [{"role": "user", "content": "응답 테스트"}], "BASE_SYSTEM"
+
     async def _mock_call_stream(*, intent_result, **kwargs):
         captured["model"] = intent_result.model
+        log_fact.assert_called_once_with({preload_id}, 'prompt_inject', count=False)
+        mark_fact.assert_called_once_with({rag_id}, 'semantic_search')
+        assert "BASE_SYSTEM" in kwargs['system_prompt']
         yield {"type": "delta", "content": "라우팅 정상"}
         yield {"type": "done", "model": intent_result.model, "cost": "0", "input_tokens": 1, "output_tokens": 2}
 
@@ -202,10 +210,9 @@ async def test_send_message_stream_applies_db_default_over_auto_routed_models(
         patch("app.services.chat_service.get_pool", return_value=_Pool(conn)),
         patch("app.services.chat_service.create_trace", return_value=None),
         patch("app.services.chat_service._get_last_html_artifact", new=AsyncMock(return_value=None)),
-        patch(
-            "app.services.context_builder.build_messages_context",
-            new=AsyncMock(return_value=([{"role": "user", "content": "응답 테스트"}], "BASE_SYSTEM")),
-        ),
+        patch("app.services.context_builder.build_messages_context", new=_build_context),
+        patch("app.core.memory_recall.mark_referenced") as mark_fact,
+        patch("app.core.memory_recall.record_fact_recall") as log_fact,
         patch(
             "app.services.intent_router.classify",
             new=AsyncMock(return_value=SimpleNamespace(
@@ -2542,14 +2549,16 @@ async def test_send_message_stream_discussion_branch_uses_orchestrator(mock_chat
     }
     saved = AsyncMock(return_value=None)
 
+    async def _build_context(*, fact_hits_out, **kwargs):
+        fact_hits_out['semantic_search'] = {uuid.uuid4()}
+        return [{"role": "user", "content": "다관점 토론해봐"}], "BASE_SYSTEM"
+
     with (
         patch("app.services.chat_service.get_pool", return_value=_Pool(conn)),
         patch("app.services.chat_service.create_trace", return_value=None),
         patch("app.services.chat_service.get_html_edit_context_state", new=AsyncMock(return_value={"html_context_used": False})),
-        patch(
-            "app.services.context_builder.build_messages_context",
-            new=AsyncMock(return_value=([{"role": "user", "content": "다관점 토론해봐"}], "BASE_SYSTEM")),
-        ),
+        patch("app.services.context_builder.build_messages_context", new=_build_context),
+        patch("app.core.memory_recall.mark_referenced") as mark_fact,
         patch(
             "app.services.intent_router.classify",
             new=AsyncMock(return_value=SimpleNamespace(
@@ -2578,6 +2587,7 @@ async def test_send_message_stream_discussion_branch_uses_orchestrator(mock_chat
             chunks.append(chunk)
 
     mocked_orchestrator.assert_awaited_once()
+    mark_fact.assert_not_called()
     assert any('"type": "thinking"' in chunk for chunk in chunks)
     assert any('"type": "delta"' in chunk for chunk in chunks)
     assert any('"debate_id": "debate-5678"' in chunk for chunk in chunks)
