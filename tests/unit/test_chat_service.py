@@ -13,6 +13,7 @@ from fastapi import Response
 from app.services import chat_cleanup_service, chat_service
 from app.routers import chat as chat_router
 from app.core import interrupt_queue
+from app.services.chat_interrupt_lifecycle import INTERRUPT_APPEND_SEPARATOR
 
 
 def test_fast_recovery_model_override_is_removed():
@@ -2393,8 +2394,9 @@ async def test_deferred_interrupt_rewrites_no_tool_stream_before_save(mock_chat_
 
     assert call_count == 2
     assert any("interrupt_applied" in chunk for chunk in chunks)
-    assert any("stream_reset" in chunk for chunk in chunks)
-    assert saved.await_args.args[1] == "수정본 답변"
+    # a4e6b5c0 이후 추가 지시는 기존 버블에 이어 붙인다 — stream_reset 으로 지우고 다시 쓰지 않는다.
+    assert not any("stream_reset" in chunk for chunk in chunks)
+    assert saved.await_args.args[1] == "초안 답변" + INTERRUPT_APPEND_SEPARATOR + "수정본 답변"
 
 
 @pytest.mark.asyncio

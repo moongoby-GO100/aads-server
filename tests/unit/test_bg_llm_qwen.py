@@ -139,8 +139,9 @@ def test_service_model_config_qwen():
     )
     # code_reviewer 는 _REVIEW_MODEL_FALLBACK 상수를 더 이상 두지 않는다(모델 체인 방식으로 대체).
     assert cr is not None
-    assert fe._HAIKU_MODEL == "qwen-turbo", (
-        f"fact_extractor._HAIKU_MODEL={fe._HAIKU_MODEL!r} (expected 'qwen-turbo')"
+    # fact_extractor 는 qwen-turbo 상류 404 로 qwen-flash 로 옮겼다(2336fca1, test_fact_extractor_model_default.py).
+    assert fe._HAIKU_MODEL == "qwen-flash", (
+        f"fact_extractor._HAIKU_MODEL={fe._HAIKU_MODEL!r} (expected 'qwen-flash')"
     )
     assert rc._HAIKU_MODEL == "qwen-turbo", (
         f"response_critic._HAIKU_MODEL={rc._HAIKU_MODEL!r} (expected 'qwen-turbo')"
@@ -161,4 +162,8 @@ def test_service_model_config_qwen():
 
     import app.services.compaction_service as cs
     src = inspect.getsource(cs)
-    assert "qwen-turbo" in src, "compaction_service does not reference qwen-turbo"
+    # 요약 모델은 qwen-flash 로 옮겼다(dbb06ec9, runner-3caf1c9b). 상수로만 지정하므로 상수 값을 확인한다.
+    assert cs._COMPACTION_MODEL == "qwen-flash", (
+        f"compaction_service._COMPACTION_MODEL={cs._COMPACTION_MODEL!r} (expected 'qwen-flash')"
+    )
+    assert "model=_COMPACTION_MODEL" in src, "compaction_service does not use _COMPACTION_MODEL"
