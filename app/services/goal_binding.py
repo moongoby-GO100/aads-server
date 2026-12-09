@@ -157,10 +157,75 @@ _GOAL_ID_PATTERN = re.compile(r"^\s*GOAL[_-]?ID\s*[:=]\s*([0-9a-fA-F-]{32,40})\s
 _MILESTONE_ID_PATTERN = re.compile(
     r"^\s*MILESTONE[_-]?ID\s*[:=]\s*([0-9a-fA-F-]{32,40})\s*$", re.MULTILINE,
 )
+_GOAL_LINK_LINE_PATTERN = re.compile(
+    r" {0,3}GOAL_LINK[ \t]*:[ \t]*(none|[0-9a-fA-F-]{32,40})[ \t]*",
+    re.IGNORECASE,
+)
+_FENCE_LINE_PATTERN = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_FENCE_CLOSE_PATTERN = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
+_BACKTICK_RUN_PATTERN = re.compile(r"`+")
 
 
 def is_uuid(value: Optional[str]) -> bool:
     return bool(value) and bool(_UUID_PATTERN.match(str(value).strip()))
+
+
+def _plain_metadata_lines(instruction: Optional[str]):
+    """Yield lines that are not Markdown code fences or multiline code spans.
+
+    The metadata contract is deliberately conservative: indented code (four or
+    more spaces), block quotes, list items, and quoted examples are not plain
+    metadata lines. ``splitlines`` also normalizes LF/CRLF before matching.
+    """
+    fence_char: Optional[str] = None
+    fence_len = 0
+    inline_ticks: Optional[int] = None
+
+    for line in (instruction or "").splitlines():
+        if fence_char is not None:
+            closing = _FENCE_CLOSE_PATTERN.fullmatch(line)
+            if closing and closing.group(1)[0] == fence_char and len(closing.group(1)) >= fence_len:
+                fence_char = None
+                fence_len = 0
+            continue
+
+        if inline_ticks is None:
+            opening = _FENCE_LINE_PATTERN.match(line)
+            if opening:
+                token = opening.group(1)
+                fence_char = token[0]
+                fence_len = len(token)
+                continue
+
+        started_inside_inline = inline_ticks is not None
+        contains_backticks = False
+        for marker in _BACKTICK_RUN_PATTERN.finditer(line):
+            contains_backticks = True
+            width = len(marker.group(0))
+            if inline_ticks is None:
+                inline_ticks = width
+            elif width == inline_ticks:
+                inline_ticks = None
+
+        if not started_inside_inline and not contains_backticks:
+            yield line
+
+
+def _declared_goal_link(instruction: Optional[str]) -> Optional[str]:
+    for line in _plain_metadata_lines(instruction):
+        match = _GOAL_LINK_LINE_PATTERN.fullmatch(line)
+        if match and is_uuid(match.group(1)):
+            return match.group(1).lower()
+    return None
+
+
+def has_explicit_no_goal(instruction: Optional[str]) -> bool:
+    """Return true only for an unquoted, standalone ``GOAL_LINK: none`` line."""
+    for line in _plain_metadata_lines(instruction):
+        match = _GOAL_LINK_LINE_PATTERN.fullmatch(line)
+        if match and match.group(1).lower() == "none":
+            return True
+    return False
 
 
 class GoalBinding(NamedTuple):
@@ -224,9 +289,14 @@ def resolve_declared_ids(
     """
     text = instruction or ""
     goal_value, goal_source, goal_conflict = _pick_declared(goal_id, _GOAL_ID_PATTERN, text)
-    ms_value, ms_source, ms_conflict = _pick_declared(milestone_id, _MILESTONE_ID_PATTERN, text)
     if goal_conflict:
         return DeclaredIds(None, None, None, None, "goal", goal_conflict)
+    link_value = _declared_goal_link(text)
+    if goal_value and link_value and goal_value != link_value:
+        return DeclaredIds(None, None, None, None, "goal", (goal_value, link_value))
+    if not goal_value and link_value:
+        goal_value, goal_source = link_value, BIND_SOURCE_EXPLICIT_DIRECTIVE
+    ms_value, ms_source, ms_conflict = _pick_declared(milestone_id, _MILESTONE_ID_PATTERN, text)
     if ms_conflict:
         return DeclaredIds(goal_value, None, goal_source, None, "milestone", ms_conflict)
     return DeclaredIds(goal_value, ms_value, goal_source, ms_source)

@@ -31,6 +31,7 @@ from app.services.goal_binding import (
     BIND_SOURCE_EXPLICIT_API,
     BIND_SOURCE_EXPLICIT_DIRECTIVE,
     BIND_SOURCE_SESSION_SINGLE,
+    has_explicit_no_goal,
     is_uuid,
     parse_goal_binding,
 )
@@ -54,6 +55,7 @@ REASON_NO_SESSION = "no_session"
 REASON_EXPLICIT_REJECTED = "explicit_rejected"
 REASON_CANDIDATE_REJECTED = "candidate_rejected"
 REASON_ERROR = "error"
+REASON_EXPLICIT_NONE = "explicit_none"
 
 
 class AutolinkResult(NamedTuple):
@@ -285,6 +287,9 @@ async def _resolve_and_link(
         if await _goal_exists(directive_binding.goal_id, tenant_id):
             return _none(REASON_EXPLICIT_REJECTED)
 
+    if has_explicit_no_goal(instruction):
+        return _none(REASON_EXPLICIT_NONE)
+
     # (c) 제출 세션의 단일 in_progress 마일스톤
     if not (session_id and tenant_id and is_uuid(session_id)):
         return _none(REASON_NO_SESSION)
@@ -308,6 +313,8 @@ async def enforce_submission_binding(*, job_id, project, instruction, goal_id,
     from app.core.db_pool import get_pool
     from app.services.goal_work_item_sync import check_submission_binding
 
+    if not goal_id and not milestone_id and has_explicit_no_goal(instruction):
+        return
     if not await get_flag('runner_work_item_binding_required', default=True):
         return
     if not goal_id:

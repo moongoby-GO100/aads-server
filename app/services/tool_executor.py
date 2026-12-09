@@ -6517,6 +6517,24 @@ class ToolExecutor:
             from app.api.pipeline_runner import _store_runner_effort
             await _store_runner_effort(conn, job_id, payload.get("reasoning_effort"), session_id, instruction, tenant_id)
             await record_resubmit_override(conn, job_id, override_reason)
+            from app.services.goal_binding import has_explicit_no_goal
+            if has_explicit_no_goal(instruction):
+                await conn.execute(
+                    """
+                    UPDATE pipeline_jobs
+                       SET logs = COALESCE(logs, '[]'::jsonb) || jsonb_build_array(
+                           jsonb_build_object(
+                               'ts', NOW()::text,
+                               'event', 'goal_autolink',
+                               'source', 'none',
+                               'reason', 'explicit_none'
+                           )
+                       )
+                     WHERE job_id = $1 AND tenant_id = $2::uuid
+                    """,
+                    job_id,
+                    tenant_id,
+                )
             await conn.execute("SELECT pg_notify('pipeline_new_job', $1)", job_id)
         from app.services.spec_ref import check_spec_warning
         import re

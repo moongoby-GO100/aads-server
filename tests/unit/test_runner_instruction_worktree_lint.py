@@ -137,3 +137,33 @@ async def test_tool_db_fallback_enqueues_with_the_same_warning(queue):
     assert job_id == result["job_id"]
     assert stored == GUIDANCE + COMMAND
     assert instruction_hash == runner._compute_instruction_hash(project, COMMAND)
+
+
+async def test_api_submit_routes_explicit_none_through_shared_policy(queue):
+    from app.services import goal_autolink, goal_submit_gate
+
+    instruction = "GOAL_LINK: none\n목표와 연결하지 않는 작업"
+    result = await submit("AADS", instruction)
+
+    assert result["status"] == "queued"
+    goal_submit_gate.evaluate_submit_goal_pair.assert_awaited_once()
+    assert goal_submit_gate.evaluate_submit_goal_pair.await_args.kwargs["instruction"] == instruction
+    goal_autolink.enforce_submission_binding.assert_awaited_once()
+    assert goal_autolink.enforce_submission_binding.await_args.kwargs["instruction"] == instruction
+    goal_autolink.autolink_job.assert_awaited_once()
+    assert goal_autolink.autolink_job.await_args.kwargs["instruction"] == instruction
+
+
+async def test_tool_db_fallback_records_explicit_none_reason(queue):
+    from app.services.tool_executor import ToolExecutor
+
+    instruction = "GOAL_LINK: none\n목표와 연결하지 않는 작업"
+    result = await ToolExecutor()._pipeline_runner_submit_db_fallback({
+        "project": "AADS", "session_id": SESSION_ID, "instruction": instruction,
+        "_mockup_gate_checked": True,
+    }, "http_401")
+
+    assert result["status"] == "queued"
+    audit = next(call for call in queue.execute.await_args_list
+                 if "reason', 'explicit_none'" in call.args[0])
+    assert audit.args[2] == TENANT_ID

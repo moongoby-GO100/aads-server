@@ -50,6 +50,26 @@ def test_disabled_flag(monkeypatch):
     lookup.assert_not_awaited()
 
 
+def test_explicit_none_skips_work_item_binding_gate(monkeypatch):
+    from app.core import db_pool, feature_flags
+
+    flag = AsyncMock(return_value=True)
+    lookup = AsyncMock()
+    pool = AsyncMock()
+    monkeypatch.setattr(feature_flags, 'get_flag', flag)
+    monkeypatch.setattr(auto, '_session_candidates', lookup)
+    monkeypatch.setattr(db_pool, 'get_pool', lambda: pool)
+
+    asyncio.run(auto.enforce_submission_binding(
+        job_id='j', project='AADS', instruction='GOAL_LINK: none\n작업',
+        goal_id=None, milestone_id=None, session_id='s', tenant_id='t',
+    ))
+
+    flag.assert_not_awaited()
+    lookup.assert_not_awaited()
+    pool.acquire.assert_not_called()
+
+
 @pytest.mark.parametrize('outside,existing,status', [(False, [], 200), (True, [], 422), (False, ['other'], 409)])
 def test_manual_scope_and_conflict(monkeypatch, outside, existing, status):
     conn = connection()

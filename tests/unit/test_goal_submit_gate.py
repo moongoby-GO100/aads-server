@@ -13,6 +13,7 @@ from app.services.goal_binding import (
     BIND_SOURCE_EXPLICIT_API,
     BIND_SOURCE_EXPLICIT_DIRECTIVE,
     EMPTY_BINDING,
+    has_explicit_no_goal,
     parse_goal_binding,
     resolve_declared_ids,
 )
@@ -99,6 +100,55 @@ def test_pair_may_come_from_submit_arguments(milestones, owned):
 def test_submission_without_goal_context_still_passes(milestones, owned):
     verdict = _eval("목표와 무관한 지시")
     assert verdict.allowed and verdict.goal_id is None and verdict.warning is None
+
+
+@pytest.mark.parametrize("instruction", [
+    "GOAL_LINK: none\n작업",
+    "  goal_link\t:\tNoNe  \n작업",
+    "GOAL_LINK: none\r\n작업\r\n",
+])
+def test_explicit_none_bypasses_session_goal_inference(milestones, owned, monkeypatch, instruction):
+    owned.append({"milestone_id": MS_A, "goal_id": GOAL_A})
+    monkeypatch.setenv(gate.LINK_MISSING_MODE_ENV, "block")
+    verdict = _eval(instruction)
+    assert verdict.allowed and verdict.goal_id is None and verdict.warning is None
+    assert has_explicit_no_goal(instruction)
+
+
+@pytest.mark.parametrize("instruction", [
+    "설명 속 GOAL_LINK: none 문자열",
+    "> GOAL_LINK: none",
+    '"GOAL_LINK: none"',
+    "    GOAL_LINK: none",
+    "```text\nGOAL_LINK: none\n```",
+    "```text\n```python\nGOAL_LINK: none\n```\n```",
+    "example: `\nGOAL_LINK: none\n`",
+    "example: ``\nGOAL_LINK: none\n``",
+])
+def test_quoted_or_code_example_is_not_explicit_none(milestones, owned, monkeypatch, instruction):
+    owned.append({"milestone_id": MS_A, "goal_id": GOAL_A})
+    monkeypatch.setenv(gate.LINK_MISSING_MODE_ENV, "block")
+    verdict = _eval(instruction)
+    assert not verdict.allowed and verdict.code == "goal.link_missing_on_submit"
+    assert not has_explicit_no_goal(instruction)
+
+
+def test_goal_link_uuid_supports_crlf_and_keeps_mismatch_gate(milestones, owned):
+    instruction = f"GOAL_LINK: {GOAL_B}\r\nMILESTONE_ID: {MS_A}\r\n"
+    declared = resolve_declared_ids(instruction)
+    assert (declared.goal_id, declared.milestone_id) == (GOAL_B, MS_A)
+    verdict = _eval(instruction)
+    assert not verdict.allowed and verdict.code == "goal.milestone_goal_mismatch_on_submit"
+
+
+def test_goal_id_and_goal_link_uuid_conflict_is_rejected(milestones, owned):
+    verdict = _eval(f"GOAL_ID: {GOAL_A}\nGOAL_LINK: {GOAL_B}\nMILESTONE_ID: {MS_A}\n")
+    assert not verdict.allowed and verdict.code == "goal.id_conflict_on_submit"
+
+
+def test_explicit_goal_id_takes_precedence_over_explicit_none(milestones, owned):
+    verdict = _eval(f"GOAL_LINK: none\nGOAL_ID: {GOAL_A}\nMILESTONE_ID: {MS_A}\n")
+    assert verdict.allowed and (verdict.goal_id, verdict.milestone_id) == (GOAL_A, MS_A)
 
 
 def test_owner_session_without_goal_id_warns_by_default(milestones, owned, caplog):

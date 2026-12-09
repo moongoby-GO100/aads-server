@@ -30,6 +30,7 @@ from typing import Any, NamedTuple, Optional
 
 from app.services.goal_binding import (
     BIND_SOURCE_EXPLICIT_API,
+    has_explicit_no_goal,
     is_uuid,
     resolve_declared_ids,
 )
@@ -180,6 +181,8 @@ async def evaluate_submit_goal_pair(
     if parse_retry_link(instruction) and not declared.milestone_id:
         return _reject(CODE_RETRY_MILESTONE_MISSING, MSG_RETRY_MILESTONE_MISSING)
     if not declared.goal_id and not declared.milestone_id:
+        if has_explicit_no_goal(instruction):
+            return PairVerdict(True)
         return await _check_declared_missing(
             tenant_id=tenant_id, session_id=session_id, project=project,
         )

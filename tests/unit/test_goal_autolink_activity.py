@@ -209,6 +209,27 @@ def test_session_single_in_progress_milestone_links_with_own_bind_source(world):
     assert world.links[0][4] == BIND_SOURCE_SESSION_SINGLE
 
 
+def test_explicit_none_skips_session_goal_and_records_auditable_reason(world):
+    world.add_goal(GOAL_B)
+    world.add_milestone(MS_B, GOAL_B)
+    world.candidates = [_cand(GOAL_B, MS_B)]
+    result = _autolink(instruction="GOAL_LINK: none\n목표와 연결하지 않는 작업")
+    assert (result.goal_id, result.source, result.reason) == (
+        None, "none", gal.REASON_EXPLICIT_NONE,
+    )
+    assert world.job_updates == [] and world.links == []
+    assert world.log_events and world.log_events[0][2] == gal.REASON_EXPLICIT_NONE
+
+
+def test_explicit_goal_id_takes_precedence_over_explicit_none(world):
+    world.add_goal(GOAL_A)
+    world.add_milestone(MS_A, GOAL_A)
+    result = _autolink(
+        instruction=f"GOAL_LINK: none\nGOAL_ID: {GOAL_A}\nMILESTONE_ID: {MS_A}\n",
+    )
+    assert (result.goal_id, result.milestone_id, result.source) == (GOAL_A, MS_A, "directive")
+
+
 def test_ambiguous_session_candidates_stay_unlinked(world):
     world.add_goal(GOAL_A)
     world.add_goal(GOAL_B)
