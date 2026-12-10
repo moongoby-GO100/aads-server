@@ -1557,7 +1557,7 @@ TOOL_DEFINITIONS: List[Dict] = [
                 },
                 "db_name": {
                     "type": "string",
-                    "description": "DB 이름 (미지정 시 프로젝트 메인 DB). NTV2의 autoda DB 접근 시 사용.",
+                    "description": "DB 이름 (미지정 시 프로젝트 메인 DB). NTV2의 autoda DB 접근 시 사용. GO100 보관 DB: project=GO100, db_name=go100_history.",
                 },
                 "acct_tenant_id": {
                     "type": "string",

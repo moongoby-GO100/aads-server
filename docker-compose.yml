@@ -69,6 +69,9 @@ services:
       - .env
     environment:
       - ENVIRONMENT=production
+      - GO100_HIST_DB_NAME=${GO100_HIST_DB_NAME:-}
+      - GO100_HIST_DB_USER=${GO100_HIST_DB_USER:-}
+      - GO100_HIST_DB_PASSWORD=${GO100_HIST_DB_PASSWORD:-}
       - ACCT_REPO_PATH=${ACCT_REPO_PATH:-}
       - LOG_LEVEL=INFO
       # AI 검수 모델 1회 시도 한도. 기본 45초는 40KB 규모 diff 에서 경계선이라

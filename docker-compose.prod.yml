@@ -101,6 +101,9 @@ services:
       - ${AADS_RUNTIME_ENV_FILE:-.env}
     environment:
       - ENVIRONMENT=production
+      - GO100_HIST_DB_NAME=${GO100_HIST_DB_NAME:-}
+      - GO100_HIST_DB_USER=${GO100_HIST_DB_USER:-}
+      - GO100_HIST_DB_PASSWORD=${GO100_HIST_DB_PASSWORD:-}
       - LOG_LEVEL=INFO
       - DATABASE_URL=postgresql://aads:aads2026secure@aads-postgres:5432/aads
       - OBYS_DATABASE_URL=${OBYS_DATABASE_URL:-}
@@ -221,6 +224,9 @@ services:
       - ${AADS_RUNTIME_ENV_FILE:-.env}
     environment:
       - ENVIRONMENT=production
+      - GO100_HIST_DB_NAME=${GO100_HIST_DB_NAME:-}
+      - GO100_HIST_DB_USER=${GO100_HIST_DB_USER:-}
+      - GO100_HIST_DB_PASSWORD=${GO100_HIST_DB_PASSWORD:-}
       - LOG_LEVEL=INFO
       - DATABASE_URL=postgresql://aads:aads2026secure@aads-postgres:5432/aads
       - TZ=Asia/Seoul

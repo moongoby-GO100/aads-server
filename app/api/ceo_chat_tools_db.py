@@ -46,6 +46,7 @@ _PROJECT_ALIAS = {"KIS": "GO100"}
 _DEFAULT_DB_TYPE: Dict[str, str] = {
     "AADS": "postgresql",  # 내부 DB (Docker postgres)
     "GO100": "postgresql",
+    "GO100_HIST": "postgresql",
     "SF": "mysql",
     "NTV2": "mysql",
     "ACCT": "postgresql",
@@ -98,6 +99,8 @@ def _env_int(names: Tuple[str, ...], default: int) -> int:
 def _get_db_type(project: str) -> str:
     """DB 타입 조회. 별칭 해석 후 환경변수 오버라이드를 적용한다."""
     resolved = _PROJECT_ALIAS.get(project, project)
+    if resolved == "GO100_HIST":
+        return "postgresql"
     return os.getenv(
         f"{resolved.upper()}_DB_TYPE",
         _DEFAULT_DB_TYPE.get(resolved, "postgresql"),
@@ -153,6 +156,15 @@ def _ssh_tunnel_config(
 
 # SSH 터널 필요 프로젝트 (MySQL on cafe24_114)
 _SSH_TUNNEL_PROJECTS: Dict[str, Dict[str, Any]] = {
+    # 보관 DB는 공통 SSH 환경변수로 대상이 바뀌지 않도록 고정한다.
+    "GO100_HIST": {
+        "ssh_host": get_server_host("contabo92"),
+        "ssh_port": get_server_ssh_port("contabo92"),
+        "ssh_user": "root",
+        "ssh_key": "/root/.ssh/id_ed25519",
+        "remote_host": "127.0.0.1",
+        "remote_port": 5432,
+    },
     "SF": _ssh_tunnel_config(
         "SF",
         ssh_host=get_server_host("cafe24_114"),
@@ -261,6 +273,14 @@ def _database_url_endpoint(env_name: str = "DATABASE_URL") -> Optional[Tuple[str
 def _get_project_db_config(project: str) -> Optional[Dict[str, str]]:
     """환경변수에서 프로젝트 DB 접속 정보 조회. 별칭 자동 해석."""
     resolved = _PROJECT_ALIAS.get(project, project)
+    if resolved == "GO100_HIST":
+        database = os.getenv("GO100_HIST_DB_NAME", "")
+        user = os.getenv("GO100_HIST_DB_USER", "")
+        password = os.getenv("GO100_HIST_DB_PASSWORD", "")
+        if database != "go100_history" or not all((user, password)):
+            return None
+        return {"host": "127.0.0.1", "port": "5432", "database": database,
+                "user": user, "password": password, "type": "postgresql"}
     prefix = resolved.upper()
     db_type = _get_db_type(resolved)
     default_host, default_port = _DEFAULT_DB_ENDPOINT.get(
@@ -368,6 +388,8 @@ def validate_query(query: str) -> Optional[str]:
 
     cleaned = re.sub(r"'[^']*'", "", q)
     cleaned = re.sub(r'"[^"]*"', "", cleaned)
+    if "\\" in cleaned:
+        return "역슬래시 명령은 차단됩니다"
     if cleaned.count(";") > 1:
         return "다중 쿼리(세미콜론 2개 이상)는 차단됩니다"
     if ";" in cleaned:
@@ -575,8 +597,7 @@ async def _query_postgresql(
                         "PostgreSQL pool acquire timeout",
                     ) from exc
                 try:
-                    async with conn.transaction():
-                        await conn.execute("SET LOCAL default_transaction_read_only = on")
+                    async with conn.transaction(readonly=True):
                         await conn.execute(
                             "SELECT set_config('statement_timeout', $1, true)",
                             str(max(1, _PROJECT_DB_QUERY_TIMEOUT_SECONDS) * 1000),
@@ -1010,8 +1031,20 @@ async def query_project_database(
         db_type = _get_db_type(resolved)
 
         if db_type == "postgresql":
+            target = project
+            config = _get_project_db_config(project)
+            main_db = config["database"] if config else ""
+            if project == "GO100" and db_name == "go100_history":
+                target = "GO100_HIST"
+                if not _get_project_db_config(target):
+                    return {"error": "GO100_HIST DB 설정 없음 또는 불일치 (DB_NAME=go100_history 및 USER/PASSWORD 필요)"}
+            elif db_name and db_name != main_db:
+                supported = [main_db] if main_db else []
+                if project == "GO100":
+                    supported.append("go100_history")
+                return {"error": f"지원 DB 목록 ({project}): {', '.join(supported) or '설정 없음'}"}
             result_rows = await asyncio.wait_for(
-                _query_postgresql(project, q, tenant_id=scope),
+                _query_postgresql(target, q, tenant_id=scope),
                 timeout=max(1, _PROJECT_DB_QUERY_TIMEOUT_SECONDS + _PG_POOL_ACQUIRE_TIMEOUT_SECONDS + 5),
             )
         else:
@@ -1028,7 +1061,7 @@ async def query_project_database(
             f"db_type={db_type} rows={len(result_rows)} query={q[:80]}"
         )
 
-        return {
+        result = {
             "project": project,
             "db_type": db_type,
             "rows": result_rows,
@@ -1038,6 +1071,9 @@ async def query_project_database(
             "timeout_seconds": _PROJECT_DB_QUERY_TIMEOUT_SECONDS if db_type == "postgresql" else _MYSQL_READ_TIMEOUT_SECONDS,
             "tenant_scope": scope,
         }
+        if db_type == "postgresql" and target == "GO100_HIST":
+            result["database"] = _get_project_db_config(target)["database"]
+        return result
 
     except ProjectDbTimeoutError as e:
         logger.error(
@@ -1102,13 +1138,17 @@ async def query_project_database(
 async def list_project_databases() -> Dict[str, Any]:
     """설정된 프로젝트 DB 목록 및 연결 상태 조회."""
     result = {}
-    for project in _SUPPORTED_PROJECTS:
+    for project in (*_SUPPORTED_PROJECTS, "GO100_HIST"):
         config = _get_project_db_config(project)
         alias = _PROJECT_ALIAS.get(project)
         db_type = _get_db_type(_PROJECT_ALIAS.get(project, project))
+        history_info = {
+            "usage": "project=GO100, db_name=go100_history",
+            "ssh_host": _SSH_TUNNEL_PROJECTS["GO100_HIST"]["ssh_host"],
+        } if project == "GO100_HIST" else {}
 
         if not config or not config["host"]:
-            result[project] = {"status": "not_configured"}
+            result[project] = {"status": "not_configured", **history_info}
             continue
 
         info = {
@@ -1116,6 +1156,7 @@ async def list_project_databases() -> Dict[str, Any]:
             "port": config["port"],
             "database": config["database"],
             "db_type": db_type,
+            **history_info,
         }
         if alias:
             info["alias_of"] = alias
@@ -1300,8 +1341,7 @@ async def query_acct_database(
         return {"error": "ACCT DB 연결 실패 (상세 내용은 서버 로그 참조)"}
 
     try:
-        async with conn.transaction():
-            await conn.execute("SET LOCAL default_transaction_read_only = on")
+        async with conn.transaction(readonly=True):
             await conn.execute(
                 "SELECT set_config('statement_timeout', $1, true)",
                 str(max(1, _PROJECT_DB_QUERY_TIMEOUT_SECONDS) * 1000),

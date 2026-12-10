@@ -66,7 +66,7 @@ class _FakeService:
         self.ensure_work_session_calls.append(work_key)
         if self._ensure_delay:
             await asyncio.sleep(self._ensure_delay)
-        return SimpleNamespace(session_id=f"bb-{work_key}")
+        return SimpleNamespace(session_id=f"bb-{work_key}", endpoint=SimpleNamespace(metadata={}))
 
 
 @pytest.fixture()

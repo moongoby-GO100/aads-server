@@ -1041,7 +1041,7 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
                 },
                 "db_name": {
                     "type": "string",
-                    "description": "DB 이름 (미지정 시 프로젝트 메인 DB 사용). NTV2 V1 DB 조회 시: project=NTV2, db_name=autoda",
+                    "description": "DB 이름 (미지정 시 프로젝트 메인 DB 사용). NTV2 V1: project=NTV2, db_name=autoda. GO100 보관 DB: project=GO100, db_name=go100_history",
                 },
                 "acct_tenant_id": {
                     "type": "string",

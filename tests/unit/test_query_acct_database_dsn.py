@@ -84,3 +84,20 @@ def test_connect_failure_logs_target_without_secrets(monkeypatch, caplog):
 def test_unconfigured_error_mentions_new_variable():
     result = asyncio.run(db.query_acct_database("SELECT 1"))
     assert "ACCT_APP_DATABASE_URL" in result["error"]
+
+
+def test_acct_transaction_is_readonly(monkeypatch):
+    monkeypatch.setenv("ACCT_APP_DATABASE_URL", "postgresql://u:p@localhost/db")
+    class Conn:
+        def transaction(self, **kwargs):
+            assert kwargs == {"readonly": True}
+            return self
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def execute(self, *args): pass
+        async def fetch(self, *args, **kwargs): return []
+        async def close(self): pass
+    async def connect(*args, **kwargs): return Conn()
+    monkeypatch.setitem(sys.modules, "asyncpg", types.SimpleNamespace(connect=connect))
+    result = asyncio.run(db.query_acct_database("SELECT 1", acct_tenant_id="1"))
+    assert result["row_count"] == 0
