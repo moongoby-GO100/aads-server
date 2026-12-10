@@ -19,7 +19,7 @@ def test_remote_runner_sync_script_has_fail_closed_install_flow():
     assert "flock -n 9" in script
     assert 'ssh -n "${SSH_OPTS[@]}" "$host" "$@"' in script
     assert "'.bak.maintenance.'" in script
-    assert 'systemctl restart "$service"' in script
+    assert 'systemctl try-restart "$service"' in script
     assert 'systemctl is-active "$service"' in script
     assert 'os.replace(temporary, target)' in script
     assert 'runner_maintenance_transaction "$1" 30 /run/aads-runner-maintenance runner_apply_bundle "$@"' in script

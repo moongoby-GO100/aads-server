@@ -531,5 +531,6 @@ def test_both_restart_callbacks_verify_started_identity_before_transaction_relea
         text=(ROOT/relative).read_text()
         function_name='runner_apply_bundle' if 'sync_' in relative else 'restart_under_maintenance'
         body=text.split(function_name+'() {',1)[1].split('\n}\n',1)[0]
-        assert body.index('restart-plan')<body.index('systemctl restart')<body.index('restart-verify')
+        command = 'systemctl try-restart' if 'sync_' in relative else 'systemctl restart'
+        assert body.index('restart-plan')<body.index(command)<body.index('restart-verify')
         assert '/run/aads-runner-maintenance' in body

@@ -288,7 +288,7 @@ runner_hold_blocks_start() {
 # change in this one process; there is no SCP/install/restart lease gap.
 runner_apply_bundle() {
     local service="$1" archive="$2" expected="$3" remote_runner="$4" restart="$5"
-    local changed restart_required restart_plan
+    local changed restart_required restart_plan state restart_rc
     read -r changed restart_required < <(AADS_APPLY_RUNNER="$remote_runner" python3 - "$archive" "$expected" "$service" <<'PY_RUNNER_BUNDLE'
 import hashlib
 import json
@@ -391,16 +391,23 @@ PY_RUNNER_BUNDLE
     ) || return 1
     [[ "$changed" =~ ^[01]$ && "$restart_required" =~ ^[01]$ ]] || return 1
     if [[ "$restart" == 1 && "$restart_required" == 1 ]]; then
-        if [[ -e "${AADS_RUNNER_HOLD_FILE:-/var/lib/aads-runner/hold}" || -L "${AADS_RUNNER_HOLD_FILE:-/var/lib/aads-runner/hold}" ]] &&
-           [[ "$(systemctl is-active "$service" 2>/dev/null || true)" != active ]] && runner_hold_blocks_start; then
-            systemctl daemon-reload || return 1
+        state=$(systemctl is-active "$service" 2>/dev/null || true)
+        systemctl daemon-reload || return 1
+        if [[ "$state" != active && "$state" != activating && "$state" != reloading ]]; then
+            printf 'Service remains stopped; files replaced only. Start must be performed by the responsible operator.\n'
             printf 'MAINTENANCE_APPLIED changed=%s restart=deferred_stopped\n' "$changed"
             return 4
         fi
-        systemctl daemon-reload || return 1
         restart_plan=$(runner_maintenance_metadata restart-plan /run/aads-runner-maintenance "$service") || return 1
-        systemctl restart "$service" || return 1
-        systemctl is-active "$service" || return 1
+        restart_rc=0
+        systemctl try-restart "$service" || restart_rc=$?
+        state=$(systemctl is-active "$service" || true)
+        if [[ "$state" == inactive ]]; then
+            printf 'Service remains stopped; files replaced only. Start must be performed by the responsible operator.\n'
+            printf 'MAINTENANCE_APPLIED changed=%s restart=deferred_stopped\n' "$changed"
+            return 4
+        fi
+        [[ "$restart_rc" == 0 && "$state" == active ]] || return 1
         [[ "$(runner_maintenance_metadata restart-verify /run/aads-runner-maintenance "$service" "$restart_plan")" == AWARE ]] || return 1
     fi
     printf 'MAINTENANCE_APPLIED changed=%s restart=%s\n' "$changed" "$restart_required"

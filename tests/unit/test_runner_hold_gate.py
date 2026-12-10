@@ -40,12 +40,11 @@ def test_gate_and_helper(tmp_path):
     assert call('runner_hold_gate.sh', **env).returncode == 0
 
 
-@pytest.mark.parametrize('state,hold_kind,deferred', [
-    ('inactive', 'valid', True), ('inactive', 'absent', False),
-    ('inactive', 'expired', False), ('active', 'valid', False),
-    ('inactive', 'broken', True), ('failed', 'valid', True),
-])
-def test_apply_installs_and_obeys_hold(tmp_path, state, hold_kind, deferred):
+@pytest.mark.parametrize('state', ['active', 'activating', 'reloading', 'inactive', 'failed', '', 'unknown'])
+@pytest.mark.parametrize('hold_kind', ['absent', 'expired', 'valid', 'broken'])
+@pytest.mark.parametrize('drain', [False, True])
+def test_apply_installs_and_obeys_hold(tmp_path, state, hold_kind, drain):
+    deferred = state not in ('active', 'activating', 'reloading')
     hold = tmp_path / 'hold'
     if hold_kind == 'valid': marker(hold)
     if hold_kind == 'expired': marker(hold, '2000-01-01T00:00:00Z')
@@ -59,18 +58,55 @@ def test_apply_installs_and_obeys_hold(tmp_path, state, hold_kind, deferred):
             info = tarfile.TarInfo(name); info.size = len(data)
             tar.addfile(info, io.BytesIO(data))
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    functions = SYNC[SYNC.index('runner_hold_blocks_start() {'):SYNC.index('runner_drain_apply() {')]
+    functions = SYNC[SYNC.index('runner_hold_blocks_start() {'):SYNC.index('make_runner_bundle() {')]
     functions = f'source {SCRIPTS / "runner_hold_gate.sh"}\n' + functions
-    shell = functions + '''\nsystemctl() { printf '%s\\n' "$*" >> "$CALLS"; [[ "$1" != is-active ]] || echo "$STATE"; }\nrunner_maintenance_metadata() { if [[ "$1" == restart-plan ]]; then echo plan; else echo AWARE; fi; }\nrunner_apply_bundle fixture.service "$ARCHIVE" "$DIGEST" "$DEST" 1\n'''
-    env = {**os.environ, 'AADS_RUNNER_HOLD_FILE': str(hold), 'CALLS': str(tmp_path / 'calls'), 'STATE': state, 'ARCHIVE': str(archive), 'DIGEST': digest, 'DEST': str(dest)}
+    shell = functions + '''\nsystemctl() { printf '%s\\n' "$*" >> "$CALLS"; if [[ "$1" == is-active ]]; then if [[ -e "$TRIED" ]]; then echo "${POST_STATE:-active}"; else echo "$STATE"; fi; elif [[ "$1" == try-restart ]]; then touch "$TRIED"; fi; }\nrunner_maintenance_metadata() { if [[ "$1" == restart-plan ]]; then echo plan; else echo AWARE; fi; }\n"$APPLY" fixture.service "$ARCHIVE" "$DIGEST" "$DEST" 1\n'''
+    env = {**os.environ, 'AADS_RUNNER_HOLD_FILE': str(hold), 'CALLS': str(tmp_path / 'calls'), 'TRIED': str(tmp_path / 'tried'), 'APPLY': 'runner_drain_apply' if drain else 'runner_apply_bundle', 'STATE': state, 'ARCHIVE': str(archive), 'DIGEST': digest, 'DEST': str(dest)}
     result = subprocess.run(['bash', '-c', shell], env=env, text=True, capture_output=True)
     assert result.returncode == (4 if deferred else 0), result.stderr
     assert dest.read_bytes() == content
     calls = (tmp_path / 'calls').read_text().splitlines()
-    assert ('restart fixture.service' in calls) is not deferred
+    assert [c for c in calls if c in ('restart fixture.service', 'start fixture.service', 'try-restart fixture.service')] == ([] if deferred else ['try-restart fixture.service'])
     assert 'daemon-reload' in calls
-    assert len([c for c in calls if c.startswith('is-active')]) == (1 if deferred or hold_kind == 'absent' else 2)
+    assert len([c for c in calls if c.startswith('is-active')]) == (1 if deferred else 2)
     assert ('restart=deferred_stopped' in result.stdout) is deferred
+    if deferred:
+        assert 'files replaced only' in result.stdout
+
+
+@pytest.mark.parametrize('post_state,expected_rc', [('inactive', 4), ('failed', 1), ('active', 0)])
+def test_apply_handles_stop_race_and_failed_restart(tmp_path, post_state, expected_rc):
+    _exercise_post_state(tmp_path, post_state, expected_rc)
+
+
+def _exercise_post_state(tmp_path, post_state, expected_rc):
+    dest = tmp_path / 'pipeline-runner.sh'
+    data = b'#!/bin/bash\necho updated\n'
+    row = dict(member='file-0', destination=str(dest), sha256=hashlib.sha256(data).hexdigest(), mode=0o755, restart=True)
+    archive = tmp_path / 'bundle.tar'
+    with tarfile.open(archive, 'w') as tar:
+        for name, content in [('file-0', data), ('manifest.json', json.dumps({'files': [row]}).encode())]:
+            info = tarfile.TarInfo(name); info.size = len(content)
+            tar.addfile(info, io.BytesIO(content))
+    functions = SYNC[SYNC.index('runner_hold_blocks_start() {'):SYNC.index('make_runner_bundle() {')]
+    shell = functions + r'''
+systemctl() {
+    printf '%s\n' "$*" >> "$CALLS"
+    if [[ "$1" == is-active ]]; then
+        if [[ -e "$TRIED" ]]; then echo "$POST_STATE"; else echo active; fi
+    elif [[ "$1" == try-restart ]]; then touch "$TRIED"; fi
+}
+runner_maintenance_metadata() { if [[ "$1" == restart-plan ]]; then echo plan; else echo AWARE; fi; }
+runner_apply_bundle fixture.service "$ARCHIVE" "$DIGEST" "$DEST" 1
+'''
+    env = {**os.environ, 'CALLS': str(tmp_path / 'calls'), 'TRIED': str(tmp_path / 'tried'),
+           'POST_STATE': post_state, 'ARCHIVE': str(archive), 'DIGEST': hashlib.sha256(archive.read_bytes()).hexdigest(), 'DEST': str(dest)}
+    result = subprocess.run(['bash', '-c', shell], env=env, text=True, capture_output=True)
+    assert result.returncode == expected_rc, result.stderr
+    assert dest.read_bytes() == data
+    calls = (tmp_path / 'calls').read_text().splitlines()
+    assert [c for c in calls if c in ('restart fixture.service', 'start fixture.service', 'try-restart fixture.service')] == ['try-restart fixture.service']
+    assert ('restart=deferred_stopped' in result.stdout) == (post_state == 'inactive')
 
 
 def test_drop_in_contract():
