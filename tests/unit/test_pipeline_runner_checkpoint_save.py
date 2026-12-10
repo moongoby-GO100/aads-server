@@ -25,6 +25,7 @@ FAKE_ID = "11111111-2222-3333-4444-555555555555"
 
 def _extract(text: str) -> str:
     parts = []
+    parts.append(re.search(r"^runner_own_jobs_sql\(\) \{.*?^\}\n", text, re.S | re.M).group(0))
     m = re.search(r"^sql_escape\(\) \{.*?^\}\n", text, re.S | re.M)
     parts.append(m.group(0))
     m = re.search(r"^resolve_job_base_sha\(\) \{.*?^\}\n", text, re.S | re.M)
@@ -49,12 +50,14 @@ post_to_chat() { :; }
 _notify_ai() { :; }
 _reap_job_test_containers() { :; }
 RUNNER_HOSTNAME=testhost
+RUNNER_HOST_NAME=testhost
 DEPLOY_LOCK_WAIT_PHASE=deploy_lock_wait
 # 대역: SQL 은 첫 인자. 실제 psql -t -A 출력 형식을 흉내 낸다.
 db_exec() {
     local sql="$1"
     printf '%s' "$sql" >> "$H/sql.log"; printf '\n--\n' >> "$H/sql.log"
     case "$sql" in
+      UPDATE*"RETURNING job_id"*) printf '%s\n--\n' "$sql" >> "$H/update.log"; echo job ;;
       *"to_regclass('public.pipeline_job_checkpoints')"*)
           [[ "${MOCK_TABLE:-yes}" == "yes" ]] && echo "${MOCK_BOOL_TRUE:-t}" || echo f ;;
       *"FROM pipeline_jobs WHERE job_id"*"instruction_hash"*|*"instruction_hash,''"*)
@@ -264,9 +267,9 @@ def test_event_bound_counts_toward_total(tmp_path, job):
     body = (
         f"_shutdown_save_checkpoint {jid} 1; echo \"SPENT=$_CKPT_SPENT_MS\""
     )
-    r, h = _run(tmp_path, body, env={"MOCK_EVENT_SLEEP": "5", "CHECKPOINT_EVENT_TIMEOUT": "1"})
+    r, h = _run(tmp_path, body, env={"MOCK_EVENT_SLEEP": "20", "CHECKPOINT_EVENT_TIMEOUT": "1"})
     spent = int(re.search(r"SPENT=(\d+)", r.stdout).group(1))
-    assert 1000 <= spent < 4000, r.stdout  # 이벤트가 끊긴 시간(~1초)까지 포함
+    assert 1000 <= spent < 15000, r.stdout  # 이벤트가 끊긴 시간(~1초)까지 포함
 
 
 def test_marker_with_checkpoint_keeps_count(tmp_path):

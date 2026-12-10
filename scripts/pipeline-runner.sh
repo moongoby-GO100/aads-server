@@ -7088,7 +7088,7 @@ _claim_queued_job() {
     # 어느 서버가 집었는지 남긴다. runner_pid 는 숫자라 호스트를 구분하지 못한다.
     local claim_result
     if (( fallback_enabled )); then
-        claim_result=$(runner_overflow_db_claim "UPDATE pipeline_jobs${overflow_alias} SET status='claimed', runner_host='${RUNNER_HOST_NAME}', updated_at=NOW(),
+        claim_result=$(runner_overflow_db_claim "UPDATE pipeline_jobs${overflow_alias} SET status='claimed', runner_host='${RUNNER_HOST_NAME}', runner_pid=NULL, updated_at=NOW(),
              error_detail = CASE WHEN starts_with(error_detail, 'waiting_for_go100_dev_runner_host:') THEN NULL ELSE error_detail END
              WHERE job_id = (
                 SELECT p.job_id FROM pipeline_jobs p
@@ -7127,7 +7127,7 @@ _claim_queued_job() {
             printf '%s\n' "$claim_result"
         fi
     else
-        runner_overflow_db_claim "UPDATE pipeline_jobs${overflow_alias} SET status='claimed', runner_host='${RUNNER_HOST_NAME}', updated_at=NOW(),
+        runner_overflow_db_claim "UPDATE pipeline_jobs${overflow_alias} SET status='claimed', runner_host='${RUNNER_HOST_NAME}', runner_pid=NULL, updated_at=NOW(),
              error_detail = CASE WHEN starts_with(error_detail, 'waiting_for_go100_dev_runner_host:') THEN NULL ELSE error_detail END
              WHERE job_id = (
                 SELECT p.job_id FROM pipeline_jobs p
@@ -12305,9 +12305,9 @@ runner_recover_dead_workers() {
         COALESCE(chat_session_id::text,''), status,
         (status='claimed' AND started_at IS NULL AND updated_at < NOW()-INTERVAL '10 minutes')::text
         FROM pipeline_jobs WHERE status IN ('running','claimed')
-          AND runner_host=$(sql_escape "$RUNNER_HOSTNAME") $filter;" 2>/dev/null) || return 0
+          AND runner_host=$(sql_escape "$RUNNER_HOST_NAME") $filter;" 2>/dev/null) || return 0
     while IFS=$'\x1e' read -r jid pid host project session status unstarted; do
-        [[ "$jid" =~ ^[A-Za-z0-9_-]+$ && "$host" == "$RUNNER_HOSTNAME" ]] || continue
+        [[ "$jid" =~ ^[A-Za-z0-9_-]+$ && "$host" == "$RUNNER_HOST_NAME" ]] || continue
         [[ "$pid" =~ ^[1-9][0-9]*$ ]] || continue
         # A live PID wins even for an old, unstarted claim.
         runner_worker_dead "$pid" || continue
@@ -12320,7 +12320,7 @@ runner_recover_dead_workers() {
             review_feedback=COALESCE(review_feedback,'') || E'\n[Runner 워커 소멸 복구] ${reason}',
             completed_at=NOW(), updated_at=NOW()
             WHERE job_id='${jid}' AND status='${status}'
-              AND runner_host=$(sql_escape "$RUNNER_HOSTNAME") AND runner_pid=${pid}
+              AND runner_host=$(sql_escape "$RUNNER_HOST_NAME") AND runner_pid=${pid}
             RETURNING job_id;" 2>/dev/null) || continue
         [[ -n "$hit" ]] || continue
         log "RECOVERED dead worker job=$jid pid=$pid reason=$reason"
@@ -13021,14 +13021,50 @@ _shutdown_finalize_job() {
     # approved 클레임이 배포만 다시 시도한다 (AADS-LLM-M6-DEPLOY-REGRESSION-GUARD).
     db_update "UPDATE pipeline_jobs SET status='approved', phase='approved', updated_at=NOW()
                WHERE job_id=$(sql_escape "$_jid") AND status='queued' AND phase='${DEPLOY_LOCK_WAIT_PHASE}';" || true
-    local _marks
-    _marks=$(db_exec "SELECT (length(COALESCE(review_feedback,'')) - length(replace(COALESCE(review_feedback,''), $(sql_escape "$SHUTDOWN_REQUEUE_MARK"), ''))) / ${#SHUTDOWN_REQUEUE_MARK} FROM pipeline_jobs WHERE job_id=$(sql_escape "$_jid");" 2>/dev/null | tr -d '[:space:]')
+    local _marks _hit
+    if _marks=$(db_exec "SELECT (length(COALESCE(review_feedback,'')) - length(replace(COALESCE(review_feedback,''), $(sql_escape "$SHUTDOWN_REQUEUE_MARK"), ''))) / ${#SHUTDOWN_REQUEUE_MARK} FROM pipeline_jobs WHERE job_id=$(sql_escape "$_jid") AND status IN ('running','claimed') $(runner_own_jobs_sql);" 2>/dev/null); then
+        if [[ -z "$_marks" ]]; then
+            log "  Shutdown skipped $_jid (not owned or no longer running)"
+            return 0
+        fi
+    else
+        # 조회 장애는 소유권 불일치가 아니다. 조건부 UPDATE를 시도한다.
+        log "  Shutdown ownership lookup failed for $_jid; attempting fenced update"
+        # 한도 계산도 UPDATE 안에서 수행해 일시적 조회 실패가 재시도 한도를 우회하지 않게 한다.
+        local _over_limit="((length(COALESCE(review_feedback,'')) - length(replace(COALESCE(review_feedback,''), $(sql_escape "$SHUTDOWN_REQUEUE_MARK"), ''))) / ${#SHUTDOWN_REQUEUE_MARK} >= ${SHUTDOWN_REQUEUE_MAX})"
+        _hit=$(db_exec "UPDATE pipeline_jobs SET
+            status=CASE WHEN ${_over_limit} THEN 'error' ELSE 'queued' END,
+            phase=CASE WHEN ${_over_limit} THEN 'error' ELSE 'queued' END,
+            runner_pid=NULL, started_at=CASE WHEN ${_over_limit} THEN started_at ELSE NULL END,
+            completed_at=CASE WHEN ${_over_limit} THEN NOW() ELSE NULL END,
+            error_detail=CASE WHEN ${_over_limit} THEN 'runner_shutdown' ELSE NULL END,
+            review_feedback=COALESCE(review_feedback,'') || CASE WHEN ${_over_limit}
+                THEN E'\n[Runner 종료로 중단] 자동 재큐잉 한도 초과'
+                ELSE E'\n${SHUTDOWN_REQUEUE_MARK} 러너 종료로 중단되어 자동 재큐잉' END,
+            updated_at=NOW() WHERE job_id=$(sql_escape "$_jid") AND status IN ('running','claimed') $(runner_own_jobs_sql)
+            RETURNING status;" 2>/dev/null) || { log "  Shutdown update failed for $_jid"; return 0; }
+        case "$_hit" in
+            error)
+                record_runner_event "$_jid" "job_terminal" "error" "error" "" "" "" "" "{\"error_detail\":\"runner_shutdown\"}"
+                log "  Marked $_jid as error (runner shutdown, requeue limit ${SHUTDOWN_REQUEUE_MAX})"
+                [[ "$_quiet" == "quiet" ]] || post_to_chat "$_sid" "🔴 [Pipeline Runner] 러너 종료로 작업 중단(자동 재큐잉 한도 초과): $_jid"
+                _notify_ai "$_jid" ;;
+            queued)
+                record_runner_event "$_jid" "job_requeued" "queued" "queued" "" "" "" "" "{\"error_detail\":\"runner_shutdown_requeued\"}"
+                log "  Requeued $_jid (runner shutdown)"
+                [[ "$_quiet" == "quiet" ]] || post_to_chat "$_sid" "🔄 [Pipeline Runner] 러너 종료로 중단 → 자동 재큐잉: $_jid" ;;
+            *) log "  Shutdown skipped $_jid (not owned or no longer running)" ;;
+        esac
+        return 0
+    fi
+    _marks="${_marks//[[:space:]]/}"
     [[ "$_marks" =~ ^[0-9]+$ ]] || _marks=0
     if (( _marks >= SHUTDOWN_REQUEUE_MAX )); then
-        db_update "UPDATE pipeline_jobs SET status='error', phase='error',
+        _hit=$(db_exec "UPDATE pipeline_jobs SET status='error', phase='error', runner_pid=NULL,
                    error_detail='runner_shutdown',
                    review_feedback=COALESCE(review_feedback,'') || E'\n[Runner 종료로 중단] 자동 재큐잉 한도 초과',
-                   completed_at=NOW(), updated_at=NOW() WHERE job_id=$(sql_escape "$_jid") AND status IN ('running','claimed');" || true
+                   completed_at=NOW(), updated_at=NOW() WHERE job_id=$(sql_escape "$_jid") AND status IN ('running','claimed') $(runner_own_jobs_sql) RETURNING job_id;" 2>/dev/null) || { log "  Shutdown update failed for $_jid"; return 0; }
+        [[ -n "$_hit" ]] || { log "  Shutdown skipped $_jid (not owned or no longer running)"; return 0; }
         record_runner_event "$_jid" "job_terminal" "error" "error" "" "" "" "" "{\"error_detail\":\"runner_shutdown\"}"
         log "  Marked $_jid as error (runner shutdown, requeue limit ${SHUTDOWN_REQUEUE_MAX})"
         [[ "$_quiet" == "quiet" ]] || post_to_chat "$_sid" "🔴 [Pipeline Runner] 러너 종료로 작업 중단(자동 재큐잉 한도 초과): $_jid"
@@ -13036,13 +13072,16 @@ _shutdown_finalize_job() {
         return 0
     fi
     # 재대기 직전 작업 폴더 진행분을 저장한다(실패·시간 초과여도 재대기는 그대로 진행).
+    # 조회에 성공한 소유 작업만 체크포인트를 저장한다.
+    _CKPT_LAST_ID=""
     _shutdown_save_checkpoint "$_jid" "$(( _marks + 1 ))" || true
     local _ckpt_note=""
     [[ -n "$_CKPT_LAST_ID" ]] && _ckpt_note=" checkpoint=${_CKPT_LAST_ID}"
-    db_update "UPDATE pipeline_jobs SET status='queued', phase='queued',
+    _hit=$(db_exec "UPDATE pipeline_jobs SET status='queued', phase='queued', runner_pid=NULL,
                started_at=NULL, completed_at=NULL, error_detail=NULL,
                review_feedback=COALESCE(review_feedback,'') || E'\n${SHUTDOWN_REQUEUE_MARK}${_ckpt_note} 러너 종료로 중단되어 자동 재큐잉',
-               updated_at=NOW() WHERE job_id=$(sql_escape "$_jid") AND status IN ('running','claimed');" || true
+               updated_at=NOW() WHERE job_id=$(sql_escape "$_jid") AND status IN ('running','claimed') $(runner_own_jobs_sql) RETURNING job_id;" 2>/dev/null) || { log "  Shutdown update failed for $_jid"; return 0; }
+    [[ -n "$_hit" ]] || { log "  Shutdown skipped $_jid (not owned or no longer running)"; return 0; }
     record_runner_event "$_jid" "job_requeued" "queued" "queued" "" "" "" "" "{\"error_detail\":\"runner_shutdown_requeued\"}"
     log "  Requeued $_jid (runner shutdown)"
     [[ "$_quiet" == "quiet" ]] || post_to_chat "$_sid" "🔄 [Pipeline Runner] 러너 종료로 중단 → 자동 재큐잉: $_jid"

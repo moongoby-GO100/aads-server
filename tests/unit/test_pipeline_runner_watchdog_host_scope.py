@@ -67,7 +67,8 @@ runner_record_slot_wait ''
 
 def test_dead_worker_recovery_is_fenced_and_notifies_only_updated_jobs():
     output = _run_helpers(r'''
-RUNNER_HOSTNAME=here
+RUNNER_HOST_NAME=here
+RUNNER_HOSTNAME=different
 sql_escape() { printf "'%s'" "$1"; }
 db_exec() {
     if [[ "$1" == SELECT* ]]; then

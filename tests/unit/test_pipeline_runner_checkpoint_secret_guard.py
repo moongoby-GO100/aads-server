@@ -33,6 +33,7 @@ NO_GITLEAKS = {"CHECKPOINT_GITLEAKS_BIN": "gitleaks-not-installed-for-test"}
 
 def _extract(text: str) -> str:
     parts = []
+    parts.append(re.search(r"^runner_own_jobs_sql\(\) \{.*?^\}\n", text, re.S | re.M).group(0))
     for pat in (
         r"^sql_escape\(\) \{.*?^\}\n",
         r"^resolve_job_base_sha\(\) \{.*?^\}\n",
@@ -54,11 +55,13 @@ post_to_chat() { :; }
 _notify_ai() { :; }
 _reap_job_test_containers() { :; }
 RUNNER_HOSTNAME=testhost
+RUNNER_HOST_NAME=testhost
 DEPLOY_LOCK_WAIT_PHASE=deploy_lock_wait
 db_exec() {
     local sql="$1"
     printf '%s' "$sql" >> "$H/sql.log"; printf '\n--\n' >> "$H/sql.log"
     case "$sql" in
+      UPDATE*"RETURNING job_id"*) printf '%s\n--\n' "$sql" >> "$H/update.log"; echo job ;;
       *"to_regclass('public.pipeline_job_checkpoints')"*) echo t ;;
       *"FROM pipeline_jobs WHERE job_id"*"instruction_hash"*|*"instruction_hash,''"*)
           printf 'ihash123\x1emodel-x\n' ;;
