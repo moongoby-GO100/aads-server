@@ -9,10 +9,14 @@
 # 호출: contabo116 의 agy_token_watch.sh 가 ssh 로 세 서버에서 실행한다.
 set -uo pipefail
 export PATH=/root/.local/bin:/usr/local/bin:/usr/bin:/bin
-TOK=/root/.gemini/antigravity-cli/antigravity-oauth-token
-LOG=/var/log/agy_token_keepalive.log
+TOK=${AGY_KEEPALIVE_TOKEN_FILE:-/root/.gemini/antigravity-cli/antigravity-oauth-token}
+LOG=${AGY_KEEPALIVE_LOG_FILE:-/var/log/agy_token_keepalive.log}
+LOCK=${AGY_KEEPALIVE_LOCK_FILE:-/var/lock/agy_token_keepalive.lock}
+AGY_BIN=${AGY_KEEPALIVE_AGY_BIN:-agy}
+DF_BIN=${AGY_KEEPALIVE_DF_BIN:-df}
+AGY_LOG_DIR=${AGY_KEEPALIVE_LOG_DIR:-/root/.gemini/antigravity-cli/log}
 log(){ printf '[%s] %s\n' "$(TZ=Asia/Seoul date '+%F %T KST')" "$*" >>"$LOG"; }
-exec 9>/var/lock/agy_token_keepalive.lock
+exec 9>"$LOCK"
 flock -n 9 || { log "skip: 실행 중"; echo "SKIP"; exit 0; }
 remaining(){ python3 - "$TOK" <<'PY' 2>/dev/null || echo -999999
 import json,sys,datetime,re
@@ -24,11 +28,30 @@ PY
 }
 if [ ! -f "$TOK" ]; then log "FAIL 토큰 파일 없음 — agy 재로그인 필요"; echo "FAIL no_token"; exit 2; fi
 before=$(remaining)
+# agy 는 소문자 true 만 인식한다(1 은 무시됨).
+min_free=${AGY_KEEPALIVE_UPDATE_MIN_FREE_MB:-10240}
+[[ "$min_free" =~ ^[0-9]+$ ]] || min_free=10240
+agy_fs_path=/
+[ -d /root/.local/bin ] && agy_fs_path=/root/.local/bin
+free_mb=$("$DF_BIN" -Pm "$agy_fs_path" 2>/dev/null | awk 'END { if (NR > 1 && $4 ~ /^[0-9]+$/) print $4 }')
+update_off=0
+if ! [[ "$free_mb" =~ ^[0-9]+$ ]] || [ "$free_mb" -lt "$min_free" ]; then
+  update_off=1
+fi
 W=$(mktemp -d /tmp/agy-keepalive.XXXXXX)
-(cd "$W" && timeout -k 10 150 agy models >/dev/null 2>&1); rc=$?
+(cd "$W" && if [ "$update_off" -eq 1 ]; then
+  AGY_CLI_DISABLE_AUTO_UPDATE=true timeout -k 10 150 "$AGY_BIN" models >/dev/null 2>&1
+else
+  env -u AGY_CLI_DISABLE_AUTO_UPDATE timeout -k 10 150 "$AGY_BIN" models >/dev/null 2>&1
+fi); rc=$?
 rm -rf "$W"
 # agy 는 실행마다 log/cli-*.log 를 새로 만든다(cafe24_114 2026-10-12 4,953개 66MB). 7일 지난 것만 지운다.
-find /root/.gemini/antigravity-cli/log -maxdepth 1 -name "cli-*.log" -mtime +7 -delete 2>/dev/null
+[ -d "$AGY_LOG_DIR" ] && find "$AGY_LOG_DIR" -maxdepth 1 -name "cli-*.log" -mtime +7 -delete 2>/dev/null
 after=$(remaining)
-if [ "$after" -gt 0 ]; then log "OK rc=$rc 남은시간 ${before}s -> ${after}s"; echo "OK ${after}s"; exit 0; fi
-log "FAIL rc=$rc 남은시간 ${before}s -> ${after}s — 자동 갱신 실패, agy 재로그인 필요"; echo "FAIL rc=$rc ${after}s"; exit 2
+update_suffix=
+if [ "$update_off" -eq 1 ]; then
+  [ -n "$free_mb" ] || free_mb=unknown
+  update_suffix=" update=off(free=${free_mb}MB)"
+fi
+if [ "$after" -gt 0 ]; then log "OK rc=$rc 남은시간 ${before}s -> ${after}s${update_suffix}"; echo "OK ${after}s"; exit 0; fi
+log "FAIL rc=$rc 남은시간 ${before}s -> ${after}s — 자동 갱신 실패, agy 재로그인 필요${update_suffix}"; echo "FAIL rc=$rc ${after}s"; exit 2
