@@ -45,7 +45,7 @@
     <a href="/static/apps/obys/signup.html">사업자 회원가입</a>
   </div>
 </main>
-<script src="/static/apps/obys/modules/login-route.js"></script>
+<script src="/static/apps/obys/modules/login-route.js?v=20261211-u2b"></script>
 <script src="/static/apps/obys/modules/account-recovery.js"></script>
 <script>
 (function () {
@@ -111,8 +111,15 @@
 
   // 이동. 권한을 확인하지 못했으면(목적지 "") 이동하지 않고 false 를 돌려준다.
   function go(session, isAdmin) {
-    var target = Route.destinationAfterLogin(session, redirect, isAdmin);
+    var savedReturn = null;
+    try { savedReturn = Route.parseLoginReturn(sessionStorage.getItem(Route.RETURN_KEY)); } catch (_error) {}
+    var target = Route.destinationAfterLogin(session, redirect, isAdmin, savedReturn && savedReturn.hash);
     if (!target) return false;
+    try {
+      sessionStorage.removeItem(Route.RETURN_KEY);
+      sessionStorage.removeItem(Route.NOTICE_KEY);
+      if (savedReturn && savedReturn.saved && target === Route.ADMIN_PATH + savedReturn.hash) sessionStorage.setItem(Route.NOTICE_KEY, JSON.stringify(savedReturn));
+    } catch (_error) {}
     window.location.replace(target);
     return true;
   }

@@ -27,14 +27,30 @@
     return Boolean(session) && employee && permissions.can_manage_onboarding !== true;
   }
 
+  var RETURN_KEY = "obys_v41_login_return";
+  var NOTICE_KEY = "obys_v41_login_return_notice";
+
+  function validReturnHash(hash) {
+    return typeof hash === "string" && /^#[a-z0-9-]{1,64}$/.test(hash) ? hash : "";
+  }
+
+  function parseLoginReturn(raw, now) {
+    try {
+      var value = JSON.parse(raw);
+      var age = (now === undefined ? Date.now() : now) - value.savedAt;
+      if (!value || !validReturnHash(value.hash) || typeof value.savedAt !== "number" || !Number.isFinite(age) || age < 0 || age > 30 * 60 * 1000 || typeof value.saved !== "boolean") return null;
+      return { hash: value.hash, savedAt: value.savedAt, saved: value.saved };
+    } catch (_error) { return null; }
+  }
+
   // 로그인 직후 이동할 곳. 서버가 관리자로 확인한 로그인(isAdmin=true)만 /session 없이 관리자 화면으로 간다.
   // 그 외에 /session 확인이 실패해 session 이 없으면 "" 를 돌려준다 — 호출자는 이동하지 말고 오류를 보여야 한다
   // (권한을 모르는 직원을 관리자 화면에 넣지 않는다).
-  function destinationAfterLogin(session, redirect, isAdmin) {
+  function destinationAfterLogin(session, redirect, isAdmin, returnHash) {
     if (!session && isAdmin !== true) return "";
     var safe = safeRedirectPath(redirect);
     if (safe) return safe;
-    return session && isEmployeeSession(session) ? EMPLOYEE_PATH : ADMIN_PATH + "#home";
+    return session && isEmployeeSession(session) ? EMPLOYEE_PATH : ADMIN_PATH + (validReturnHash(returnHash) || "#home");
   }
 
   function loginUrl(redirect) {
@@ -43,6 +59,10 @@
   }
 
   var api = {
+    RETURN_KEY: RETURN_KEY,
+    NOTICE_KEY: NOTICE_KEY,
+    validReturnHash: validReturnHash,
+    parseLoginReturn: parseLoginReturn,
     ADMIN_PATH: ADMIN_PATH,
     EMPLOYEE_PATH: EMPLOYEE_PATH,
     LOGIN_PATH: LOGIN_PATH,

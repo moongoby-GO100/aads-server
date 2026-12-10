@@ -479,5 +479,5 @@ def test_render_page_dispatches_moved_screens_before_generic_tables():
     for key in ("businessId:state.businessId", "role:state.readRole", "financeApi:financeApiV41", "goRoute:goRouteV41", "onExpired:clearAuthAndOpenLogin"):
         assert key in ctx
     assert 'if(!Object.hasOwn(configs,route)&&!extraRouteV41(route)){recoverRouteV41();return}' in ADMIN
-    assert 'routeFromHashV41();startWorkspaceV41().catch(handleStartupError);' in ADMIN
+    assert 'routeFromHashV41();startWorkspaceV41().then(()=>{if(!loginRedirectingV41)showLoginReturnNoticeV41()}).catch(handleStartupError);' in ADMIN
     assert "if(configs[state.route]?.register)openRegisterV41();" in ADMIN
