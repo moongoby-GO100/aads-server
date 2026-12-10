@@ -525,6 +525,7 @@ SELECT g.id::text AS goal_id, m.id::text AS milestone_id, m.title,
        (SELECT count(*) FROM goal_task_links l
         WHERE l.goal_id=g.id AND l.milestone_id=m.id AND l.tenant_id=g.tenant_id
           AND l.superseded_by IS NULL
+          AND COALESCE(l.link_state, 'active') = 'active'
           AND lower(trim(l.status)) = ANY($1::text[])) AS failed_links,
        (SELECT max(q2.created_at) FROM chat_deferred_reactions q2
         WHERE q2.session_id=s.id

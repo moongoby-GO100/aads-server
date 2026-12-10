@@ -97,6 +97,15 @@ def test_candidate_pause_recent_links_and_24h_fences():
         assert part in sql
 
 
+def test_failed_link_count_includes_only_active_unsuperseded_links():
+    sql = goal_report.BLOCKED_TRIAGE_CANDIDATES_SQL
+    start = sql.index('(SELECT count(*) FROM goal_task_links l')
+    end = sql.index(') AS failed_links', start)
+    failed_links_query = sql[start:end]
+    assert 'l.superseded_by IS NULL' in failed_links_query
+    assert "COALESCE(l.link_state, 'active') = 'active'" in failed_links_query
+
+
 @pytest.mark.asyncio
 async def test_remaining_daily_budget_and_override(monkeypatch):
     _, enqueue = setup(monkeypatch, [row(str(i)) for i in range(4)], used=2)
