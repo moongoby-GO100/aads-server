@@ -32,6 +32,7 @@ Nothing here prints token values; stdout is never used.
 """
 import argparse
 import contextlib
+import datetime
 import fcntl
 import hashlib
 import json
@@ -138,16 +139,56 @@ def atomic_write(dest, data):
             os.unlink(temporary)
 
 
+def _record_lock_metric(lock_path, slot, command, event, hold_id, wait_ms, hold_ms, taken, over_limit=False):
+    """Append one best-effort record without a separate serialization lock."""
+    record = {
+        "timestamp": datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).isoformat(),
+        "slot": slot if isinstance(slot, str) and slot.isascii() and slot.isdigit() else "unknown",
+        "command": command if command in ("prepare", "watch") else "unknown",
+        "event": event, "hold_id": hold_id, "wait_ms": wait_ms, "hold_ms": hold_ms, "taken": taken,
+    }
+    if over_limit:
+        record["over_limit"] = True
+    data = (json.dumps(record, separators=(",", ":")) + "\n").encode("utf-8")
+    fd = os.open(lock_path + ".metrics.jsonl", os.O_CREAT | os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+
+
+def _rotate_lock_metrics(lock_path):
+    """Rotate oversized metrics without blocking ordinary appends."""
+    path = lock_path + ".metrics.jsonl"
+    guard = os.open(path + ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(guard, 0o600)
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            os.fchmod(fd, 0o600)
+            if os.fstat(fd).st_size >= 1024 * 1024:
+                os.replace(path, path + ".1")
+        finally:
+            os.close(fd)
+    finally:
+        os.close(guard)
+
+
 @contextlib.contextmanager
-def exclusive_lock(lock_path, wait_sec):
-    """Yield True when the lock was taken within wait_sec, else False."""
+def exclusive_lock(lock_path, wait_sec, slot="unknown", command="unknown"):
+    """Yield lock ownership; an unmatched acquired is active or forcibly terminated,
+    and must not be counted as an over-limit or zero-duration completed hold.
+    """
     os.makedirs(os.path.dirname(os.path.abspath(lock_path)), exist_ok=True)
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     taken = False
     try:
         with contextlib.suppress(OSError):
             os.fchmod(fd, 0o600)
-        deadline = time.monotonic() + max(0.0, wait_sec)
+        started = time.monotonic()
+        deadline = started + max(0.0, wait_sec)
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -157,12 +198,30 @@ def exclusive_lock(lock_path, wait_sec):
                 if time.monotonic() >= deadline:
                     break
                 time.sleep(0.05)
+        acquired = time.monotonic()
+        wait_ms = max(0, int((acquired - started) * 1000))
+        hold_id = None
+        with contextlib.suppress(Exception):
+            hold_id = uuid.uuid4().hex if taken else None
+            _record_lock_metric(lock_path, slot, command, "acquired" if taken else "timeout",
+                                hold_id, wait_ms, None if taken else 0, taken)
         yield taken
     finally:
+        finished = time.monotonic() if taken else None
         if taken:
             with contextlib.suppress(OSError):
                 fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
+        if taken and "acquired" in locals():
+            hold_ms = max(0, int((finished - acquired) * 1000))
+            over_limit = finished - acquired > 300
+            if over_limit:
+                with contextlib.suppress(Exception):
+                    sys.stderr.write("credential lock held over 300 seconds\n")
+            with contextlib.suppress(Exception):
+                _record_lock_metric(lock_path, slot, command, "released", hold_id, wait_ms, hold_ms, True, over_limit)
+        with contextlib.suppress(Exception):
+            _rotate_lock_metrics(lock_path)
 
 
 def commit(cred_path, candidate_raw, base_fingerprint, now=None):
@@ -604,7 +663,7 @@ def cmd_prepare(args):
     if not args.force and not first.needs_refresh(args.window):
         return 0 if _write_snapshot(args, first) else _credential_failure(args.slot, first)
 
-    with exclusive_lock(args.lock, args.lock_wait) as taken:
+    with exclusive_lock(args.lock, args.lock_wait, args.slot, "prepare") as taken:
         if not taken:
             sys.stderr.write(
                 "oauth_slot_busy: slot%s credential renewal in progress (waited %ss)\n"
@@ -662,7 +721,7 @@ def watch_tick(args, state):
     if not current.valid:
         return
     if current.needs_refresh(args.window):
-        with exclusive_lock(args.lock, args.lock_wait) as taken:
+        with exclusive_lock(args.lock, args.lock_wait, args.slot, "watch") as taken:
             if taken:
                 fresh = read_status(args.cred)
                 if fresh.valid and fresh.needs_refresh(args.window):
