@@ -1,13 +1,14 @@
 """JWT 인증 API 라우터 — SaaS 회원가입 + 로그인"""
-from fastapi import APIRouter, Depends, HTTPException, Header, Query, Request
+import logging
+from typing import Annotated, Optional
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field, field_validator
-from typing import Optional
-import logging
 
 import app.auth as auth_module
-from app.services import obys_account_recovery as recovery
 from app.auth import TenantRole, get_current_user, require_tenant_role
+from app.services import obys_account_recovery as recovery
 from app.services.tenant_usage_limits import get_tenant_usage_summary
 
 router = APIRouter()
@@ -147,6 +148,18 @@ def _tenant_id(context: dict) -> str:
 def _assert_path_tenant(context: dict, tenant_id: str) -> None:
     if _tenant_id(context) != str(tenant_id):
         raise HTTPException(status_code=403, detail="Tenant access denied")
+
+
+@router.api_route("/auth/nginx", methods=["GET", "HEAD"], status_code=204)
+async def nginx_auth_gate(_: Annotated[dict, Depends(get_current_user)]) -> Response:
+    """Authenticate cookie-backed nginx ``auth_request`` subrequests.
+
+    The protected static locations pass only the ``aads_token`` cookie to this
+    endpoint.  ``get_current_user`` therefore keeps the normal JWT expiry,
+    session-version, tenant and membership checks in one place.  nginx uses
+    only the response status and never exposes this response body.
+    """
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 
 @router.post("/auth/register", response_model=AuthResponse)
