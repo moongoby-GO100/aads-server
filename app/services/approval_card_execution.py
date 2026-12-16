@@ -249,7 +249,7 @@ _START_ATTEMPT = f"""
 _FINISH = f"""
     UPDATE agent_permission_requests
     SET approval_scope = jsonb_set(approval_scope, '{{approval_execution}}',
-        (approval_scope->'approval_execution' - 'lease_token') || $3::jsonb
+        ((approval_scope->'approval_execution') - 'lease_token') || $3::jsonb
         || jsonb_build_object('lease_expires_at', clock_timestamp() + interval '1 minute')),
         updated_at = now()
     WHERE {_LEASE_OWNER}

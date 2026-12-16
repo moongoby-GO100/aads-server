@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -547,3 +549,20 @@ async def test_failed_todo_stores_reason(monkeypatch):
     assert save.await_args.kwargs["status"] == "failed"
     assert save.await_args.kwargs["source"] == "approved_card"
     assert save.await_args.kwargs["metadata"]["reason"] == "permission changed"
+
+
+# PostgreSQL 은 `a->'k' - 'x'` 를 `a->('k' - 'x')` 로 묶지 않고 연산자 모호성 오류를 낸다
+# (operator is not unique: unknown - unknown). 반드시 `(a->'k') - 'x'` 로 묶어야 한다.
+_BARE_JSON_MINUS = re.compile(r"->>?\s*'[^'\n]*'\s*-\s*['$]")
+
+
+def test_jsonb_minus_after_arrow_is_parenthesized_in_sql():
+    source = Path(execution.__file__).read_text(encoding="utf-8")
+    assert _BARE_JSON_MINUS.search(source) is None
+    assert "((approval_scope->'approval_execution') - 'lease_token')" in execution._FINISH
+
+
+def test_bare_jsonb_minus_detector_flags_unparenthesized_form():
+    assert _BARE_JSON_MINUS.search("approval_scope->'approval_execution' - 'lease_token'")
+    assert _BARE_JSON_MINUS.search("approval_scope->>'approval_execution' - $3")
+    assert _BARE_JSON_MINUS.search("(approval_scope->'approval_execution') - 'lease_token'") is None
