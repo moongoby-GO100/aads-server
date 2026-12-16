@@ -16,7 +16,9 @@ import json
 
 import pytest
 
+from app.core import credential_vault as cv
 from app.services import agent_vault_service as svc
+from app.services import browser_observation_safety as safety
 from app.services import browser_login_autosave as als
 
 TENANT = "0f9d4f2a-1111-4222-8333-444455556666"
@@ -34,9 +36,13 @@ class _Page:
         self._attrs = attrs or {}
         self.fills: list[tuple[str, str]] = []
         self._fail_with = fail_with
+        self.account_state = {"login": True, "mismatch": False, "account": True}
 
     async def eval_on_selector(self, selector, script):
         return self._attrs.get(selector, {})
+
+    async def evaluate(self, script, expected=None):
+        return self.account_state
 
     async def fill(self, selector, value, timeout=None):
         if self._fail_with:
@@ -60,6 +66,10 @@ def env(monkeypatch):
         "on_fill": [],
         "by_id_calls": [],
         "for_url_calls": [],
+        "e2e": None,
+        "e2e_calls": [],
+        "e2e_used": [],
+        "real_on_fill": als.on_fill,
     }
 
     class _Ctx:
@@ -87,6 +97,24 @@ def env(monkeypatch):
     async def on_fill(page, selector, value, **kw):
         state["on_fill"].append((selector, value, kw))
 
+    async def e2e_get(credential_id, include_secrets=True, tenant_id=None, require_active=False):
+        state["e2e_calls"].append({
+            "credential_id": credential_id, "tenant_id": tenant_id,
+            "require_active": require_active, "include_secrets": include_secrets,
+        })
+        row = state["e2e"]
+        if not row or row["tenant_id"] != tenant_id or row["id"] != str(credential_id):
+            return None
+        if require_active and row.get("is_active") is False:
+            return None
+        return dict(row)
+
+    async def e2e_used(**kw):
+        state["e2e_used"].append(kw)
+        return True
+
+    monkeypatch.setattr(cv, "get_credential", e2e_get)
+    monkeypatch.setattr(tools, "_mark_e2e_credential_used", e2e_used)
     monkeypatch.setattr(tools, "_acquire_pw_context", acquire)
     monkeypatch.setattr(svc, "get_agent_credential_for_url", for_url)
     monkeypatch.setattr(svc, "get_agent_credential_by_id", by_id)
@@ -242,6 +270,256 @@ async def test_fill_exception_message_does_not_leak_secret(env):
     out = await _fill(env, "#pw", "{{vault:password}}")
     assert out.startswith("[ERROR] 입력 실패")
     assert SECRET not in out
+
+
+# ── e2e_credentials 폴백 (credential_id 명시 시에만) ─────────────────
+
+def _e2e(**over):
+    base = {
+        "id": CRED_ID, "tenant_id": TENANT, "login_url": f"{ORIGIN}/login", "is_active": True,
+        "username": USER, "password": SECRET, "service": "shop", "vault_source": "e2e",
+    }
+    base.update(over)
+    return base
+
+
+async def test_e2e_explicit_id_fills_and_binds_work_key(env):
+    env["e2e"] = _e2e()
+    out = await _fill(env, "#pw", "{{vault:password}}", credential_id=CRED_ID)
+    assert env["page"].fills == [("#pw", SECRET)]
+    assert out == f"[입력 완료] selector=#pw source=vault credential_id={CRED_ID}"
+    assert SECRET not in out and USER not in out
+    assert env["by_id_calls"] == [(TENANT, CRED_ID)]
+    assert env["for_url_calls"] == []
+    assert env["e2e_calls"] == [{
+        "credential_id": CRED_ID, "tenant_id": TENANT, "require_active": True, "include_secrets": True,
+    }]
+    assert len(env["e2e_used"]) == 1
+    used = env["e2e_used"][0]
+    assert used["tenant_id"] == TENANT and used["credential_id"] == CRED_ID
+    assert used["work_key"] == SESSION and used["field"] == "password"
+    assert SECRET not in json.dumps(env["e2e_used"], default=str)
+    assert env["used"] == []  # agent_vault 사용 기록은 건드리지 않는다
+
+
+async def test_e2e_username_ref_fills_username(env):
+    env["e2e"] = _e2e()
+    out = await _fill(env, "#id", "{{vault:username}}", credential_id=CRED_ID)
+    assert env["page"].fills == [("#id", USER)]
+    assert USER not in out
+
+
+async def test_e2e_other_tenant_is_rejected(env):
+    env["e2e"] = _e2e(tenant_id=OTHER_TENANT)
+    out = await _fill(env, "#pw", "{{vault:password}}", credential_id=CRED_ID)
+    assert out.startswith("[ERROR] vault_credential_not_found")
+    assert env["e2e_calls"][0]["tenant_id"] == TENANT
+    assert env["page"].fills == [] and env["e2e_used"] == []
+    assert SECRET not in out
+
+
+async def test_e2e_inactive_is_rejected(env):
+    env["e2e"] = _e2e(is_active=False)
+    out = await _fill(env, "#pw", "{{vault:password}}", credential_id=CRED_ID)
+    assert out.startswith("[ERROR] vault_credential_not_found")
+    assert env["e2e_calls"][0]["require_active"] is True
+    assert env["page"].fills == [] and env["e2e_used"] == []
+
+
+async def test_e2e_origin_mismatch_is_rejected(env):
+    env["e2e"] = _e2e(login_url="https://elsewhere.example.org/login")
+    out = await _fill(env, "#pw", "{{vault:password}}", credential_id=CRED_ID)
+    assert out == f"[ERROR] vault_credential_origin_mismatch origin={ORIGIN}"
+    assert env["page"].fills == [] and env["e2e_used"] == []
+    assert SECRET not in out and USER not in out
+
+
+@pytest.mark.parametrize("login_url", ["", None, "   ", "/login", "shop.example.com/login"])
+async def test_e2e_empty_or_originless_login_url_is_rejected(env, login_url):
+    env["e2e"] = _e2e(login_url=login_url)
+    out = await _fill(env, "#pw", "{{vault:password}}", credential_id=CRED_ID)
+    assert out.startswith("[ERROR] vault_credential_origin_missing")
+    assert env["page"].fills == [] and env["e2e_used"] == []
+
+
+async def test_e2e_scheme_or_port_difference_is_mismatch(env):
+    env["e2e"] = _e2e(login_url="http://shop.example.com/login")
+    out = await _fill(env, "#pw", "{{vault:password}}", credential_id=CRED_ID)
+    assert out.startswith("[ERROR] vault_credential_origin_mismatch")
+    env["e2e"] = _e2e(login_url="https://shop.example.com:8443/login")
+    out = await _fill(env, "#pw", "{{vault:password}}", credential_id=CRED_ID)
+    assert out.startswith("[ERROR] vault_credential_origin_mismatch")
+    assert env["page"].fills == []
+
+
+async def test_e2e_requires_browser_work_key(env):
+    env["e2e"] = _e2e()
+    out = await env["tools"].tool_browser_fill(
+        "#pw", "{{vault:password}}", tenant_id=TENANT, browser_work_key="", credential_id=CRED_ID,
+    )
+    assert out == "[ERROR] vault_credential_work_key_required"
+    assert env["page"].fills == [] and env["e2e_used"] == []
+
+
+async def test_e2e_decrypt_failure_marker_is_never_typed(env):
+    env["e2e"] = _e2e(password="[복호화 실패]")
+    out = await _fill(env, "#pw", "{{vault:password}}", credential_id=CRED_ID)
+    assert out == "[ERROR] vault_credential_decrypt_failed"
+    assert env["page"].fills == []
+
+
+async def test_e2e_agent_vault_row_returned_by_get_credential_is_not_used(env):
+    env["e2e"] = _e2e(vault_source="agent_vault")
+    out = await _fill(env, "#pw", "{{vault:password}}", credential_id=CRED_ID)
+    assert out.startswith("[ERROR] vault_credential_not_found")
+    assert env["page"].fills == []
+
+
+async def test_agent_vault_hit_does_not_consult_e2e(env):
+    env["cred"] = _cred()
+    env["e2e"] = _e2e()
+    await _fill(env, "#pw", "{{vault:password}}", credential_id=CRED_ID)
+    assert env["e2e_calls"] == [] and env["e2e_used"] == []
+    assert len(env["used"]) == 1
+
+
+async def test_agent_vault_origin_mismatch_does_not_fall_back_to_e2e(env):
+    env["cred"] = _cred(origin="https://elsewhere.example.org")
+    env["e2e"] = _e2e()
+    out = await _fill(env, "#pw", "{{vault:password}}", credential_id=CRED_ID)
+    assert out.startswith("[ERROR] vault_credential_origin_mismatch")
+    assert env["e2e_calls"] == []
+
+
+async def test_omitted_credential_id_never_reads_e2e(env):
+    env["e2e"] = _e2e()
+    env["cred"] = None
+    out = await _fill(env, "#pw", "{{vault:password}}")
+    assert out.startswith("[ERROR] vault_credential_not_found")
+    assert env["e2e_calls"] == [] and env["e2e_used"] == []
+    assert env["for_url_calls"] and env["page"].fills == []
+
+
+async def test_e2e_fill_does_not_autosave_account_into_agent_vault(env, monkeypatch):
+    env["e2e"] = _e2e()
+    saved = []
+
+    async def _boom(*a, **kw):
+        saved.append((a, kw))
+        raise AssertionError("e2e 계정이 agent_vault 로 저장됐다")
+
+    for name in ("upsert_agent_credential", "update_agent_credential", "set_credential_verification"):
+        monkeypatch.setattr(svc, name, _boom)
+    monkeypatch.setattr(als, "on_fill", env["real_on_fill"])  # 실제 자동저장 경로
+    monkeypatch.setattr(als, "record_fill", lambda **kw: saved.append(kw))
+    monkeypatch.setattr(als, "discard_origin", lambda *a, **kw: None)
+
+    async def _no_rows(*a, **kw):
+        return None
+
+    monkeypatch.setattr(als, "_delete_origin_rows", _no_rows)
+    from app.services import vault_secure_input as vsi
+
+    noted = []
+    monkeypatch.setattr(vsi, "note_vault_fill", lambda **kw: noted.append(kw))
+    out = await _fill(env, "#pw", "{{vault:password}}", credential_id=CRED_ID)
+    assert f"credential_id={CRED_ID}" in out
+    assert saved == [] and noted == []
+
+
+async def test_e2e_fill_marks_autosave_as_vault_fill_without_credential_id(env):
+    env["e2e"] = _e2e()
+    await _fill(env, "#pw", "{{vault:password}}", credential_id=CRED_ID)
+    assert len(env["on_fill"]) == 1
+    _selector, _value, kw = env["on_fill"][0]
+    assert kw.get("from_vault") is True
+    assert "vault_credential_id" not in kw
+
+
+async def test_e2e_fill_then_submission_guard_passes(env):
+    env["e2e"] = _e2e()
+    await _fill(env, "#pw", "{{vault:password}}", credential_id=CRED_ID)
+    page = env["page"]
+    assert safety.has_credential_binding(page)
+    err = await env["tools"]._submit_guard_error(page, "", SESSION, TENANT, "")
+    assert err == ""
+
+
+async def test_e2e_fill_then_account_mismatch_blocks_submission(env):
+    env["e2e"] = _e2e()
+    await _fill(env, "#pw", "{{vault:password}}", credential_id=CRED_ID)
+    page = env["page"]
+    page.account_state = {"login": True, "mismatch": True, "account": False}
+    err = await env["tools"]._submit_guard_error(page, "", SESSION, TENANT, "")
+    assert err == "vault_account_mismatch"
+
+
+async def test_e2e_fill_submission_guard_rejects_other_work_key_and_tenant(env):
+    env["e2e"] = _e2e()
+    await _fill(env, "#pw", "{{vault:password}}", credential_id=CRED_ID)
+    page = env["page"]
+    # 다른 업무 키는 세션도 달라지므로 범위 불일치로 막힌다.
+    err = await env["tools"]._submit_guard_error(page, "", "other-work-key", TENANT, "")
+    assert err == "vault_credential_scope_mismatch"
+    # 세션·tenant·lane 이 같아도 업무 키가 다르면 계정 확인 단계에서 막힌다.
+    err = await safety.submission_guard(
+        page, "other-work-key", tenant_id=TENANT, session_id=SESSION, lane="server",
+    )
+    assert err == "vault_credential_work_key_mismatch"
+    err = await env["tools"]._submit_guard_error(page, "", SESSION, OTHER_TENANT, "")
+    assert err == "vault_credential_scope_mismatch"
+
+
+async def test_e2e_mark_used_failure_does_not_break_fill(env, monkeypatch):
+    env["e2e"] = _e2e()
+
+    async def _fail(**kw):
+        raise RuntimeError(f"db down {SECRET} {USER}")
+
+    monkeypatch.setattr(env["tools"], "_mark_e2e_credential_used", _fail)
+    out = await _fill(env, "#pw", "{{vault:password}}", credential_id=CRED_ID)
+    assert env["page"].fills == [("#pw", SECRET)]
+    assert SECRET not in out and USER not in out
+
+
+async def test_mark_e2e_credential_used_scopes_update_by_tenant_and_logs_without_secret(monkeypatch):
+    from app.api import ceo_chat_tools as tools
+    import app.core.db_pool as db_pool
+
+    calls: dict = {}
+
+    class _Conn:
+        async def fetchrow(self, sql, *args):
+            calls["sql"], calls["args"] = sql, args
+            return {"id": args[0]}
+
+    class _Acquire:
+        async def __aenter__(self):
+            return _Conn()
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class _Pool:
+        def acquire(self):
+            return _Acquire()
+
+    logs: list = []
+
+    async def _write_log(**kw):
+        logs.append(kw)
+
+    monkeypatch.setattr(db_pool, "get_pool", lambda: _Pool())
+    monkeypatch.setattr(svc, "write_access_log", _write_log)
+    ok = await tools._mark_e2e_credential_used(
+        tenant_id=TENANT, credential_id=CRED_ID, work_key=SESSION, origin=ORIGIN, field="password",
+    )
+    assert ok is True
+    assert "UPDATE e2e_credentials" in calls["sql"] and "tenant_id = $2" in calls["sql"]
+    assert str(calls["args"][1]) == TENANT
+    assert logs and logs[0]["action"] == "credential_e2e_use"
+    assert logs[0]["details"]["source"] == "e2e_credentials"
+    assert SECRET not in json.dumps(logs, default=str) and USER not in json.dumps(logs, default=str)
 
 
 # ── 저장 시 마스킹 ──────────────────────────────────────────────────

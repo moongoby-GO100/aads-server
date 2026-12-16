@@ -5182,6 +5182,93 @@ def _scrub_secret(text: str, *secrets_: str) -> str:
     return text
 
 
+_E2E_DECRYPT_FAILED = "[복호화 실패]"
+
+
+async def _resolve_e2e_fill_credential(
+    *, ref_kind: str, page_origin: str, tenant_id: str, browser_work_key: str, credential_id: str,
+) -> tuple[Optional[dict[str, Any]], str]:
+    """credential_id 를 명시했는데 agent_vault 에 없을 때만 e2e_credentials(검증용 계정 금고)를 본다.
+
+    자동 선택(credential_id 생략)에서는 호출되지 않는다. 반환 dict 는 agent_vault 호출부 계약
+    (id, origin, username, password, work_key, metadata)을 따르며, e2e 행에는 work_key 가 없으므로
+    호출의 browser_work_key 를 바인딩한다 — 제출 가드의 tenant·session·lane·origin·계정 확인이 그대로 적용된다.
+    오류 문구에는 username/password 를 넣지 않는다.
+    """
+    from urllib.parse import urlsplit
+
+    from app.core.credential_vault import get_credential
+    from app.services.agent_vault_service import normalize_origin
+
+    not_found = f"[ERROR] vault_credential_not_found origin={page_origin or '(none)'}"
+    try:
+        row = await get_credential(
+            credential_id, tenant_id=tenant_id, require_active=True, include_secrets=True,
+        )
+    except ValueError:
+        return None, not_found
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("browser_fill_e2e_lookup_failed: %s", type(exc).__name__)
+        return None, "[ERROR] vault_lookup_failed"
+    # get_credential 은 못 찾으면 agent_vault 를 한 번 더 본다. 그 행은 이미 위에서 거절된 것이므로 e2e 행만 인정한다.
+    if not row or row.get("vault_source") != "e2e":
+        return None, not_found
+    if str(row.get("tenant_id") or "") != str(tenant_id) or row.get("is_active") is False:
+        return None, not_found
+    login_url = str(row.get("login_url") or "").strip()
+    parts = urlsplit(login_url)
+    if not (parts.scheme and parts.netloc):
+        return None, f"[ERROR] vault_credential_origin_missing origin={page_origin}"
+    if normalize_origin(login_url) != normalize_origin(page_origin):
+        return None, f"[ERROR] vault_credential_origin_mismatch origin={page_origin}"
+    if not str(browser_work_key or "").strip():
+        return None, "[ERROR] vault_credential_work_key_required"
+    username = str(row.get("username") or "")
+    password = str(row.get("password") or "")
+    if _E2E_DECRYPT_FAILED in (username, password):
+        return None, "[ERROR] vault_credential_decrypt_failed"
+    cred = {
+        "id": str(row["id"]),
+        "tenant_id": str(tenant_id),
+        "origin": normalize_origin(login_url),
+        "username": username,
+        "password": password,
+        "work_key": str(browser_work_key),
+        "metadata": {},
+        "vault_source": "e2e",
+    }
+    if not str(cred.get(ref_kind) or "").strip():
+        return None, not_found
+    return cred, ""
+
+
+async def _mark_e2e_credential_used(
+    *, tenant_id: str, credential_id: str, work_key: str, origin: str, field: str,
+) -> bool:
+    """e2e_credentials.last_used_at 을 tenant 범위로 갱신하고 비밀값 없는 감사 로그를 남긴다."""
+    from app.core.db_pool import get_pool
+    from app.services.agent_vault_service import write_access_log
+
+    async with get_pool().acquire() as conn:
+        row = await conn.fetchrow(
+            "UPDATE e2e_credentials SET last_used_at = NOW() "
+            "WHERE id = $1 AND tenant_id = $2 AND is_active = TRUE RETURNING id",
+            uuid.UUID(credential_id), uuid.UUID(str(tenant_id)),
+        )
+        if not row:
+            return False
+        await write_access_log(
+            conn=conn, tenant_id=tenant_id, credential_id=credential_id, work_key=work_key,
+            origin=origin, action="credential_e2e_use", status="success", user_id="browser-e2e",
+            details={"method": "browser_fill_vault_ref", "field": field, "source": "e2e_credentials"},
+        )
+    logger.info(
+        "browser_fill_e2e_credential_used tenant=%s credential_id=%s origin=%s field=%s",
+        tenant_id, credential_id, origin, field,
+    )
+    return True
+
+
 async def _resolve_vault_fill_credential(
     *, ref_kind: str, page_origin: str, tenant_id: str, browser_work_key: str, credential_id: str,
 ) -> tuple[Optional[dict[str, Any]], str]:
@@ -5203,6 +5290,12 @@ async def _resolve_vault_fill_credential(
             cred = await get_agent_credential_by_id(tenant_id=tenant_id, credential_id=credential_id)
             if cred and normalize_origin(str(cred.get("origin") or "")) != normalize_origin(page_origin):
                 return None, f"[ERROR] vault_credential_origin_mismatch origin={page_origin}"
+            if not cred:
+                # 명시한 id 가 agent_vault 에 없을 때만 e2e 금고로 폴백한다.
+                return await _resolve_e2e_fill_credential(
+                    ref_kind=ref_kind, page_origin=page_origin, tenant_id=tenant_id,
+                    browser_work_key=browser_work_key, credential_id=credential_id,
+                )
         else:
             cred = await get_agent_credential_for_url(
                 tenant_id=tenant_id, url=page_origin, work_key=browser_work_key or None,
@@ -5336,14 +5429,22 @@ async def tool_browser_fill(
             secret = str(cred.get(ref_kind) or "")
             await page.fill(selector, secret, timeout=30_000)
             cred_id = str(cred.get("id") or "")
+            is_e2e = cred.get("vault_source") == "e2e"
             try:
-                from app.services.agent_vault_service import mark_agent_credential_used
+                if is_e2e:
+                    await _mark_e2e_credential_used(
+                        tenant_id=scoped_tenant, credential_id=cred_id,
+                        work_key=str(browser_work_key or cred.get("work_key") or ""),
+                        origin=origin, field=ref_kind,
+                    )
+                else:
+                    from app.services.agent_vault_service import mark_agent_credential_used
 
-                await mark_agent_credential_used(
-                    tenant_id=scoped_tenant, credential_id=cred_id,
-                    work_key=str(browser_work_key or cred.get("work_key") or ""),
-                    origin=origin, details={"method": "browser_fill_vault_ref", "field": ref_kind},
-                )
+                    await mark_agent_credential_used(
+                        tenant_id=scoped_tenant, credential_id=cred_id,
+                        work_key=str(browser_work_key or cred.get("work_key") or ""),
+                        origin=origin, details={"method": "browser_fill_vault_ref", "field": ref_kind},
+                    )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("browser_fill_vault_usage_mark_failed: %s", type(exc).__name__)
             await _autosave.on_fill(
@@ -5351,7 +5452,8 @@ async def tool_browser_fill(
                 fallback_session=fallback_session, from_vault=True,
                 **(
                     {"vault_credential_id": cred_id, "vault_field": ref_kind}
-                    if (cred.get("metadata") or {}).get("verification_status") in ("unverified", "failed")
+                    if not is_e2e
+                    and (cred.get("metadata") or {}).get("verification_status") in ("unverified", "failed")
                     else {}
                 ),
             )
