@@ -15144,6 +15144,8 @@ async def send_message_stream(
     tenant_id: Optional[str] = None,
     user_id: Optional[str] = None,
     client_env: Optional[Dict[str, Any]] = None,
+    *,
+    fact_input_is_human: bool = False,
 ) -> AsyncGenerator[str, None]:
     """
     AADS-185: 3계층 Context Engineering + IntentRouter + ModelSelector + Tool Use 루프.
@@ -18484,15 +18486,24 @@ async def send_message_stream(
         # ═══ Phase C-2: Memory Upgrade Background Tasks ═══
         import asyncio as _bg_asyncio
         # F2: Fact Extraction (핵심사실 추출)
-        try:
-            from app.services.fact_extractor import extract_facts
-            _bg_asyncio.create_task(
-                extract_facts(content, full_response, session_id,
-                              workspace_id=None,
-                              project=_normalized_project)
+        # 자동 턴(system_trigger/auto_reaction/자동보고)은 시스템 문구라 사실 추출을
+        # 예약하지 않는다. 대표님 판정·개입처럼 사람 지시를 시스템 경로로 싣는
+        # 호출만 fact_input_is_human=True 로 보존한다. 이 값은 추출 판정에만 쓴다.
+        if _is_automatic_turn_input(content, intent_override) and not fact_input_is_human:
+            logger.info(
+                "fact_extraction_skipped_auto_turn session=%s source=%s",
+                str(session_id)[:8], intent_override or "legacy_prefix",
             )
-        except Exception as _bg_err:
-            logger.debug("bg_fact_extraction_launch_error", error=str(_bg_err))
+        else:
+            try:
+                from app.services.fact_extractor import extract_facts
+                _bg_asyncio.create_task(
+                    extract_facts(content, full_response, session_id,
+                                  workspace_id=None,
+                                  project=_normalized_project)
+                )
+            except Exception as _bg_err:
+                logger.debug("bg_fact_extraction_launch_error", error=str(_bg_err))
         # F-LLMOps: Chat trace -> llmops_traces
         try:
             from app.services.llmops_chat_hook import record_chat_trace

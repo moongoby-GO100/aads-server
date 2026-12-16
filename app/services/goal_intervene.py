@@ -108,6 +108,7 @@ async def direct(
             async for _c in cs.send_message_stream(
                 session_id=t["id"], content=body,
                 intent_override="system_trigger", response_mode="quality",
+                fact_input_is_human=True,
             ):
                 pass
             sent.append(t["role_key"] or t["id"][:8])

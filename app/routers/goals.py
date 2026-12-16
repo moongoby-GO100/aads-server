@@ -1910,6 +1910,7 @@ async def confirm_milestone_api(
             async for _c in cs.send_message_stream(
                 session_id=str(sid), content=body,
                 intent_override="system_trigger", response_mode="quality",
+                fact_input_is_human=True,
             ):
                 pass
     except Exception as exc:
