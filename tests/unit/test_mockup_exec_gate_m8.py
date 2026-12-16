@@ -302,6 +302,12 @@ def test_batch_runs_the_submit_gate_for_every_job_and_rejects_the_whole_batch(mo
                     "reasons": ["approval_revoked"]}
         return {"applicable": False, "allowed": True, "mode": "enforce", "phase": phase, "reasons": []}
 
+    async def no_card_binding(*a, **k):
+        # 카드 연결 검사(goal_autolink.enforce_submission_binding)는 목업 게이트와 무관하며 먼저 DB 를 연다.
+        # 이 시험은 목업 게이트 거절만 보므로 대역으로 바꾼다(목업 게이트 _run_mockup_gate 는 실제 코드).
+        return None
+
+    monkeypatch.setattr("app.services.goal_autolink.enforce_submission_binding", no_card_binding)
     monkeypatch.setattr(pipeline_runner, "_run_mockup_gate", fake_gate)
     monkeypatch.setattr("app.core.db_pool.get_pool", lambda: NoDB())
     req = batch_request(("A", BACKEND_TASK), ("B", UI_TASK + "DENY\n"), ("C", BACKEND_TASK))
@@ -339,6 +345,13 @@ def test_batch_with_the_real_gate_enforce_rejects_shadow_lets_it_through(monkeyp
 
     # The submit goal gate's owner-warning lookup also takes a connection per item; keep the count about the mockup gate.
     monkeypatch.setattr("app.services.goal_submit_gate._owned_open_milestones", no_owned_milestones)
+
+    async def no_card_binding(*a, **k):
+        # The card-link check (goal_autolink.enforce_submission_binding) is not the mockup gate and opens its own
+        # connection first; stub it so the acquire count stays about the mockup gate.
+        return None
+
+    monkeypatch.setattr("app.services.goal_autolink.enforce_submission_binding", no_card_binding)
     req = batch_request(("A", BACKEND_TASK), ("B", TSX_ONLY_TASK))
     monkeypatch.setenv("MOCKUP_GATE_MODE", "enforce")
     monkeypatch.setattr("app.core.db_pool.get_pool", lambda: GatePoolDown())
