@@ -51,13 +51,13 @@ FROM ${AADS_RUNTIME_BASE} AS runtime
 COPY . .
 
 # The SDK 0.2.152 bundles Claude Code 2.1.259, which rejects claude-opus-5-5.
-# Pin the official 2.1.347 Linux x64 artifact in the immutable release image.
-# SHA256 is from the official 2.1.347 manifest, not the mutable "latest" URL.
-ADD --checksum=sha256:4e4eea994ca6eb684ac161b897e1871aa286d900b57cd7a0a813c96cdc394fb9 \
-    https://downloads.claude.ai/claude-code-releases/2.1.347/linux-x64/claude \
+# Pin the official 2.1.349 Linux x64 artifact in the immutable release image.
+# SHA256 is from the official 2.1.349 manifest, not the mutable "latest" URL.
+ADD --checksum=sha256:860a4ba3e232a69cc8d1df0870a9475d0b00ababbed4fad692e49f82a8c470c4 \
+    https://downloads.claude.ai/claude-code-releases/2.1.349/linux-x64/claude \
     /usr/local/bin/claude-aads
 RUN chmod 0555 /usr/local/bin/claude-aads && \
-    test "$(/usr/local/bin/claude-aads --version)" = '2.1.347 (Claude Code)'
+    test "$(/usr/local/bin/claude-aads --version)" = '2.1.349 (Claude Code)'
 
 RUN pip install --no-cache-dir --no-deps -e .
 
