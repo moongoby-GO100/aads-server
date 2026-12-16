@@ -490,8 +490,10 @@ mark_codex_auth_disabled() { :; }
 runner_json_int_or_null() { echo null; }
 runner_proc_start_ticks() { echo ""; }
 runner_children_cpu_ms() { RUNNER_CPU_MS=0; }
-wait_runner_cli_process() { echo "WAIT_CALLED" >> "$OUT/result"; return 0; }
+runner_record_worker_remote_head() { :; }
+wait_runner_cli_process() { wait "$2"; echo "WAIT_CALLED" >> "$OUT/result"; return 0; }
 codex() { echo "CODEX_LAUNCHED status=$(db_exec "SELECT status FROM pipeline_jobs WHERE job_id='$JOB'")" >> "$OUT/launched"; }
+env() { "$@"; }
 timeout() { shift; "$@"; }
 sleep() {
     if [[ "$1" == "5" ]]; then
@@ -509,9 +511,10 @@ BLOCKS
 retry_loop_fn() {
     local job_id="$JOB" project=AADS parallel_group=grp attempt=0 total_attempts=2 cycle_num=1
     local current_model="codex:gpt-x" effective_model=x job_size=M workdir=/tmp
+    local worktree_dir="$workdir" pre_exec_sha=base
     local output_file="$OUT/o" err_file="$OUT/e" claude_pid=0 _cpu_end_ms=0 safe_instruction=i
     local _worker_nice=0 _worker_nice_applied=0 MAX_RUNTIME=60
-    local -a _worker_nice_cmd=() codex_args=(exec)
+    local -a RUNNER_WORKER_GIT_ENV=() _worker_nice_cmd=() codex_args=(exec)
     local exit_code=1
     : > "$err_file"
 @@RETRY_LOOP@@

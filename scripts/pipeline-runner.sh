@@ -702,9 +702,16 @@ runner_output_is_cli_result_json() {
 }
 
 restore_runner_claude_output() {
-    local job_id="$1" output_file="$2"
+    local job_id="$1" output_file="$2" report_file="${3:-}"
     local restore_out="" rc=0
-    restore_out=$(timeout 30 python3 "$RUNNER_CLI_USAGE_BIN" restore --output-file "$output_file" 2>&1) || rc=$?
+    local report_args=()
+    [[ -z "$report_file" ]] || report_args=(--report-file "$report_file")
+    restore_out=$(timeout 30 python3 "$RUNNER_CLI_USAGE_BIN" restore --output-file "$output_file" "${report_args[@]}" 2>&1) || rc=$?
+    case "$restore_out" in
+        report_recovered|transcript_unavailable|transcript_invalid)
+            log "  RUNNER_CLAUDE_REPORT job=$job_id status=$restore_out"
+            ;;
+    esac
     if runner_output_is_cli_result_json "$output_file" && command -v jq >/dev/null 2>&1; then
         # 헬퍼가 실패했다(시간초과·예외). 헬퍼와 무관한 jq 로 한 번 더 되돌린다.
         [[ -s "${output_file}.usage.json" ]] || cp -f "$output_file" "${output_file}.usage.json"
@@ -8293,7 +8300,7 @@ ${resume_brief}${safe_instruction}"
         runner_worker_git_env
         local runner_kind="claude_cli"
         local runner_effort_args=()
-        local claude_json_output="text"
+        local claude_json_output="text" claude_report_file=""
         _worker_nice_applied=false
         (( _worker_nice > 0 )) && _worker_nice_applied=true
         local _cpu_start_ms="" _cpu_end_ms=""
@@ -8470,6 +8477,18 @@ ${resume_brief}${safe_instruction}"
             claude_args+=("${runner_effort_args[@]}")
             effort_previous_model="$claude_cli_model"
             if [[ -n "$slot_cred_file" ]]; then
+                local claude_slot_report_cmd=()
+                # Read the transcript before the credential wrapper removes its temporary HOME.
+                if [[ "$claude_output_format" == "json" ]] &&
+                    claude_report_file=$(mktemp "${output_file}.report.XXXXXX"); then
+                    claude_slot_report_cmd=(bash -c '
+                        helper=$1 output=$2 report=$3
+                        shift 3
+                        "$@" || exit $?
+                        timeout 15 python3 "$helper" recover-report --output-file "$output" \
+                            --report-file "$report" 2>/dev/null || true
+                    ' bash "$RUNNER_CLI_USAGE_BIN" "$output_file" "$claude_report_file")
+                fi
                 # timeout 을 래퍼 안쪽에 두어야 한다. 바깥에 두면 래퍼만 죽고
                 # 실제 claude 자식이 고아로 남아 MAX_RUNTIME 이 무의미해진다.
                 # 래퍼는 종료 시 갱신된 자격증명을 원본 슬롯 파일로 되돌려 쓴다.
@@ -8487,7 +8506,7 @@ ${resume_brief}${safe_instruction}"
                     -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_AUTH_TOKEN_2 \
                     -u ANTHROPIC_API_KEY -u ANTHROPIC_BASE_URL \
                     "$CLAUDE_SLOT_CREDENTIAL_WRAPPER" \
-                    ${claude_root_env[@]+"${claude_root_env[@]}"} \
+                    ${claude_root_env[@]+"${claude_root_env[@]}"} "${claude_slot_report_cmd[@]}" \
                     timeout "$MAX_RUNTIME" "$RUNNER_CLAUDE_CLI_BIN" "${claude_args[@]}" "$safe_instruction" \
                     < /dev/null > "$output_file" 2> "$err_file" &
             else
@@ -8510,14 +8529,16 @@ ${resume_brief}${safe_instruction}"
         runner_children_cpu_ms; _cpu_end_ms="$RUNNER_CPU_MS"
         # 모델 종료 직후 취소 확인 — 감시 루프가 죽인 경우도 여기서 후처리·폴백 없이 끝난다.
         if _cancel_abort_if_terminal "$job_id" "$project" "$parallel_group"; then
+            [[ -z "$claude_report_file" ]] || rm -f -- "$claude_report_file"
             return 1
         fi
         # json 원문을 하류 판정이 읽기 전에 text 로 되돌린다. 되돌리지 못하면 이 시도는
         # 실패다 — JSON 을 결과 텍스트로 넘기면 성공 판정·결과 추출·리뷰 입력이 전부 틀린다.
         if [[ "$runner_kind" == "claude_cli" && "$claude_json_output" == "json" ]]; then
-            if ! restore_runner_claude_output "$job_id" "$output_file"; then
+            if ! restore_runner_claude_output "$job_id" "$output_file" "$claude_report_file"; then
                 exit_code=1
             fi
+            [[ -z "$claude_report_file" ]] || rm -f -- "$claude_report_file"
         fi
 
         # 서버측 토큰 폐기(401): 이 계정만 사다리에서 뺀다. 아래 루프가 "unauthorized" 로

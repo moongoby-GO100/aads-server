@@ -38,6 +38,7 @@ import json
 import os
 import re
 import sys
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 CALL_SOURCE = {
@@ -241,7 +242,97 @@ def usage_raw_path(output_file: str) -> str:
     return output_file + ".usage.json"
 
 
-def restore_text_output(output_file: str, payload: Dict[str, Any]) -> None:
+def _assistant_text(rows: List[Dict[str, Any]], index: int) -> str:
+    """Claude records the blocks of one assistant message as separate JSONL rows."""
+    message_id = rows[index]["message"].get("id")
+    parts = []
+    while index >= 0:
+        row = rows[index]
+        message = row["message"]
+        if row["type"] != "assistant" or message.get("id") != message_id:
+            break
+        parts.extend(
+            block["text"] for block in reversed(message["content"])
+            if block.get("type") == "text" and isinstance(block.get("text"), str)
+        )
+        if not message_id:
+            break
+        index -= 1
+    return "".join(reversed(parts))
+
+
+def _prior_claude_report(payload: Dict[str, Any]) -> str:
+    session_id = payload.get("session_id")
+    if not isinstance(session_id, str) or not re.fullmatch(
+        r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", session_id
+    ):
+        raise FileNotFoundError("Claude session ID unavailable")
+    config_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    project = re.sub(r"[^a-zA-Z0-9]", "-", str(Path.cwd()))
+    transcript = config_dir / "projects" / project / f"{session_id}.jsonl"
+    rows = []
+    with transcript.open(encoding="utf-8") as stream:
+        for line in stream:
+            row = json.loads(line)
+            if not isinstance(row, dict) or row.get("sessionId") != session_id:
+                continue
+            if row.get("isSidechain") or row.get("type") not in {"assistant", "user"}:
+                continue
+            message = row.get("message")
+            if isinstance(message, dict) and isinstance(message.get("content"), (list, str)):
+                rows.append(row)
+
+    if not rows or rows[-1]["type"] != "assistant":
+        return ""
+    if _assistant_text(rows, len(rows) - 1).strip() != payload["result"].strip():
+        return ""
+
+    last_id = rows[-1]["message"].get("id")
+    replies: List[str] = []
+    notified = False
+    for index in range(len(rows) - 2, -1, -1):
+        row = rows[index]
+        message = row["message"]
+        if row["type"] == "user":
+            content = message["content"]
+            if isinstance(content, list) and content and all(
+                block.get("type") == "tool_result" for block in content
+            ):
+                continue
+            origin = row.get("origin")
+            if not isinstance(origin, dict) or origin.get("kind") != "task-notification":
+                break
+            notified = True
+            continue
+        message_id = message.get("id")
+        following = rows[index + 1]
+        continued = (
+            message_id
+            and following["type"] == "assistant"
+            and following["message"].get("id") == message_id
+        )
+        if continued or (message_id and message_id == last_id):
+            continue
+        if message.get("stop_reason") == "end_turn":
+            replies.append(_assistant_text(rows, index).strip())
+    if not notified:
+        return ""
+    return "\n\n".join(text for text in reversed(replies) if text)
+
+
+def _recover_claude_report(payload: Dict[str, Any]) -> tuple[str, str]:
+    if payload.get("is_error") or not isinstance(payload.get("result"), str):
+        return "", ""
+    try:
+        report = _prior_claude_report(payload)
+    except OSError:
+        return "", "transcript_unavailable"
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return "", "transcript_invalid"
+    return report, "report_recovered" if report else ""
+
+
+def restore_text_output(output_file: str, payload: Dict[str, Any], report: str = "") -> None:
     """원문 JSON 을 보존하고 출력 파일을 text 모드 결과와 같게 되돌린다."""
     with open(output_file, "r", encoding="utf-8", errors="replace") as f:
         raw = f.read()
@@ -249,6 +340,8 @@ def restore_text_output(output_file: str, payload: Dict[str, Any]) -> None:
         f.write(raw)
     result = payload.get("result")
     text = result if isinstance(result, str) else ""
+    if report:
+        text = f"{report}\n\n{text}"
     tmp = output_file + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(text)
@@ -257,8 +350,10 @@ def restore_text_output(output_file: str, payload: Dict[str, Any]) -> None:
     os.replace(tmp, output_file)
 
 
-def restore_output(output_file: str) -> str:
-    """restore 단계. 'restored' 또는 'not_json'. 입출력 오류는 예외로 올린다.
+def restore_output(
+    output_file: str, *, recover_report: bool = False, report_file: str = ""
+) -> str:
+    """restore 단계. 결과 텍스트를 쓰고 복구 상태를 반환한다.
 
     같은 출력 파일을 재시도가 다시 쓰므로, 지난 시도의 <out>.usage.json 이
     이번 시도의 사용량으로 읽히지 않게 먼저 지운다.
@@ -274,8 +369,18 @@ def restore_output(output_file: str) -> str:
     payload = parse_claude_result(text)
     if payload is None:
         return "not_json"
-    restore_text_output(output_file, payload)
-    return "restored"
+    if report_file:
+        try:
+            with open(report_file, encoding="utf-8") as stream:
+                report, status = json.load(stream)
+        except (OSError, ValueError):
+            report, status = "", "transcript_unavailable"
+    elif recover_report:
+        report, status = _recover_claude_report(payload)
+    else:
+        report, status = "", ""
+    restore_text_output(output_file, payload, report)
+    return status or "restored"
 
 
 def _read_usage_payload(output_file: str) -> Optional[Dict[str, Any]]:
@@ -349,7 +454,9 @@ def process(kind: str, output_file: str, **kwargs: Any) -> str:
 
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("mode", nargs="?", choices=("restore", "usage", "model"), default="usage")
+    ap.add_argument(
+        "mode", nargs="?", choices=("restore", "recover-report", "usage", "model"), default="usage"
+    )
     ap.add_argument("--kind", default="claude_cli")
     ap.add_argument("--output-file", required=True)
     ap.add_argument("--job-id", default="")
@@ -357,14 +464,26 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--model", default="")
     ap.add_argument("--exit-code", type=int, default=0)
     ap.add_argument("--duration-ms", type=int, default=0)
+    ap.add_argument("--report-file", default="")
     args = ap.parse_args(argv)
     if args.mode == "restore":
         try:
-            status = restore_output(args.output_file)
+            status = restore_output(
+                args.output_file, recover_report=True, report_file=args.report_file
+            )
         except OSError as e:
             print("runner_cli_usage: restore failed: %s" % e, file=sys.stderr)
             return 2
         sys.stdout.write(status)
+        return 0
+    if args.mode == "recover-report":
+        try:
+            payload = parse_claude_result(Path(args.output_file).read_text(encoding="utf-8"))
+            if payload:
+                report = _recover_claude_report(payload)
+                Path(args.report_file).write_text(json.dumps(report), encoding="utf-8")
+        except (OSError, UnicodeError):
+            return 2
         return 0
     if args.mode == "model":
         payload = _read_usage_payload(args.output_file)

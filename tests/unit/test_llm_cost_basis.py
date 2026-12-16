@@ -341,7 +341,9 @@ def test_migration_up_down_pair_exists():
 
 def test_runner_script_restores_and_records_usage_before_output_is_read():
     script = (ROOT / "scripts" / "pipeline-runner.sh").read_text(encoding="utf-8")
-    restore = script.index('if ! restore_runner_claude_output "$job_id" "$output_file"; then')
+    restore = script.index(
+        'if ! restore_runner_claude_output "$job_id" "$output_file" "$claude_report_file"; then'
+    )
     call = script.index('claude_cli) record_runner_cli_usage "$job_id"')
     first_read = script.index('output=$(head -c 50000 "$output_file")')
     assert restore < call < first_read
@@ -501,6 +503,185 @@ def test_runner_restore_with_real_helper(tmp_path):
     assert out.read_text(encoding="utf-8") == "RESULT: 변경 파일 2개\n"
     db = (tmp_path / "db.log").read_text(encoding="utf-8")
     assert "INSERT INTO oauth_usage_log" in db and "'runner-h'" in db
+
+
+@pytest.fixture
+def claude_report_session(tmp_path, monkeypatch):
+    session_id = "10203040-5060-7080-90ab-cdef01234567"
+    project = tmp_path / "worktree"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    config_dir = tmp_path / "config"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config_dir))
+    project_name = str(project).replace("/", "-").replace("_", "-")
+    transcript = config_dir / "projects" / project_name / f"{session_id}.jsonl"
+    transcript.parent.mkdir(parents=True)
+    output = tmp_path / "runner.out"
+    payload = {**_claude_payload(), "session_id": session_id, "result": "검증 출력을 확인했습니다."}
+    raw = json.dumps(payload)
+    output.write_text(raw, encoding="utf-8")
+    return transcript, output, payload, raw
+
+
+@pytest.mark.parametrize("isolated_slot", [False, True])
+def test_runner_restores_report_preceding_background_reply(
+    tmp_path, claude_report_session, isolated_slot
+):
+    transcript, output, payload, raw = claude_report_session
+    report = "## RESULT\n회귀 시험 3건 통과"
+    rows = [
+        {"type": "assistant", "message": {
+            "id": "report", "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": report[:10]}],
+        }},
+        {"type": "assistant", "message": {
+            "id": "report", "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": report[10:]}],
+        }},
+        {"type": "queue-operation", "operation": "dequeue"},
+        {"type": "user", "origin": {"kind": "task-notification"},
+         "message": {"content": "<task-notification><task-id>job</task-id></task-notification>"}},
+        {"type": "assistant", "message": {"id": "tool", "stop_reason": "tool_use",
+         "content": [{"type": "tool_use", "name": "Read"}]}},
+        {"type": "user", "message": {"content": [{"type": "tool_result"}]}},
+        {"type": "assistant", "message": {
+            "id": "ack", "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": payload["result"]}],
+        }},
+        {"type": "assistant", "isSidechain": True, "message": {
+            "id": "agent", "content": [{"type": "text", "text": "subagent report"}],
+        }},
+    ]
+    transcript.write_text(
+        "\n".join(json.dumps({**row, "sessionId": payload["session_id"]}) for row in rows),
+        encoding="utf-8",
+    )
+    staged_report = tmp_path / "scoped-report"
+    before_restore = (
+        f'python3 "$RUNNER_CLI_USAGE_BIN" recover-report --output-file "{output}" '
+        f'--report-file "{staged_report}"\nrm -- "{transcript}"\n'
+        if isolated_slot else ""
+    )
+    proc = _run_runner_harness(
+        tmp_path,
+        before_restore + f'restore_runner_claude_output runner-report "{output}" '
+        f'"{staged_report if isolated_slot else ""}"\n',
+        helper=REAL_HELPER,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "status=report_recovered" in proc.stderr
+    assert output.read_text(encoding="utf-8") == f"{report}\n\n{payload['result']}\n"
+    assert Path(str(output) + ".usage.json").read_text(encoding="utf-8") == raw
+
+
+@pytest.mark.parametrize(
+    "events, restored",
+    [
+        pytest.param(
+            ("report", "notification", "reply-1", "notification", "final"),
+            ("report", "reply-1", "final"),
+            id="two-replies",
+        ),
+        pytest.param(
+            ("report", "notification", "reply-1", "notification", "reply-2", "notification", "final"),
+            ("report", "reply-1", "reply-2", "final"),
+            id="three-replies",
+        ),
+        pytest.param(
+            ("report", "notification", "notification", "final"),
+            ("report", "final"),
+            id="adjacent-notifications",
+        ),
+        pytest.param(
+            ("report", "notification", "reply-1", "notification", "tool-use", "tool-result", "final"),
+            ("report", "reply-1", "final"),
+            id="tool-exchange",
+        ),
+        pytest.param(
+            ("old-reply", "notification", "old-ack", "user", "report", "notification", "reply-1",
+             "notification", "final"),
+            ("report", "reply-1", "final"),
+            id="previous-human-turn",
+        ),
+    ],
+)
+def test_runner_restores_report_across_notifications(
+    tmp_path, claude_report_session, events, restored
+):
+    transcript, output, payload, _ = claude_report_session
+    texts = {
+        "old-reply": "이전 요청의 보고",
+        "old-ack": "이전 요청의 알림 답변",
+        "report": "## RESULT\n현재 요청의 본 보고",
+        "reply-1": "첫 번째 알림 답변",
+        "reply-2": "두 번째 알림 답변",
+        "final": payload["result"],
+    }
+    event_rows = {
+        "user": {"type": "user", "message": {"content": "새 작업을 진행해 주세요."}},
+        "notification": {"type": "user", "origin": {"kind": "task-notification"},
+                         "message": {"content": "<task-notification>done</task-notification>"}},
+        "tool-use": {"type": "assistant", "message": {
+            "id": "tool", "stop_reason": "tool_use", "content": [
+                {"type": "text", "text": "검증 출력을 읽겠습니다."},
+                {"type": "tool_use", "name": "Read"},
+            ],
+        }},
+        "tool-result": {"type": "user", "message": {"content": [{"type": "tool_result"}]}},
+    }
+    rows = [event_rows["user"]]
+    for event in events:
+        if event in event_rows:
+            rows.append(event_rows[event])
+            continue
+        text = texts[event]
+        parts = (text[:5], text[5:]) if event == "final" else (text,)
+        rows.extend({"type": "assistant", "message": {
+            "id": event, "stop_reason": "end_turn", "content": [{"type": "text", "text": part}],
+        }} for part in parts)
+    transcript.write_text(
+        "\n".join(json.dumps({**row, "sessionId": payload["session_id"]}) for row in rows),
+        encoding="utf-8",
+    )
+    proc = _run_runner_harness(
+        tmp_path, f'restore_runner_claude_output runner-sequence "{output}"\n', helper=REAL_HELPER,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert output.read_text(encoding="utf-8") == "\n\n".join(texts[event] for event in restored) + "\n"
+    assert "status=report_recovered" in proc.stderr
+
+
+def test_runner_preserves_normal_reply_when_user_quotes_notification(
+    tmp_path, claude_report_session
+):
+    transcript, output, payload, _ = claude_report_session
+    rows = [
+        {"type": "assistant", "message": {"stop_reason": "end_turn",
+         "content": [{"type": "text", "text": "이전 응답"}]}},
+        {"type": "user", "message": {"content": "<task-notification>quoted</task-notification>"}},
+        {"type": "assistant", "message": {"stop_reason": "end_turn",
+         "content": [{"type": "text", "text": payload["result"]}]}},
+    ]
+    transcript.write_text(
+        "\n".join(json.dumps({**row, "sessionId": payload["session_id"]}) for row in rows),
+        encoding="utf-8",
+    )
+    proc = _run_runner_harness(
+        tmp_path, f'restore_runner_claude_output runner-normal "{output}"\n', helper=REAL_HELPER,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "RUNNER_CLAUDE_REPORT" not in proc.stderr
+    assert output.read_text(encoding="utf-8") == payload["result"] + "\n"
+
+
+def test_runner_preserves_reply_and_logs_when_transcript_is_missing(tmp_path, claude_report_session):
+    _, output, payload, _ = claude_report_session
+    proc = _run_runner_harness(
+        tmp_path, f'restore_runner_claude_output runner-missing "{output}"\n', helper=REAL_HELPER,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "job=runner-missing status=transcript_unavailable" in proc.stderr
+    assert output.read_text(encoding="utf-8") == payload["result"] + "\n"
 
 
 def test_runner_restore_falls_back_to_jq_when_helper_crashes(tmp_path):
