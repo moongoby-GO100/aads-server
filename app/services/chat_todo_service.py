@@ -844,6 +844,63 @@ async def _age_pending_todos(pool: Any) -> int:
     return len(updates)
 
 
+TODO_EXPIRY_REASON = "7일간 갱신 없음 — 자동 정리"
+TODO_EXPIRY_RESET_REASON = "기한 경과 자동 정리"
+
+# 7일 만료 SQL 의 단일 정본. 세션 단위·전체 단위 함수가 같은 문장을 쓴다.
+# - created_at 과 updated_at 이 모두 7일보다 오래된 행만 닫는다(생성만 오래되고 최근에
+#   갱신된 외부 대기 TODO 는 유지). 조건이 UPDATE 와 같은 문장 안에 있어, 조회와 갱신 사이에
+#   사용자가 갱신한 행은 READ COMMITTED 재평가로 제외된다.
+# - source='runner_job' 이고 연결된 pipeline_jobs 가 아직 종결되지 않았으면 닫지 않는다.
+# - reason 은 새 사유로 쓰고, 기존 reason 은 reason_before_expiry 에 보존한다.
+# - audit 은 _append_audit 와 같은 형식(최근 20건 상한)으로 항목을 더한다.
+_EXPIRE_STALE_TODOS_SQL = """
+UPDATE chat_todo_items AS t
+SET status = 'skipped', completed_at = NOW(), updated_at = NOW(),
+    metadata = COALESCE(t.metadata, '{}'::jsonb)
+        || jsonb_build_object('stale_reset_reason', $4::text, 'reason', $3::text)
+        || CASE WHEN COALESCE(t.metadata->>'reason', '') <> ''
+                THEN jsonb_build_object('reason_before_expiry', t.metadata->>'reason')
+                ELSE '{}'::jsonb END
+        || jsonb_build_object('audit',
+            COALESCE((
+                SELECT jsonb_agg(x.e ORDER BY x.n) FROM (
+                    SELECT a.e, a.n FROM jsonb_array_elements(
+                        CASE WHEN jsonb_typeof(t.metadata->'audit') = 'array'
+                             THEN t.metadata->'audit' ELSE '[]'::jsonb END
+                    ) WITH ORDINALITY AS a(e, n)
+                    ORDER BY a.n DESC LIMIT 19
+                ) x
+            ), '[]'::jsonb)
+            || jsonb_build_array(jsonb_build_object(
+                'action', 'status_change', 'source', 'todo_expiry', 'at', $5::text,
+                'from', t.status, 'to', 'skipped', 'reason', $3::text)))
+WHERE t.session_id = ANY($1::uuid[])
+  AND t.status IN ('pending', 'in_progress')
+  AND t.created_at < NOW()-interval '7 days'
+  AND t.updated_at < NOW()-interval '7 days'
+  AND NOT (t.source = 'runner_job' AND EXISTS (
+      SELECT 1 FROM pipeline_jobs j
+      WHERE j.job_id = t.metadata->>'runner_job_id' AND j.status = ANY($2::text[])))
+RETURNING t.*
+"""
+
+
+async def _expire_stale_todos(conn: Any, session_ids: list[Any]) -> list[Any]:
+    """플래그가 켜진 세션의 7일 방치 TODO 를 닫고 변경된 행을 돌려준다."""
+    if not session_ids:
+        return []
+    # 러너 비종결 상태 목록은 기존 상수를 그대로 쓴다(approved 포함 여부는 그쪽 정의).
+    from app.services.runner_job_submit import ACTIVE_STATUSES
+    active = list(ACTIVE_STATUSES)
+    if "approved" not in active:
+        active.append("approved")
+    return list(await conn.fetch(
+        _EXPIRE_STALE_TODOS_SQL, list(session_ids), active,
+        TODO_EXPIRY_REASON, TODO_EXPIRY_RESET_REASON, _utcnow().isoformat(),
+    ))
+
+
 async def cleanup_stale_in_progress_todos_all_sessions(
     *,
     stale_after_minutes: int = DEFAULT_STALE_IN_PROGRESS_MINUTES,
@@ -871,15 +928,7 @@ async def cleanup_stale_in_progress_todos_all_sessions(
         "SELECT DISTINCT session_id FROM chat_todo_items WHERE status IN ('pending','in_progress')")
     guarded_sessions = [row['session_id'] for row in sessions
                         if await is_mission_flag_on('memory_responsibility_ledger', str(row['session_id']))]
-    expired = 0
-    if guarded_sessions:
-        expired_result = await pool.execute(
-            "UPDATE chat_todo_items SET status='skipped',completed_at=NOW(),updated_at=NOW(), "
-            "metadata=COALESCE(metadata,'{}'::jsonb) || "
-            "'{\"stale_reset_reason\":\"기한 경과 자동 정리\"}'::jsonb "
-            "WHERE session_id=ANY($1::uuid[]) AND status IN ('pending','in_progress') "
-            "AND created_at < NOW()-interval '7 days'", guarded_sessions)
-        expired = int(str(expired_result).split()[-1])
+    expired = len(await _expire_stale_todos(pool, guarded_sessions))
     reset = await pool.execute(
         """
         WITH stale AS (
@@ -970,12 +1019,7 @@ async def cleanup_stale_in_progress_todos(
         from app.services.session_mission import is_mission_flag_on
         expired = []
         if await is_mission_flag_on('memory_responsibility_ledger', session_id):
-            expired = list(await active_conn.fetch(
-                "UPDATE chat_todo_items SET status='skipped', completed_at=NOW(), updated_at=NOW(), "
-                "metadata=COALESCE(metadata,'{}'::jsonb) || "
-                "'{\"stale_reset_reason\":\"기한 경과 자동 정리\"}'::jsonb "
-                "WHERE session_id=$1 AND status IN ('pending','in_progress') "
-                "AND created_at < NOW()-interval '7 days' RETURNING *", sid))
+            expired = await _expire_stale_todos(active_conn, [sid])
         rows = await active_conn.fetch(
             """
             UPDATE chat_todo_items

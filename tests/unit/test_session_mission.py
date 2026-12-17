@@ -126,8 +126,10 @@ async def test_stale_cleanup_expires_before_promotion(monkeypatch):
         def __init__(self):
             self.expired = False
         async def fetch(self, sql, *args):
-            if "SET status='skipped'" in sql:
-                assert "created_at < NOW()-interval '7 days'" in sql
+            if "SET status = 'skipped'" in sql:
+                # 만료 조건은 생성·갱신 시각이 모두 7일보다 오래된 행이다(2026-12-17 개정).
+                assert "t.created_at < NOW()-interval '7 days'" in sql
+                assert "t.updated_at < NOW()-interval '7 days'" in sql
                 self.expired = True
                 old['status'] = 'skipped'
                 return [old]

@@ -558,6 +558,194 @@ async def test_scheduled_aging_respects_flag_idle_time_priority_and_source(monke
         assert aged['status'] == 'pending'
 
 
+class _ExpiryDb:
+    """7일 만료 SQL 의 조건을 SQL 문장에서 읽어 그대로 적용하는 가짜 DB.
+
+    SQL 에 없는 조건은 적용하지 않으므로, 조건이 빠진 옛 SQL 이면 시험이 실패한다.
+    """
+
+    def __init__(self):
+        self.now = _utcnow()
+        self.rows = []
+        self.runner_jobs = {}
+        self.fetch_sqls = []
+
+    def add(self, *, session_id, created_days=8, updated_days=8, updated_hours=None, status='pending',
+            source='user_turn', **metadata):
+        updated = (timedelta(hours=updated_hours) if updated_hours is not None
+                   else timedelta(days=updated_days))
+        row = dict(id=uuid.uuid4(), session_id=session_id, status=status, source=source,
+                   metadata=metadata, created_at=self.now - timedelta(days=created_days),
+                   updated_at=self.now - updated, completed_at=None)
+        self.rows.append(row)
+        return row
+
+    async def fetch(self, sql, *args):
+        if sql.startswith('SELECT DISTINCT session_id'):
+            return [dict(session_id=sid) for sid in {r['session_id'] for r in self.rows
+                                                      if r['status'] in ('pending', 'in_progress')}]
+        if 'make_interval' in sql:
+            return []
+        if 'SELECT *' in sql and 'FROM chat_todo_items' in sql:
+            return []
+        assert "status = 'skipped'" in sql.replace("status='skipped'", "status = 'skipped'")
+        self.fetch_sqls.append(sql)
+        session_ids, active_statuses, reason, reset_reason, at = args
+        sids = {str(x) for x in session_ids}
+        cutoff = self.now - timedelta(days=7)
+        out = []
+        for row in self.rows:
+            if str(row['session_id']) not in sids or row['status'] not in ('pending', 'in_progress'):
+                continue
+            if "created_at < NOW()-interval '7 days'" in sql and not row['created_at'] < cutoff:
+                continue
+            if "updated_at < NOW()-interval '7 days'" in sql and not row['updated_at'] < cutoff:
+                continue
+            if "source = 'runner_job'" in sql and row['source'] == 'runner_job':
+                job = self.runner_jobs.get(row['metadata'].get('runner_job_id'))
+                if job in active_statuses:
+                    continue
+            meta = dict(row['metadata'])
+            before = meta.get('reason')
+            meta.update(stale_reset_reason=reset_reason, reason=reason)
+            if before:
+                meta['reason_before_expiry'] = before
+            audit = list(meta.get('audit') or [])[-19:]
+            audit.append(dict(action='status_change', source='todo_expiry', at=at,
+                              **{'from': row['status'], 'to': 'skipped', 'reason': reason}))
+            meta['audit'] = audit
+            row.update(status='skipped', metadata=meta, completed_at=self.now, updated_at=self.now)
+            out.append(dict(row))
+        return out
+
+    async def execute(self, sql, *args):
+        return 'UPDATE 0'
+
+    @asynccontextmanager
+    async def acquire(self):
+        yield self
+
+    @asynccontextmanager
+    async def transaction(self):
+        yield
+
+    async def fetchval(self, sql, flag_key):
+        return False  # todo_aging 꺼짐
+
+
+@pytest.fixture
+def expiry_env(monkeypatch):
+    db = _ExpiryDb()
+    flag_on = {'value': True}
+
+    async def fake_flag(flag_key, session_id):
+        assert flag_key == 'memory_responsibility_ledger'
+        return flag_on['value']
+
+    monkeypatch.setattr(svc, 'get_pool', lambda: db)
+    monkeypatch.setattr(feature_flags, 'get_pool', lambda: db)
+    monkeypatch.setattr(feature_flags, '_FLAG_CACHE', {})
+    monkeypatch.setenv('TODO_AGING_ENABLED', '0')
+    import app.services.session_mission as session_mission
+    monkeypatch.setattr(session_mission, 'is_mission_flag_on', fake_flag)
+    return db, flag_on
+
+
+async def _run_both(db, session_id):
+    """같은 초기 상태로 세션 단위·전체 단위 함수를 각각 돌려 결과를 돌려준다."""
+    snapshot = [dict(r, metadata=dict(r['metadata'])) for r in db.rows]
+    per_session = await svc.cleanup_stale_in_progress_todos(session_id=str(session_id), conn=db)
+    per_session_status = {r['id']: r['status'] for r in db.rows}
+    db.rows[:] = snapshot
+    all_count = await svc.cleanup_stale_in_progress_todos_all_sessions()
+    all_status = {r['id']: r['status'] for r in db.rows}
+    return per_session, per_session_status, all_count, all_status
+
+
+@pytest.mark.asyncio
+async def test_expiry_keeps_old_todo_updated_recently(expiry_env):
+    db, _ = expiry_env
+    sid = uuid.uuid4()
+    row = db.add(session_id=sid, created_days=8, updated_hours=1, reason='외부 회신 대기')
+
+    per_session, per_status, all_count, all_status = await _run_both(db, sid)
+
+    assert per_session == [] and per_status[row['id']] == 'pending'
+    assert all_count == 0 and all_status[row['id']] == 'pending'
+    assert row['metadata'] == {'reason': '외부 회신 대기'}
+
+
+@pytest.mark.asyncio
+async def test_expiry_closes_untouched_todo_with_reason_and_audit(expiry_env):
+    db, _ = expiry_env
+    sid = uuid.uuid4()
+    old_audit = [dict(action='update', source='x', at=str(i)) for i in range(25)]
+    row = db.add(session_id=sid, status='in_progress', reason='외부 회신 대기', audit=old_audit)
+    blank = db.add(session_id=sid, reason='')
+
+    closed = await svc.cleanup_stale_in_progress_todos(session_id=str(sid), conn=db)
+
+    assert {c['id'] for c in closed} == {row['id'], blank['id']}
+    meta = row['metadata']
+    assert row['status'] == 'skipped' and row['completed_at'] is not None
+    assert meta['reason'] == '7일간 갱신 없음 — 자동 정리'
+    assert meta['reason_before_expiry'] == '외부 회신 대기'
+    assert meta['stale_reset_reason'] == '기한 경과 자동 정리'
+    assert len(meta['audit']) == 20 and meta['audit'][-1] == dict(
+        action='status_change', source='todo_expiry', at=meta['audit'][-1]['at'],
+        **{'from': 'in_progress', 'to': 'skipped', 'reason': '7일간 갱신 없음 — 자동 정리'})
+    assert 'reason_before_expiry' not in blank['metadata']
+
+
+@pytest.mark.parametrize('runner_status,expired', [
+    ('approved', False), ('queued', False), ('running', False), ('awaiting_approval', False),
+    ('done', True), ('failed', True), (None, True)])
+@pytest.mark.asyncio
+async def test_expiry_keeps_runner_job_todo_while_job_is_not_terminal(expiry_env, runner_status, expired):
+    db, _ = expiry_env
+    sid = uuid.uuid4()
+    row = db.add(session_id=sid, source='runner_job', runner_job_id='runner-abc')
+    if runner_status:
+        db.runner_jobs['runner-abc'] = runner_status
+
+    per_session, per_status, all_count, all_status = await _run_both(db, sid)
+
+    assert (per_status[row['id']] == 'skipped') is expired
+    assert (all_status[row['id']] == 'skipped') is expired
+    assert len(per_session) == int(expired) and all_count == int(expired)
+
+
+@pytest.mark.asyncio
+async def test_expiry_does_nothing_when_flag_off(expiry_env):
+    db, flag_on = expiry_env
+    flag_on['value'] = False
+    sid = uuid.uuid4()
+    row = db.add(session_id=sid)
+
+    per_session, per_status, all_count, all_status = await _run_both(db, sid)
+
+    assert per_session == [] and all_count == 0
+    assert per_status[row['id']] == all_status[row['id']] == 'pending'
+    assert db.fetch_sqls == []
+
+
+@pytest.mark.asyncio
+async def test_session_and_all_sessions_functions_share_one_expiry_statement(expiry_env):
+    db, _ = expiry_env
+    sid = uuid.uuid4()
+    db.add(session_id=sid)
+
+    await svc.cleanup_stale_in_progress_todos(session_id=str(sid), conn=db)
+    db.add(session_id=sid)
+    await svc.cleanup_stale_in_progress_todos_all_sessions()
+
+    assert len(db.fetch_sqls) == 2 and db.fetch_sqls[0] == db.fetch_sqls[1] == svc._EXPIRE_STALE_TODOS_SQL
+    sql = svc._EXPIRE_STALE_TODOS_SQL
+    assert "t.created_at < NOW()-interval '7 days'" in sql
+    assert "t.updated_at < NOW()-interval '7 days'" in sql
+    assert "pipeline_jobs" in sql and "t.metadata->>'runner_job_id'" in sql
+
+
 @pytest.mark.asyncio
 async def test_scheduled_aging_caps_each_cycle_at_500(monkeypatch):
     pool = _AgingPool(True)
