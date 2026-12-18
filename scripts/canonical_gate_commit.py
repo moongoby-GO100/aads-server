@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""정본 게이트(그림자) — pre-commit 진입점. 경고와 로그만, 종료코드는 항상 0.
+"""정본 게이트 — pre-commit 진입점. shadow는 경고하고 enforce는 차단한다.
 
 스테이징된 docs/(prd|plans|design|contracts)/** 와 docs/reports/**/*.md 추가·수정 파일을 찾아
   1) 노란색 경고를 stderr 로 내고
@@ -13,7 +13,7 @@ project_document_revisions.source_path 와 대조해 가린다(reports/…RESULT
 로그 한 줄(탭 구분, 9칸, 형식 버전 CGv1):
   CGv1 \t ts(UTC ISO8601) \t commit \t project \t path \t verdict \t mode \t status(A|M) \t blob_sha
 
-CANONICAL_GATE_MODE=off 이면 아무것도 하지 않는다. enforce 는 shadow 와 동일하다.
+CANONICAL_GATE_MODE=off 이면 아무것도 하지 않는다.
 """
 from __future__ import annotations
 
@@ -84,19 +84,27 @@ def main() -> int:
             blob = "-"
         lines.append(format_line(ts, project, path, mode, status, blob))
     for _status, path in found:
-        sys.stderr.write(
-            f"  {YELLOW}[정본 게이트] {path} — 정본(project_document_heads) 등록 여부를 "
-            f"hook 에서는 확인하지 않습니다. 정본 없이 만든 문서면 등록하세요 (그림자 모드: 차단 없음){NC}\n"
-        )
+        if mode == "enforce":
+            sys.stderr.write(
+                f"  {YELLOW}[정본 게이트] {path} — 커밋 차단: 정본(project_document_heads)에 "
+                f"먼저 등록하고 이 후보 문서를 커밋 대상에서 제외하세요.{NC}\n"
+            )
+        else:
+            sys.stderr.write(
+                f"  {YELLOW}[정본 게이트] {path} — 정본(project_document_heads) 등록 여부를 "
+                f"hook 에서는 확인하지 않습니다. 정본 없이 만든 문서면 등록하세요 (그림자 모드: 차단 없음){NC}\n"
+            )
     log_path = os.path.join(_git_common_dir(), LOG_NAME)
     with open(log_path, "a", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
-    return 0
+    return 1 if mode == "enforce" else 0
 
 
 if __name__ == "__main__":
     try:
-        main()
-    except Exception as exc:  # fail-open: 어떤 오류도 커밋을 막지 않는다
-        sys.stderr.write(f"  [정본 게이트] 건너뜀 ({type(exc).__name__})\n")
-    sys.exit(0)
+        sys.exit(main())
+    except Exception as exc:
+        enforce = (os.getenv("CANONICAL_GATE_MODE") or "shadow").strip().lower() == "enforce"
+        action = "커밋 차단" if enforce else "건너뜀 (그림자 모드: 차단 없음)"
+        sys.stderr.write(f"  [정본 게이트] {action} ({type(exc).__name__})\n")
+        sys.exit(1 if enforce else 0)

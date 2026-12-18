@@ -615,14 +615,28 @@ fi
 # ── 정본 게이트 (그림자 모드, AADS-CANONICAL-GATE-SHADOW-20261002) ───
 # docs/(prd|plans|design|contracts)/** 와 docs/reports/**/*.md 를 커밋할 때 경고하고
 # <git-common-dir>/canonical_gate.log 에 남긴다(워크트리가 폐기돼도 남도록 공용 디렉터리).
-# **차단하지 않는다** — 위 게이트가 모두 통과한 뒤에만 도달하며, 이 블록은 종료코드를 바꾸지 않는다
-# (fail-open). 다만 스크립트가 없거나 죽은 것은 조용히 넘기지 않고 노란 경고로 남긴다 —
-# 게이트가 말없이 꺼져 있던 것이 M3 근거 부족의 원인이었다. CANONICAL_GATE_MODE=off 로 끈다(경고도 없음).
-if [ "${CANONICAL_GATE_MODE:-shadow}" != "off" ]; then
+# shadow는 fail-open, enforce는 후보와 실행 오류를 차단한다. off는 완전히 끈다.
+CANONICAL_HOOK_MODE=${CANONICAL_GATE_MODE:-shadow}
+CANONICAL_HOOK_MODE=${CANONICAL_HOOK_MODE,,}
+CANONICAL_HOOK_MODE="${CANONICAL_HOOK_MODE#"${CANONICAL_HOOK_MODE%%[![:space:]]*}"}"
+CANONICAL_HOOK_MODE="${CANONICAL_HOOK_MODE%"${CANONICAL_HOOK_MODE##*[![:space:]]}"}"
+case "$CANONICAL_HOOK_MODE" in off|enforce) ;; *) CANONICAL_HOOK_MODE=shadow ;; esac
+if [ "$CANONICAL_HOOK_MODE" != "off" ]; then
     if [ -f "scripts/canonical_gate_commit.py" ]; then
-        timeout 10 python3 scripts/canonical_gate_commit.py || \
-            echo -e "${YELLOW}  [정본 게이트] 실행 실패 또는 시간 초과(rc=$?) — 커밋은 계속합니다(그림자 모드). 이번 커밋의 정본 경고·기록이 빠졌습니다${NC}" >&2
+        timeout 10 python3 scripts/canonical_gate_commit.py
+        CANONICAL_GATE_RC=$?
+        if [ "$CANONICAL_GATE_RC" -ne 0 ]; then
+            if [ "$CANONICAL_HOOK_MODE" = "enforce" ]; then
+                echo -e "${YELLOW}  [정본 게이트] 실행 실패 또는 차단(rc=$CANONICAL_GATE_RC) — 커밋 차단${NC}" >&2
+                exit "$CANONICAL_GATE_RC"
+            fi
+            echo -e "${YELLOW}  [정본 게이트] 실행 실패 또는 시간 초과(rc=$CANONICAL_GATE_RC) — 커밋은 계속합니다(그림자 모드). 이번 커밋의 정본 경고·기록이 빠졌습니다${NC}" >&2
+        fi
     else
+        if [ "$CANONICAL_HOOK_MODE" = "enforce" ]; then
+            echo -e "${YELLOW}  [정본 게이트] scripts/canonical_gate_commit.py 가 없어 커밋 차단${NC}" >&2
+            exit 1
+        fi
         echo -e "${YELLOW}  [정본 게이트] scripts/canonical_gate_commit.py 가 이 체크아웃에 없어 게이트를 건너뜁니다(그림자 모드: 차단 없음). origin/main 을 반영하세요${NC}" >&2
     fi
 fi

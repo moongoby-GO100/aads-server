@@ -5,7 +5,7 @@
   - docs/reports/*.md 는 경고·기록 대상이다. 에셋(png)·다른 경로는 아니다.
   - 기록은 워크트리별 git-dir 이 아니라 공용 git 디렉터리에 남는다(러너 워크트리 폐기 후에도 생존).
   - 스크립트가 없거나 죽으면 말없이 넘기지 않고 경고한다. 그래도 커밋은 막지 않는다(그림자 모드).
-  - 미등록·실행 실패·enforce 값 어느 것도 커밋을 차단하지 않는다.
+  - enforce는 후보와 실행 실패를 차단하고 감사 로그를 남긴다.
 """
 from __future__ import annotations
 
@@ -137,7 +137,7 @@ def test_mode_off_is_silent_even_if_script_missing(repo):
     assert res.returncode == 0 and "정본 게이트" not in res.stderr and _log(repo) == []
 
 
-@pytest.mark.parametrize("mode", ["shadow", "enforce", "bogus"])
+@pytest.mark.parametrize("mode", ["shadow", "bogus"])
 def test_unregistered_document_never_blocks_in_any_mode(repo, mode):
     _stage(repo, _REPORT)
     res = _git(repo, "commit", "-q", "-m", f"mode {mode}", env=_env(CANONICAL_GATE_MODE=mode), check=False)
@@ -145,10 +145,40 @@ def test_unregistered_document_never_blocks_in_any_mode(repo, mode):
     assert len(_log(repo)) == 1
 
 
-def test_hook_block_has_no_exit_that_could_block():
-    block = _block()
-    assert "exit 1" not in block and "exit 2" not in block
-    assert "--no-verify" not in block
+def test_enforce_candidate_blocks_and_logs(repo):
+    _stage(repo, _REPORT)
+    res = _git(repo, "commit", "-q", "-m", "blocked", env=_env(CANONICAL_GATE_MODE="enforce"), check=False)
+    assert res.returncode != 0 and _REPORT in res.stderr and "먼저 등록" in res.stderr
+    fields = _log(repo)[0].split("\t")
+    assert len(fields) == 9 and fields[0] == "CGv1" and fields[4] == _REPORT and fields[6] == "enforce"
+
+
+def test_enforce_non_candidate_succeeds(repo):
+    _stage(repo, "ordinary.txt")
+    res = _git(repo, "commit", "-q", "-m", "ordinary", env=_env(CANONICAL_GATE_MODE="enforce"), check=False)
+    assert res.returncode == 0 and not _log(repo)
+
+
+@pytest.mark.parametrize("failure", ["missing", "crash", "timeout"])
+def test_enforce_gate_failure_blocks(repo, tmp_path, failure):
+    script = repo / "scripts" / "canonical_gate_commit.py"
+    env = _env(CANONICAL_GATE_MODE="enforce")
+    if failure == "missing":
+        script.unlink()
+    elif failure == "crash":
+        script.write_text("import sys\nsys.exit(7)\n", encoding="utf-8")
+    else:
+        bindir = tmp_path / "bin"
+        bindir.mkdir()
+        timeout = bindir / "timeout"
+        timeout.write_text("#!/bin/sh\nexit 124\n", encoding="utf-8")
+        timeout.chmod(0o755)
+        env["PATH"] = str(bindir) + os.pathsep + env["PATH"]
+    _stage(repo, _REPORT)
+    res = _git(repo, "commit", "-q", "-m", failure, env=env, check=False)
+    assert res.returncode != 0 and "커밋 차단" in res.stderr
+    if failure != "missing":
+        assert f"rc={7 if failure == 'crash' else 124}" in res.stderr
 
 
 def test_candidate_patterns_stay_in_sync_and_cover_reports():

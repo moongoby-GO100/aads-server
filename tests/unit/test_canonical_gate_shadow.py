@@ -391,6 +391,26 @@ def test_commit_script_exits_zero_outside_git_repo(tmp_path):
     assert res.returncode == 0
 
 
+def test_commit_script_enforce_error_fails_closed(tmp_path):
+    res = _run_commit_script(tmp_path, CANONICAL_GATE_MODE="enforce")
+    assert res.returncode != 0 and "커밋 차단" in res.stderr
+
+
+def test_commit_script_enforce_logs_and_blocks_without_git(monkeypatch, tmp_path, capsys):
+    import runpy
+
+    gate = runpy.run_path(str(_COMMIT_SCRIPT))
+    main = gate["main"]
+    monkeypatch.setenv("CANONICAL_GATE_MODE", "enforce")
+    monkeypatch.setitem(main.__globals__, "candidates", lambda: [("A", "docs/plans/A.md")])
+    monkeypatch.setitem(main.__globals__, "_git", lambda *args: "abc")
+    monkeypatch.setitem(main.__globals__, "_git_common_dir", lambda: str(tmp_path))
+    assert main() != 0
+    assert "docs/plans/A.md" in capsys.readouterr().err
+    fields = (tmp_path / "canonical_gate.log").read_text().strip().split("\t")
+    assert len(fields) == 9 and fields[4] == "docs/plans/A.md" and fields[6] == "enforce"
+
+
 def test_commit_script_exits_zero_when_log_unwritable(tmp_path):
     repo = _repo_with_staged(tmp_path, {"docs/design/D.md": "x"})
     (repo / ".git" / "canonical_gate.log").mkdir()  # append 불가 → 예외
@@ -398,14 +418,13 @@ def test_commit_script_exits_zero_when_log_unwritable(tmp_path):
     assert res.returncode == 0
 
 
-def test_pre_commit_hook_block_cannot_change_exit_code():
+def test_pre_commit_hook_block_enforces_only_when_requested():
     hook = (_REPO / "scripts" / "hooks" / "pre-commit").read_text(encoding="utf-8")
     start = hook.index("# ── 정본 게이트 (그림자 모드")
     end = hook.index("# ── 감사: hook 통과 서명")
     block = hook[start:end]
-    # `|| true` 로 실패를 삼키면 게이트가 말없이 꺼진다(M3 근거 부족의 원인) — 경고 후 계속하는 것이 계약이다.
-    assert "canonical_gate_commit.py" in block and "|| \\\n" in block and "계속합니다" in block
-    assert "exit " not in block.replace("종료코드", "")
+    assert "canonical_gate_commit.py" in block and "계속합니다" in block
+    assert 'exit "$CANONICAL_GATE_RC"' in block and '"$CANONICAL_HOOK_MODE" = "enforce"' in block
     # 기존 차단 게이트들보다 뒤, 서명 기록보다 앞
     assert hook.index("AAG L1/L2 구조 게이트") < start < hook.index("HOOK_SIG=\"hook-verified:$(date +%s)\"\n# 호스트")
 
