@@ -70,12 +70,18 @@ def test_goal_status_without_checklist_keeps_previous_response_contract(monkeypa
         "goal_id": "goal-1", "project": "AADS", "title": "Goal", "priority": "P2",
         "status": "active", "goal_paused": False, "goal_paused_reason": None,
         "description": "Description", "success_criteria": "Description",
+        "created_at": None, "updated_at": None, "completed_at": None,
+        "deadline": None, "paused_at": None, "paused_by": None,
+        "priority_order": None, "owner_role_key": None, "owner_session_id": None,
+        "cost_limit_usd": None, "cost_spent_usd": None,
         "progress": 0, "milestones_total": 1, "milestones_completed": 0,
         "milestones": [{
             "id": "milestone-1", "title": "Milestone", "sequence": 1,
             "status": "pending", "current_runner": None, "auto_advance": True,
             "completion_criteria": "Existing text", "started_at": None,
-            "completed_at": None, "tasks": [],
+            "completed_at": None, "tasks": [], "description": None,
+            "owner_role_key": None, "owner_session_id": None, "due_date": None,
+            "dispatch_note": None, "updated_at": None,
         }],
     }
 

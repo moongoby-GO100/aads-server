@@ -830,10 +830,12 @@ def test_stale_block_recovery_persists_milestone_and_goal_state():
     )
 
     assert result == "in_progress"
-    assert len(conn.executed) == 2
+    assert len(conn.executed) == 3
     assert "UPDATE milestones" in conn.executed[0][0]
     assert conn.executed[0][1] == (MILESTONE_A, "in_progress")
-    assert "UPDATE goals" in conn.executed[1][0]
+    assert "set_config" in conn.executed[1][0]
+    assert conn.executed[1][1][0] == "milestone_unblock"
+    assert "UPDATE goals" in conn.executed[2][0]
 
 
 def test_one_action_per_link_no_duplicate_plans():

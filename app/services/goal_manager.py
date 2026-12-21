@@ -1520,7 +1520,8 @@ class GoalStateMachine:
                 """
                 SELECT id, project, title, priority, status, description,
                        success_criteria, progress, created_at, completed_at,
-                       paused_at, paused_reason
+                       paused_at, paused_reason, updated_at, deadline, priority_order,
+                       owner_role_key, owner_session_id, cost_limit_usd, cost_spent_usd, paused_by
                 FROM goals WHERE id = $1::uuid
                 """,
                 goal_id,
@@ -1532,6 +1533,8 @@ class GoalStateMachine:
                 """
                 SELECT m.id, m.title, m.sequence_order, m.status, m.auto_advance,
                        m.completion_criteria, m.started_at, m.completed_at,
+                       m.description, m.owner_role_key, m.owner_session_id, m.due_date,
+                       m.dispatch_note, m.updated_at,
                        NULLIF(to_jsonb(m)->'completion_checklist', 'null'::jsonb)
                            AS completion_checklist
                 FROM milestones m
@@ -1578,6 +1581,14 @@ class GoalStateMachine:
                 "goal_paused": goal.get("paused_at") is not None,
                 "goal_paused_reason": goal.get("paused_reason") if goal.get("paused_at") else None,
                 "description": goal["description"],
+                **{key: goal.get(key).isoformat() if goal.get(key) is not None else None
+                   for key in ("created_at", "updated_at", "completed_at", "deadline", "paused_at")},
+                "paused_by": goal.get("paused_by"),
+                "priority_order": goal.get("priority_order"),
+                "owner_role_key": goal.get("owner_role_key"),
+                "owner_session_id": str(goal["owner_session_id"]) if goal.get("owner_session_id") is not None else None,
+                **{key: float(goal[key]) if goal.get(key) is not None else None
+                   for key in ("cost_limit_usd", "cost_spent_usd")},
                 "success_criteria": goal["success_criteria"] or goal["description"],
                 "progress": float(goal["progress"]) if goal["progress"] else (completed / total if total > 0 else 0),
                 "milestones_total": total,
@@ -1591,6 +1602,12 @@ class GoalStateMachine:
                         "current_runner": live["runners"].get(str(m["id"])),
                         "auto_advance": m["auto_advance"],
                         "completion_criteria": m["completion_criteria"],
+                        "description": m.get("description"),
+                        "owner_role_key": m.get("owner_role_key"),
+                        "owner_session_id": str(m["owner_session_id"]) if m.get("owner_session_id") is not None else None,
+                        "due_date": m["due_date"].isoformat() if m.get("due_date") is not None else None,
+                        "dispatch_note": m.get("dispatch_note"),
+                        "updated_at": m["updated_at"].isoformat() if m.get("updated_at") is not None else None,
                         **({"completion_checklist": json.loads(m["completion_checklist"])
                             if isinstance(m["completion_checklist"], str)
                             else m["completion_checklist"]}
