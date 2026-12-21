@@ -16,6 +16,44 @@ def line(prefix):
     return next(s.strip() for s in HTML.splitlines() if s.strip().startswith(prefix))
 
 
+def function_block(name):
+    """Extract a JS function, ignoring braces inside strings and comments."""
+    match = re.search(r"\bfunction\s+" + re.escape(name) + r"\s*\([^)]*\)\s*\{", HTML)
+    assert match, name
+    start = match.start()
+    depth = 1
+    index = match.end()
+    quote = None
+    while index < len(HTML):
+        char = HTML[index]
+        if quote:
+            if char == "\\":
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+        elif HTML.startswith("//", index):
+            end = HTML.find("\n", index)
+            assert end != -1, name
+            index = end
+            continue
+        elif HTML.startswith("/*", index):
+            end = HTML.find("*/", index + 2)
+            assert end != -1, name
+            index = end + 2
+            continue
+        elif char in "\"'`":
+            quote = char
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return HTML[start:index + 1]
+        index += 1
+    raise AssertionError("Unterminated function: " + name)
+
+
 @pytest.mark.skipif(not shutil.which('node'), reason='node unavailable')
 def test_role_navigation_and_payroll_execute():
     tree = ast.parse((ROOT / 'app/api/obys_workspaces.py').read_text())
@@ -26,9 +64,12 @@ def test_role_navigation_and_payroll_execute():
     source = '\n'.join(line(p) for p in [
         'const MANAGER_READ_ROUTES=', 'function canReadRouteV41(',
         'function peopleWorkLinksV41(', 'function renderNav(', 'function payrollMoneyV41(',
-        'function payrollDisplayV41(', 'function liveRow(',
+        'function liveRow(',
         'function resetRouteStateV41(', 'function recoverRouteV41(',
         'async function loadLiveRoute(',
+    ])
+    source += '\n' + '\n'.join(function_block(name) for name in [
+        'payrollDisplayV41', 'payrollPayBreakdownV41', 'payrollPayloadV41', 'payrollDashV41',
     ])
     code = '''const assert=require('node:assert/strict');
 const state={}, nav={innerHTML:''}, configs={home:{columns:[]},payroll:{columns:['급여번호','직원','총지급액','기본급','수당','공제','실수령','상태']}};
@@ -45,12 +86,17 @@ for(const role of [null,'unknown','member','viewer','owner','admin']){{
 const raw={{gross_pay:'3000000',tax_withholding:'100000',insurance_deduction:200000,other_deduction:'0',net_pay:'2700000'}};
 const row=liveRow({{id:'p1',status:'확정',raw,display:{{직원:'테스트',기본급:'잘못된 값'}}}},configs.payroll);
 assert.equal(row.총지급액,'3,000,000원');assert.equal(row.공제,'미집계');assert.equal(row.실수령,'2,700,000원');
-assert.equal(row.기본급,'미집계');assert.equal(row.수당,'미집계');
+assert.equal(row.기본급,'-');assert.equal(row.수당,'-');
 assert.equal(payrollDisplayV41({{raw:{{...raw,other_deduction:null}}}}).공제,'미집계');
 assert.equal(payrollDisplayV41({{raw:{{gross_pay:0,net_pay:0}}}}).총지급액,'0원');
 for(const value of [null,undefined,'',' ',true,[], 'NaN','Infinity'])assert.equal(payrollMoneyV41(value),'미집계');
 assert.equal(payrollDisplayV41({{}}).실수령,'미집계');
 assert.equal(payrollDisplayV41({{raw:{{total_deductions:300000}}}}).공제,'300,000원');
+const detailed=payrollDisplayV41({{raw:{{statement_payload:JSON.stringify({{pay_items:[{{code:'base',amount:2000000}},{{code:'bonus',amount:500000}},{{code:'meal',amount:100000}},{{code:'prior_month_topup',amount:900000}}]}})}}}});
+assert.equal(detailed.기본급,'2,000,000원');assert.equal(detailed.수당,'500,000원');
+const freelancer=payrollDisplayV41({{raw:{{employment_tax_type:'freelancer_33',pay_items:[{{code:'base',amount:1200000}}]}}}});
+assert.equal(freelancer.기본급,'용역비 1,200,000원');assert.equal(freelancer.수당,'해당 없음');
+assert.equal(payrollDisplayV41({{raw:{{base_salary:0,allowance:0}}}}).기본급,'0원');
 const other={{columns:['직원']}};assert.equal(liveRow({{display:{{직원:'유지'}}}},other).직원,'유지');
 const paths=[];const history={{replaceState(){{}}}},document={{getElementById:()=>null}};let toasts=0;const side={{classList:{{remove(){{}}}}}},backdrop=side;function showToast(){{toasts++}};
 function renderPageV41(){{}};function renderSessionRecovery(){{throw Error('unexpected session failure')}};

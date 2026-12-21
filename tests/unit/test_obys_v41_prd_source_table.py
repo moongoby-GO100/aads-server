@@ -84,6 +84,8 @@ def branch_for(route):
                     if dedicated and route in constant("LEGACY_PEOPLE_SQL"):
                         return "전용", branch
                     return "GENERIC", branch
+                if right.id == "DEDICATED_ROUTE_SOURCES":
+                    return "DEDICATED", branch
                 return right.id[:-len("_ROUTES")], branch
     raise AssertionError("처리 분기 없음: " + route)
 
@@ -100,6 +102,31 @@ def test_effective_server_path(route):
     processing = ROWS[route][0]
     assert processing.split(" · ")[0] == expected
     assert "_source_rows" in processing or "list_attendance_records" in processing
+    if expected in {"DERIVED_V41", "DEDICATED"}:
+        helper = "_derived_rows" if expected == "DERIVED_V41" else "_dedicated_route_rows"
+        _, branch = branch_for(route)
+        assert any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                   and n.func.id == helper for n in ast.walk(branch))
+        assert helper in processing
+        if expected == "DEDICATED":
+            assert constant("DEDICATED_ROUTE_SOURCES")[route] in ROWS[route][1]
+
+
+@pytest.mark.parametrize("route, helpers, sources", [
+    ("reports", ("_report_rows",), ("yeoljeong_delivery_sales", "yeoljeong_payroll_statements")),
+    ("orders", ("_delivery_rows",), ("yeoljeong_delivery_sales",)),
+    ("receivables", ("_delivery_rows", "_bank_flows"), ("yeoljeong_delivery_settlements",)),
+    ("unmatched", ("_delivery_rows", "_bank_flows"), ("yeoljeong_delivery_settlements",)),
+])
+def test_derived_sources_and_helpers(route, helpers, sources):
+    assert branch_for(route)[0] == "DERIVED_V41"
+    derived = function("_derived_rows")
+    calls = {n.func.id for n in ast.walk(derived)
+             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    assert set(helpers) <= calls
+    for source in sources:
+        assert source in SERVER
+        assert source in ROWS[route][1]
 
 
 @pytest.mark.parametrize("route", sorted(constant("GENERIC_ROUTE_SQL")))
@@ -114,8 +141,12 @@ def test_generic_sql_table_where_order_and_limit(route):
 @pytest.mark.parametrize("route", sorted(constant("LEDGER_ROUTES")))
 def test_ledger_category_and_precedence(route):
     category = constant("LEDGER_ROUTES")[route]
-    assert_documented("category=" + category, ROWS[route][1])
     path, branch = branch_for(route)
+    if path == "DERIVED_V41":
+        assert route == "orders" and category == "sales"
+        assert "yeoljeong_delivery_sales" in ROWS[route][1]
+        return
+    assert_documented("category=" + category, ROWS[route][1])
     if path == "전용":
         # tax-gap은 상수의 purchase보다 앞선 sales/purchase 루프와 카드 조회다.
         categories = next(
@@ -184,7 +215,7 @@ def test_journals_acct_first_and_bank_categories():
     storage = ROWS["journals"][1]
     for fragment in ("ACCT 우선", "journal_entry", "journal_line", "e.company_id", "yeoljeong_journal_vouchers", "v.tenant_id=$1 AND v.business_id=$2", "ACCT 0건은 폴백하지 않음"):
         assert_documented(fragment, storage)
-    for route in constant("BANK_ROUTES") - constant("ACCT_SOURCE_ROUTES").keys():
+    for route in constant("BANK_ROUTES") - constant("ACCT_SOURCE_ROUTES").keys() - constant("DERIVED_V41_ROUTES"):
         assert "yeoljeong_manual_bank_transactions" in ROWS[route][1]
         assert_documented("category=transaction", ROWS[route][1])
     for fragment in ("tenant_id=$1 AND business_id=$2 AND category=$3", "(occurred_at AT TIME ZONE 'Asia/Seoul')::date", "DISTINCT ON (occurred_on, voucher_key)"):
