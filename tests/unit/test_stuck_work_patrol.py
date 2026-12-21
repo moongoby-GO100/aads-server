@@ -710,12 +710,20 @@ def test_deploy_scan_returns_recent_blocked_runs_without_a_newer_run():
                        (4, 'current', 'blocked', '2026-12-03 09:00:00', '2026-12-02 01:00:00', '2026-12-04 01:00:00',
                         NULL, NULL, 'preflight', NULL),
                        (5, 'active', 'running', '2026-12-02 09:00:00', '2026-12-02 10:00:00', '2026-12-02 10:00:00',
-                        NULL, NULL, 'candidate', NULL)
+                        NULL, NULL, 'candidate', NULL),
+                       (6, 'paused-blocked', 'blocked', '2026-12-04 01:00:00', '2026-12-04 01:00:00', '2026-12-04 01:00:00',
+                        'job-6', NULL, 'preflight', NULL),
+                       (7, 'paused-running', 'running', '2026-12-04 01:00:00', '2026-12-04 01:00:00', '2026-12-04 01:00:00',
+                        'job-7', NULL, 'candidate', NULL)
             ), chat_sessions(id, tenant_id) AS (SELECT NULL, NULL WHERE FALSE),
             pipeline_jobs(job_id, project, tenant_id, chat_session_id, milestone_id, goal_id, instruction) AS (
-                SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL WHERE FALSE
+                VALUES ('job-6', 'paused-blocked', 'tenant', NULL, NULL, 1, NULL),
+                       ('job-7', 'paused-running', 'tenant', NULL, NULL, 2, NULL)
             ), milestones(id, tenant_id, goal_id, owner_session_id) AS (SELECT NULL, NULL, NULL, NULL WHERE FALSE),
-            goals(id, tenant_id, project, owner_session_id, priority) AS (SELECT NULL, NULL, NULL, NULL, NULL WHERE FALSE)
+            goals(id, tenant_id, project, owner_session_id, priority, paused_at) AS (
+                VALUES (1, 'tenant', 'paused-blocked', NULL, NULL, '2026-12-04 02:00:00'),
+                       (2, 'tenant', 'paused-running', NULL, NULL, '2026-12-04 02:00:00')
+            )
             """ + query,
             {"now": NOW.strftime("%F %T")},
         ).fetchall()
@@ -739,7 +747,7 @@ def milestone_scan_db():
         db.create_function("greatest", 4, lambda *values: max((v for v in values if v is not None), default=None))
         db.create_function("priority_tag", 2, priority_tag)
         db.executescript("""
-            CREATE TABLE goals (id, tenant_id, project, status, owner_session_id, priority, title);
+            CREATE TABLE goals (id, tenant_id, project, status, owner_session_id, priority, title, paused_at);
             CREATE TABLE milestones (id, goal_id, tenant_id, project, status, updated_at, title);
             CREATE TABLE work_items (milestone_id, goal_id, tenant_id, project, updated_at);
             CREATE TABLE goal_task_links (milestone_id, tenant_id, task_type, task_id, link_state);
@@ -755,10 +763,11 @@ def test_milestone_scan_uses_latest_scoped_activity(milestone_scan_db):
     latest_old = "2026-12-03 02:59:59"
     boundary = "2026-12-03 03:00:00"
     recent = "2026-12-03 03:00:01"
-    db.executemany("INSERT INTO goals VALUES (?, ?, ?, ?, ?, ?, ?)", [
-        (1, "tenant", "AADS", "active", SESSION, "P1", "목표"),
-        (2, "tenant", "AADS", "blocked", None, "P2", "막힌 목표"),
-        (3, "tenant", "AADS", "completed", SESSION, "P1", "완료된 목표"),
+    db.executemany("INSERT INTO goals VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [
+        (1, "tenant", "AADS", "active", SESSION, "P1", "목표", None),
+        (2, "tenant", "AADS", "blocked", None, "P2", "막힌 목표", None),
+        (3, "tenant", "AADS", "completed", SESSION, "P1", "완료된 목표", None),
+        (4, "tenant", "AADS", "active", SESSION, "P1", "일시정지 목표", recent),
     ])
     db.executemany("INSERT INTO milestones VALUES (?, ?, ?, ?, ?, ?, ?)", [
         ("scoped", 1, "tenant", "AADS", "in_progress", old, "마일스톤"),
@@ -769,6 +778,7 @@ def test_milestone_scan_uses_latest_scoped_activity(milestone_scan_db):
         ("recent-work", 1, "tenant", "AADS", "in_progress", old, "마일스톤"),
         ("recent-runner", 1, "tenant", "AADS", "blocked", old, "마일스톤"),
         ("done-goal", 3, "tenant", "AADS", "blocked", old, "마일스톤"),
+        ("paused-goal", 4, "tenant", "AADS", "in_progress", old, "마일스톤"),
         ("pending", 1, "tenant", "AADS", "pending", old, "마일스톤"),
         ("other-tenant", 1, "different", "AADS", "in_progress", old, "마일스톤"),
         ("other-project", 1, "tenant", "OTHER", "in_progress", old, "마일스톤"),
@@ -810,7 +820,7 @@ def test_milestone_scan_uses_latest_scoped_activity(milestone_scan_db):
 
 def test_milestone_scan_keeps_highest_priorities_within_limit(milestone_scan_db):
     db, query = milestone_scan_db
-    db.executemany("INSERT INTO goals VALUES (?, 'tenant', 'AADS', 'active', NULL, ?, '목표')", [
+    db.executemany("INSERT INTO goals VALUES (?, 'tenant', 'AADS', 'active', NULL, ?, '목표', NULL)", [
         (1, "P2"), (2, " p0 "), (3, None),
     ])
     db.executemany("INSERT INTO milestones VALUES (?, ?, 'tenant', 'AADS', 'blocked', ?, ?)", [

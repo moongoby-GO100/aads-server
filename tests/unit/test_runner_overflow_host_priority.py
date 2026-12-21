@@ -8,52 +8,6 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SRC = (ROOT / 'scripts/pipeline-runner.sh').read_text()
-# 변경 전 SQL을 고정해 git 메타데이터 없이도 바이트 호환성을 검증한다.
-BASE = r'''_claim_queued_job() {
-    local filter="$1"
-    local engine_predicate model_return_expr
-    if [[ "$RUNNER_ENGINE_MODE" == "litellm" ]]; then
-        engine_predicate="AND COALESCE(NULLIF(p.worker_model, ''), NULLIF(p.model, ''), '') LIKE 'litellm:%'"
-        model_return_expr="COALESCE(NULLIF(worker_model, ''), NULLIF(model, ''), 'auto')"
-    else
-        engine_predicate="AND NOT (COALESCE(NULLIF(p.worker_model, ''), NULLIF(p.model, ''), '') LIKE 'litellm:%' AND p.project IN ('GO100','KIS','SF','NTV2'))"
-        model_return_expr="COALESCE(NULLIF(worker_model, ''), NULLIF(model, ''), 'auto')"
-    fi
-    # UTF-8 바이트 hex로 반환해 줄바꿈/RS/pipe를 포함한 원문을 보존한다.
-    # AADS-211: depends_on 체크 — 의존 작업이 done이 아니면 스킵
-    # RUNNER_ENGINE_MODE=litellm: litellm:* 작업만 claim. general은 원격 litellm 작업을 전용 러너에 넘김.
-    # 어느 서버가 집었는지 남긴다. runner_pid 는 숫자라 호스트를 구분하지 못한다.
-    db_exec "UPDATE pipeline_jobs SET status='claimed', runner_host='${RUNNER_HOST_NAME}', updated_at=NOW()
-             WHERE job_id = (
-                SELECT p.job_id FROM pipeline_jobs p
-                WHERE p.status='queued' AND p.phase IN ('queued','coding') $filter ${RUNNER_MH_CLAIM_EXTRA:-} $(runner_pool_claim_extra_sql)
-                  AND (p.depends_on IS NULL OR EXISTS (
-                       SELECT 1 FROM pipeline_jobs dep
-                       WHERE dep.job_id = p.depends_on AND dep.status = 'done'))
-                  AND (SELECT COUNT(*) FROM pipeline_jobs r
-                       WHERE r.project = p.project
-                         AND r.status IN ('running', 'claimed')
-                         AND r.job_id != p.job_id $(runner_pool_host_scope_sql r)) < ${MAX_CONCURRENT_PER_PROJECT:-6}
-                  ${engine_predicate}
-                ORDER BY CASE WHEN p.instruction ~* '(^|[[:space:]])PRIORITY:[[:space:]]*P0' THEN 1 ELSE 0 END DESC,
-                         CASE WHEN p.logs @> '[{\"event\": \"file_conflict_dependency_requeued\"}]'::jsonb THEN 1 ELSE 0 END DESC,
-                         COALESCE(p.priority, 0) DESC, p.created_at ASC LIMIT 1
-                FOR UPDATE SKIP LOCKED
-             )
-             RETURNING job_id, project, encode(convert_to(instruction, 'UTF8'), 'hex'), chat_session_id, max_cycles, ${model_return_expr}, COALESCE(size,'M'), COALESCE(parallel_group,'');"
-}
-
-claim_approved_job() {
-    local filter="$1"
-    db_exec "UPDATE pipeline_jobs SET status='deploying', phase='deploying', updated_at=NOW()
-             WHERE job_id = (
-                SELECT job_id FROM pipeline_jobs
-                WHERE status='approved' $filter
-                ORDER BY updated_at ASC LIMIT 1
-                FOR UPDATE SKIP LOCKED
-             )
-             RETURNING job_id, project, chat_session_id;"
-}'''
 
 
 def function(source, name):
@@ -71,6 +25,9 @@ STUB = r'''
 sql_escape() { printf "'%s'" "${1//\'/\'\'}"; }
 log() { printf '%s\n' "$*"; }
 db_exec() { printf '%s' "$1"; }
+timeout() { return 0; }
+go100_dev_claim_sql() { :; }
+RUNNER_ANTIGRAVITY_EXEC=unused
 RUNNER_HOST_NAME=secondary
 RUNNER_ENGINE_MODE=general
 RUNNER_DEPLOY_DELEGATE_HOST=""
@@ -91,12 +48,19 @@ def run(body, primary='', **env):
 
 @pytest.mark.parametrize('engine', ['general', 'litellm'])
 @pytest.mark.parametrize('delegate', ['', 'server-116'])
-def test_disabled_sql_is_byte_identical_to_previous_claim(engine, delegate):
+def test_disabled_sql_is_byte_identical_to_claim_without_overflow(engine, delegate):
     assert run('runner_overflow_claim_sql') == ''
-    old = function(BASE, '_claim_queued_job')
     prefix = f'RUNNER_ENGINE_MODE={engine}; RUNNER_DEPLOY_DELEGATE_HOST="{delegate}"; '
-    assert run(prefix + '_claim_queued_job "AND project=\'AADS\'"') == run(
-        old + '\n' + prefix + '_claim_queued_job "AND project=\'AADS\'"')
+    claim = prefix + "_claim_queued_job \"AND project='AADS'\""
+    without_overflow = (
+        'runner_overflow_claim_sql() { :; }; '
+        'runner_overflow_db_claim() { db_exec "$1"; }; '
+    )
+    sql = run(claim)
+    assert sql == run(without_overflow + claim)
+    assert sql.startswith("UPDATE pipeline_jobs SET status='claimed'")
+    assert sql.endswith("COALESCE(parallel_group,'');")
+    assert ('DEPLOY_ONLY' in sql) is bool(delegate)
 
 
 def test_four_conditions_are_per_job_or_in_queued_claim():
@@ -124,9 +88,11 @@ def test_host_is_escaped_and_seconds_validated():
     assert '(9 *' in run('runner_overflow_claim_sql', 'primary', RUNNER_OVERFLOW_GRACE_SEC='9')
 
 
-def test_approved_claim_unchanged_and_scripts_identical():
-    assert function(SRC, 'claim_approved_job') == function(BASE, 'claim_approved_job')
-    assert run('claim_approved_job ""', 'primary') == run('claim_approved_job ""')
+def test_approved_claim_ignores_overflow_and_scripts_are_identical():
+    sql = run('claim_approved_job ""')
+    assert run('claim_approved_job ""', 'primary') == sql
+    assert "status='approved'" in sql
+    assert "phase='deploy_handoff_wait'" in sql
     assert (ROOT / 'scripts/pipeline-runner.sh').read_bytes() == (
         ROOT / 'scripts/pipeline-runner.sh.local').read_bytes()
 

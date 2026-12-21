@@ -49,7 +49,10 @@ CREATE TABLE pipeline_jobs (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     completed_at TIMESTAMPTZ, error_detail TEXT, runner_host TEXT, depends_on TEXT,
     priority INTEGER, logs JSONB, max_cycles INTEGER, worker_model TEXT, model TEXT,
-    size TEXT, parallel_group TEXT);
+    size TEXT, parallel_group TEXT, runner_pid INTEGER, tenant_id UUID, goal_id UUID, milestone_id UUID);
+CREATE TABLE goals (id UUID, tenant_id UUID, paused_at TIMESTAMPTZ);
+CREATE TABLE milestones (id UUID, tenant_id UUID, goal_id UUID);
+CREATE TABLE goal_task_links (goal_id UUID, tenant_id UUID, task_type TEXT, task_id TEXT, link_state TEXT);
 CREATE TABLE pipeline_runner_hosts (host TEXT PRIMARY KEY, max_concurrent INTEGER, last_seen_at TIMESTAMPTZ);
 CREATE TABLE runner_host_policy (host TEXT PRIMARY KEY, max_concurrent INTEGER);
 CREATE TABLE llm_api_keys (provider TEXT, manual_disabled BOOLEAN DEFAULT FALSE, is_active BOOLEAN DEFAULT TRUE);

@@ -7,6 +7,7 @@ milestone_id NULL 로 쌓였다. 그래서 작업 행을 만들기 **전에** �
     GOAL_ID 만 있음                → 거부 (MILESTONE_ID 안내)
     MILESTONE_ID 만 있음           → 그 마일스톤의 goal_id 로 보충
     MILESTONE_ID 가 다른 목표 소속 → 거부
+    짝이 맞고 목표가 일시정지 상태 → 거부 (goal_paused)
     둘 다 유효                     → 통과
     명시 ID 인데 마일스톤 조회 실패 → 거부 503 (재시도 가능, 작업 행 생성 전)
     둘 다 없음                     → 통과. 단 제출 세션이 active 목표의 마일스톤 담당이면 경고
@@ -40,6 +41,7 @@ logger = logging.getLogger(__name__)
 CODE_MILESTONE_MISSING = "goal.milestone_id_missing_on_submit"
 CODE_MILESTONE_NOT_FOUND = "goal.milestone_not_found_on_submit"
 CODE_MILESTONE_GOAL_MISMATCH = "goal.milestone_goal_mismatch_on_submit"
+CODE_GOAL_PAUSED = "goal_paused"
 CODE_LINK_MISSING = "goal.link_missing_on_submit"
 CODE_ID_CONFLICT = "goal.id_conflict_on_submit"
 CODE_LOOKUP_FAILED = "goal.milestone_lookup_failed_on_submit"
@@ -115,8 +117,10 @@ async def _fetch_milestone(milestone_id: str, tenant_id: str) -> Optional[Any]:
 
     async with get_pool().acquire() as conn:
         return await conn.fetchrow(
-            "SELECT id::text AS milestone_id, goal_id::text AS goal_id "
-            "FROM milestones WHERE id = $1::uuid AND tenant_id = $2::uuid",
+            "SELECT m.id::text AS milestone_id, m.goal_id::text AS goal_id, "
+            "g.paused_at, g.paused_reason, g.status AS goal_status "
+            "FROM milestones m JOIN goals g ON g.id = m.goal_id AND g.tenant_id = m.tenant_id "
+            "WHERE m.id = $1::uuid AND m.tenant_id = $2::uuid",
             milestone_id, tenant_id,
         )
 
@@ -208,6 +212,12 @@ async def evaluate_submit_goal_pair(
             f"MILESTONE_ID {declared.milestone_id} 는 GOAL_ID {declared.goal_id} 소속이 아닙니다 "
             f"(소속 목표: {owner_goal}). my_milestones 로 짝을 확인하십시오",
         )
+    if row["paused_at"] is not None:
+        reason = row["paused_reason"]
+        message = f"목표 {owner_goal}의 일시정지 상태가 해제되어야 러너 작업을 제출할 수 있습니다."
+        if reason:
+            message += f" 일시정지 사유 — {reason}"
+        return _reject(CODE_GOAL_PAUSED, message)
     return PairVerdict(
         True, owner_goal, declared.milestone_id,
         goal_source=declared.goal_source,

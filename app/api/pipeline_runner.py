@@ -2246,6 +2246,18 @@ async def promote_next_queued(conn, project: str) -> str | None:
     rows = await conn.fetch(
         "SELECT job_id, depends_on, parallel_group, logs, instruction FROM pipeline_jobs "
         "WHERE project = $1 AND status = 'queued' "
+        "AND NOT EXISTS ("
+        "  SELECT 1 FROM goals g "
+        "  WHERE g.paused_at IS NOT NULL AND g.tenant_id = pipeline_jobs.tenant_id "
+        "    AND (g.id = pipeline_jobs.goal_id OR g.id IN ("
+        "      SELECT m.goal_id FROM milestones m "
+        "      WHERE m.id = pipeline_jobs.milestone_id AND m.tenant_id = pipeline_jobs.tenant_id"
+        "    ) OR g.id IN ("
+        "      SELECT l.goal_id FROM goal_task_links l "
+        "      WHERE l.task_type = 'pipeline_job' AND l.task_id = pipeline_jobs.job_id "
+        "        AND l.tenant_id = pipeline_jobs.tenant_id AND l.link_state = 'active'"
+        "    ))"
+        ") "
         "ORDER BY CASE WHEN instruction ~* '(^|[[:space:]])PRIORITY:[[:space:]]*P0' "
         "THEN 0 ELSE 1 END, CASE WHEN logs @> '[{\"event\": \"file_conflict_dependency_requeued\"}]'::jsonb "
         "THEN 0 ELSE 1 END, COALESCE(priority, 0) DESC, created_at ASC LIMIT 10",

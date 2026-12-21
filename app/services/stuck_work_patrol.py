@@ -131,6 +131,7 @@ SELECT 'document' AS kind, r.id::text AS item_id, h.tenant_id,
         ORDER BY v.id DESC LIMIT 1
   ) review ON true
  WHERE h.approved_revision_id IS DISTINCT FROM r.id
+   AND (g.id IS NULL OR g.paused_at IS NULL)
    AND r.created_at < $1::timestamptz - interval '30 minutes'
    AND r.created_at >= $1::timestamptz - interval '7 days'
 """
@@ -155,6 +156,7 @@ SELECT 'runner_job' AS kind, j.job_id AS item_id, j.tenant_id,
   LEFT JOIN goals g ON g.id = COALESCE(m.goal_id, j.goal_id)
        AND g.tenant_id = j.tenant_id AND g.project = j.project
  WHERE j.status = 'error' AND j.completed_at BETWEEN $1::timestamptz - interval '6 hours' AND $1::timestamptz
+   AND (g.id IS NULL OR g.paused_at IS NULL)
  ORDER BY j.completed_at, j.job_id
  LIMIT 500
 """
@@ -179,6 +181,7 @@ WITH activity AS (
       LEFT JOIN project_handover_entries h ON h.tenant_id = m.tenant_id AND h.project_key = g.project
            AND h.entry_key = 'ms:' || m.id::text || ':state'
      WHERE g.status IN ('active', 'blocked') AND m.status IN ('in_progress', 'blocked')
+       AND g.paused_at IS NULL
 )
 SELECT * FROM activity
  WHERE stalled_at < $1::timestamptz - interval '24 hours'
@@ -221,15 +224,16 @@ SELECT 'deploy' AS kind, d.id::text AS item_id,
   LEFT JOIN milestones m ON m.id = j.milestone_id AND m.tenant_id = j.tenant_id
   LEFT JOIN goals g ON g.id = COALESCE(m.goal_id, j.goal_id)
        AND g.tenant_id = j.tenant_id AND g.project = d.project
- WHERE (d.status = 'blocked'
-        AND GREATEST(d.phase_started_at, d.updated_at)
-            BETWEEN $1::timestamptz - interval '24 hours' AND $1::timestamptz
-        AND NOT EXISTS (
-            SELECT 1 FROM deploy_runs followup
-             WHERE followup.project = d.project AND followup.id <> d.id
-               AND followup.created_at > d.created_at AND followup.created_at <= $1::timestamptz
-        ))
-    OR (d.status = 'running' AND d.phase_started_at < $1::timestamptz)
+ WHERE (g.id IS NULL OR g.paused_at IS NULL)
+   AND ((d.status = 'blocked'
+         AND GREATEST(d.phase_started_at, d.updated_at)
+             BETWEEN $1::timestamptz - interval '24 hours' AND $1::timestamptz
+         AND NOT EXISTS (
+             SELECT 1 FROM deploy_runs followup
+              WHERE followup.project = d.project AND followup.id <> d.id
+                AND followup.created_at > d.created_at AND followup.created_at <= $1::timestamptz
+         ))
+        OR (d.status = 'running' AND d.phase_started_at < $1::timestamptz))
 """
 
 _SCANS = {

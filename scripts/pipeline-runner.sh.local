@@ -7100,6 +7100,17 @@ _claim_queued_job() {
              WHERE job_id = (
                 SELECT p.job_id FROM pipeline_jobs p
                 WHERE p.status='queued' AND p.phase IN ('queued','coding') $filter ${RUNNER_MH_CLAIM_EXTRA:-} $(runner_pool_claim_extra_sql)$(runner_overflow_claim_sql)$(go100_dev_claim_sql)
+                  AND NOT EXISTS (
+                       SELECT 1 FROM goals g
+                       WHERE g.paused_at IS NOT NULL AND g.tenant_id = p.tenant_id
+                         AND (g.id = p.goal_id OR g.id IN (
+                              SELECT m.goal_id FROM milestones m
+                              WHERE m.id = p.milestone_id AND m.tenant_id = p.tenant_id
+                         ) OR g.id IN (
+                              SELECT l.goal_id FROM goal_task_links l
+                              WHERE l.task_type = 'pipeline_job' AND l.task_id = p.job_id
+                                AND l.tenant_id = p.tenant_id AND l.link_state = 'active'
+                         )))
                   AND (p.depends_on IS NULL OR EXISTS (
                        SELECT 1 FROM pipeline_jobs dep
                        WHERE dep.job_id = p.depends_on AND dep.status = 'done'))
@@ -7139,6 +7150,17 @@ _claim_queued_job() {
              WHERE job_id = (
                 SELECT p.job_id FROM pipeline_jobs p
                 WHERE p.status='queued' AND p.phase IN ('queued','coding') $filter ${RUNNER_MH_CLAIM_EXTRA:-} $(runner_pool_claim_extra_sql)$(runner_overflow_claim_sql)$(go100_dev_claim_sql)
+                  AND NOT EXISTS (
+                       SELECT 1 FROM goals g
+                       WHERE g.paused_at IS NOT NULL AND g.tenant_id = p.tenant_id
+                         AND (g.id = p.goal_id OR g.id IN (
+                              SELECT m.goal_id FROM milestones m
+                              WHERE m.id = p.milestone_id AND m.tenant_id = p.tenant_id
+                         ) OR g.id IN (
+                              SELECT l.goal_id FROM goal_task_links l
+                              WHERE l.task_type = 'pipeline_job' AND l.task_id = p.job_id
+                                AND l.tenant_id = p.tenant_id AND l.link_state = 'active'
+                         )))
                   AND (p.depends_on IS NULL OR EXISTS (
                        SELECT 1 FROM pipeline_jobs dep
                        WHERE dep.job_id = p.depends_on AND dep.status = 'done'))

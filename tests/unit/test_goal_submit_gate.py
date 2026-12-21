@@ -32,7 +32,9 @@ def milestones(monkeypatch):
 
     async def fetch(milestone_id, tenant_id):
         goal = table.get(milestone_id)
-        return {"milestone_id": milestone_id, "goal_id": goal} if goal else None
+        if goal is None:
+            return None
+        return {"milestone_id": milestone_id, "goal_id": goal, "paused_at": None}
 
     monkeypatch.setattr(gate, "_fetch_milestone", fetch)
     return table

@@ -152,7 +152,7 @@ def runner_env(monkeypatch):
 
     async def milestone_row(milestone_id, tenant_id):
         # goal_submit_gate 는 그대로 돌리고, 마일스톤 조회만 "_GOAL 소속 마일스톤" 으로 대체한다
-        return {"milestone_id": milestone_id, "goal_id": _GOAL}
+        return {"milestone_id": milestone_id, "goal_id": _GOAL, "paused_at": None}
 
     monkeypatch.setattr(gate_mod, "_fetch_milestone", milestone_row)
     for name in ("_lock_instruction_hash", "_cleanup_dead_local_runner_processes",
@@ -429,7 +429,8 @@ def test_http_openapi_keeps_job_route_and_marks_gate_field_optional(runner_env):
     ref = op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
     schema = spec["components"]["schemas"][ref.rsplit("/", 1)[1]]
     assert {"job_id", "status", "message"} <= set(schema["properties"])
-    assert set(schema.get("required", [])) == {"job_id", "status", "message"}
+    # Blocked submissions can return a response without creating a job.
+    assert set(schema.get("required", [])) == {"status", "message"}
 
 
 def _goal_client(monkeypatch, pool):

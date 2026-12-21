@@ -20,7 +20,7 @@ def evaluate(instruction, milestone_id=None):
 def milestone_lookup(monkeypatch):
     async def fetch(milestone_id, tenant_id):
         assert milestone_id == MILESTONE
-        return {"milestone_id": milestone_id, "goal_id": GOAL}
+        return {"milestone_id": milestone_id, "goal_id": GOAL, "paused_at": None}
 
     monkeypatch.setattr(gate, "_fetch_milestone", fetch)
 
