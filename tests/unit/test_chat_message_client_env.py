@@ -234,6 +234,14 @@ def test_normalize_client_env_never_keeps_unknown_keys():
 
 # ── 저장 → 조회 왕복 / 테넌트 격리 ─────────────────────────────────────────────
 
+class _TransactionCtx:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+
 class _Txn:
     async def __aenter__(self):
         return None
@@ -411,6 +419,7 @@ async def _run_turn(client_env):
     captured = {}
     session_id = str(uuid.uuid4())
     conn = AsyncMock()
+    conn.transaction = MagicMock(return_value=_TransactionCtx())
 
     async def _fetchrow(query, *args):
         if "FROM chat_workspaces w" in query:
