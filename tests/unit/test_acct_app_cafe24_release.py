@@ -101,6 +101,7 @@ EOT
       printf '%s\n' "$@" > "$D/start_candidate.args"
       if [[ -n ${FAKE_START_FAIL:-} ]]; then echo "run failed" >&2; return 1; fi
       echo "$1|true|$5|sha256:newimg|$7" >> "$D/cands"
+      echo no > "$D/restart.$1"
       if [[ -n ${FAKE_MUTATE_OTHER:-} ]]; then echo "/shortflow-x idz true t9" >> "$D/unrelated"; fi
       echo "cid"
       ;;
@@ -148,6 +149,11 @@ fake_cmd() {
       mkdir -p "$D/layers"
       if [[ -f "$D/layers/${from//:/_}" ]]; then base_n=$(cat "$D/layers/${from//:/_}"); else base_n=${FAKE_BASE_LAYERS:-10}; fi
       echo $(( base_n + ${FAKE_ADDED_LAYERS:-4} )) > "$D/layers/${tag//:/_}" ;;
+    "docker inspect "*RestartPolicy.Name*) name="${c##* }"; cat "$D/restart.$name" 2>/dev/null || echo no ;;
+    "docker update --restart "*)
+      read -ra parts <<< "$c"; name=${parts[4]}; policy=${parts[3]}
+      if [[ ${FAKE_UPDATE_FAIL:-} == "$name" ]]; then return 1; fi
+      echo "$policy" > "$D/restart.$name" ;;
     "docker inspect "*RestartCount*) echo "true 0" ;;
     "docker inspect "*) echo "true" ;;
     "docker logs "*) echo "fake log" ;;
@@ -239,6 +245,7 @@ class Box:
         self._make_repo()
         (self.fake / "port").write_text("8111\n")
         (self.fake / "cands").write_text(f"acct-app-candidate-r8|true|8111|{R8_IMAGE}|\n")
+        (self.fake / "restart.acct-app-candidate-r8").write_text("unless-stopped\n")
         (self.fake / "unrelated").write_text("/newtalk-a id1 true t1\n/acct-pg nsid123 true t2\n/jinah-pg id3 true t3\n")
         (self.fake / "base_rev").write_text(self.base[:8])
         self.harness = tmp / "harness.sh"
@@ -323,6 +330,10 @@ class Box:
     def cands(self):
         return [x.split("|")[0] for x in (self.fake / "cands").read_text().splitlines() if x]
 
+    def policy(self, name):
+        p = self.fake / f"restart.{name}"
+        return p.read_text().strip() if p.exists() else "no"
+
     def builds(self):
         p = self.fake / "build_count"
         return len(p.read_text().splitlines()) if p.exists() else 0
@@ -384,6 +395,33 @@ def test_previous_and_unrelated_containers_are_never_mutated(box):
     assert "acct-app-candidate-r8" in box.cands()
     for name in ("newtalk", "shortflow", "jinah-pg", "acct-pg"):
         assert not any(name in line for line in box.log() if line.startswith("CMD docker rm"))
+
+
+def test_success_promotes_active_and_demotes_previous_without_stopping_it(box):
+    proc = box.run()
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert box.policy("acct-app-candidate-r9") == "unless-stopped"
+    assert box.policy("acct-app-candidate-r8") == "no"
+    assert "acct-app-candidate-r8|true|" in (box.fake / "cands").read_text()
+    updates = [line for line in box.log() if line.startswith("CMD docker update")]
+    assert updates == ["CMD docker update --restart unless-stopped acct-app-candidate-r9",
+                       "CMD docker update --restart no acct-app-candidate-r8"]
+
+
+@pytest.mark.parametrize("env", [{"FAKE_APACHE_FAIL": "1"}, {"FAKE_PUB_FAIL_AFTER": "3"}])
+def test_failed_cutover_or_watch_preserves_previous_restart_policy(box, env):
+    proc = box.run(env=env)
+    assert proc.returncode in (9, 10)
+    assert box.policy("acct-app-candidate-r8") == "unless-stopped"
+    assert not [line for line in box.log() if line.startswith("CMD docker update")]
+
+
+def test_policy_update_failure_warns_without_disrupting_release(box):
+    proc = box.run(env={"FAKE_UPDATE_FAIL": "acct-app-candidate-r9"})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert box.policy("acct-app-candidate-r8") == "unless-stopped"
+    assert box.result(proc)["restart_policy_warnings"] == ["update_failed:acct-app-candidate-r9:unless-stopped"]
+    assert "WARNING" in proc.stdout
 
 
 def test_build_is_an_overlay_of_the_running_image_with_revision_label_and_no_secrets(box):
@@ -1406,6 +1444,15 @@ def test_release_already_active_is_a_noop(box):
     assert box.builds() == 0 and box.mutations() == []
 
 
+def test_already_active_release_promotes_restart_policy(box):
+    (box.fake / "cands").write_text(f"acct-app-candidate-r8|true|8111|{R8_IMAGE}|{box.sha}\n")
+    (box.fake / "images" / R8_IMAGE.replace(":", "_")).write_text(f"{R8_IMAGE}|{box.sha}|{box.sha[:8]}\n")
+    (box.fake / "restart.acct-app-candidate-r8").write_text("no\n")
+    proc = box.run(env={"FAKE_ALREADY_ACTIVE": "1"})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert box.policy("acct-app-candidate-r8") == "unless-stopped"
+
+
 def test_unexpected_running_image_is_refused(box):
     proc = box.run(env={"FAKE_PREV_IMAGE": "sha256:" + "0" * 64})
     assert proc.returncode == 12
@@ -1423,6 +1470,25 @@ def test_rollback_points_apache_back_at_the_named_container(box):
     assert box.port() == "8111"
     assert box.result(proc)["status"] == "rolled_back"
     assert box.mutations() == []
+
+
+@pytest.mark.parametrize("already_active", [False, True])
+def test_rollback_syncs_only_candidate_restart_policies(box, already_active):
+    (box.fake / "port").write_text("8111\n" if already_active else "8112\n")
+    (box.fake / "cands").write_text(
+        f"acct-app-candidate-r8|true|8111|{R8_IMAGE}|\n"
+        "acct-app-candidate-r9|true|8112|sha256:new|abc\n"
+        "acct-pg|true|8113|sha256:other|\n"
+    )
+    (box.fake / "restart.acct-app-candidate-r8").write_text("no\n")
+    (box.fake / "restart.acct-app-candidate-r9").write_text("unless-stopped\n")
+    proc = box.run("rollback", "acct-app-candidate-r8", "88")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert box.result(proc)["status"] == ("already_active" if already_active else "rolled_back")
+    assert box.policy("acct-app-candidate-r8") == "unless-stopped"
+    assert box.policy("acct-app-candidate-r9") == "no"
+    assert all("acct-pg" not in line for line in box.log() if line.startswith("CMD docker update"))
+    assert "acct-app-candidate-r9|true|" in (box.fake / "cands").read_text()
 
 
 def test_rollback_refuses_unhealthy_target_and_leaves_apache_alone(box):
@@ -2026,7 +2092,7 @@ case "$1" in
       *Config.Env*) printf 'KEEP=1
 APP_PORT=8111
 ' ;;
-      *RestartPolicy*) echo no ;;
+      *RestartPolicy*) echo unless-stopped ;;
       *Config.User*) echo appuser ;;
       *HostConfig.Memory*) echo 0 ;;
       *Mounts*) : ;;
@@ -2039,10 +2105,30 @@ app:app
       *) echo true ;;
     esac ;;
   run)
+    [[ -z ${FAKE_RUN_ARGS:-} ]] || printf '%s\n' "$@" > "$FAKE_RUN_ARGS"
     while [[ $# -gt 0 ]]; do [[ $1 == --env-file ]] && { echo "$2" > "$FAKE_ENVFILE_RECORD"; cp "$2" "$FAKE_ENVFILE_RECORD.content"; }; shift; done
     echo "run failed" >&2; exit 1 ;;
 esac
 """
+
+
+def test_candidate_remote_script_starts_with_restart_no(tmp_path):
+    source = SCRIPT.read_text()
+    body = source.split("read -r -d '' R_START_CANDIDATE <<'EOS' || true\n", 1)[1].split("\nEOS\n", 1)[0]
+    docker = tmp_path / "docker"
+    docker.write_text(FAKE_DOCKER)
+    docker.chmod(0o755)
+    record = tmp_path / "args"
+    proc = subprocess.run(
+        ["bash", "-s", "--", "acct-app-candidate-r9", "acct-app-candidate-r8", "acct-pg", "image", "8112", "8111", "a" * 40, "77"],
+        input=body, capture_output=True, text=True,
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}",
+             "FAKE_ENVFILE_RECORD": str(tmp_path / "envfile"), "FAKE_RUN_ARGS": str(record)},
+    )
+    assert proc.returncode == 1
+    args = record.read_text().splitlines()
+    assert args[args.index("--restart") + 1] == "no"
+    assert "unless-stopped" not in args
 
 
 def _run_start_candidate_body(box, tmp_path, old_port="8111"):

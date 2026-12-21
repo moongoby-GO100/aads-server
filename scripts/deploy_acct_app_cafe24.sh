@@ -169,6 +169,7 @@ release_wt=""
 BUILD_CTX=""
 MODE="deploy"
 declare -a CAND_LINES=()
+declare -a RESTART_WARNINGS=()
 
 say() { printf '[acct-app-cafe24 run=%s] %s\n' "$RUN_ID" "$*"; }
 die() { local rc=$1; shift; printf '[acct-app-cafe24 run=%s] FAIL: %s\n' "$RUN_ID" "$*" >&2; exit "$rc"; }
@@ -195,6 +196,44 @@ pub_get_code() { curl -s -m 10 -o /dev/null -w '%{http_code}' -H 'Cache-Control:
 
 # Only acct-app-candidate-r<N> may be mutated; the running (previous) container may never be stopped/removed.
 owned_name() { [[ ${1:-} =~ $CANDIDATE_RE ]]; }
+set_restart_policy() { # Only candidates may have their restart policy changed.
+    local name=$1 policy=$2
+    if ! owned_name "$name" || [[ $policy != no && $policy != unless-stopped ]]; then
+        RESTART_WARNINGS+=("refused:$name:$policy")
+        say "WARNING: refused restart policy $policy for $name"
+        return 1
+    fi
+    if ! rdocker update --restart "$policy" "$name" >/dev/null; then
+        RESTART_WARNINGS+=("update_failed:$name:$policy")
+        say "WARNING: could not set restart policy $policy for $name"
+        return 1
+    fi
+}
+
+sync_active_restart_policy() { # promote first; preserve existing standby policy if promotion fails
+    local target=$1 scope=$2 line name policy
+    set_restart_policy "$target" unless-stopped || return 0
+    if [[ $scope == previous ]]; then
+        [[ $PREV_CONTAINER == "$target" ]] || set_restart_policy "$PREV_CONTAINER" no || true
+    else
+        for line in "${CAND_LINES[@]}"; do
+            name=${line%%|*}
+            [[ $name == "$target" ]] && continue
+            if ! owned_name "$name"; then
+                RESTART_WARNINGS+=("refused:$name:no")
+                say "WARNING: refusing restart policy change for $name"
+                continue
+            fi
+            if ! policy="$(rdocker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$name")"; then
+                RESTART_WARNINGS+=("inspect_failed:$name")
+                say "WARNING: could not inspect restart policy for $name"
+                continue
+            fi
+            [[ $policy == no ]] || set_restart_policy "$name" no || true
+        done
+    fi
+    return 0
+}
 docker_mut() { # docker_mut <rm|stop|start> [-f] <container>
     local verb=$1 name
     shift
@@ -483,10 +522,8 @@ if [[ -f $extra ]]; then
     printf '%s\n' "$line" >> "$envf"
   done < "$extra"
 fi
-args=(run -d --name "$NEW" --network "container:$NS" --env-file "$envf"
+args=(run -d --name "$NEW" --restart no --network "container:$NS" --env-file "$envf"
       --label "acct.release.sha=$SHA" --label "acct.release.run=$RUN" --label "acct.release.prev=$PREV")
-rp=$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$PREV")
-[[ -z $rp || $rp == no ]] || args+=(--restart "$rp")
 user=$(docker inspect -f '{{.Config.User}}' "$PREV")
 [[ -z $user ]] || args+=(--user "$user")
 mem=$(docker inspect -f '{{.HostConfig.Memory}}' "$PREV")
@@ -1388,7 +1425,7 @@ emit_result() { # emit_result <status>
             R_IMAGE_TAG="$IMAGE_TAG" R_IMAGE_ID="$IMAGE_ID" R_REUSED="$IMAGE_REUSED" R_PGBK="$PG_BACKUP_PATH" \
             R_APBK="$APACHE_BACKUP" R_KST="$CUTOVER_KST" R_RECOVERED="$RECOVERED" R_UNRELATED="$UNRELATED_CHANGED" \
             R_APPLIED="${MIGRATIONS_APPLIED[*]:-}" R_SKIPPED="${MIGRATIONS_SKIPPED[*]:-}" R_MARKER="$MARKER" \
-            R_ASSET_VERSION="$ASSET_VERSION" R_ASSET_STAMP="$ASSET_STAMP" R_BASE_LAYERS="$BASE_LAYERS" R_FLATTENED="$FLATTENED" R_IMAGE_LAYERS="$IMAGE_LAYERS" R_PURGE_STATUS="$PURGE_STATUS" R_PURGE_JSON="$PURGE_JSON" \
+            R_ASSET_VERSION="$ASSET_VERSION" R_ASSET_STAMP="$ASSET_STAMP" R_BASE_LAYERS="$BASE_LAYERS" R_FLATTENED="$FLATTENED" R_IMAGE_LAYERS="$IMAGE_LAYERS" R_PURGE_STATUS="$PURGE_STATUS" R_PURGE_JSON="$PURGE_JSON" R_RESTART_WARNINGS="${RESTART_WARNINGS[*]:-}" \
             python3 - <<'PY'
 import json, os
 e = os.environ.get
@@ -1418,6 +1455,7 @@ doc = {
     "cutover_kst": e("R_KST"),
     "recovered_previous_port": e("R_RECOVERED") == "1",
     "unrelated_containers_changed": (e("R_UNRELATED") or "").splitlines(),
+    "restart_policy_warnings": (e("R_RESTART_WARNINGS") or "").split(),
     "rollback_command": "bash /root/aads/aads-server/scripts/deploy_acct_app_cafe24.sh rollback %s %s"
                         % (e("R_PREV"), e("R_RUN")),
 }
@@ -1517,6 +1555,7 @@ main_deploy() {
                 die 10 "already-active public watch failed; existing service preserved"
             fi
             check_unrelated_unchanged || die 11 "unrelated containers changed during already-active verification"
+            sync_active_restart_policy "$NEW_CONTAINER" previous
             COMPLETED=1
             emit_result already_active
             return 0
@@ -1537,6 +1576,7 @@ main_deploy() {
         die 10 "public watch failed; previous port restored=$RECOVERED"
     fi
     check_unrelated_unchanged || say "WARNING: other containers changed during the release (not by this script): $UNRELATED_CHANGED"
+    sync_active_restart_policy "$NEW_CONTAINER" previous
     COMPLETED=1
     emit_result switched
     prune_stopped_candidates || say "WARNING: stopped-candidate prune failed (release result unaffected)"
@@ -1572,6 +1612,7 @@ main_rollback() {
     candidate_ok "http://$UP_IP:$port" - || die 12 "$target does not answer health on $UP_IP:$port; apache left untouched"
     if [[ $cur_port == "$port" ]]; then
         say "apache already points at $target ($port)"
+        sync_active_restart_policy "$target" all
         COMPLETED=1
         NEW_CONTAINER="$target"; NEW_PORT="$port"
         emit_result already_active
@@ -1584,6 +1625,7 @@ main_rollback() {
     fi
     verify_public - || die 9 "public health failed after the rollback switch; apache backup: ${APACHE_BACKUP:-none}"
     CUTOVER_KST="$(kst)"
+    sync_active_restart_policy "$target" all
     COMPLETED=1
     emit_result rolled_back
     say "rollback complete: fb served by $target on port $port"
