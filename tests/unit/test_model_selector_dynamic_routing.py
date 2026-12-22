@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import json
 import time
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import httpx
@@ -1732,6 +1732,103 @@ async def test_claude_stale_resume_keeps_slot_and_model_or_stops(monkeypatch, vi
         assert stale_key not in sessions
     if visible_event:
         assert sum(event["type"] == visible_event for event in result) == 1
+
+
+@pytest.mark.asyncio
+async def test_stale_resume_fresh_weekly_limit_falls_back_samegrade(monkeypatch):
+    from app.services import oauth_usage_tracker, slot_projects
+
+    ms = model_selector
+    model = "claude-opus-5-5"
+    weekly_limit = "You've hit your weekly limit · resets Dec 24, 12am (Asia/Seoul)"
+    attempts = []
+    fallback_calls = []
+
+    async def relay_once(target, system, messages, **kwargs):
+        attempts.append(kwargs)
+        if len(attempts) == 1:
+            yield {"type": "model_info", "model": model}
+            yield {"type": "error", "content": "No conversation found with session ID", "error_type": "stale_resume", "oauth_slot": "4"}
+        else:
+            yield {"type": "error", "content": weekly_limit}
+
+    async def sdk_failure(*args, **kwargs):
+        yield {"type": "error", "content": "SDK unavailable"}
+
+    async def samegrade(target, system, messages, **kwargs):
+        fallback_calls.append(target)
+        yield {"type": "delta", "content": "fallback response"}
+        yield {"type": "done", "model": target}
+
+    original_map = ms._mr.live_map_list
+    monkeypatch.setattr(ms._mr, "live_map_list", lambda key: {model: ["test-external"]} if key == "claude_samegrade_fallback" else ({} if key == "claude_slot_downgrade_chain" else original_map(key)))
+    monkeypatch.setattr(ms, "_stream_cli_relay_once", relay_once)
+    monkeypatch.setattr(ms, "_iter_agent_sdk_fallback", sdk_failure)
+    monkeypatch.setattr(ms, "_stream_litellm", samegrade)
+    monkeypatch.setattr(ms, "_byok_owner_context", AsyncMock(return_value={"exempt": True}))
+    monkeypatch.setattr(ms, "_get_db_key", AsyncMock(return_value=""))
+    monkeypatch.setattr(ms, "_resolve_registered_model_alias", AsyncMock(return_value=(model, {
+        "provider": "anthropic", "is_active": True, "is_executable": True,
+        "metadata": {"execution_backend": "claude_cli_relay"},
+    })))
+    monkeypatch.setattr(ms, "_resolve_governed_intent_model", AsyncMock(return_value=(None, "")))
+    monkeypatch.setattr(ms, "get_available_model_ids", AsyncMock(return_value={model}))
+    monkeypatch.setattr(ms, "_session_project_key", AsyncMock(return_value="AADS"))
+    monkeypatch.setattr(ms, "_get_claude_slot_records", AsyncMock(return_value={"4": {"priority": 1, "key_name": "slot4"}}))
+    monkeypatch.setattr(ms, "_is_slot_available", lambda slot: True)
+    monkeypatch.setattr(ms, "_CLAUDE_CLI_ENABLED", True)
+    monkeypatch.setattr(slot_projects, "order_slots_for_project", AsyncMock(return_value=["4"]))
+    monkeypatch.setattr(oauth_usage_tracker, "get_exhausted_slots", AsyncMock(return_value={}))
+    cooldown = Mock()
+    monkeypatch.setattr(ms, "_mark_slot_cooldown", cooldown)
+    rate_limit = AsyncMock()
+    monkeypatch.setattr(ms, "_mark_key_rate_limited", rate_limit)
+    monkeypatch.setattr(ms, "_relay_clear_aads_session_for_oauth_fallback", AsyncMock())
+    monkeypatch.setattr(ms, "_alert_no_slots_left", AsyncMock())
+
+    events = [event async for event in ms.call_stream(
+        IntentResult(intent="cto_strategy", model=model, use_tools=False, tool_group=""),
+        "system", [{"role": "user", "content": "Continue"}], session_id="stale-session",
+    )]
+
+    assert len(attempts) == 2
+    assert attempts[1]["fresh_session_model"] == model
+    cooldown.assert_called_once()
+    assert cooldown.call_args.args == ("4",)
+    rate_limit.assert_awaited_once()
+    assert rate_limit.await_args.args == ("slot4",)
+    assert rate_limit.await_args.kwargs["seconds"] == cooldown.call_args.kwargs["duration_override"]
+    assert fallback_calls == ["test-external"]
+    assert any(event.get("content") == "fallback response" for event in events)
+    assert events[-1]["type"] == "done"
+    assert not any(event.get("terminal") for event in events)
+
+
+@pytest.mark.asyncio
+async def test_stale_resume_fresh_limit_after_output_stays_terminal(monkeypatch):
+    ms = model_selector
+    attempts = []
+
+    async def relay_once(model, system, messages, **kwargs):
+        attempts.append(kwargs)
+        if len(attempts) == 1:
+            yield {"type": "model_info", "model": model}
+            yield {"type": "error", "content": "No conversation found with session ID", "error_type": "stale_resume", "oauth_slot": "4"}
+        else:
+            yield {"type": "delta", "content": "partial"}
+            yield {"type": "error", "content": "You've hit your weekly limit"}
+
+    monkeypatch.setattr(ms, "_stream_cli_relay_once", relay_once)
+    monkeypatch.setattr(ms, "_byok_owner_context", AsyncMock(return_value={"exempt": True}))
+    events = [event async for event in ms._stream_cli_relay(
+        "claude-opus-5-5", "system", [{"role": "user", "content": "Continue"}],
+        session_id="stale-session", oauth_slot="4",
+    )]
+
+    assert len(attempts) == 2
+    assert [event["content"] for event in events if event["type"] == "delta"] == ["partial"]
+    assert events[-1]["error_type"] == "stale_resume_recovery_failed"
+    assert events[-1]["terminal"] is True
 
 
 async def _agy_failure():

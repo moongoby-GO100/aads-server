@@ -4994,6 +4994,20 @@ async def _stream_cli_relay(
 
         if fresh_session_model is not None:
             last_error = last_error or "Claude CLI fresh session ended without a result"
+            if not emitted_output and (
+                any(k in last_error.lower() for k in ("429", "rate", "limit", "overloaded", "quota"))
+                or _is_cli_auth_error(last_error)
+                or _is_oauth_slot_busy_error(last_error)
+            ):
+                logger.warning(
+                    "stale_resume_retry_fallback: session=%s slot=%s model=%s error=%s",
+                    session_prefix, retry_slot, fresh_session_model, last_error[:120],
+                )
+                fallback_error = {"type": "error", "content": last_error, "auth_retry_used": auth_retry_used}
+                if _is_oauth_slot_busy_error(last_error):
+                    fallback_error["error_type"] = "oauth_slot_busy"
+                yield fallback_error
+                return
             logger.warning(
                 "stale_resume_retry_failed: session=%s slot=%s model=%s error=%s",
                 session_prefix, retry_slot, fresh_session_model, last_error[:120],
