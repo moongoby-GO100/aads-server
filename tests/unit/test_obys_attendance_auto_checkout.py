@@ -1,9 +1,12 @@
 """앱 열기 자동 퇴근: 실제 JS 및 잠금 내 서버 재검증."""
 import ast
+import asyncio
 import importlib.util
 import subprocess
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 from unittest.mock import AsyncMock
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -113,8 +116,11 @@ def checkout_api(checkin_api):
         if sql == "schedule-read":
             return schedule or None
         if sql.lstrip().startswith("UPDATE"):
-            return {**record, "check_out_at": now}
-        return record or None
+            columns = sql.split("RETURNING ", 1)[1].strip().split(",")
+            return {key: value for key, value in {**record, "check_out_at": now}.items() if key in columns}
+        assert sql.lstrip().startswith("SELECT ") and " FROM yeoljeong_attendance_records" in sql
+        columns = sql.split("SELECT ", 1)[1].split(" FROM ", 1)[0].split(",")
+        return {key: value for key, value in record.items() if key in columns} if record else None
     db.fetchrow.side_effect = fetchrow
     db.fetchval.return_value = None
     verdict = scope["_clock_judge"].return_value[2]
@@ -125,7 +131,13 @@ def checkout_api(checkin_api):
                  attendance_night_minutes=lambda *a: 0, combined_geofence=lambda *a: "outside",
                  _recompute_attendance_week=AsyncMock())
     tree = ast.parse((ROOT / "app/api/obys_workspaces.py").read_text())
-    names = {"_auto_checkout_reason", "_clock_open_record", "attendance_check_out", "attendance_geofence_check"}
+    constants = {"ATTENDANCE_COLUMNS", "ATTENDANCE_CLOCK_COLUMNS", "_CLOCK_PRIVATE_KEYS"}
+    assignments = [n for n in tree.body if isinstance(n, ast.Assign)
+                   and any(isinstance(t, ast.Name) and t.id in constants for t in n.targets)]
+    exec(compile(ast.Module(body=assignments, type_ignores=[]), "production-columns", "exec"), scope)
+    scope.update(date=date, UUID=UUID, Decimal=Decimal)
+    names = {"_auto_checkout_reason", "_clock_open_record", "attendance_check_out", "attendance_geofence_check",
+             "_json_value", "_clock_view", "_clock_response"}
     nodes = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in names]
     # 기존 라우터의 구 정의 대신 현재 운영 함수를 HTTP로 실행한다.
     from fastapi import APIRouter
@@ -134,6 +146,38 @@ def checkout_api(checkin_api):
     app = FastAPI()
     app.include_router(scope["router"])
     return _Client(app), db, consent, scope, record, schedule, verdict
+
+
+def test_open_record_selects_private_email_separately(checkout_api):
+    client, db, _, scope, _, _, _ = checkout_api
+    assert "employee_email" not in scope["ATTENDANCE_CLOCK_COLUMNS"].split(",")
+    response = client.post("/biz/attendance/geofence-check", json=_auto_body(action="check_out"))
+    assert response.status_code == 200
+    sql = db.fetchrow.await_args_list[0].args[0]
+    assert sql.split("SELECT ", 1)[1].split(" FROM ", 1)[0].split(",") == [
+        "employee_email", *scope["ATTENDANCE_CLOCK_COLUMNS"].split(",")]
+    assert "employee_email" not in response.json()
+
+
+def test_auto_checkout_response_hides_email(checkout_api):
+    client, _, _, _, _, _, _ = checkout_api
+    response = client.post("/biz/attendance/check-out", json=_auto_body())
+    assert response.status_code == 200
+    assert "employee_email" not in response.json()["record"]
+
+
+@pytest.mark.parametrize("record_email", [None, "STAFF@EXAMPLE.COM"])
+def test_auto_checkout_reason_uses_normalized_email(checkout_api, record_email):
+    _, db, _, scope, record, _, verdict = checkout_api
+    projected = {key: value for key, value in record.items()
+                 if key in scope["ATTENDANCE_CLOCK_COLUMNS"].split(",")}
+    if record_email:
+        projected["employee_email"] = record_email
+    result = asyncio.run(scope["_auto_checkout_reason"](
+        db, "biz", {"email": "STAFF@EXAMPLE.COM"}, projected, verdict, scope["_clock_now"]()))
+    assert result == "schedule_end"
+    assert db.fetchval.await_args.args[2] == "staff@example.com"
+    assert db.fetchrow.await_args.args[2] == "staff@example.com"
 
 
 @pytest.mark.parametrize("result", ["outside", "inside"])

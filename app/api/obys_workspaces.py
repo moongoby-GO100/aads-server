@@ -3680,16 +3680,17 @@ async def _auto_checkout_reason(connection, business_id, user, record, verdict, 
             or verdict["accuracy_m"] is None or not 0 <= verdict["accuracy_m"] <= 100
             or now - record["check_in_at"] < timedelta(minutes=30)):
         return None
+    email = (dict(record).get("employee_email") or _clock_identity(user)["email"]).lower()
     completed = await connection.fetchval(
         """SELECT id FROM yeoljeong_attendance_records
            WHERE business_id=$1 AND employee_email=$2 AND deleted_at IS NULL
              AND (check_out_at AT TIME ZONE 'Asia/Seoul')::date=$3 LIMIT 1""",
-        business_id, record["employee_email"], now.date())
+        business_id, email, now.date())
     if completed is not None:
         return None
     # 근무표 종료 시각이 지난 뒤에만 허용한다. 종료 전 outside(점심·심부름·GPS 흔들림)는 퇴근이 아니다.
     schedule = await connection.fetchrow(ABSENCE_SCHEDULE_DAY_SQL, business_id,
-                                         record["employee_email"].lower(), record["work_date"])
+                                         email, record["work_date"])
     if schedule and schedule["kind"] == "work":
         # 동일 종료/시작 시각도 기존 근무분 계산과 같이 익일 종료로 본다.
         end = datetime.combine(attendance_default._day(schedule["work_date"]),
@@ -3704,7 +3705,7 @@ async def _auto_checkout_reason(connection, business_id, user, record, verdict, 
 async def _clock_open_record(connection, business_id, email, now, *, lock=True):
     suffix = " FOR UPDATE" if lock else ""
     return await connection.fetchrow(
-        f"""SELECT {ATTENDANCE_CLOCK_COLUMNS} FROM yeoljeong_attendance_records
+        f"""SELECT employee_email,{ATTENDANCE_CLOCK_COLUMNS} FROM yeoljeong_attendance_records
              WHERE business_id=$1 AND employee_email=$2 AND source='pwa'
                AND check_in_at IS NOT NULL AND check_in_at >= $3
                AND check_out_at IS NULL AND deleted_at IS NULL
