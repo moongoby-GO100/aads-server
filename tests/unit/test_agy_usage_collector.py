@@ -189,6 +189,138 @@ def test_response_budget_keeps_singleflight_running():
     run_async(scenario())
 
 
+@pytest.mark.parametrize('expired', [False, True])
+def test_timeout_uses_only_unexpired_verified_cache(expired):
+    started, release = threading.Event(), threading.Event()
+    calls = []
+    def reader(*args):
+        calls.append(1)
+        if len(calls) > 1:
+            started.set()
+            release.wait(2)
+        return screen(remaining=50 if len(calls) == 1 else 75)
+    async def run():
+        collector = UsageCollector(reader, stale_grace=180)
+        first = await collector.get(BINDING, '/agy', ENV, [])
+        collector.next_attempt = 0
+        if expired:
+            collector._cached_monotonic -= 181
+        try:
+            pending = await collector.get(BINDING, '/agy', ENV, [], wait_timeout=.01)
+            assert started.is_set()
+            window = pending['groups'][0]['windows'][0]
+            if expired:
+                assert pending['usage_status'] == 'collection_failed'
+                assert pending['runtime_auth_status'] == 'unknown'
+                assert pending['usage_note'] == 'Quota collection still pending'
+                assert window['stale'] is True and window['remaining_percent'] is None
+                assert window['used_percent'] is None and window['reset_at'] is None
+            else:
+                assert pending == first and pending is not first
+                assert pending['usage_status'] == 'available' and pending['runtime_auth_status'] == 'verified'
+                assert window['stale'] is False and window['remaining_percent'] == 50
+            task = collector.task
+            again = await collector.get(BINDING, '/agy', ENV, [], wait_timeout=.01)
+            assert collector.task is task and len(calls) == 2
+            assert again == pending
+        finally:
+            release.set()
+        await task
+        assert collector.cached['groups'][0]['windows'][0]['remaining_percent'] == 75
+    run_async(run())
+
+
+@pytest.mark.parametrize('failure', ['login', 'error'])
+def test_failure_and_binding_change_clear_stale_timestamp(failure):
+    from scripts.agy_usage import LoginRequiredError
+    calls = []
+    def reader(*args):
+        calls.append(1)
+        if len(calls) == 1:
+            return screen()
+        if failure == 'login':
+            raise LoginRequiredError()
+        raise ValueError('failure')
+    async def run():
+        collector = UsageCollector(reader)
+        await collector.get(BINDING, '/agy', ENV, [])
+        assert collector._cached_monotonic is not None
+        collector.next_attempt = 0
+        failed = await collector.get(BINDING, '/agy', ENV, [])
+        assert failed['usage_status'] == ('login_required' if failure == 'login' else 'collection_failed')
+        assert collector._cached_monotonic is None
+        collector.observe_binding(dict(BINDING, account='b@example.com'), ENV)
+        assert collector.cached is None and collector._cached_monotonic is None
+        pending = await collector.get(dict(BINDING, account='b@example.com'), '/agy', ENV, [], wait_timeout=0)
+        assert pending['usage_status'] == 'collection_failed'
+        await collector.close()
+    run_async(run())
+
+
+def test_refresh_lead_singleflight_and_failure_backoff():
+    started, release = threading.Event(), threading.Event()
+    calls = []
+    def reader(*args):
+        calls.append(1)
+        if len(calls) == 2:
+            started.set()
+            release.wait(2)
+            return screen(remaining=75)
+        if len(calls) > 2:
+            raise ValueError('failure')
+        return screen()
+    async def run():
+        collector = UsageCollector(reader, ttl=120, backoff=30)
+        assert collector.next_refresh_delay() == 30
+        first = await collector.refresh_if_due(BINDING, '/agy', ENV, [])
+        assert first['usage_status'] == 'available'
+        assert 89 < collector.next_refresh_delay() <= 90
+        assert await collector.refresh_if_due(BINDING, '/agy', ENV, []) is None
+        collector.next_attempt = time.monotonic() + 29
+        refresh = asyncio.create_task(collector.refresh_if_due(BINDING, '/agy', ENV, []))
+        try:
+            assert await asyncio.to_thread(started.wait, 1)
+            # Force expiry while the early refresh is still in flight.
+            collector.next_attempt = 0
+            assert await collector.get(BINDING, '/agy', ENV, [], wait_timeout=.01) == first
+            assert collector.task is not None and len(calls) == 2
+        finally:
+            release.set()
+        assert (await refresh)['groups'][0]['windows'][0]['remaining_percent'] == 75
+        collector.next_attempt = 0
+        assert (await collector.refresh_if_due(BINDING, '/agy', ENV, []))['usage_status'] == 'collection_failed'
+        assert collector._cached_monotonic is None
+        assert await collector.refresh_if_due(BINDING, '/agy', ENV, []) is None
+        assert len(calls) == 3 and collector.next_refresh_delay() > 5
+    run_async(run())
+
+
+def test_server_background_warmup_and_cleanup(monkeypatch):
+    from scripts import agy_usage_server as server
+    collector = UsageCollector(lambda *args: screen())
+    monkeypatch.setattr(server, 'collector', collector)
+    monkeypatch.setattr(server, '_antigravity_binding', lambda: dict(BINDING))
+    async def run():
+        app = server.create_app()
+        app.freeze()
+        await app.startup()
+        try:
+            for _ in range(100):
+                if collector.cached is not None:
+                    break
+                await asyncio.sleep(.01)
+            response = await server.usage(None)
+            data = json.loads(response.text)
+            assert data['usage_status'] == 'available'
+            assert data['groups'][0]['windows'][0]['stale'] is False
+            background = next(task for task in asyncio.all_tasks() if task.get_coro().__name__ == 'refresh_loop')
+        finally:
+            await app.cleanup()
+        assert background.done()
+        assert collector.cancel_event.is_set()
+    run_async(run())
+
+
 @pytest.mark.parametrize('identity', ['', 'Account: other@example.com\n',
                                       'Account: a@example.com\nAccount: a@example.com\n'])
 def test_text_identity_fails_closed(identity):
@@ -342,7 +474,7 @@ def test_real_pty_cancel_switch_logout_never_overlaps(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('tail, reason', [
-    ('time.sleep(2)', 'incomplete'),
+    ('time.sleep(3)', 'incomplete'),
     ('print("x" * 140000, flush=True); time.sleep(2)', 'limit'),
 ])
 def test_partial_parseable_screen_never_available(tmp_path, tail, reason):
@@ -353,7 +485,7 @@ def test_partial_parseable_screen_never_available(tmp_path, tail, reason):
                       'print(' + repr(screen()) + ', flush=True)\n' + tail + '\n')
     binary.chmod(0o700)
     async def run():
-        collector = UsageCollector(timeout=2 if reason == 'limit' else .5)
+        collector = UsageCollector(timeout=2 if reason == 'limit' else 1.5)
         result = await collector.get(BINDING, str(binary), ENV, [])
         assert result['usage_status'] == 'collection_failed'
         assert result['used_percent'] is None and result['remaining_percent'] is None

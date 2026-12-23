@@ -592,8 +592,10 @@ class CleanupIncompleteError(RuntimeError):
 
 class UsageCollector:
     """One active account epoch; switch invalidates old observations and flights."""
-    def __init__(self, reader=read_usage, *, ttl=120, backoff=30, timeout=12):
+    def __init__(self, reader=read_usage, *, ttl=120, backoff=30, timeout=12, stale_grace=180):
         self.reader, self.ttl, self.backoff, self.timeout = reader, ttl, backoff, timeout
+        self.stale_grace = max(0.0, float(stale_grace))
+        self._cached_monotonic = None
         self.identity = None
         self.epoch = 0
         self.task = None
@@ -615,12 +617,14 @@ class UsageCollector:
                 self.cancel_event.set()
             self.identity, self.epoch = identity, self.epoch + 1
             self.cached, self.task, self.next_attempt, self.failures = None, None, 0.0, 0
+            self._cached_monotonic = None
         return identity
 
     async def get(self, binding, binary, env, catalog, *, wait_timeout=None):
         identity = self.observe_binding(binding, env)
         if not identity[3] or identity[4] or not identity[0]:
             self.cached = None
+            self._cached_monotonic = None
             return self._empty((None,), 'unknown')
         if time.monotonic() < self.next_attempt and self.cached is not None:
             return copy.deepcopy(self.cached)
@@ -632,6 +636,15 @@ class UsageCollector:
         try:
             result = await asyncio.wait_for(asyncio.shield(self.task), timeout=wait_timeout)
         except asyncio.TimeoutError:
+            if epoch != self.epoch:
+                return self._empty((None,), 'unknown')
+            if (self.cached is not None
+                    and self.cached.get('usage_status') == 'available'
+                    and self.cached.get('runtime_auth_status') == 'verified'
+                    and self.cached.get('quota_account') == identity[0]
+                    and self._cached_monotonic is not None
+                    and time.monotonic() - self._cached_monotonic <= self.stale_grace):
+                return copy.deepcopy(self.cached)
             result = copy.deepcopy(self.cached) if self.cached else self._empty(identity, 'collection_failed')
             result.update(usage_status='collection_failed', usage_source='agy_cli_usage',
                           runtime_auth_status='unknown',
@@ -642,6 +655,44 @@ class UsageCollector:
         if epoch != self.epoch:
             return self._empty((None,), 'unknown')
         return copy.deepcopy(result)
+
+    async def refresh_if_due(self, binding, binary, env, catalog, *, lead_time=30.0):
+        identity = self.observe_binding(binding, env)
+        if not identity[3] or identity[4] or not identity[0]:
+            self.cached = None
+            self._cached_monotonic = None
+            return None
+        now = time.monotonic()
+        lead = max(0.0, float(lead_time))
+        if self.cached is not None:
+            target = self.next_attempt - lead if self.cached.get('usage_status') == 'available' else self.next_attempt
+            if now < target:
+                return None
+        epoch = self.epoch
+        if self.task is None or self.task.done():
+            self.cancel_event = threading.Event()
+            self._events[epoch] = self.cancel_event
+            self.task = asyncio.create_task(self._collect(identity, epoch, binary, env, catalog))
+        result = await asyncio.shield(self.task)
+        return copy.deepcopy(result) if epoch == self.epoch else None
+
+    def next_refresh_delay(self, *, lead_time=30.0, idle_interval=30.0, min_delay=5.0, max_delay=90.0):
+        if self.identity is None or not self.identity[3] or self.identity[4] or not self.identity[0]:
+            return idle_interval
+        target = self.next_attempt
+        if self.cached is not None and self.cached.get('usage_status') == 'available':
+            target -= max(0.0, float(lead_time))
+        return max(min_delay, min(max_delay, target - time.monotonic()))
+
+    async def close(self):
+        if self.cancel_event is not None:
+            self.cancel_event.set()
+        if self.task is not None and not self.task.done():
+            self.task.cancel()
+            try:
+                await self.task
+            except asyncio.CancelledError:
+                pass
 
     @staticmethod
     def _empty(identity, status):
@@ -712,4 +763,5 @@ class UsageCollector:
         self._events.pop(epoch, None)
         if epoch == self.epoch:
             self.cached, self.next_attempt, self.failures = result, time.monotonic() + delay, failures
+            self._cached_monotonic = time.monotonic() if result.get('usage_status') == 'available' else None
         return result
