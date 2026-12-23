@@ -164,8 +164,8 @@ def test_load_ui_and_no_tracking():
     employee = (OBYS / "employee.html").read_text()
     index = (OBYS / "index.html").read_text()
     assert 'if (shouldOpenEmployeeApp(session))' in index
-    assert 'attendance-auto-checkin.js?v=20261130-r3' in clock
-    assert 'attendance-auto-checkin.js?v=20261130-r3' in employee
+    assert 'attendance-auto-checkin.js?v=20261223-r1' in clock
+    assert 'attendance-auto-checkin.js?v=20261223-r1' in employee
     assert 'autoCheckin.setAttribute("data-employee-auto", "")' in employee
     assert '다음부터 앱을 열면 자동으로 출퇴근 기록' in clock
     assert '출근: 매장 안에서 앱을 열 때 / 퇴근: 근무 종료 시각이 지난 뒤 앱을 열 때. 앱을 열지 않으면 기록되지 않습니다.' in clock
@@ -273,7 +273,69 @@ def test_auto_server_rejects_completed_today_or_existing_open(checkin_api, recor
 
 
 @pytest.mark.skipif(NODE is None, reason="node 없음")
-def test_clock_auto_success_restores_buttons_and_withdrawal_disables_setting():
+def test_auto_failure_callback_and_notice():
+    script = r"""
+const assert = require('node:assert/strict');
+const { createRunner, errorNotice, settingKey } = require(process.argv[1]);
+const docs = new Map();
+const element = () => ({style:{}, children:[], setAttribute(k,v){this[k]=v;},
+  appendChild(child){this.children.push(child);}, remove(){docs.delete(this.id);}});
+const main = {prepend(node){docs.set(node.id,node);}};
+const document = {createElement:element, createTextNode:text=>({textContent:text}),
+  getElementById:id=>docs.get(id), querySelector:()=>main};
+async function check(checkout, failure, stage, permission='granted') {
+  const state = {consent:{agreed:true},today:[],can_check_in:true,branches:[{id:'b1'}],
+    server_time:'2026-12-23T18:00:00+09:00',
+    open_record:checkout?{check_in_at:'2026-12-23T09:00:00+09:00'}:null};
+  const store = new Map([[settingKey('biz'),'1']]);
+  const storage = {getItem:k=>store.get(k),setItem:(k,v)=>store.set(k,v),removeItem:k=>store.delete(k)};
+  const calls=[], errors=[];
+  const api = async path => {
+    calls.push(path);
+    if(path.endsWith(stage)) throw failure;
+    return {result:'inside',branch_id:'b1',auto_checkout_reason:'schedule_end'};
+  };
+  const navigator = {permissions:{query:async()=>({state:permission})},geolocation:{
+    getCurrentPosition(ok,reject){
+      if(stage==='position') reject(failure);
+      else ok({coords:{latitude:37,longitude:127,accuracy:10}});
+    }}};
+  const run = createRunner({api,storage,navigator,onError:(error,context)=>{
+    errors.push({error,context}); errorNotice(document,context.checkout);
+  }});
+  await run('biz',state); await run('biz',state);
+  const punch = '/check-'+(checkout?'out':'in');
+  assert.equal(calls.filter(path=>path.endsWith(punch)).length,stage===punch && permission==='granted'?1:0);
+  if(failure.status===409 || permission!=='granted') {
+    assert.deepEqual(errors,[]);assert(!docs.has('autoCheckinError'));return;
+  }
+  assert.deepEqual(errors,[{error:failure,context:{checkout}}]);
+  const notice = docs.get('autoCheckinError');
+  assert.equal(notice.role,'status');
+  assert(notice.children[0].textContent.includes(checkout?'직접 퇴근':'직접 출근'));
+  assert.equal(notice.children[1].href,'/static/apps/obys/clock.html#attendanceCorrections');
+  assert.equal(notice.children[1].textContent,'정정·신규 근무 신청하기');
+  notice.remove();
+}
+(async()=>{
+  for(const checkout of [false,true]) {
+    const punch = '/check-'+(checkout?'out':'in');
+    await check(checkout,Object.assign(new Error('internal'),{status:500}),punch);
+    await check(checkout,new TypeError('lost response'),punch);
+    await check(checkout,new TypeError('network failure'),'/geofence-check');
+    await check(checkout,new Error('location timeout'),'position');
+    await check(checkout,Object.assign(new Error('conflict'),{status:409}),punch);
+    await check(checkout,new Error('disabled'),'position','prompt');
+  }
+})().catch(error=>{console.error(error);process.exitCode=1;});
+"""
+    result = subprocess.run([NODE, "-e", script, str(MODULE)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(NODE is None, reason="node 없음")
+@pytest.mark.parametrize("auto_fails", [False, True])
+def test_clock_auto_result_restores_buttons_and_withdrawal_disables_setting(auto_fails):
     script = r"""
 const fs=require('fs'),vm=require('vm'),assert=require('assert');
 const elements=new Map(),calls=[];
@@ -285,6 +347,7 @@ const document={cookie:'',getElementById:el,body:el('body'),querySelector:()=>el
   createTextNode:text=>({textContent:text}),createElement:()=>({style:{},setAttribute(){},appendChild(){},
     remove(){elements.delete(this.id);}})};
 const data=new Map([['aads_token','token'],['obys_auto_checkin:biz','1']]);
+const autoFails=process.argv[3]==='1';
 const storage={getItem:k=>data.get(k)||null,setItem:(k,v)=>data.set(k,v),removeItem:k=>data.delete(k)};
 let opened=false,agreed=true,positions=0;
 const record={check_in_at:'2026-11-30T09:00:00+09:00',branch:'중화점'};
@@ -293,7 +356,10 @@ const fetch=async(path,opts)=>{calls.push(path);let out;
   else if(path.endsWith('/clock/state'))out={business:{id:'biz',name:'가게'},employee:{name:'직원'},
     consent:{agreed},server_time:'2026-11-30T09:00:00+09:00',branches:[{id:'b1'}],today:[],open_record:opened?record:null};
   else if(path.endsWith('/geofence-check'))out={result:'inside',branch_id:'b1'};
-  else if(path.endsWith('/check-in')){opened=true;out={business:{id:'biz'},record};}
+  else if(path.endsWith('/check-in')){
+    if(autoFails)return {ok:false,status:500,json:async()=>({detail:'서버 오류'})};
+    opened=true;out={business:{id:'biz'},record};
+  }
   else if(path.endsWith('/consent')){agreed=JSON.parse(opts.body).agree;out={};}
   else throw Error(path);
   return {ok:true,status:200,json:async()=>out};
@@ -312,16 +378,17 @@ vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1],context);
 (async()=>{
   for(let i=0;i<30;i++)await new Promise(r=>setImmediate(r));
   assert.equal(positions,1);assert.equal(calls.filter(p=>p.endsWith('/check-in')).length,1);
-  assert.equal(el('clockBtn').textContent,'퇴근');
+  assert.equal(el('clockBtn').textContent,autoFails?'출근':'퇴근');
   assert.equal(el('clockBtn').disabled,false);assert.equal(el('manualClockBtn').disabled,false);
-  assert(elements.has('autoCheckinResult'));
+  assert(elements.has(autoFails?'autoCheckinError':'autoCheckinResult'));
   await el('refreshBtn').click();assert.equal(positions,1);
+  assert(!elements.has('autoCheckinError'));
   await el('consentToggleBtn').click();
   for(let i=0;i<10;i++)await new Promise(r=>setImmediate(r));
   assert.equal(data.has('obys_auto_checkin:biz'),false);assert.equal(el('autoCheckinSettings').hidden,true);
   console.log('ok');
 })().catch(e=>{console.error(e);process.exit(1)});
 """
-    result = subprocess.run([NODE, "-e", script, str(MODULE), str(OBYS / "clock.html")],
+    result = subprocess.run([NODE, "-e", script, str(MODULE), str(OBYS / "clock.html"), str(int(auto_fails))],
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr

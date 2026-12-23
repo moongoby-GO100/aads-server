@@ -5,13 +5,19 @@ const element=()=>({disabled:false,hidden:false,textContent:'',style:{},value:''
 function hostFixture(manager) {
  const host={...element(),isConnected:true}, message=element(), refresh=element(), login=element(), parent=element(), list=element();
  const form=manager?null:{...element(),elements:{},reportValidity:()=>true,scrollIntoView(){},querySelector:()=>parent};
- if(form) for(const name of ['record_id','work_date','start_at','end_at','break_minutes','reason']) form.elements[name]=element();
+ const newForm=manager?null:{...element(),elements:{},reportValidity:()=>true};
+ if(form) {
+  form.elements.record_id={...element(),form};
+  for(const name of ['work_date','start_at','end_at','break_minutes','reason']) {
+   form.elements[name]={...element(),form};newForm.elements[name]={...element(),form:newForm};
+  }
+ }
  let actions=[];
  Object.defineProperty(list,'innerHTML',{get(){return this.html||''},set(value){this.html=value;actions=[...value.matchAll(/data-action="([^"]+)"/g)].map(m=>({...element(),action:m[1]}));}});
  Object.defineProperty(host,'innerHTML',{set(value){this.html=value;},get(){return this.html;}});
- host.querySelector=selector=>({'form':form,'[data-list]':list,'[data-message]':message,'[data-refresh]':refresh,'[data-login]':login}[selector]);
- host.querySelectorAll=selector=>selector.includes('data-action')?[...(form?Object.values(form.elements):[]),...actions]:[refresh];
- return {host,form,list,message,refresh,login,actions:()=>actions};
+ host.querySelector=selector=>({'[data-create]':form,'[data-create-new]':newForm,'[data-list]':list,'[data-message]':message,'[data-refresh]':refresh,'[data-login]':login}[selector]);
+ host.querySelectorAll=selector=>selector.includes('data-action')?[...(form?Object.values(form.elements):[]),...(newForm?Object.values(newForm.elements):[]),...actions]:[refresh];
+ return {host,form,newForm,list,message,refresh,login,actions:()=>actions};
 }
 class FormDataFixture {constructor(form){this.entries=Object.entries(form.elements).map(([key,input])=>[key,String(input.value)]);} [Symbol.iterator](){return this.entries[Symbol.iterator]();}}
 const context={window:{},FormData:FormDataFixture,WeakMap,Date,Promise,Error,encodeURIComponent,
@@ -24,7 +30,11 @@ const record={id:'r/1',work_date:'2026-11-01',start_at:'09:00:00',end_at:'18:00:
 async function api(url,options={}) {
  if(!options.method){
   if(mode==='read403')throw Object.assign(new Error('권한'),{status:403});
-  return url.endsWith('/clock/state')?{recent:[record]}:{items:structuredClone(items)};
+  if(url.endsWith('/clock/state')) {
+   if(mode==='clock500')throw Object.assign(new Error('출퇴근 상태 오류'),{status:500});
+   return {recent:mode==='no-record'?[]:[record]};
+  }
+  return {items:structuredClone(items)};
  }
  const payload=JSON.parse(options.body);writes.push({url,payload});
  if(mode==='timeout')return new Promise(()=>{});
@@ -33,6 +43,8 @@ async function api(url,options={}) {
  if(url.includes('/records/')){
   assert.ok(url.includes('r%2F1'));assert.equal(typeof payload.break_minutes,'number');assert.equal(payload.record_id,undefined);
   row={id:'c'+(items.length+1),record_id:record.id,employee_email:'me@example.test',status:'pending',version:1,reason:payload.reason,requested:payload,original:record,supersedes_id:payload.supersedes_id};items.unshift(row);
+ }else if(url.endsWith('/attendance/corrections')){
+  row={id:'c'+(items.length+1),kind:'new_entry',record_id:null,employee_email:'me@example.test',status:'pending',version:1,reason:payload.reason,requested:payload};items.unshift(row);
  }else{
   row=items.find(row=>url.includes('/'+row.id+'/'));assert.equal(payload.version,row.version);
   row.status=url.endsWith('/approve')?'approved':url.endsWith('/reject')?'rejected':'withdrawn';row.version++;row.decision_reason=payload.reason;
@@ -47,6 +59,10 @@ function action(ui,id,name,reason='확인 사유') {
  ui.list.onclick({target:{closest:()=>button}});
 }
 function submit(ui){const f=ui.form;f.elements.record_id.value=record.id;f.elements.record_id.onchange();f.elements.work_date.value='2026-11-02';f.elements.break_minutes.value='0';f.elements.reason.value='<img onerror=alert(1)>';f.onsubmit({preventDefault(){}});}
+function submitNew(ui,payload){
+ for(const [name,value] of Object.entries(payload))ui.newForm.elements[name].value=String(value);
+ ui.newForm.onsubmit({preventDefault(){}});
+}
 (async()=>{
  let checks=0,ui=await setup(false);submit(ui);submit(ui);await flush();
  assert.equal(writes.length,1);assert.equal(items[0].status,'pending');assert.ok(ui.list.innerHTML.includes('&lt;img'));assert.ok(ui.list.innerHTML.includes('2026-11-02 (월)'));checks+=4;
@@ -66,5 +82,25 @@ function submit(ui){const f=ui.form;f.elements.record_id.value=record.id;f.eleme
  mode='read403';await ui.refresh.onclick();assert.equal(ui.login.hidden,false);checks++;
  mode='ok';ui=await setup(true);ui.host.isConnected=false;const count=writes.length;action(ui,items[0]?.id,'approve');assert.equal(writes.length,count);checks++;
  assert.ok(saved>=6);checks++;
- console.log(JSON.stringify({result:'PASS',checks,fixture:true,renderer:'production',browser:false}));
+ assert.doesNotMatch(ui.host.innerHTML,/data-create-new/);
+ const newPayload={work_date:'2026-12-23',start_at:'09:00',end_at:'18:00',break_minutes:60,reason:'출퇴근 누락'};
+ for(const status of ['no-record','clock500']) {
+  items=[];writes=[];mode=status;ui=await setup(false);
+  assert.match(ui.host.innerHTML,/<form data-create>/);assert.match(ui.host.innerHTML,/<form data-create-new>/);
+  if(status==='clock500')assert.equal(ui.form.elements.record_id.disabled,true);
+  assert.equal(ui.newForm.elements.reason.disabled,false);
+  submitNew(ui,newPayload);submitNew(ui,newPayload);await flush();
+  assert.deepEqual(writes,[{url:'/b%2F1/attendance/corrections',payload:newPayload}]);
+  assert.match(ui.list.innerHTML,/신규 근무 신청 · 확인대기/);
+ }
+ for(const [status,notice] of [['401',/세션이 만료/],['403',/권한이 없습니다/],['409',/충돌/],['timeout',/15초/]]) {
+  items=[];writes=[];mode='ok';ui=await setup(false);mode=status;
+  submitNew(ui,newPayload);await flush();
+  if(status==='timeout')await new Promise(resolve=>setTimeout(resolve,50));
+  assert.match(ui.message.textContent,notice);
+  assert.equal(ui.newForm.elements.reason.disabled,true);
+  submitNew(ui,newPayload);assert.equal(writes.length,1);
+  mode='ok';await ui.refresh.onclick();assert.equal(ui.newForm.elements.reason.disabled,false);
+ }
+ console.log(JSON.stringify({result:'PASS',checks,fixture:true,renderer:'production',browser:false,newEntry:true}));
 })().catch(error=>{console.error(error);process.exitCode=1});

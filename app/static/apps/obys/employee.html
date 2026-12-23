@@ -139,7 +139,7 @@
   <script src="/static/apps/obys/modules/company-seal.js"></script>
   <script src="/static/apps/obys/modules/contract-core.js?v=20261205-r2"></script>
   <script src="/static/apps/obys/modules/employee-portal.js?v=20261205-r2"></script>
-  <script src="/static/apps/obys/modules/attendance-corrections.js?v=20261116-r1"></script>
+  <script src="/static/apps/obys/modules/attendance-corrections.js?v=20261223-r1"></script>
   <script src="/static/apps/obys/modules/employee-app.js?v=20261205-r1"></script>
   <script>
     (function () {
@@ -167,7 +167,7 @@
       // 정적 스크립트 목록(재사용 모듈 고정)을 건드리지 않도록 동적으로 불러온다.
       if (!preview) {
         var autoCheckin = document.createElement("script");
-        autoCheckin.src = "/static/apps/obys/modules/attendance-auto-checkin.js?v=20261130-r3";
+        autoCheckin.src = "/static/apps/obys/modules/attendance-auto-checkin.js?v=20261223-r1";
         autoCheckin.setAttribute("data-employee-auto", "");
         document.body.appendChild(autoCheckin);
         var pwa = document.createElement("script");

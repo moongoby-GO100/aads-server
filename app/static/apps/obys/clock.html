@@ -153,12 +153,17 @@
     <b id="errorTitle">지금 기록할 수 없음</b>
     <p id="errorText"></p>
     <button id="retryBtn" class="btn" type="button">다시 시도</button>
+    <a class="btn" href="#attendanceCorrections">정정·신규 근무 신청하기</a>
   </section>
 
   <div class="spacer"></div>
 
   <button id="clockBtn" class="big-btn" type="button" hidden>출근</button>
   <button id="manualClockBtn" class="btn" type="button" hidden>위치 없이 출근 기록</button>
+
+  <section id="attendanceCorrections" class="panel" tabindex="-1" hidden>
+    <p>정정·신규 근무 신청을 열려면 연결을 확인하고 사업장을 다시 조회해 주세요.</p>
+  </section>
 
   <section id="installView" class="panel" hidden>
     <h2>홈 화면에 설치</h2>
@@ -173,8 +178,8 @@
   </footer>
 </main>
 
-<script src="modules/attendance-auto-checkin.js?v=20261130-r3"></script>
-<script src="modules/attendance-corrections.js?v=20261105-r1"></script>
+<script src="modules/attendance-auto-checkin.js?v=20261223-r1"></script>
+<script src="modules/attendance-corrections.js?v=20261223-r1"></script>
 <script src="modules/app-install-ping.js?v=20261105-r1" data-business-keys="obys_clock_business_id"></script>
 <script>
 (() => {
@@ -243,6 +248,7 @@
       ? `${error.message} 연결을 확인한 뒤 다시 시도하십시오. 오프라인 기록은 저장하지 않습니다.`
       : error.message;
     show("retryBtn", Boolean(retry));
+    show("attendanceCorrections", true);
     show("errorView", true);
   }
   function clearError() { show("errorView", false); state.pending = null; }
@@ -277,6 +283,7 @@
   let autoStarted = false;
   const autoRun = autoCheckin?.createRunner({ api, storage: localStorage, navigator,
     isCurrent: () => consentAgreed() && state.clock?.business.id === state.businessId,
+    onError: (_, { checkout }) => autoCheckin.errorNotice(document, checkout),
     onSuccess: async result => { await loadState(); autoCheckin.banner(result, document); }
   });
 
@@ -336,20 +343,21 @@
   async function loadState() {
     clearError();
     $("autoCheckinResult")?.remove();
-    $("attendanceCorrections")?.remove();
+    $("autoCheckinError")?.remove();
     const businessId = state.businessId;
     const loadId = ++state.loadId;
     state.loading = true;
     $("clockBtn").disabled = true;
     $("manualClockBtn").disabled = true;
     try {
+      const corrections = $("attendanceCorrections");
+      corrections.hidden = false;
+      window.ObysAttendanceCorrections.mount(corrections, {api, businessId, onSaved:loadState});
+      if (window.location.hash === "#attendanceCorrections") corrections.scrollIntoView({ block: "start" });
       const clock = await api(`/${encodeURIComponent(businessId)}/attendance/clock/state`);
       if (loadId !== state.loadId || businessId !== state.businessId) return;
       state.clock = clock;
       render();
-      let corrections = $("attendanceCorrections");
-      if (!corrections) { corrections = document.createElement("section"); corrections.id = "attendanceCorrections"; corrections.className = "card"; $("todayView").after(corrections); }
-      window.ObysAttendanceCorrections.mount(corrections, {api, businessId, onSaved:loadState});
       if (autoRun && !autoStarted) {
         autoStarted = true;
         clockSaving = true;
@@ -359,7 +367,6 @@
           if (state.clock?.business.id === state.businessId) render();
         }
       }
-      if (window.location.hash === "#attendanceCorrections") corrections.scrollIntoView({ block: "start" });
     } catch (error) {
       if (loadId !== state.loadId || businessId !== state.businessId) return;
       if (error.status === 401) { show("loginView", true); return; }

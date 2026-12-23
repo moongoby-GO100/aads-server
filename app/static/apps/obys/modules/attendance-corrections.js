@@ -10,6 +10,9 @@
   };
   const summary = value => `${day(value.work_date)} · ${String(value.start_at || '미기록').slice(0,5)}–${String(value.end_at || '미기록').slice(0,5)} · 휴게 ${value.break_minutes ?? '미기록'}분`;
   const labels = {pending:'확인대기',approved:'승인',rejected:'반려',withdrawn:'철회'};
+  const workInputs = (dateLabel, defaultBreak = '') => [
+    ['work_date',dateLabel,'date'],['start_at','출근','time'],['end_at','퇴근','time'],['break_minutes','휴게(분)','number']
+  ].map(([name,label,type])=>`<label>${label}<input name="${name}" aria-label="${label}" type="${type}" ${type==='number'?`min="0" max="1439" step="1" ${defaultBreak}`:''} required></label>`).join('');
 
   async function mount(host, {api, businessId, manager = false, onSaved = () => {}}) {
     const identity = {};
@@ -24,23 +27,29 @@
         })]);
       } finally { clearTimeout(timer); }
     }
-    let items = [], records = [], busy = false, blocked = true, supersedes = null;
-    host.innerHTML = `<h2>${manager ? '정정 신청 관리자 확인' : '내 출퇴근 정정 신청'}</h2>
+    let items = [], records = [], busy = false, blocked = true, canCorrect = false, supersedes = null;
+    host.innerHTML = `<h2>${manager ? '정정·신규 근무 신청 관리자 확인' : '내 출퇴근 정정·신규 근무 신청'}</h2>
       <p>신청 자체는 실근태 변경이 아닙니다. 관리자 승인 후 반영됩니다. GPS 권한 없이 신청할 수 있습니다.</p>
-      <p>원본 기록 없는 신규 누락은 근태 화면의 ‘근무 직접 입력’으로 신청하세요. 관리자 확인 후 반영됩니다.</p>
       <button type="button" class="btn" data-refresh>최신 상태 다시 조회</button>
       <a href="/static/apps/obys/login.html" data-login hidden>다시 로그인</a>
       <p role="status" aria-live="polite" data-message></p>
       ${manager ? '' : `<form data-create><label>본인 기존 기록 (최근 31건)<select name="record_id" required></select></label>
-      ${[['work_date','정정일','date'],['start_at','출근','time'],['end_at','퇴근','time'],['break_minutes','휴게(분)','number']].map(([name,label,type])=>`<label>${label}<input name="${name}" aria-label="${label}" type="${type}" ${type==='number'?'min="0" max="1439" step="1"':''} required></label>`).join('')}
-      <label>신청 사유<textarea name="reason" maxlength="1000" required></textarea></label><p data-parent></p><button class="btn" type="submit">정정 신청</button></form>`}
+      ${workInputs('정정일')}
+      <label>신청 사유<textarea name="reason" maxlength="1000" required></textarea></label><p data-parent></p><button class="btn" type="submit">정정 신청</button></form>
+      <h3>신규 근무 신청</h3><p>원본 출퇴근 기록이 없는 근무를 신청하세요.</p>
+      <form data-create-new>${workInputs('근무일', 'value="0"')}
+      <label>신청 사유<textarea name="reason" maxlength="1000" required></textarea></label>
+      <button class="btn" type="submit">신규 근무 신청</button></form>`}
       <div data-list></div>`;
     host.style.overflowWrap = 'anywhere';
-    const form = host.querySelector('form'), list = host.querySelector('[data-list]'), message = host.querySelector('[data-message]');
+    const form = host.querySelector('[data-create]'), newForm = host.querySelector('[data-create-new]');
+    const list = host.querySelector('[data-list]'), message = host.querySelector('[data-message]');
     host.querySelectorAll('input,select,textarea,button').forEach(el => {el.style.minHeight='44px';el.style.maxWidth='100%';el.style.boxSizing='border-box';});
-    if(form) {form.style.display='grid';form.style.gap='12px';}
+    for(const entryForm of [form, newForm]) {
+      if(entryForm) {entryForm.style.display='grid';entryForm.style.gap='12px';}
+    }
     const controls = () => {
-      host.querySelectorAll('form input,form textarea,form select,form button,[data-action]').forEach(el=>{el.disabled=busy || blocked;el.style.minHeight="44px";el.style.maxWidth="100%";el.style.boxSizing="border-box";});
+      host.querySelectorAll('form input,form textarea,form select,form button,[data-action]').forEach(el=>{el.disabled=busy || blocked || (!manager && el.form===form && !canCorrect);el.style.minHeight="44px";el.style.maxWidth="100%";el.style.boxSizing="border-box";});
       host.querySelector('[data-refresh]').disabled=busy;
       host.setAttribute('aria-busy', String(busy));
     };
@@ -71,17 +80,27 @@
       try {
         const result=await request(base+'/corrections');
         if(!Array.isArray(result.items)) throw new Error('목록 응답이 올바르지 않습니다.');
-        const clock=manager ? null : await request(base+'/clock/state');
+        let recordWarning = '';
+        if(!manager) {
+          records=[];canCorrect=false;
+          try {
+            const clock=await request(base+'/clock/state');
+            if(!Array.isArray(clock.recent)) throw new Error('본인 기록 응답이 올바르지 않습니다.');
+            records=clock.recent;canCorrect=true;
+          } catch(error) {
+            if([401,403].includes(Number(error.status))) throw error;
+            recordWarning='기존 출퇴근 기록을 조회하지 못했습니다. 누락된 근무는 신규 신청할 수 있습니다.';
+          }
+        }
         if(!current()) return;
         items=result.items;
         if(!manager) {
-          if(!Array.isArray(clock.recent)) throw new Error('본인 기록 응답이 올바르지 않습니다.');
-          records=clock.recent;
           const picker=form.elements.record_id, previous=picker.value;
           picker.innerHTML='<option value="">기록을 선택하세요</option>'+records.map(row=>`<option value="${esc(row.id)}">${esc(summary(row))}</option>`).join('');
           picker.value=records.some(row=>row.id===previous)?previous:'';
         }
-        renderList();blocked=false;message.textContent='최신 상태를 확인했습니다. 처리 결과와 사유를 확인하세요.';
+        renderList();blocked=false;message.textContent=recordWarning || '최신 상태를 확인했습니다. 처리 결과와 사유를 확인하세요.';
+        host.querySelector('[data-login]').hidden=true;
       } catch(error) {if(current()) failure(error,false);}
       finally {busy=false;if(current()) controls();}
     }
@@ -105,13 +124,21 @@
       form.elements.record_id.onchange=()=>{supersedes=null;form.querySelector('[data-parent]').textContent='';fill(records.find(row=>row.id===form.elements.record_id.value));};
       form.onsubmit=event=>{
         event.preventDefault();
-        if(busy || blocked || !form.reportValidity()) return;
+        if(busy || blocked || !canCorrect || !form.reportValidity()) return;
         const payload=Object.fromEntries(new FormData(form));
         const id=payload.record_id;delete payload.record_id;
         if(!records.some(row=>row.id===id) || !payload.reason.trim()) {message.textContent='본인 기록과 신청 사유를 확인하세요.';return;}
         payload.break_minutes=Number(payload.break_minutes);
         if(supersedes) payload.supersedes_id=supersedes;
         write(base+`/records/${encodeURIComponent(id)}/corrections`,payload);
+      };
+      newForm.onsubmit=event=>{
+        event.preventDefault();
+        if(busy || blocked || !newForm.reportValidity()) return;
+        const payload=Object.fromEntries(new FormData(newForm));
+        if(!payload.reason.trim()) {message.textContent='신청 사유를 입력하세요.';return;}
+        payload.break_minutes=Number(payload.break_minutes);
+        write(base+'/corrections',payload);
       };
     }
     list.onclick=event=>{
@@ -140,7 +167,7 @@
     host.innerHTML = `<h3>${esc(businessName ? businessName + ' · ' : '')}근무 직접 입력(관리자 확인 후 반영)</h3>
       <p>매장 위치 확인이 아직 설정되지 않아 직접 입력은 관리자 확인 후 반영됩니다. 본인 근무만 입력할 수 있습니다.</p>
       <form data-self-entry style="display:grid;gap:12px">
-      ${[['work_date','근무일','date'],['start_at','출근','time'],['end_at','퇴근','time'],['break_minutes','휴게(분)','number']].map(([name,label,type])=>`<label>${label}<input name="${name}" aria-label="${label}" type="${type}" ${type==='number'?'min="0" max="1439" step="1" value="0"':''} required></label>`).join('')}
+      ${workInputs('근무일', 'value="0"')}
       <label>사유<textarea name="reason" maxlength="1000" aria-label="사유" placeholder="예: 위치 확인이 안 되어 직접 입력" required></textarea></label>
       <button class="btn" type="submit">관리자에게 신청</button></form>
       <button type="button" class="btn" data-self-refresh>신청 상태 새로고침</button>

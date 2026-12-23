@@ -23,7 +23,7 @@
         verdict.auto_checkout_reason === "schedule_end")) return false;
     return true;
   }
-  function createRunner({ api, storage, navigator, onSuccess = () => {}, onOutside = () => {}, isCurrent = () => true }) {
+  function createRunner({ api, storage, navigator, onSuccess = () => {}, onOutside = () => {}, onError = () => {}, isCurrent = () => true }) {
     let started = false;
     return async function run(businessId, initialState) {
       if (started) return;
@@ -45,28 +45,34 @@
             storage.setItem(key, "1");
             if (storage.getItem(key) !== "1") return;
           }
-          const position = await new Promise((resolve, reject) => navigator.geolocation.getCurrentPosition(
-            resolve, reject, { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }));
-          const body = { location_consent: true, latitude: position.coords.latitude,
-            longitude: position.coords.longitude, accuracy_m: position.coords.accuracy,
-            device_info: (navigator.userAgent || "").slice(0, 300), trigger: "auto_open", ...(checkout ? { action: "check_out" } : {}) };
-          const ready = { ...options(), attempted: false, accuracy: body.accuracy_m };
-          if (!allowed(ready) || !isCurrent()) return;
-          const base = `/${encodeURIComponent(businessId)}/attendance`;
-          const verdict = await api(`${base}/geofence-check`, { method: "POST", body: JSON.stringify(body) });
-          if (checkout && verdict.result === "outside" && !verdict.auto_checkout_reason && isCurrent()) onOutside(verdict);
-          if (!allowed({ ...ready, ...options(), attempted: false, verdict }) || !isCurrent()) return;
-          if (checkout) {
-            storage.setItem(key, "1");
-            if (storage.getItem(key) !== "1") return;
-          } else body.branch_id = verdict.branch_id;
-          const result = await api(`${base}/${checkout ? "check-out" : "check-in"}`, { method: "POST", body: JSON.stringify(body) });
+          let result;
+          try {
+            const position = await new Promise((resolve, reject) => navigator.geolocation.getCurrentPosition(
+              resolve, reject, { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }));
+            const body = { location_consent: true, latitude: position.coords.latitude,
+              longitude: position.coords.longitude, accuracy_m: position.coords.accuracy,
+              device_info: (navigator.userAgent || "").slice(0, 300), trigger: "auto_open", ...(checkout ? { action: "check_out" } : {}) };
+            const ready = { ...options(), attempted: false, accuracy: body.accuracy_m };
+            if (!allowed(ready) || !isCurrent()) return;
+            const base = `/${encodeURIComponent(businessId)}/attendance`;
+            const verdict = await api(`${base}/geofence-check`, { method: "POST", body: JSON.stringify(body) });
+            if (checkout && verdict.result === "outside" && !verdict.auto_checkout_reason && isCurrent()) onOutside(verdict);
+            if (!allowed({ ...ready, ...options(), attempted: false, verdict }) || !isCurrent()) return;
+            if (checkout) {
+              storage.setItem(key, "1");
+              if (storage.getItem(key) !== "1") return;
+            } else body.branch_id = verdict.branch_id;
+            result = await api(`${base}/${checkout ? "check-out" : "check-in"}`, { method: "POST", body: JSON.stringify(body) });
+          } catch (error) {
+            if (Number(error?.status) !== 409 && isCurrent()) await onError(error, { checkout });
+            return;
+          }
           await onSuccess(result);
         };
         // 탭 간 동시 열기에서도 플래그 검사와 기록을 직렬화한다.
         if (navigator.locks) await navigator.locks.request(key, execute);
         else await execute();
-      } catch (_) { /* 409 포함: 일반 출근 화면을 유지하고 자동 재전송하지 않는다. */ }
+      } catch (_) { /* 자동 실행이 일반 출퇴근 화면을 방해하지 않게 한다. */ }
     };
   }
   function banner(result, document) {
@@ -95,6 +101,21 @@
     section.appendChild(document.createTextNode("근무 중 외출로 보고 퇴근을 기록하지 않았습니다. 퇴근이면 퇴근 버튼을 누르세요"));
     (document.querySelector("main") || document.body).prepend(section);
   }
+  function errorNotice(document, checkout, businessId) {
+    document.getElementById("autoCheckinError")?.remove();
+    const section = document.createElement("section");
+    section.id = "autoCheckinError";
+    section.setAttribute("role", "status");
+    section.style.cssText = "padding:16px;background:#fff6e0;color:#8a5a00;border-radius:12px;margin:12px;";
+    const action = checkout ? "퇴근" : "출근";
+    section.appendChild(document.createTextNode(`자동 ${action}에 실패했습니다. 출퇴근 앱에서 기록을 확인한 뒤 직접 ${action}해 주세요. `));
+    const link = document.createElement("a");
+    link.textContent = "정정·신규 근무 신청하기";
+    link.href = "/static/apps/obys/clock.html#attendanceCorrections";
+    if (businessId) link.onclick = () => root.localStorage.setItem("obys_clock_business_id", businessId);
+    section.appendChild(link);
+    (document.querySelector("main") || document.body).prepend(section);
+  }
   async function startEmployee() {
     try {
       if (new URLSearchParams(root.location.search).get("preview") === "1") return;
@@ -106,7 +127,7 @@
         const response = await root.fetch(`/api/v1/workspaces${path}`, { ...options, cache: "no-store",
           headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
           signal: AbortSignal.timeout(15000) });
-        if (!response.ok) throw new Error(String(response.status));
+        if (!response.ok) throw Object.assign(new Error(String(response.status)), { status: response.status });
         return response.json();
       }
       const session = await api("/session");
@@ -120,10 +141,11 @@
       if (!business) return;
       await createRunner({ api, storage, navigator: root.navigator,
         onSuccess: result => banner(result, root.document),
+        onError: (_, { checkout }) => errorNotice(root.document, checkout, business.id),
         onOutside: () => outsideNotice(root.document) })(business.id);
     } catch (_) { /* 앱의 일반 진입에는 영향을 주지 않는다. */ }
   }
-  const api = { settingKey, attemptKey, checkoutAttemptKey, eligible, checkoutEligible, createRunner, banner, outsideNotice, startEmployee };
+  const api = { settingKey, attemptKey, checkoutAttemptKey, eligible, checkoutEligible, createRunner, banner, outsideNotice, errorNotice, startEmployee };
   root.ObysAttendanceAutoCheckin = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   if (root.document?.currentScript?.hasAttribute("data-employee-auto")) startEmployee();

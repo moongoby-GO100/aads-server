@@ -16,6 +16,7 @@ def test_correction_renderer_and_handlers():
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert '"result":"PASS"' in result.stdout
+    assert '"newEntry":true' in result.stdout
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="Node 실행 환경 없음")
@@ -24,7 +25,8 @@ def test_inline_scripts_and_correction_mount(filename):
     import re
 
     html = (ROOT / "app/static/apps/obys" / filename).read_text()
-    assert "modules/attendance-corrections.js?v=20261105-r1" in html
+    version = "20261223-r1" if filename == "clock.html" else "20261105-r1"
+    assert f"modules/attendance-corrections.js?v={version}" in html
     assert ("ObysAttendanceCorrections.mount" if filename == "clock.html" else "ObysAttendanceMonthClose.mount") in html
     scripts = re.findall(r"<script>([\s\S]*?)</script>", html)
     assert scripts
@@ -33,3 +35,13 @@ def test_inline_scripts_and_correction_mount(filename):
             ["node", "--check"], input=script, text=True, capture_output=True, timeout=10,
         )
         assert result.returncode == 0, result.stderr
+
+
+def test_clock_error_banner_links_to_application_section():
+    html = (ROOT / "app/static/apps/obys/clock.html").read_text()
+    banner = html.split('<section id="errorView"', 1)[1].split('</section>', 1)[0]
+    assert 'id="retryBtn"' in banner
+    assert 'href="#attendanceCorrections">정정·신규 근무 신청하기</a>' in banner
+    assert '<section id="attendanceCorrections"' in html
+    show_error = html.split('function showError', 1)[1].split('function clearError', 1)[0]
+    assert 'show("attendanceCorrections", true)' in show_error
