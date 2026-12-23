@@ -248,6 +248,7 @@ def test_cooperative_switch_and_logout_wait_for_reader_cleanup():
 def test_delayed_start_split_ansi_ready_and_usage(tmp_path):
     binary = tmp_path / 'fake-agy'
     binary.write_text(f'#!{sys.executable}\nimport os, sys, time, select, termios\n'
+                      'if len(sys.argv) > 1: sys.exit(1)\n'
                       'time.sleep(.08)\n'
                       '# Discard anything sent before initialization completes.\n'
                       'termios.tcflush(0, termios.TCIFLUSH)\n'
@@ -433,7 +434,7 @@ def test_real_116_login_menu_exits_without_input(tmp_path, prefix):
     binary.write_text(f'#!{sys.executable}\nimport sys\nfrom pathlib import Path\n'
                       'print(' + repr(prefix + fixture) + ', flush=True)\n'
                       'line = sys.stdin.readline()\n'
-                      'Path(' + repr(str(marker)) + ').write_text(line)\n')
+                      'if line: Path(' + repr(str(marker)) + ').write_text(line)\n')
     binary.chmod(0o700)
     before = time.monotonic()
     with pytest.raises(LoginRequiredError, match='quota_login_required'):
@@ -661,6 +662,53 @@ def test_read_usage_prefers_cli_json(tmp_path):
     binary.write_text(f'#!{sys.executable}\nimport sys\nassert sys.argv[1:] == ["usage", "--json"]\nprint({json.dumps(cli_payload())!r})\n')
     binary.chmod(0o700)
     assert len(parse_usage(read_usage(str(binary), ENV, 2), ACCOUNT, [])) == 2
+
+
+def test_read_usage_accepts_cli_json_after_five_seconds(monkeypatch):
+    import subprocess
+    from scripts import agy_usage
+
+    class Stream:
+        def __init__(self, fd):
+            self.fd = fd
+
+        def fileno(self):
+            return self.fd
+
+        def close(self):
+            pass
+
+    class Process:
+        stdin = None
+        stdout = Stream(1)
+        stderr = Stream(2)
+
+        def poll(self):
+            return 0
+
+    clock = [100.0]
+    payload = json.dumps(cli_payload())
+    reads = {1: iter([payload.encode(), b'']), 2: iter([b''])}
+    calls = []
+
+    def launch(args, **kwargs):
+        calls.append((args, kwargs))
+        return Process()
+
+    def select_after_delay(streams, *_args):
+        clock[0] = 106.3 if clock[0] == 100.0 else 110.1
+        return streams, [], []
+
+    monkeypatch.setattr(agy_usage.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(agy_usage.subprocess, 'Popen', launch)
+    monkeypatch.setattr(agy_usage.select, 'select', select_after_delay)
+    monkeypatch.setattr(agy_usage.os, 'read', lambda fd, _size: next(reads[fd]))
+    monkeypatch.setattr(agy_usage, '_cleanup_process_group', lambda *_args: None)
+    monkeypatch.setattr(agy_usage.pty, 'openpty', lambda: pytest.fail('unexpected PTY fallback'))
+
+    assert json.loads(read_usage('/agy', ENV, 25)) == cli_payload()
+    assert len(calls) == 1
+    assert calls[0][1]['stdin'] == subprocess.DEVNULL
 
 
 def test_cli_closed_streams_wait_is_cancellable(tmp_path):

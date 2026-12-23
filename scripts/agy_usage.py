@@ -391,12 +391,15 @@ def read_usage(binary: str, env: dict, timeout: float = 12, *, cancel_event=None
     # Reserve part of the total deadline for TERM, KILL and reaping.
     cleanup_budget = min(1.0, timeout / 3)
     read_deadline = deadline - cleanup_budget
-    sub_deadline = min(read_deadline, time.monotonic() + min(5.0, max(0.12, timeout * 0.4)))
+    now = time.monotonic()
+    read_budget = max(0.0, read_deadline - now)
+    sub_budget = min(15.0, max(0.12, read_budget * 0.65))
+    sub_deadline = min(read_deadline, now + sub_budget)
     proc = None
     try:
         if cancel_event is not None and cancel_event.is_set():
             raise InterruptedError('quota_collection_cancelled')
-        proc = subprocess.Popen([binary, 'usage', '--json'], env=env, stdin=subprocess.PIPE,
+        proc = subprocess.Popen([binary, 'usage', '--json'], env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         streams = {proc.stdout: bytearray(), proc.stderr: bytearray()}
         outputs = streams.copy()
