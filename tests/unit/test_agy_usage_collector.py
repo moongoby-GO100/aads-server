@@ -1,6 +1,7 @@
 """Module-level collector integration; screen fixtures are synthetic, not live evidence."""
 import asyncio
 import json
+import sys
 import threading
 import time
 
@@ -140,7 +141,7 @@ def test_text_screen_requires_explicit_membership():
 def test_pty_only_sends_slash_usage(tmp_path):
     # Exercise real PTY/process I/O without a provider or generation call.
     binary = tmp_path / 'fake-agy'
-    binary.write_text('#!/usr/bin/python3\nimport sys\nprint("Type /help for commands", flush=True)\ncommand = input()\nassert command == "/usage"\nprint(' + repr(screen()) + ', flush=True)\nprint("> ", flush=True)\n')
+    binary.write_text(f'#!{sys.executable}\nimport sys\nprint("Type /help for commands", flush=True)\ncommand = input()\nassert command == "/usage"\nprint(' + repr(screen()) + ', flush=True)\nprint("> ", flush=True)\n')
     binary.chmod(0o700)
     result = read_usage(str(binary), ENV, timeout=1)
     assert parse_usage(result, ACCOUNT, [])[0]['name'] == 'Gemini'
@@ -246,7 +247,7 @@ def test_cooperative_switch_and_logout_wait_for_reader_cleanup():
 
 def test_delayed_start_split_ansi_ready_and_usage(tmp_path):
     binary = tmp_path / 'fake-agy'
-    binary.write_text('#!/usr/bin/python3\nimport os, sys, time, select, termios\n'
+    binary.write_text(f'#!{sys.executable}\nimport os, sys, time, select, termios\n'
                       'time.sleep(.08)\n'
                       '# Discard anything sent before initialization completes.\n'
                       'termios.tcflush(0, termios.TCIFLUSH)\n'
@@ -262,7 +263,7 @@ def test_delayed_start_split_ansi_ready_and_usage(tmp_path):
 def test_unknown_startup_never_sends_command_and_cleans_up(tmp_path):
     binary = tmp_path / 'fake-agy'
     marker = tmp_path / 'input-received'
-    binary.write_text('#!/usr/bin/python3\nimport sys\n'
+    binary.write_text(f'#!{sys.executable}\nimport sys\n'
                       'print("Login required", flush=True)\n'
                       'input()\nopen(' + repr(str(marker)) + ', "w").write("unexpected")\n')
     binary.chmod(0o700)
@@ -278,7 +279,7 @@ def test_parent_exit_still_cleans_owned_child(tmp_path):
     from pathlib import Path
     binary = tmp_path / 'fake-agy'
     pidfile = tmp_path / 'child.pid'
-    binary.write_text('#!/usr/bin/python3\nimport os, signal, time\n'
+    binary.write_text(f'#!{sys.executable}\nimport os, signal, time\n'
                       'ready_r, ready_w = os.pipe()\n'
                       'pid=os.fork()\n'
                       'if pid == 0:\n'
@@ -308,7 +309,7 @@ def test_parent_exit_still_cleans_owned_child(tmp_path):
 def test_real_pty_cancel_switch_logout_never_overlaps(tmp_path, monkeypatch):
     import subprocess
     binary = tmp_path / 'fake-agy'
-    binary.write_text('#!/usr/bin/python3\nimport time\n'
+    binary.write_text(f'#!{sys.executable}\nimport time\n'
                       'print("Type /help for commands", flush=True)\n'
                       'assert input() == "/usage"\n'
                       'time.sleep(2)\n')
@@ -345,7 +346,7 @@ def test_real_pty_cancel_switch_logout_never_overlaps(tmp_path, monkeypatch):
 ])
 def test_partial_parseable_screen_never_available(tmp_path, tail, reason):
     binary = tmp_path / 'partial-agy'
-    binary.write_text('#!/usr/bin/python3\nimport time\n'
+    binary.write_text(f'#!{sys.executable}\nimport time\n'
                       'print("Type /help for commands", flush=True)\n'
                       'assert input() == "/usage"\n'
                       'print(' + repr(screen()) + ', flush=True)\n' + tail + '\n')
@@ -400,7 +401,7 @@ def test_remaining_group_after_deadline_cannot_succeed_or_open_next_pty(tmp_path
     import signal
     from scripts.agy_usage import CleanupIncompleteError
     binary = tmp_path / 'prompt-agy'
-    binary.write_text('#!/usr/bin/python3\nimport time\n'
+    binary.write_text(f'#!{sys.executable}\nimport time\n'
                       'print("Type /help for commands", flush=True)\n'
                       'assert input() == "/usage"\n'
                       'print(' + repr(screen()) + ', flush=True)\n'
@@ -429,7 +430,7 @@ def test_real_116_login_menu_exits_without_input(tmp_path, prefix):
     fixture = Path('tests/fixtures/agy/login-menu-116.txt').read_text()
     marker = tmp_path / 'input-received'
     binary = tmp_path / 'login-agy'
-    binary.write_text('#!/usr/bin/python3\nimport sys\nfrom pathlib import Path\n'
+    binary.write_text(f'#!{sys.executable}\nimport sys\nfrom pathlib import Path\n'
                       'print(' + repr(prefix + fixture) + ', flush=True)\n'
                       'line = sys.stdin.readline()\n'
                       'Path(' + repr(str(marker)) + ').write_text(line)\n')
@@ -581,3 +582,114 @@ def test_r7_same_account_parse_failure_preserves_stale_metadata():
                 assert window['stale']
                 assert window['remaining_percent'] is window['used_percent'] is window['reset_at'] is None
     run_async(run())
+
+
+def cli_payload():
+    return {'status': 'SUCCESS', 'command': {'name': 'usage', 'data': {'groups': [
+        {'name': 'Gemini Models', 'description': 'Models within this group: Gemini Neon, Gemini Carbon',
+         'buckets': [{'window': 'weekly', 'remaining_fraction': .7081521153450012, 'reset_time': '2026-12-25T16:36:18Z'},
+                     {'window': '5h', 'remaining_fraction': .9510504603385925, 'reset_time': '2026-12-23T05:03:42Z'}]},
+        {'name': 'Claude and GPT models', 'description': 'Models within this group: Claude Opus 5.5, Claude Sonnet 5.5',
+         'buckets': [{'window': 'weekly', 'remaining_fraction': 0, 'reset_time': '2026-12-25T02:54:04Z'},
+                     {'window': '5h', 'disabled': True, 'remaining_fraction': 1}]}]}}}
+
+
+def test_cli_162_parses_and_collector_reports_available():
+    payload = json.dumps(cli_payload())
+    groups = parse_usage(payload, ACCOUNT, [])
+    assert [w['remaining_percent'] for w in groups[0]['windows']] == [70.8, 95.1]
+    assert groups[1]['windows'][0]['remaining_percent'] == 0
+    assert groups[1]['windows'][1]['disabled'] is True
+    async def run():
+        result = await UsageCollector(lambda *args: payload).get(BINDING, '/agy', ENV, [])
+        assert result['usage_status'] == 'available'
+        assert all(w['account'] == ACCOUNT and w['collected_at'] for g in result['groups'] for w in g['windows'])
+        assert result['groups'][1]['windows'][1]['remaining_percent'] is None
+    run_async(run())
+
+
+@pytest.mark.parametrize('mixed', [False, True])
+def test_cli_control_in_mismatched_account_clears_cache(mixed):
+    from scripts.agy_usage import QuotaIdentityError
+    bad = cli_payload()
+    bad['account'] = ('other@example.com' if mixed else ACCOUNT) + '\x00'
+    if mixed:
+        bad['groups'] = []
+    bad = json.dumps(bad)
+    with pytest.raises(QuotaIdentityError, match='quota_account_mismatch'):
+        parse_usage(bad, ACCOUNT, [])
+    replies = iter([screen(), bad])
+    async def run():
+        collector = UsageCollector(lambda *args: next(replies), ttl=0, backoff=0)
+        assert (await collector.get(BINDING, '/agy', ENV, []))['usage_status'] == 'available'
+        result = await collector.get(BINDING, '/agy', ENV, [])
+        assert result['quota_account'] is None and result['groups'] == []
+        assert result['usage_collected_at'] is None
+        assert collector.cached == result
+    run_async(run())
+
+
+def test_cli_mixed_identity_duplicate_priority():
+    from scripts.agy_usage import DuplicateQuotaKeyError, QuotaIdentityError
+    mixed = cli_payload()
+    mixed['groups'] = []
+    text = json.dumps(mixed)
+    with pytest.raises(DuplicateQuotaKeyError, match='duplicate_quota_json_key'):
+        parse_usage(text.replace('"groups": []', '"groups": [], "groups": []'), ACCOUNT, [])
+    with pytest.raises(QuotaIdentityError, match='quota_identity_ambiguous'):
+        parse_usage(text + '\n' + json.dumps(cli_payload()), ACCOUNT, [])
+    with pytest.raises(ValueError, match='mixed_quota_format'):
+        parse_usage(text, ACCOUNT, [])
+
+
+@pytest.mark.parametrize('field,control', [('name', '\x00'), ('model', '\x1b'), ('reset', '\x7f')])
+def test_cli_fields_reject_controls(field, control):
+    payload = cli_payload()
+    group = payload['command']['data']['groups'][0]
+    if field == 'name':
+        group['name'] += control
+    elif field == 'model':
+        group['description'] += control
+    else:
+        group['buckets'][0]['reset_time'] += control
+    with pytest.raises(ValueError, match='invalid_quota_control_sequence'):
+        parse_usage(json.dumps(payload), ACCOUNT, [])
+
+
+def test_read_usage_prefers_cli_json(tmp_path):
+    binary = tmp_path / 'agy-json'
+    binary.write_text(f'#!{sys.executable}\nimport sys\nassert sys.argv[1:] == ["usage", "--json"]\nprint({json.dumps(cli_payload())!r})\n')
+    binary.chmod(0o700)
+    assert len(parse_usage(read_usage(str(binary), ENV, 2), ACCOUNT, [])) == 2
+
+
+def test_cli_closed_streams_wait_is_cancellable(tmp_path):
+    binary = tmp_path / 'closed-streams-agy'
+    binary.write_text(f'#!{sys.executable}\nimport os, time\nos.close(1)\nos.close(2)\ntime.sleep(5)\n')
+    binary.chmod(0o700)
+    cancel = threading.Event()
+    timer = threading.Timer(.15, cancel.set)
+    timer.start()
+    before = time.monotonic()
+    try:
+        with pytest.raises(InterruptedError, match='quota_collection_cancelled'):
+            read_usage(str(binary), ENV, 2, cancel_event=cancel)
+        assert time.monotonic() - before < 1.5
+    finally:
+        timer.cancel()
+
+
+@pytest.mark.parametrize('change', ['nonzero_weekly', 'disabled_weekly', 'duplicate_window', 'invalid_fraction'])
+def test_cli_invalid_windows_fail_closed(change):
+    payload = cli_payload()
+    buckets = payload['command']['data']['groups'][1]['buckets']
+    if change == 'nonzero_weekly':
+        buckets[0]['remaining_fraction'] = .5
+    elif change == 'disabled_weekly':
+        buckets[0]['disabled'] = True
+    elif change == 'duplicate_window':
+        buckets.append(dict(buckets[0]))
+    else:
+        buckets[0]['remaining_fraction'] = True
+    with pytest.raises(ValueError):
+        parse_usage(json.dumps(payload), ACCOUNT, [])

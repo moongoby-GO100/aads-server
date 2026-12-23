@@ -40,6 +40,11 @@ class DuplicateQuotaKeyError(QuotaIdentityError):
     """A duplicate JSON member must never fall back to text parsing."""
 
 
+def _control(value):
+    if isinstance(value, str) and any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError('invalid_quota_control_sequence')
+
+
 def _inspect_quota_json(clean, account, identities):
     # Collect pairs before constructing dicts: decoded escape-equivalent keys
     # and identities in overwritten values must remain visible at every depth.
@@ -61,14 +66,18 @@ def _inspect_quota_json(clean, account, identities):
     decoder = json.JSONDecoder(object_pairs_hook=pairs_hook)
     offset = 0
     payloads = 0
+    mixed_format = False
     while offset < len(clean):
         if clean[offset] not in '{[':
             offset += 1
             continue
         try:
             item, end = decoder.raw_decode(clean, offset)
-            if isinstance(item, dict) and "groups" in item:
-                payloads += 1
+            if isinstance(item, dict):
+                if "groups" in item and "command" in item:
+                    mixed_format = True
+                if "groups" in item or "command" in item:
+                    payloads += 1
         except json.JSONDecodeError:
             offset += 1
         else:
@@ -81,6 +90,10 @@ def _inspect_quota_json(clean, account, identities):
         raise QuotaIdentityError("quota_identity_ambiguous")
     if duplicate:
         raise DuplicateQuotaKeyError('duplicate_quota_json_key')
+    for value in identities:
+        _control(value)
+    if mixed_format:
+        raise ValueError('mixed_quota_format')
 
 
 def clean_screen(text: str) -> str:
@@ -151,6 +164,80 @@ def _native_usage(clean, account):
     return groups
 
 
+def _cli_json_usage(payload):
+    command = payload.get('command')
+    if payload.get('status') != 'SUCCESS' or not isinstance(command, dict) or command.get('name') != 'usage':
+        raise ValueError('invalid_quota_command')
+    data = command.get('data')
+    if not isinstance(data, dict) or not isinstance(data.get('groups'), list):
+        raise ValueError('invalid_quota_groups')
+    names = {'gemini models': 'Gemini', 'claude and gpt models': 'Claude and GPT'}
+    result, seen = [], set()
+    for group in data['groups']:
+        if not isinstance(group, dict):
+            raise ValueError('invalid_quota_group')
+        name, description = group.get('name'), group.get('description')
+        _control(name)
+        _control(description)
+        if not isinstance(name, str) or name.casefold() not in names or name.casefold() in seen:
+            raise ValueError('invalid_quota_group')
+        seen.add(name.casefold())
+        prefix = 'Models within this group:'
+        if not isinstance(description, str) or not description.startswith(prefix):
+            raise ValueError('invalid_quota_models')
+        models = [model.strip() for model in description[len(prefix):].split(',')]
+        for model in models:
+            _control(model)
+        if not all(models):
+            raise ValueError('invalid_quota_models')
+        buckets = group.get('buckets')
+        if not isinstance(buckets, list):
+            raise ValueError('invalid_quota_windows')
+        windows = {}
+        for bucket in buckets:
+            if not isinstance(bucket, dict):
+                raise ValueError('invalid_quota_window')
+            window, reset = bucket.get('window'), bucket.get('reset_time')
+            _control(window)
+            _control(reset)
+            if window not in ('weekly', '5h') or window in windows:
+                raise ValueError('invalid_quota_window')
+            period = 'weekly' if window == 'weekly' else 'five-hour'
+            if bucket.get('disabled') is True:
+                if period != 'five-hour':
+                    raise ValueError('invalid_disabled_window')
+                windows[window] = {'period': period, 'remaining_percent': None, 'used_percent': None,
+                                   'disabled': True, 'reset_at': None,
+                                   'reset_description': '주간 한도 소진으로 5시간 한도 비적용'}
+                continue
+            fraction = bucket.get('remaining_fraction')
+            if isinstance(fraction, bool) or not isinstance(fraction, (int, float)) or not math.isfinite(fraction) or not 0 <= fraction <= 1:
+                raise ValueError('invalid_quota_window')
+            if reset is not None:
+                if not isinstance(reset, str):
+                    raise ValueError('invalid_quota_reset')
+                try:
+                    dt = datetime.fromisoformat(reset.replace('Z', '+00:00'))
+                    if dt.tzinfo is None or dt.utcoffset() is None:
+                        raise ValueError('invalid_quota_reset')
+                    reset = dt.isoformat()
+                except ValueError as exc:
+                    raise ValueError('invalid_quota_reset') from exc
+            remaining = round(fraction * 100, 1)
+            windows[window] = {'period': period, 'remaining_percent': remaining,
+                               'used_percent': round(100 - remaining, 1), 'disabled': False,
+                               'reset_at': reset, 'reset_description': None}
+        if set(windows) != {'weekly', '5h'}:
+            raise ValueError('incomplete_quota_windows')
+        if windows['5h']['disabled'] and windows['weekly']['remaining_percent'] != 0:
+            raise ValueError('invalid_disabled_window')
+        result.append({'name': names[name.casefold()], 'models': models,
+                       'windows': [windows['weekly'], windows['5h']]})
+    if not result:
+        raise ValueError('invalid_quota_groups')
+    return result
+
+
 def parse_usage(text: str, account: str, catalog: list[dict]) -> list[dict]:
     """Accept explicit quota fields only; never derive quota from relay capacity.
 
@@ -165,6 +252,21 @@ def parse_usage(text: str, account: str, catalog: list[dict]) -> list[dict]:
     # Also inspect inline identity evidence in malformed mixed-format screens.
     explicit_identities = re.findall(r'\bAccount:[ \t]*([^\s]+)', clean, re.I)
     _inspect_quota_json(clean, account, explicit_identities)
+    try:
+        cli_payload = json.loads(clean)
+    except ValueError:
+        cli_payload = None
+    if isinstance(cli_payload, dict) and 'command' in cli_payload:
+        if 'groups' in cli_payload:
+            raise ValueError('mixed_quota_format')
+        if 'account' in cli_payload:
+            value = cli_payload['account']
+            if not isinstance(value, str) or not value.strip():
+                raise QuotaIdentityError('quota_identity_ambiguous')
+            if not account or value.casefold() != account.casefold():
+                raise QuotaIdentityError('quota_account_mismatch')
+            _control(value)
+        return _cli_json_usage(cli_payload)
     if '└ Models & Quota' in clean:
         if '{' in clean or len(identities) != 1:
             raise QuotaIdentityError('quota_identity_ambiguous')
@@ -289,6 +391,62 @@ def read_usage(binary: str, env: dict, timeout: float = 12, *, cancel_event=None
     # Reserve part of the total deadline for TERM, KILL and reaping.
     cleanup_budget = min(1.0, timeout / 3)
     read_deadline = deadline - cleanup_budget
+    sub_deadline = min(read_deadline, time.monotonic() + min(5.0, max(0.12, timeout * 0.4)))
+    proc = None
+    try:
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError('quota_collection_cancelled')
+        proc = subprocess.Popen([binary, 'usage', '--json'], env=env, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        streams = {proc.stdout: bytearray(), proc.stderr: bytearray()}
+        outputs = streams.copy()
+        while streams and time.monotonic() < sub_deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError('quota_collection_cancelled')
+            ready, _, _ = select.select(list(streams), [], [], min(.02, max(0, sub_deadline - time.monotonic())))
+            for stream in ready:
+                chunk = os.read(stream.fileno(), 8192)
+                if not chunk:
+                    del streams[stream]
+                    continue
+                streams[stream].extend(chunk)
+                if sum(map(len, outputs.values())) >= 131072:
+                    raise ValueError('quota_screen_limit')
+            combined = b'\n'.join(outputs.values()).decode('utf-8', errors='replace')
+            if login_required_screen(combined):
+                raise LoginRequiredError('quota_login_required')
+            if ('Type /help for commands' in combined or '/help for commands' in combined
+                    or ('? for shortcuts' in combined and '@' in combined)):
+                break
+        while not streams and proc.poll() is None and time.monotonic() < sub_deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError('quota_collection_cancelled')
+            time.sleep(min(.02, max(.001, sub_deadline - time.monotonic())))
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError('quota_collection_cancelled')
+        if not streams and proc.poll() == 0:
+            output = bytes(outputs[proc.stdout]).decode('utf-8', errors='replace')
+            try:
+                payload = json.loads(output)
+                command = payload.get('command') if isinstance(payload, dict) else None
+                data = command.get('data') if isinstance(command, dict) else None
+                valid = (payload.get('status') == 'SUCCESS' and isinstance(command, dict)
+                         and command.get('name') == 'usage' and isinstance(data, dict)
+                         and isinstance(data.get('groups'), list))
+            except (ValueError, AttributeError):
+                valid = False
+            if valid:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError('quota_collection_cancelled')
+                return output
+    finally:
+        if proc is not None:
+            try:
+                _cleanup_process_group(proc, min(read_deadline, time.monotonic() + cleanup_budget), cleanup_budget)
+            finally:
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None:
+                        stream.close()
     master, slave = pty.openpty()
     proc = None
     try:
@@ -376,48 +534,53 @@ def read_usage(binary: str, env: dict, timeout: float = 12, *, cancel_event=None
             os.close(slave)
         os.close(master)
         if proc is not None:
-            # start_new_session makes proc.pid our owned PGID even if its
-            # leader has exited. Never skip group cleanup based on poll().
-            for sig in (signal.SIGTERM, signal.SIGKILL):
-                try:
-                    os.killpg(proc.pid, sig)
-                except ProcessLookupError:
-                    break
-                except OSError as exc:
-                    raise CleanupIncompleteError('quota_group_signal_failed') from exc
-                if sig == signal.SIGTERM:
-                    until = min(deadline - cleanup_budget / 2, time.monotonic() + cleanup_budget / 2)
-                    while time.monotonic() < until:
-                        try:
-                            os.killpg(proc.pid, 0)
-                        except ProcessLookupError:
-                            break
-                        except OSError as exc:
-                            raise CleanupIncompleteError('quota_group_check_failed') from exc
-                        time.sleep(.01)
-            try:
-                proc.wait(timeout=max(.01, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired as exc:
-                raise CleanupIncompleteError('quota_leader_not_reaped') from exc
-            # Delivery of SIGKILL is asynchronous. Give surviving group members
-            # the remaining bounded cleanup interval before releasing the lock.
-            while time.monotonic() < deadline:
+            _cleanup_process_group(proc, deadline, cleanup_budget)
+
+
+def _cleanup_process_group(proc, deadline, cleanup_budget):
+    proc.poll()
+    # start_new_session makes proc.pid our owned PGID even if its
+    # leader has exited. Never skip group cleanup based on poll().
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            break
+        except OSError as exc:
+            raise CleanupIncompleteError('quota_group_signal_failed') from exc
+        if sig == signal.SIGTERM:
+            until = min(deadline - cleanup_budget / 2, time.monotonic() + cleanup_budget / 2)
+            while time.monotonic() < until:
                 try:
                     os.killpg(proc.pid, 0)
                 except ProcessLookupError:
                     break
                 except OSError as exc:
                     raise CleanupIncompleteError('quota_group_check_failed') from exc
-                time.sleep(min(.01, max(0, deadline - time.monotonic())))
+                time.sleep(.01)
+    try:
+        proc.wait(timeout=max(.01, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired as exc:
+        raise CleanupIncompleteError('quota_leader_not_reaped') from exc
+    # Delivery of SIGKILL is asynchronous. Give surviving group members
+    # the remaining bounded cleanup interval before releasing the lock.
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            break
+        except OSError as exc:
+            raise CleanupIncompleteError('quota_group_check_failed') from exc
+        time.sleep(min(.01, max(0, deadline - time.monotonic())))
 
-            try:
-                os.killpg(proc.pid, 0)
-            except ProcessLookupError:
-                pass
-            except OSError as exc:
-                raise CleanupIncompleteError('quota_group_check_failed') from exc
-            else:
-                raise CleanupIncompleteError('quota_process_group_remaining')
+    try:
+        os.killpg(proc.pid, 0)
+    except ProcessLookupError:
+        pass
+    except OSError as exc:
+        raise CleanupIncompleteError('quota_group_check_failed') from exc
+    else:
+        raise CleanupIncompleteError('quota_process_group_remaining')
 
 
 class CleanupIncompleteError(RuntimeError):
