@@ -56,12 +56,115 @@ REQUIRED_SECTIONS = {
 REQUIRED_SECTIONS["spec"] = REQUIRED_SECTIONS["plan"] = REQUIRED_SECTIONS["prd"]
 REQUIRED_SECTIONS["architecture"] = REQUIRED_SECTIONS["design"]
 
-def revision_rubric_instruction(kind):
+def _standalone_revision_check_script(kind):
+    """프로젝트 독립형 문서 검사기를 현재 결정적 기준에서 생성한다."""
+    import pprint
+
+    config = {
+        "kind": kind,
+        "required_sections": REQUIRED_SECTIONS[kind],
+        "heading": _HEADING.pattern,
+        "placeholder": _PLACEHOLDER.pattern,
+        "measurable": _MEASURABLE.pattern,
+        "criteria_words": _CRITERIA,
+    }
+    return '''#!/usr/bin/env python3
+"""Generated document revision check. Python standard library only."""
+import os
+import re
+import subprocess
+import sys
+
+CONFIG = ''' + pprint.pformat(config, width=100, sort_dicts=True) + '''
+
+def git(root, *args):
+    result = subprocess.run(["git", "-C", str(root), *args], stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, check=True, timeout=15)
+    return result.stdout.decode("utf-8", "surrogateescape")
+
+def main():
+    root = os.path.abspath(os.getcwd())
+    try:
+        head = git(root, "rev-parse", "HEAD").strip()
+        base = git(root, "merge-base", "origin/main", "HEAD").strip()
+        names = []
+        names += git(root, "diff", "--name-only", "--diff-filter=ACMR", "-z", base, "--", "docs/").split("\\0")
+        names += git(root, "ls-files", "--others", "--exclude-standard", "-z", "--", "docs/").split("\\0")
+    except (OSError, subprocess.SubprocessError) as exc:
+        print("HEAD SHA: unavailable\\n검사 파일: (없음)\\n검사 건수: 0\\n위반: git 오류: " + str(exc))
+        return 2
+    paths = sorted({p for p in names if p and p.startswith("docs/") and p.endswith(".md")})
+    if not paths:
+        print("HEAD SHA: " + head + "\\n검사 파일: (없음)\\n검사 건수: 0\\n위반: 대상 문서 0건")
+        return 2
+    heading = re.compile(CONFIG["heading"])
+    placeholder = re.compile(CONFIG["placeholder"])
+    measurable = re.compile(CONFIG["measurable"], re.IGNORECASE)
+    failures, unreadable, count = [], 0, 0
+    for path in paths:
+        try:
+            with open(os.path.join(root, path), encoding="utf-8") as stream:
+                content = stream.read()
+        except (OSError, UnicodeError) as exc:
+            failures.append(path + ": 파일 없음/읽기 오류: " + str(exc))
+            unreadable += 1
+            continue
+        count += 1
+        headings, fenced = [], False
+        lines = content.splitlines()
+        for index, line in enumerate(lines):
+            if line.lstrip().startswith("`" * 3):
+                fenced = not fenced
+                continue
+            match = None if fenced else heading.match(line)
+            if match:
+                headings.append((len(match.group(1)), match.group(2).strip().lower(), index))
+        for label, words in CONFIG["required_sections"]:
+            if not any(word in text for _, text, _ in headings for word in words):
+                failures.append(path + ": required_sections: " + label)
+        placeholder_count = len(placeholder.findall(content))
+        if placeholder_count:
+            failures.append(path + ": placeholders: " + str(placeholder_count) + "건")
+        if CONFIG["kind"] in {"prd", "spec", "plan", "tasks"}:
+            body = None
+            for position, (level, text, index) in enumerate(headings):
+                if any(word in text for word in CONFIG["criteria_words"]):
+                    end = len(lines)
+                    for next_level, _, next_index in headings[position + 1:]:
+                        if next_level <= level:
+                            end = next_index
+                            break
+                    body = "\\n".join(lines[index + 1:end])
+                    break
+            if body is None or not measurable.search(body):
+                failures.append(path + ": measurable_criteria: 완료기준 표지 없음")
+    print("HEAD SHA: " + head)
+    print("검사 파일: " + (", ".join(paths) if paths else "(없음)"))
+    print("검사 건수: " + str(count))
+    print("위반 항목: " + ("; ".join(failures) if failures else "없음"))
+    return 2 if unreadable or count == 0 else (1 if failures else 0)
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+
+def revision_rubric_instruction(kind, project=None):
     """검사 상수에서 문서 작성 안내를 생성한다(판정 기준은 변경하지 않는다)."""
     groups = REQUIRED_SECTIONS.get((kind or "").strip().lower())
     if groups is None:
         return ""
     sections = "\n".join(f"- {name} (제목 허용 단어: {', '.join(words)})" for name, words in groups)
+    if (project or "AADS").strip().lower() != "aads":
+        script = _standalone_revision_check_script((kind or "").strip().lower())
+        return (
+            "문서 종류별 필수 절 안내:\n" + sections + "\n"
+            "완료기준 절에는 명령·수치·테스트 표지가 있어야 한다. TODO·TBD·미정·??? 금지.\n"
+            "저장소에 추적 중인 RESULT.md를 덮어쓰거나 줄이지 않는다. 경로는 최종 결과 보고의 DOC_REVISION_FILE 줄에 기록한다.\n"
+            "자체 검증: 아래 스크립트를 임시 파일로 실행한다. 스크립트 파일은 저장소에 만들거나 커밋하지 않는다.\n"
+            "이 스크립트는 Python 표준 라이브러리만 사용하며 app 모듈·pytest·네트워크·DB를 사용하지 않는다.\n"
+            "```python\n" + script + "```\n"
+        )
     return (
         "문서 종류별 필수 절 안내:\n" + sections + "\n"
         "완료기준 절에는 명령·수치·테스트 표지가 있어야 한다. TODO·TBD·미정·??? 금지.\n"

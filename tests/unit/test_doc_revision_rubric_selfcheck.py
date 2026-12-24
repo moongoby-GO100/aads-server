@@ -123,6 +123,120 @@ def test_builder_guidance(kind, builder):
             assert 'tests/unit/test_doc_revision_rubric_selfcheck.py' in command
 
 
+@pytest.mark.parametrize('builder', ['revise', 'split', 'fix', 'investigate'])
+@pytest.mark.parametrize('project', ['AADS', 'GO100', 'NTV2'])
+def test_project_specific_selfcheck(builder, project):
+    from app.services import doc_auto_fix as fix
+    from app.services import doc_auto_resolve as resolve
+    head = dict(document_key='sample', kind='plan')
+    revision = dict(id='rev', title='계획', content='# 본문', version='1.0.0')
+    if builder == 'fix':
+        output = fix.build_instruction(project, head, revision, fix.FixPlan('fix', round=1))
+    else:
+        output = getattr(resolve, f'build_{builder}_instruction')(project, head, revision, '지적')
+    if project.lower() == 'aads':
+        assert f'`{COMMAND}`' in output
+        assert '```python' not in output
+    else:
+        assert COMMAND not in output
+        assert 'run_unit_tests.sh' not in output
+        assert 'RESULT.md를 덮어쓰거나 줄이지 않는다' in output
+        assert 'DOC_REVISION_FILE 줄에 기록한다' in output
+        assert '저장소에 만들거나 커밋하지 않는다' in output
+        assert '```python\n' in output
+
+
+def _run_generated_script(tmp_path, content, *, include_document=True, origin=True, committed=True,
+                          kind='plan', raw=None):
+    import os
+    import sys
+    instruction = rubric.revision_rubric_instruction(kind, 'GO100')
+    script = re.search(r'```python\n(.*?)```', instruction, re.S).group(1)
+    root = tmp_path
+    root.mkdir(parents=True, exist_ok=True)
+    subprocess.run(['git', 'init', '-b', 'main', str(root)], check=True, capture_output=True)
+    subprocess.run(['git', '-C', str(root), 'config', 'user.email', 'test@example.com'], check=True)
+    subprocess.run(['git', '-C', str(root), 'config', 'user.name', 'Test'], check=True)
+    (root / 'docs/plans').mkdir(parents=True)
+    base_file = root / 'base.txt'
+    base_file.write_text('base')
+    subprocess.run(['git', '-C', str(root), 'add', 'base.txt'], check=True)
+    subprocess.run(['git', '-C', str(root), 'commit', '-m', 'base'], check=True, capture_output=True)
+    if origin:
+        sha = subprocess.run(['git', '-C', str(root), 'rev-parse', 'HEAD'], check=True,
+                             capture_output=True, text=True).stdout.strip()
+        subprocess.run(['git', '-C', str(root), 'update-ref', 'refs/remotes/origin/main', sha], check=True)
+    if include_document:
+        doc = root / 'docs/plans/계획 초안.md'
+        doc.write_bytes(raw if raw is not None else content.encode('utf-8'))
+        if committed:
+            subprocess.run(['git', '-C', str(root), 'add', 'docs'], check=True)
+            subprocess.run(['git', '-C', str(root), 'commit', '-m', 'document'], check=True, capture_output=True)
+    script_path = root / 'check.py'
+    script_path.write_text(script, encoding='utf-8')
+    return subprocess.run([sys.executable, '-I', str(script_path)], cwd=root, env={**os.environ, 'PYTHONPATH': ''},
+                          capture_output=True, text=True, timeout=15)
+
+
+@pytest.mark.parametrize('content,expected', [
+    ('## 목표\n목표\n## 범위\n전체\n## 완료기준\n`pytest` 통과\n## 리스크\n없음', 0),
+    ('## 목표\n목표\n## 완료기준\n`pytest`\n## 리스크\n없음', 1),
+    ('```md\n## 목표\n## 범위\n## 완료기준\n## 리스크\n```', 1),
+    ('## 목표\n## 범위\n## 완료기준\n`pytest` TODO\n## 리스크', 1),
+    ('## 목표\n## 범위\n## 완료기준\n잘 수행\n## 리스크', 1),
+])
+def test_generated_script_checks_documents_in_isolated_python(tmp_path, content, expected):
+    result = _run_generated_script(tmp_path, content)
+    assert result.returncode == expected, result.stdout + result.stderr
+    assert 'HEAD SHA:' in result.stdout and '검사 건수: 1' in result.stdout
+
+
+def test_generated_script_exit_codes_and_git_discovery(tmp_path):
+    result = _run_generated_script(tmp_path / 'empty', '', include_document=False)
+    assert result.returncode == 2 and '대상 문서 0건' in result.stdout
+    result = _run_generated_script(tmp_path / 'no-origin', '## 목표', origin=False)
+    assert result.returncode == 2 and 'git 오류' in result.stdout
+    result = _run_generated_script(tmp_path / 'untracked',
+                                   '## 목표\n## 범위\n## 완료기준\n`pytest`\n## 리스크', committed=False)
+    assert result.returncode == 0 and '계획 초안.md' in result.stdout
+
+
+@pytest.mark.parametrize('kind', sorted(rubric.REQUIRED_SECTIONS))
+def test_generated_script_survives_fence_extraction(kind):
+    output = rubric.revision_rubric_instruction(kind, 'GO100')
+    assert output.count('```') == 2
+    script = output.split('```python\n', 1)[1].split('```', 1)[0]
+    compile(script, 'check.py', 'exec')
+    assert script.rstrip().endswith('sys.exit(main())')
+
+
+SAMPLES = [
+    '## 목표\nx\n## 범위\nx\n## 구조\nx\n## 대안\nx\n## 완료기준\n`pytest` 통과\n## 리스크\nx\n## 대상\n## 조건\n## 롤백\n## 작업 목록',
+    '## 목표\n## 범위\n## 완료기준\n잘 한다\n## 리스크\n',
+    '```md\n## 목표\n## 구조\n## 대안\n## 리스크\n```\n',
+    '## Goal\n## Architecture\n## Alternatives\n## Risks\nTBD\n',
+    '## 완료기준\n### 세부\n3건 이하\n## 작업\n미정\n',
+]
+
+
+@pytest.mark.parametrize('kind', ['plan', 'design', 'contract', 'tasks'])
+@pytest.mark.parametrize('content', SAMPLES)
+def test_generated_script_matches_run_checks(tmp_path, kind, content):
+    checks = rubric.run_checks(kind, 't', content, 'D2', root=str(tmp_path / 'none'))
+    expected = {c['id'] for c in checks if not c['ok']
+                and c['id'] in {'required_sections', 'placeholders', 'measurable_criteria'}}
+    result = _run_generated_script(tmp_path / 'repo', content, kind=kind)
+    found = {name for name in ('required_sections', 'placeholders', 'measurable_criteria')
+             if f': {name}: ' in result.stdout}
+    assert found == expected, result.stdout + result.stderr
+    assert result.returncode == (1 if expected else 0)
+
+
+def test_generated_script_unreadable_document_is_not_a_pass(tmp_path):
+    result = _run_generated_script(tmp_path, SAMPLES[0], raw=b'\xff\xfe\x00')
+    assert result.returncode == 2 and '읽기 오류' in result.stdout
+
+
 def test_git_discovery(tmp_path, monkeypatch):
     from types import SimpleNamespace
     path = tmp_path / 'docs/plans/계획.md'
