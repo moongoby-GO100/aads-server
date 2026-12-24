@@ -47,6 +47,9 @@ class BramingSessionCreateRequest(BaseModel):
 
 class PerspectiveGenerateRequest(BaseModel):
     topic: Optional[str] = Field(default=None, description="세션 주제를 덮어쓸 선택 값")
+    additional: bool = False
+    count: int = Field(default=3, ge=1, le=5)
+    instruction: str | None = Field(default=None, max_length=1000)
 
 
 class IdeaGenerateRequest(BaseModel):
@@ -189,7 +192,10 @@ async def get_node(
 async def create_perspectives(session_id: str, req: PerspectiveGenerateRequest):
     try:
         topic = (req.topic or "").strip()
-        items = await generate_perspectives(session_id=session_id, topic=topic)
+        items = await generate_perspectives(
+            session_id=session_id, topic=topic, additional=req.additional,
+            count=req.count, instruction=req.instruction,
+        )
         return {"items": items}
     except Exception as e:
         raise _service_error(e, value_status=404) from e

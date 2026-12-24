@@ -1143,3 +1143,74 @@ async def test_additional_ideas_ai_failure_preserves_existing_ideas(db, fake_mod
 
     assert error.value.status_code == 502
     assert not any("INSERT INTO braming_nodes" in call.args[0] for call in db.fetchrow.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_additional_perspectives_preserves_existing_children_and_saves_unique_roles(db, fake_models):
+    root = dict(_node_row(node_id="root", session_id="session"), node_type="topic")
+    old = dict(_node_row(node_id="old", session_id="session", parent_id="root", label="기존 관점"), node_type="perspective")
+    concurrent = dict(old, id="concurrent", label="동시 추가", metadata={"generated_from": "manual"})
+    inserted = [
+        dict(_node_row(node_id=f"new{i}", session_id="session", parent_id="root", label=label), agent_role=role)
+        for i, (label, role) in enumerate([("새 관점 A", "analyst"), ("새 관점 B", "planner")])
+    ]
+    db.fetchrow.side_effect = [_session_row("session"), root, _session_row("session"), root, *inserted]
+    db.fetch.side_effect = [[old], [old, concurrent]]
+    fake_models[0].return_value = json.dumps([
+        {"label": "기존\t관점", "content": "duplicate", "agent_role": "bad"},
+        {"label": "동시  추가", "content": "race", "agent_role": "bad"},
+        {"label": "새 관점 A", "content": "A 설명", "agent_role": "analyst"},
+        {"label": "새  관점 a", "content": "duplicate response", "agent_role": "bad"},
+        {"label": "새 관점 B", "content": "B 설명", "agent_role": "planner"},
+        {"label": "초과", "content": "extra", "agent_role": "extra"},
+    ], ensure_ascii=False)
+
+    result = await braming_service.generate_perspectives("session", "", additional=True, count=2)
+
+    assert [row["label"] for row in result] == ["새 관점 A", "새 관점 B"]
+    assert [row["agent_role"] for row in result] == ["analyst", "planner"]
+    inserts = [call for call in db.fetchrow.await_args_list if "INSERT INTO braming_nodes" in call.args[0]]
+    assert [call.args[4] for call in inserts] == ["새 관점 A", "새 관점 B"]
+    assert [call.args[6] for call in inserts] == ["analyst", "planner"]
+    assert all(call.args[1:4] == ("session", "root", "perspective") for call in inserts)
+    assert db.fetch.await_count == 2
+    assert all(call.args[1:] == ("session", "perspective", None) for call in db.fetch.await_args_list)
+    sql = [call.args[0] for call in db.mock_calls if call[0] in ("fetch", "fetchrow", "execute")]
+    lock = next(i for i, query in enumerate(sql) if "FOR UPDATE" in query)
+    latest = max(i for i, query in enumerate(sql) if "node_type = $2" in query)
+    first_insert = next(i for i, query in enumerate(sql) if "INSERT INTO braming_nodes" in query)
+    assert lock < latest < first_insert
+    assert all("DELETE" not in query and "UPDATE braming_nodes" not in query for query in sql)
+    prompt = fake_models[0].await_args.kwargs["prompt"]
+    assert "기존 관점" in prompt
+    assert "정확히 2개" in prompt
+    assert "3~5개" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_additional_perspectives_all_duplicate_candidates_do_not_insert(db, fake_models):
+    old = dict(_node_row(node_id="old", session_id="session", parent_id="root", label="기존 관점"), node_type="perspective")
+    db.fetchrow.side_effect = [_session_row("session"), _node_row(node_id="root", session_id="session")]
+    db.fetch.side_effect = [[old]]
+    fake_models[0].return_value = json.dumps([
+        {"label": "기존\t관점", "content": "duplicate", "agent_role": "analyst"},
+    ], ensure_ascii=False)
+
+    with pytest.raises(braming_service.BramingError, match="새로운 관점을 만들지 못했습니다") as error:
+        await braming_service.generate_perspectives("session", "", additional=True)
+
+    assert db.fetch.await_count == 1
+    assert error.value.status_code == 502
+    assert not any("INSERT INTO braming_nodes" in call.args[0] for call in db.fetchrow.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_generate_perspectives_reuses_existing_when_not_additional_even_with_count_and_instruction(db, fake_models):
+    existing = dict(_node_row(node_id="view", session_id="session", parent_id="root"), node_type="perspective")
+    db.fetchrow.side_effect = [_session_row("session"), _node_row(node_id="root", session_id="session")]
+    db.fetch.side_effect = [[existing]]
+
+    result = await braming_service.generate_perspectives("session", "", count=4, instruction="무시")
+
+    assert result[0]["id"] == "view"
+    fake_models[0].assert_not_awaited()
