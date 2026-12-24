@@ -344,6 +344,8 @@ _DATABASE_TOOLS = frozenset({
     "canonical_document_review",
     "canonical_document_approve",
     "mockup_review_submit",
+    "braming_lookup",
+    "braming_manage",
     "skill_find",
     "skill_load",
     "skill_execute",
@@ -987,18 +989,21 @@ class ToolExecutor:
             # 빈 session_id 로 테넌트를 물으면 None 이 돌아오고, 그 뒤에
             # 세션을 채워도 테넌트를 다시 묻지 않는다. 고치려던 증상
             # (테넌트를 못 구해 승인 요청이 None)이 그대로 남았다.
-            if not str(tool_input.get("session_id") or "").strip():
-                # 빈 인자를 주면 contextvar → SDK 활성 세션 순으로 폴백한다.
-                # MCP 경로에서는 contextvar 가 비어 있어 이 폴백이 유일한 길이다.
-                _bound_session = _resolve_bound_chat_session_id("")
-                if _bound_session:
-                    tool_input["session_id"] = _bound_session
-            tenant_id = await resolve_bound_tenant_id(
-                tool_input.get("tenant_id", ""),
-                tool_input.get("session_id", ""),
-            )
-            if tenant_id and not str(tool_input.get("tenant_id") or "").strip():
-                tool_input["tenant_id"] = tenant_id
+            tenant_id = ""
+            # 브레인스토밍은 입력 검증 뒤 요청에 바인딩된 세션으로 권한과 사용량을 확인한다.
+            if tool_name not in {"braming_lookup", "braming_manage"}:
+                if not str(tool_input.get("session_id") or "").strip():
+                    # 빈 인자를 주면 contextvar → SDK 활성 세션 순으로 폴백한다.
+                    # MCP 경로에서는 contextvar 가 비어 있어 이 폴백이 유일한 길이다.
+                    _bound_session = _resolve_bound_chat_session_id("")
+                    if _bound_session:
+                        tool_input["session_id"] = _bound_session
+                tenant_id = await resolve_bound_tenant_id(
+                    tool_input.get("tenant_id", ""),
+                    tool_input.get("session_id", ""),
+                )
+                if tenant_id and not str(tool_input.get("tenant_id") or "").strip():
+                    tool_input["tenant_id"] = tenant_id
 
             # 실매매 조건 변경은 CEO 승인 전까지 막는다.
             #
@@ -1201,6 +1206,8 @@ class ToolExecutor:
             "skill_load":                  self._skill_load,
             "skill_execute":               self._skill_execute,
             "mockup_review_submit":        self._mockup_review_submit,
+            "braming_lookup":               self._braming_lookup,
+            "braming_manage":               self._braming_manage,
             "dashboard_query":        self._dashboard_query,
             "task_history":           self._task_history,
             "server_status":          self._server_status,
@@ -1834,6 +1841,16 @@ class ToolExecutor:
         if not tenant_id:
             return _missing_tenant_id_result("mockup_review_submit")
         return await run_action(tenant_id=tenant_id, session_id=session_id, inp=inp)
+
+    async def _braming_lookup(self, inp: Dict[str, Any]) -> Any:
+        from app.services.braming_chat_tools import lookup
+
+        return await lookup(inp)
+
+    async def _braming_manage(self, inp: Dict[str, Any]) -> Any:
+        from app.services.braming_chat_tools import manage
+
+        return await manage(inp)
 
     async def _health_check(self, inp: Dict[str, Any]) -> Any:
         try:

@@ -15,7 +15,10 @@ def _build_client(*, override_admin=True):
     app = FastAPI()
     app.include_router(braming_api.router)
     if override_admin:
-        app.dependency_overrides[braming_api.require_internal_admin] = lambda: {"is_internal_admin": True}
+        async def internal_admin():
+            return {"is_internal_admin": True}
+
+        app.dependency_overrides[braming_api.require_internal_admin] = internal_admin
     return app, braming_api
 
 
@@ -23,7 +26,11 @@ def _build_client(*, override_admin=True):
 async def test_all_routes_reject_non_admin_without_calling_services(monkeypatch):
     monkeypatch.setenv("JWT_SECRET_KEY", "test-secret")
     app, api = _build_client(override_admin=False)
-    app.dependency_overrides[api.get_current_user] = lambda: {"user_id": "user", "is_internal_admin": False}
+
+    async def regular_user():
+        return {"user_id": "user", "is_internal_admin": False}
+
+    app.dependency_overrides[api.get_current_user] = regular_user
     services = []
     for name, value in vars(api).copy().items():
         if inspect.iscoroutinefunction(value) and value.__module__ == "app.services.braming_service":
@@ -60,14 +67,31 @@ async def test_unauthenticated_request_is_rejected(monkeypatch):
 async def test_internal_admin_can_access_braming(monkeypatch):
     monkeypatch.setenv("JWT_SECRET_KEY", "test-secret")
     app, api = _build_client(override_admin=False)
-    app.dependency_overrides[api.get_current_user] = lambda: {"user_id": "admin", "is_internal_admin": True}
+
+    async def internal_admin():
+        return {"user_id": "admin", "is_internal_admin": True}
+
+    app.dependency_overrides[api.get_current_user] = internal_admin
     service = AsyncMock(return_value=[{"id": "session-1"}])
     monkeypatch.setattr(api, "list_sessions", service)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
         response = await client.get("/api/v1/braming/sessions")
     assert response.status_code == 200
     assert response.json() == {"items": [{"id": "session-1"}]}
-    service.assert_awaited_once_with(limit=20)
+    service.assert_awaited_once_with(limit=20, include_archived=False)
+
+
+@pytest.mark.asyncio
+async def test_get_sessions_can_include_archived(client_app, monkeypatch):
+    app, api = client_app
+    service = AsyncMock(return_value=[{"id": "archived", "status": "archived"}])
+    monkeypatch.setattr(api, "list_sessions", service)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+        response = await client.get("/api/v1/braming/sessions?include_archived=true&limit=5")
+
+    assert response.status_code == 200
+    assert response.json() == {"items": [{"id": "archived", "status": "archived"}]}
+    service.assert_awaited_once_with(limit=5, include_archived=True)
 
 
 @pytest.mark.asyncio
@@ -135,6 +159,10 @@ def client_app(monkeypatch):
     [
         ("POST", "/sessions/s/nodes", {"parent_id": "p", "node_type": "idea", "label": "수동", "content": "본문"},
          "create_manual_node", ("s", "p", "idea", "수동", "본문"), {"id": "n"}, {"node": {"id": "n"}}),
+        ("POST", "/sessions/s/archive", None, "archive_session", ("s",),
+         {"id": "s", "status": "archived"}, {"session": {"id": "s", "status": "archived"}}),
+        ("POST", "/sessions/s/unarchive", None, "unarchive_session", ("s",),
+         {"id": "s", "status": "completed"}, {"session": {"id": "s", "status": "completed"}}),
         ("GET", "/models", None, "list_braming_models", (), {"default_model": "model", "models": []},
          {"default_model": "model", "models": []}),
         ("PUT", "/sessions/s/model", {"model": "codex:gpt-6.2-sol"}, "set_session_model",
@@ -181,6 +209,8 @@ async def test_new_braming_routes(client_app, monkeypatch, method, path, body, s
          502, "AI 응답을 받지 못했습니다. 다시 시도하거나 다른 모델을 골라 주세요."),
         ("POST", "/sessions/s/synthesize", None, "synthesize_session",
          503, "선택한 모델을 지금 쓸 수 없습니다. 다른 모델을 골라 주세요."),
+        ("POST", "/sessions/s/nodes", {"parent_id": "p", "node_type": "idea", "label": "수동"},
+         "create_manual_node", 409, "보관된 주제입니다. 주제를 되살린 뒤 수정해 주세요."),
     ],
 )
 async def test_braming_api_keeps_service_error_status(client_app, monkeypatch, method, path, body, service, status, detail):

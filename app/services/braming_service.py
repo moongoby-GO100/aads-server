@@ -22,6 +22,7 @@ _GENERATION_TIMEOUT = 150
 _AI_FAILED = "AI 응답을 받지 못했습니다. 다시 시도하거나 다른 모델을 골라 주세요."
 _MODEL_UNAVAILABLE = "선택한 모델을 지금 쓸 수 없습니다. 다른 모델을 골라 주세요."
 _NODE_CHANGED = "그 사이 상자가 수정되었습니다. 다시 시도해 주세요."
+_SESSION_ARCHIVED = "보관된 주제입니다. 주제를 되살린 뒤 수정해 주세요."
 _ROOT_X = 400.0
 _ROOT_Y = 50.0
 _LEVEL_GAP_Y = 150.0
@@ -39,6 +40,10 @@ class BramingError(Exception):
     def __init__(self, status_code: int, detail: str):
         super().__init__(detail)
         self.status_code = status_code
+
+
+class BramingNotFound(ValueError):
+    """요청한 세션 또는 상자가 없습니다."""
 
 
 def _normalize_json_text(text: str) -> str:
@@ -242,8 +247,19 @@ async def _fetch_session(conn, session_id: str, *, for_update: bool = False):
         session_id,
     )
     if not row:
-        raise ValueError(f"브레인스토밍 세션을 찾을 수 없습니다: {session_id}")
+        raise BramingNotFound(f"브레인스토밍 세션을 찾을 수 없습니다: {session_id}")
     return row
+
+
+def _require_writable_session(session) -> None:
+    if session["status"] == "archived":
+        raise BramingError(409, _SESSION_ARCHIVED)
+
+
+async def _lock_writable_session(conn, session_id: str):
+    session = await _fetch_session(conn, session_id, for_update=True)
+    _require_writable_session(session)
+    return session
 
 
 async def _fetch_node(conn, session_id: str, node_id: str, *, required: bool = True):
@@ -257,7 +273,7 @@ async def _fetch_node(conn, session_id: str, node_id: str, *, required: bool = T
         node_id,
     )
     if not row and required:
-        raise ValueError(f"브레인스토밍 노드를 찾을 수 없습니다: {node_id}")
+        raise BramingNotFound(f"브레인스토밍 노드를 찾을 수 없습니다: {node_id}")
     return row
 
 
@@ -273,7 +289,7 @@ async def _fetch_root_node(conn, session_id: str):
         session_id,
     )
     if not row:
-        raise ValueError(f"루트 topic 노드를 찾을 수 없습니다: {session_id}")
+        raise BramingNotFound(f"루트 topic 노드를 찾을 수 없습니다: {session_id}")
     return row
 
 
@@ -365,7 +381,7 @@ async def _session_model(session) -> str:
 async def set_session_model(session_id: str, model: str) -> dict[str, Any]:
     model = await _validate_model(model)
     async with get_pool().acquire() as conn, conn.transaction():
-        session = await _fetch_session(conn, session_id, for_update=True)
+        session = await _lock_writable_session(conn, session_id)
         config = _json_mapping(session["config"])
         config["model"] = model
         row = await conn.fetchrow(
@@ -617,7 +633,7 @@ def _node_items(generated: Any, node_type: str, *, multiple: bool) -> list[dict[
 
 async def _lock_generation_target(conn, session, target):
     session_id = str(session["id"])
-    current_session = await _fetch_session(conn, session_id, for_update=True)
+    current_session = await _lock_writable_session(conn, session_id)
     current = await _fetch_node(conn, session_id, str(target["id"]), required=False)
     if (
         not current
@@ -667,6 +683,7 @@ async def _generate_children(
     pool = get_pool()
     async with pool.acquire() as conn:
         session = await _fetch_session(conn, session_id)
+        _require_writable_session(session)
         target = (
             await _fetch_node(conn, session_id, node_id)
             if node_id is not None else await _fetch_root_node(conn, session_id)
@@ -783,7 +800,7 @@ async def generate_ideas(session_id: str, perspective_node_id: str) -> list[dict
 
 
 async def create_manual_node(
-    session_id: str, parent_id: str, node_type: str, label: str, content: str | None = None,
+    session_id: str, parent_id: str | None, node_type: str | None, label: str, content: str | None = None,
 ) -> dict[str, Any]:
     label = (label or "").strip()
     if not label:
@@ -795,16 +812,25 @@ async def create_manual_node(
         raise BramingError(400, "상자 내용은 10000자까지 입력할 수 있습니다.")
 
     async with get_pool().acquire() as conn, conn.transaction():
-        await _fetch_session(conn, session_id, for_update=True)
-        parent = await _fetch_node(conn, session_id, parent_id)
+        await _lock_writable_session(conn, session_id)
+        parent = (
+            await _fetch_root_node(conn, session_id) if parent_id is None
+            else await _fetch_node(conn, session_id, parent_id)
+        )
+        parent_id = str(parent["id"])
+        parent_type = parent["node_type"]
+        if node_type is None:
+            node_type = _CHILD_TYPES.get(parent_type, "expansion")
         allowed = {
             "topic": {"perspective"},
             "perspective": {"idea"},
             "idea": {"expansion", "counter"},
             "counter": {"expansion", "counter"},
             "expansion": {"expansion", "counter"},
+            "synthesis": {"expansion"},
+            "ceo_pick": {"expansion"},
         }
-        if node_type not in allowed.get(parent["node_type"], set()):
+        if node_type not in allowed.get(parent_type, set()):
             raise BramingError(400, "상위 상자와 하위 상자 유형 조합이 올바르지 않습니다.")
 
         nodes = []
@@ -844,6 +870,7 @@ async def generate_counter(session_id: str, target_node_id: str) -> dict[str, An
     pool = get_pool()
     async with pool.acquire() as conn:
         session = await _fetch_session(conn, session_id)
+        _require_writable_session(session)
         target = await _fetch_node(conn, session_id, target_node_id)
         context = await _topic_context(conn, session, target)
         sibling_context_rows = await conn.fetch(
@@ -902,6 +929,7 @@ async def synthesize_session(session_id: str) -> dict[str, Any]:
     pool = get_pool()
     async with pool.acquire() as conn:
         session = await _fetch_session(conn, session_id)
+        _require_writable_session(session)
         root_node = await _fetch_root_node(conn, session_id)
         node_rows = await _fetch_active_nodes(conn, session_id)
 
@@ -1006,7 +1034,7 @@ async def _mark_deleted(conn, session_id: str, root_ids: list[str]) -> tuple[lis
 
 async def delete_node(session_id: str, node_id: str) -> dict[str, Any]:
     async with get_pool().acquire() as conn, conn.transaction():
-        await _fetch_session(conn, session_id, for_update=True)
+        await _lock_writable_session(conn, session_id)
         node = await _fetch_node(conn, session_id, node_id)
         if node["node_type"] == "topic":
             raise BramingError(400, "주제 상자는 삭제할 수 없습니다.")
@@ -1021,7 +1049,7 @@ async def restore_batch(session_id: str, batch: str) -> list[str]:
     except ValueError:
         raise BramingError(400, "유효한 삭제 묶음 ID가 필요합니다.") from None
     async with get_pool().acquire() as conn, conn.transaction():
-        await _fetch_session(conn, session_id, for_update=True)
+        await _lock_writable_session(conn, session_id)
         blocked = await conn.fetchval(
             """
             SELECT EXISTS (
@@ -1073,6 +1101,7 @@ async def regenerate_node(session_id: str, node_id: str, instruction: str | None
     pool = get_pool()
     async with pool.acquire() as conn:
         session = await _fetch_session(conn, session_id)
+        _require_writable_session(session)
         target = await _fetch_node(conn, session_id, node_id)
         if target["node_type"] == "topic":
             raise BramingError(400, "주제 상자는 다시 생성할 수 없습니다.")
@@ -1118,7 +1147,7 @@ async def regenerate_node(session_id: str, node_id: str, instruction: str | None
 
 async def revert_node(session_id: str, node_id: str) -> dict[str, Any]:
     async with get_pool().acquire() as conn, conn.transaction():
-        await _fetch_session(conn, session_id, for_update=True)
+        await _lock_writable_session(conn, session_id)
         target = await _fetch_node(conn, session_id, node_id)
         metadata = _json_mapping(target["metadata"])
         history = metadata.get("history")
@@ -1166,17 +1195,23 @@ async def get_node_detail(
 
 async def update_node_content(
     session_id: str,
-    node_id: str,
+    node_id: str | None,
     label: Optional[str] = None,
     content: Optional[str] = None,
 ) -> dict[str, Any]:
-    """노드의 label/content를 CEO가 직접 수정."""
+    """노드를 수정한다. node_id가 없으면 잠금 상태에서 주제 이름을 바꾼다."""
     if label is not None and not label.strip():
         raise ValueError("제목은 비어 있을 수 없습니다.")
     pool = get_pool()
     async with pool.acquire() as conn, conn.transaction():
-        await _fetch_session(conn, session_id, for_update=True)
-        await _fetch_node(conn, session_id, node_id)
+        session = await _lock_writable_session(conn, session_id)
+        if node_id is None:
+            root = await _fetch_root_node(conn, session_id)
+            node_id = str(root["id"])
+            if label is not None and content is None and root["content"] == session["title"]:
+                content = label[:500]
+        else:
+            await _fetch_node(conn, session_id, node_id)
         sets: list[str] = []
         params: list[Any] = [session_id, node_id]
         idx = 3
@@ -1234,7 +1269,7 @@ async def save_node_ceo_opinion(
     pool = get_pool()
     normalized_comment = (comment or "").strip()
     async with pool.acquire() as conn, conn.transaction():
-        await _fetch_session(conn, session_id, for_update=True)
+        await _lock_writable_session(conn, session_id)
         await _fetch_node(conn, session_id, node_id)
         if normalized_comment:
             await conn.execute(
@@ -1283,7 +1318,7 @@ async def set_node_vote(
 
     pool = get_pool()
     async with pool.acquire() as conn, conn.transaction():
-        await _fetch_session(conn, session_id, for_update=True)
+        await _lock_writable_session(conn, session_id)
         await _fetch_node(conn, session_id, node_id)
         if normalized_vote:
             current_row = await conn.fetchrow(
@@ -1356,7 +1391,7 @@ async def set_node_pick(
 ) -> dict[str, Any]:
     pool = get_pool()
     async with pool.acquire() as conn, conn.transaction():
-        await _fetch_session(conn, session_id, for_update=True)
+        await _lock_writable_session(conn, session_id)
         await _fetch_node(conn, session_id, node_id)
         if picked:
             await conn.execute(
@@ -1460,17 +1495,63 @@ async def get_session_graph(
     }
 
 
-async def list_sessions(limit: int = 20) -> list[dict[str, Any]]:
+async def get_session(session_id: str) -> dict[str, Any]:
+    async with get_pool().acquire() as conn:
+        return _to_session_dict(await _fetch_session(conn, session_id))
+
+
+async def _set_session_archived(session_id: str, *, archived: bool) -> dict[str, Any]:
+    async with get_pool().acquire() as conn, conn.transaction():
+        session = await _fetch_session(conn, session_id, for_update=True)
+        if (session["status"] == "archived") == archived:
+            return _to_session_dict(session)
+
+        config = _json_mapping(session["config"])
+        if archived:
+            config["archived_from"] = session["status"]
+            status = "archived"
+        else:
+            previous = config.pop("archived_from", None)
+            status = previous if previous in ("active", "completed") else "active"
+        row = await conn.fetchrow(
+            f"""
+            UPDATE braming_sessions
+            SET status = $2, config = $3::jsonb, updated_at = NOW()
+            WHERE id = $1::uuid
+            RETURNING {_SESSION_SELECT_FIELDS}
+            """,
+            session_id,
+            status,
+            json.dumps(config, ensure_ascii=False),
+        )
+    return _to_session_dict(row)
+
+
+async def archive_session(session_id: str) -> dict[str, Any]:
+    return await _set_session_archived(session_id, archived=True)
+
+
+async def unarchive_session(session_id: str) -> dict[str, Any]:
+    return await _set_session_archived(session_id, archived=False)
+
+
+async def list_sessions(
+    limit: int = 20, *, include_archived: bool = False, query: str = "",
+) -> list[dict[str, Any]]:
     """최근 세션 목록 반환."""
     pool = get_pool()
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            """
-            SELECT id, title, topic, status, config, summary, total_cost, created_at, updated_at
+            f"""
+            SELECT {_SESSION_SELECT_FIELDS}
             FROM braming_sessions
+            WHERE ($2::boolean OR status IS DISTINCT FROM 'archived')
+              AND ($3::text = '' OR strpos(lower(title), lower($3)) > 0)
             ORDER BY created_at DESC
             LIMIT $1
             """,
             limit,
+            include_archived,
+            query,
         )
     return [_to_session_dict(row) for row in rows]

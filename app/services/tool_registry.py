@@ -42,6 +42,8 @@ _DEFER_LOADING: Dict[str, bool] = {
     "canonical_document_review": True,   # 정본 최신 판본 초안→검토 전환 (PM·CEO 통합지시 한정, 승인 없음)
     "canonical_document_approve": True,  # 정본 위임 승인 (사람이 부여한 위임 + 교차검수 통과 조건, 위임 없으면 거절)
     "mockup_review_submit": True,        # 목업 검토 생성·리비전·제출·조회 (승인·철회 없음)
+    "braming_lookup": True,
+    "braming_manage": True,
     "skill_find": True,                  # 등록 스킬 검색 (읽기 전용)
     "skill_execute": True,               # active 스킬 실행 (read 즉시, 그 외 승인 게이트)
     "skill_load": True,                  # 파일 스킬(SKILL.md) 본문 로드 (읽기 전용)
@@ -3801,6 +3803,54 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
              "file_path": "docs/plans/PRD-OVIS-RECIPE.md", "change_summary": "오비스 레시피 기능의 요구사항을 정본으로 최초 등록"},
         ],
     },
+    "braming_lookup": {
+        "name": "braming_lookup",
+        "description": (
+            "내부 관리자 채팅에서 브레인스토밍 주제를 조회합니다. query로 제목 일부를 검색하거나 "
+            "topic_id로 상자 트리를 조회합니다. box_id를 함께 주면 해당 상자의 전문을 반환합니다. "
+            "같은 제목의 주제가 여럿이면 사용자에게 어느 주제인지 확인하세요."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "주제 목록을 제목 일부로 검색"},
+                "include_archived": {"type": "boolean", "default": False},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
+                "topic_id": {"type": "string", "description": "브레인스토밍 주제 UUID"},
+                "box_id": {"type": "string", "description": "전문을 볼 상자 UUID (topic_id 필요)"},
+            },
+        },
+    },
+    "braming_manage": {
+        "name": "braming_manage",
+        "description": (
+            "내부 관리자 채팅에서 브레인스토밍 주제와 상자를 관리합니다. create_topic에는 title이 필요하며 "
+            "나머지 작업은 braming_lookup으로 먼저 찾은 topic_id가 필요합니다. 제목이 겹치면 사용자에게 확인하세요. "
+            "rename_topic에는 title, add_box에는 label, edit_box에는 box_id와 label 또는 content가 필요합니다. "
+            "delete_box에는 box_id가 필요하며 하위 상자도 함께 삭제됩니다. 되살리려면 반환된 batch를 "
+            "같은 topic_id의 restore_boxes에 넣으세요. 주제 상자는 archive_topic으로 보관하고 "
+            "unarchive_topic으로 되살릴 수 있습니다. synthesize가 in_progress이면 braming_lookup으로 확인하세요."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": [
+                    "create_topic", "rename_topic", "archive_topic", "unarchive_topic", "add_box",
+                    "edit_box", "delete_box", "restore_boxes", "synthesize",
+                ]},
+                "topic_id": {"type": "string", "description": "브레인스토밍 주제 UUID"},
+                "title": {"type": "string", "description": "새 주제 제목"},
+                "box_id": {"type": "string", "description": "수정하거나 삭제할 상자 UUID"},
+                "parent_box_id": {"type": "string", "description": "상위 상자 UUID. 생략하면 주제 상자"},
+                "box_type": {"type": "string", "enum": ["perspective", "idea", "counter", "expansion"],
+                             "description": "생략하면 상위 유형에 따라 관점, 아이디어, 확장 중 선택"},
+                "label": {"type": "string", "description": "상자 제목"},
+                "content": {"type": "string", "description": "상자 내용. 수정 시 빈 문자열로 비울 수 있음"},
+                "batch": {"type": "string", "description": "delete_box가 반환한 삭제 묶음 UUID"},
+            },
+            "required": ["action"],
+        },
+    },
     "mockup_review_submit": {
         "name": "mockup_review_submit",
         "description": (
@@ -4175,7 +4225,7 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
 
 _GROUPS: Dict[str, List[str]] = {
     "system": ["health_check", "dashboard_query", "task_history", "server_status"],
-    "action": ["goal_register", "directive_create", "create_design_modification_request", "todo_write", "handover_write", "handover_search", "handover_export", "canonical_document_register", "canonical_document_lookup", "canonical_document_review", "canonical_document_approve", "mockup_review_submit", "skill_find", "skill_load", "skill_execute", "read_github_file", "query_database", "query_project_database", "read_remote_file", "list_remote_dir", "cost_report", "export_data", "schedule_task", "read_uploaded_file", "google_sheets_register", "google_sheets_read", "google_sheets_update", "google_sheets_append", "google_sheets_write_records", "google_sheets_clear", "google_sheets_create", "device_command", "generate_image", "edit_image", "generate_video", "video_status", "video_download", "local_model_queue_status", "local_model_install_test", "generate_music", "generate_three_d_asset", "media_job_status", "work_item_change_set_execute", "work_item_change_set_decide", "work_item_change_set_create", "work_item_create", "work_item_bind_job",
+    "action": ["goal_register", "directive_create", "create_design_modification_request", "todo_write", "handover_write", "handover_search", "handover_export", "canonical_document_register", "canonical_document_lookup", "canonical_document_review", "canonical_document_approve", "mockup_review_submit", "braming_lookup", "braming_manage", "skill_find", "skill_load", "skill_execute", "read_github_file", "query_database", "query_project_database", "read_remote_file", "list_remote_dir", "cost_report", "export_data", "schedule_task", "read_uploaded_file", "google_sheets_register", "google_sheets_read", "google_sheets_update", "google_sheets_append", "google_sheets_write_records", "google_sheets_clear", "google_sheets_create", "device_command", "generate_image", "edit_image", "generate_video", "video_status", "video_download", "local_model_queue_status", "local_model_install_test", "generate_music", "generate_three_d_asset", "media_job_status", "work_item_change_set_execute", "work_item_change_set_decide", "work_item_change_set_create", "work_item_create", "work_item_bind_job",
                "work_item_evidence_add", "work_item_submit_review"],
     "search": ["search_crawl_match", "search_searxng", "web_search"],
     "workflow": ["inspect_service", "get_all_service_status", "generate_directive"],

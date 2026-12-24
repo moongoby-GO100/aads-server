@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from app.auth import get_current_user, require_internal_admin, verify_token
 from app.services.braming_service import (
     BramingError,
+    archive_session,
     create_manual_node,
     create_braming_session,
     delete_node,
@@ -29,6 +30,7 @@ from app.services.braming_service import (
     set_node_vote,
     set_session_model,
     synthesize_session,
+    unarchive_session,
     update_node_content,
 )
 
@@ -128,9 +130,9 @@ async def create_session(req: BramingSessionCreateRequest):
 
 
 @router.get("/sessions")
-async def get_sessions(limit: int = Query(20, ge=1, le=100)):
+async def get_sessions(limit: int = Query(20, ge=1, le=100), include_archived: bool = False):
     try:
-        return {"items": await list_sessions(limit=limit)}
+        return {"items": await list_sessions(limit=limit, include_archived=include_archived)}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -143,6 +145,22 @@ async def get_graph(session_id: str, authorization: Optional[str] = Header(defau
             current_user_id=_optional_user_id(authorization),
         )
     except Exception as e:
+        raise _service_error(e, value_status=404) from e
+
+
+@router.post("/sessions/{session_id}/archive")
+async def archive_topic(session_id: str):
+    try:
+        return {"session": await archive_session(session_id)}
+    except (BramingError, ValueError) as e:
+        raise _service_error(e, value_status=404) from e
+
+
+@router.post("/sessions/{session_id}/unarchive")
+async def unarchive_topic(session_id: str):
+    try:
+        return {"session": await unarchive_session(session_id)}
+    except (BramingError, ValueError) as e:
         raise _service_error(e, value_status=404) from e
 
 

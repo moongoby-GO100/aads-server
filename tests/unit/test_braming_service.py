@@ -876,3 +876,175 @@ async def test_regenerate_children_without_matching_children_returns_null_batch(
     assert result["replaced_batch"] is None
     assert result["items"][0]["id"] == "new"
     db.fetch.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_archive_round_trip_preserves_completed_status_and_config(db):
+    config = {"model": "claude-haiku", "layout": {"zoom": 2}}
+    completed = dict(_session_row("session"), status="completed", config=config, summary="종합 요약")
+    archived = dict(completed, status="archived", config={**config, "archived_from": "completed"})
+    db.fetchrow.side_effect = [completed, archived, archived, archived, completed, completed]
+
+    assert (await braming_service.archive_session("session"))["config"] == archived["config"]
+    assert (await braming_service.archive_session("session"))["status"] == "archived"
+    restored = await braming_service.unarchive_session("session")
+    assert restored["status"] == "completed"
+    assert restored["config"] == config
+    assert restored["summary"] == "종합 요약"
+    assert await braming_service.unarchive_session("session") == restored
+
+    lock_calls = [call.args for call in db.fetchrow.await_args_list if "FOR UPDATE" in call.args[0]]
+    updates = [call.args for call in db.fetchrow.await_args_list if "UPDATE braming_sessions" in call.args[0]]
+    assert len(lock_calls) == db.transaction.call_count == 4
+    assert [(call[2], json.loads(call[3])) for call in updates] == [
+        ("archived", archived["config"]), ("completed", config),
+    ]
+    db.execute.assert_not_awaited()
+    db.fetch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("previous", [None, "archived", ["completed"], "active"])
+async def test_unarchive_falls_back_to_active_and_clears_archived_from(db, previous):
+    config = {"model": "claude-haiku"}
+    archived_config = {**config, "archived_from": previous} if previous is not None else config
+    active = dict(_session_row("session"), config=config)
+    db.fetchrow.side_effect = [dict(active, status="archived", config=archived_config), active]
+
+    assert (await braming_service.unarchive_session("session"))["status"] == "active"
+    assert db.fetchrow.await_args.args[2:] == ("active", json.dumps(config))
+
+
+@pytest.mark.asyncio
+async def test_list_sessions_filters_archived_and_literal_title_before_limit(db):
+    active = _session_row("session")
+    archived = dict(_session_row("archived"), status="archived")
+    db.fetch.side_effect = [[active], [active, archived]]
+
+    assert [row["id"] for row in await braming_service.list_sessions()] == ["session"]
+    rows = await braming_service.list_sessions(limit=3, include_archived=True, query="급여%")
+    assert [row["id"] for row in rows] == ["session", "archived"]
+    for call, params in zip(db.fetch.await_args_list, [(20, False, ""), (3, True, "급여%")]):
+        sql, *args = call.args
+        assert "WHERE ($2::boolean OR status IS DISTINCT FROM 'archived')" in sql.split("LIMIT")[0]
+        assert "strpos(lower(title), lower($3)) > 0" in sql.split("LIMIT")[0]
+        assert tuple(args) == params
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation,args,locks", [
+    ("set_session_model", ("claude-haiku-4-5-20251001",), True),
+    ("create_manual_node", (None, None, "관점"), True),
+    ("update_node_content", ("node", "수정"), True),
+    ("save_node_ceo_opinion", ("node", "의견"), True),
+    ("set_node_vote", ("node", "user", "up"), True),
+    ("set_node_pick", ("node",), True),
+    ("delete_node", ("node",), True),
+    ("restore_batch", (str(uuid.UUID(int=1)),), True),
+    ("revert_node", ("node",), True),
+    ("generate_perspectives", ("주제",), False),
+    ("generate_ideas", ("node",), False),
+    ("expand_node", ("node",), False),
+    ("generate_counter", ("node",), False),
+    ("regenerate_node", ("node",), False),
+    ("regenerate_children", ("node",), False),
+    ("synthesize_session", (), False),
+])
+async def test_archived_sessions_reject_writes_before_reading_nodes_or_calling_model(db, monkeypatch, operation, args, locks):
+    db.fetchrow.return_value = dict(_session_row("session"), status="archived")
+    model = AsyncMock()
+    monkeypatch.setattr(braming_service, "_call_json_llm", model)
+    kwargs = {"picked": True} if operation == "set_node_pick" else {}
+
+    with pytest.raises(braming_service.BramingError, match="되살린 뒤") as error:
+        await getattr(braming_service, operation)("session", *args, **kwargs)
+
+    assert error.value.status_code == 409
+    assert db.fetchrow.await_count == 1
+    assert ("FOR UPDATE" in db.fetchrow.await_args.args[0]) is locks
+    model.assert_not_awaited()
+    db.execute.assert_not_awaited()
+    db.fetch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_synthesis_cannot_write_when_archived_during_generation(db, monkeypatch):
+    active = _session_row("session")
+    archived = dict(active, status="archived", config={"archived_from": "active"})
+    root = _node_row(node_id="root", session_id="session")
+    db.fetchrow.side_effect = [active, root, active, archived, archived]
+    db.fetch.return_value = [root]
+
+    async def archive_during_generation(*args, **kwargs):
+        await braming_service.archive_session("session")
+        return {"label": "종합", "content": "종합 본문"}
+
+    monkeypatch.setattr(braming_service, "_call_json_llm", archive_during_generation)
+    with pytest.raises(braming_service.BramingError, match="되살린 뒤") as error:
+        await braming_service.synthesize_session("session")
+
+    assert error.value.status_code == 409
+    assert db.fetchrow.await_count == 5
+    assert "FOR UPDATE" in db.fetchrow.await_args.args[0]
+    assert "INSERT INTO" not in "".join(call.args[0] for call in db.fetchrow.await_args_list)
+    db.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("original_content,new_content,expected_topic", [
+    ("기존 제목", "새 이름", "새 이름"),
+    ("별도로 작성한 주제문", "별도로 작성한 주제문", "새 이름\n별도로 작성한 주제문"),
+])
+async def test_rename_topic_compares_root_content_and_title_under_lock(db, original_content, new_content, expected_topic):
+    session = dict(_session_row("session"), title="기존 제목")
+    root = dict(_node_row(node_id="root", session_id="session"), node_type="topic", content=original_content)
+    updated = dict(root, label="새 이름", content=new_content)
+    db.fetchrow.side_effect = [session, root, updated, updated]
+
+    result = await braming_service.update_node_content("session", None, label="새 이름")
+
+    assert result["content"] == new_content
+    assert "FOR UPDATE" in db.fetchrow.await_args_list[0].args[0]
+    _, *node_args = db.execute.await_args_list[0].args
+    expected_args = ["session", "root", "새 이름"]
+    if original_content == session["title"]:
+        expected_args.append("새 이름")
+    assert node_args == expected_args
+    assert db.execute.await_args_list[1].args[1:] == ("session", "새 이름", expected_topic)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parent_id,parent_type,child_type", [
+    (None, "topic", "perspective"), ("parent", "perspective", "idea"),
+    ("parent", "idea", "expansion"), ("parent", "synthesis", "expansion"),
+])
+async def test_manual_box_uses_topic_root_and_default_child_type(db, parent_id, parent_type, child_type):
+    parent = dict(_node_row(node_id="parent", session_id="session"), node_type=parent_type)
+    child = dict(_node_row(node_id="child", session_id="session", parent_id="parent"), node_type=child_type)
+    db.fetchrow.side_effect = [_session_row("session"), parent, child]
+
+    result = await braming_service.create_manual_node("session", parent_id, None, "새 상자")
+
+    assert "FOR UPDATE" in db.fetchrow.await_args_list[0].args[0]
+    query, *params = db.fetchrow.await_args_list[1].args
+    if parent_id is None:
+        assert "node_type = 'topic'" in query
+        assert params == ["session"]
+    else:
+        assert params == ["session", parent_id]
+    assert db.fetchrow.await_args.args[2:4] == ("parent", child_type)
+    assert (result["parentId"], result["nodeType"]) == ("parent", child_type)
+
+
+@pytest.mark.asyncio
+async def test_box_edit_checks_topic_membership_before_writing(db):
+    db.fetchrow.side_effect = [_session_row("session"), None]
+
+    with pytest.raises(ValueError, match="노드를 찾을 수 없습니다"):
+        await braming_service.update_node_content("session", "foreign-node", label="변경")
+
+    sql, *args = db.fetchrow.await_args.args
+    assert "WHERE session_id = $1::uuid AND id = $2::uuid" in sql
+    assert args == ["session", "foreign-node"]
+    db.execute.assert_not_awaited()
+    db.fetch.assert_not_awaited()
