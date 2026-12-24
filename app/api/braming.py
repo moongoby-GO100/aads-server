@@ -8,17 +8,25 @@ from pydantic import BaseModel, Field
 
 from app.auth import get_current_user, verify_token
 from app.services.braming_service import (
+    BramingError,
     create_braming_session,
+    delete_node,
     expand_node,
     generate_counter,
     generate_ideas,
     generate_perspectives,
     get_node_detail,
     get_session_graph,
+    list_braming_models,
     list_sessions,
+    regenerate_children,
+    regenerate_node,
+    restore_batch,
+    revert_node,
     save_node_ceo_opinion,
     set_node_pick,
     set_node_vote,
+    set_session_model,
     synthesize_session,
     update_node_content,
 )
@@ -64,6 +72,25 @@ class NodePickRequest(BaseModel):
     picked: bool = Field(..., description="Pick 여부")
 
 
+class SessionModelRequest(BaseModel):
+    model: str
+
+
+class RestoreBatchRequest(BaseModel):
+    batch: str
+
+
+class RegenerateRequest(BaseModel):
+    instruction: str | None = Field(default=None, max_length=1000)
+
+
+def _service_error(error: Exception, *, value_status: int = 400) -> HTTPException:
+    if isinstance(error, BramingError):
+        return HTTPException(status_code=error.status_code, detail=str(error))
+    status_code = value_status if isinstance(error, ValueError) else 500
+    return HTTPException(status_code=status_code, detail=str(error))
+
+
 def _optional_user_id(authorization: Optional[str]) -> Optional[str]:
     if not authorization or not authorization.startswith("Bearer "):
         return None
@@ -85,10 +112,8 @@ def _required_user_id(current_user: dict) -> str:
 async def create_session(req: BramingSessionCreateRequest):
     try:
         return await create_braming_session(topic=req.topic, config=req.config)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _service_error(e) from e
 
 
 @router.get("/sessions")
@@ -106,10 +131,8 @@ async def get_graph(session_id: str, authorization: Optional[str] = Header(defau
             session_id,
             current_user_id=_optional_user_id(authorization),
         )
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _service_error(e, value_status=404) from e
 
 
 @router.get("/sessions/{session_id}/nodes/{node_id}")
@@ -126,64 +149,50 @@ async def get_node(
                 current_user_id=_optional_user_id(authorization),
             ),
         }
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _service_error(e, value_status=404) from e
 
 
 @router.post("/sessions/{session_id}/perspectives")
 async def create_perspectives(session_id: str, req: PerspectiveGenerateRequest):
     try:
         topic = (req.topic or "").strip()
-        graph = await get_session_graph(session_id)
-        session_topic = graph["session"]["topic"]
-        items = await generate_perspectives(session_id=session_id, topic=topic or session_topic)
+        items = await generate_perspectives(session_id=session_id, topic=topic)
         return {"items": items}
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _service_error(e, value_status=404) from e
 
 
 @router.post("/sessions/{session_id}/ideas")
 async def create_ideas(session_id: str, req: IdeaGenerateRequest):
     try:
         return {"items": await generate_ideas(session_id, req.perspective_node_id)}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _service_error(e) from e
 
 
 @router.post("/sessions/{session_id}/counter")
 async def create_counter(session_id: str, req: CounterGenerateRequest):
     try:
         return await generate_counter(session_id, req.target_node_id)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _service_error(e) from e
 
 
 @router.post("/sessions/{session_id}/expand")
 async def expand_selected_node(session_id: str, req: ExpandNodeRequest):
     try:
         return {"items": await expand_node(session_id, req.node_id)}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _service_error(e) from e
 
 
 @router.post("/sessions/{session_id}/synthesize")
 async def synthesize(session_id: str):
     try:
         return await synthesize_session(session_id)
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _service_error(e, value_status=404) from e
 
 
 @router.put("/sessions/{session_id}/nodes/{node_id}/content")
@@ -201,10 +210,8 @@ async def update_content(
                 content=req.content,
             ),
         }
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _service_error(e) from e
 
 
 @router.put("/sessions/{session_id}/nodes/{node_id}/opinion")
@@ -223,10 +230,8 @@ async def update_node_opinion(
                 current_user_id=_required_user_id(current_user),
             ),
         }
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _service_error(e) from e
 
 
 @router.put("/sessions/{session_id}/nodes/{node_id}/vote")
@@ -245,10 +250,8 @@ async def update_node_vote(
                 req.vote,
             ),
         }
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _service_error(e) from e
 
 
 @router.put("/sessions/{session_id}/nodes/{node_id}/pick")
@@ -267,7 +270,61 @@ async def update_node_pick(
                 current_user_id=_required_user_id(current_user),
             ),
         }
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _service_error(e) from e
+
+
+@router.get("/models")
+async def get_models():
+    try:
+        return await list_braming_models()
+    except Exception as e:
+        raise _service_error(e) from e
+
+
+@router.put("/sessions/{session_id}/model")
+async def update_model(session_id: str, req: SessionModelRequest):
+    try:
+        return {"session": await set_session_model(session_id, req.model)}
+    except Exception as e:
+        raise _service_error(e, value_status=404) from e
+
+
+@router.delete("/sessions/{session_id}/nodes/{node_id}")
+async def remove_node(session_id: str, node_id: str):
+    try:
+        return await delete_node(session_id, node_id)
+    except Exception as e:
+        raise _service_error(e, value_status=404) from e
+
+
+@router.post("/sessions/{session_id}/restore")
+async def restore_nodes(session_id: str, req: RestoreBatchRequest):
+    try:
+        return {"restored_ids": await restore_batch(session_id, req.batch)}
+    except Exception as e:
+        raise _service_error(e, value_status=404) from e
+
+
+@router.post("/sessions/{session_id}/nodes/{node_id}/regenerate")
+async def regenerate_single(session_id: str, node_id: str, req: RegenerateRequest | None = None):
+    try:
+        return {"node": await regenerate_node(session_id, node_id, req.instruction if req else None)}
+    except Exception as e:
+        raise _service_error(e, value_status=404) from e
+
+
+@router.post("/sessions/{session_id}/nodes/{node_id}/revert")
+async def revert_single(session_id: str, node_id: str):
+    try:
+        return {"node": await revert_node(session_id, node_id)}
+    except Exception as e:
+        raise _service_error(e, value_status=404) from e
+
+
+@router.post("/sessions/{session_id}/nodes/{node_id}/regenerate-children")
+async def regenerate_node_children(session_id: str, node_id: str, req: RegenerateRequest | None = None):
+    try:
+        return await regenerate_children(session_id, node_id, req.instruction if req else None)
+    except Exception as e:
+        raise _service_error(e, value_status=404) from e

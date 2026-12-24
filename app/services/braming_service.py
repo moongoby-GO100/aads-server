@@ -1,17 +1,27 @@
 """브레인스토밍 시각화 시스템 서비스."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections import defaultdict
+from datetime import UTC, datetime
 from typing import Any, Optional
+from uuid import UUID, uuid4
 
 from app.core.anthropic_client import call_llm_with_fallback
 from app.core.db_pool import get_pool
+from app.services.directive_draft_service import _call_configured_model
+from app.services.model_registry import _is_text_model_candidate, list_registered_models
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_MODEL = "claude-haiku-4-5-20251001"
+_MODEL_ALIASES = {"claude-opus", "claude-sonnet", "claude-haiku"}
+_GENERATION_TIMEOUT = 150
+_AI_FAILED = "AI 응답을 받지 못했습니다. 다시 시도하거나 다른 모델을 골라 주세요."
+_MODEL_UNAVAILABLE = "선택한 모델을 지금 쓸 수 없습니다. 다른 모델을 골라 주세요."
+_NODE_CHANGED = "그 사이 상자가 수정되었습니다. 다시 시도해 주세요."
 _ROOT_X = 400.0
 _ROOT_Y = 50.0
 _LEVEL_GAP_Y = 150.0
@@ -21,6 +31,14 @@ id, session_id, parent_id, node_type, label, content, agent_role,
 position_x, position_y, metadata, cost, created_at,
 ceo_opinion, ceo_opinion_updated_at, picked, picked_at, picked_by
 """
+_SESSION_SELECT_FIELDS = "id, title, topic, status, config, summary, total_cost, created_at, updated_at"
+_ACTIVE_NODE = "metadata->>'deleted_at' IS NULL"
+
+
+class BramingError(Exception):
+    def __init__(self, status_code: int, detail: str):
+        super().__init__(detail)
+        self.status_code = status_code
 
 
 def _normalize_json_text(text: str) -> str:
@@ -42,21 +60,23 @@ def _extract_json_object(text: str, default: Any) -> Any:
     try:
         return json.loads(candidate)
     except json.JSONDecodeError:
-        start = candidate.find("{")
-        end = candidate.rfind("}")
-        if start != -1 and end > start:
+        starts = [pos for pos in (candidate.find("{"), candidate.find("[")) if pos >= 0]
+        if starts:
             try:
-                return json.loads(candidate[start:end + 1])
+                value, _ = json.JSONDecoder().raw_decode(candidate, min(starts))
+                return value
             except json.JSONDecodeError:
                 pass
-        start = candidate.find("[")
-        end = candidate.rfind("]")
-        if start != -1 and end > start:
-            try:
-                return json.loads(candidate[start:end + 1])
-            except json.JSONDecodeError:
-                pass
-    return default
+        return default
+
+
+def _json_mapping(value: Any) -> dict[str, Any]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return {}
+    return dict(value) if isinstance(value, dict) else {}
 
 
 def _isoformat(value: Any) -> Optional[str]:
@@ -97,7 +117,7 @@ def _to_plain_dict(
         "agent_role": item.get("agent_role"),
         "position_x": float(item.get("position_x") or 0),
         "position_y": float(item.get("position_y") or 0),
-        "metadata": item.get("metadata") or {},
+        "metadata": _json_mapping(item.get("metadata")),
         "cost": float(item.get("cost") or 0),
         "created_at": _isoformat(item.get("created_at")),
         "ceo_opinion": item.get("ceo_opinion"),
@@ -143,7 +163,7 @@ def _to_session_dict(row: Any) -> dict[str, Any]:
         "title": item["title"],
         "topic": item["topic"],
         "status": item["status"],
-        "config": item.get("config") or {},
+        "config": _json_mapping(item.get("config")),
         "summary": item.get("summary"),
         "total_cost": float(item.get("total_cost") or 0),
         "created_at": item.get("created_at").isoformat() if item.get("created_at") else None,
@@ -163,6 +183,10 @@ async def _load_vote_maps(
                COUNT(*) FILTER (WHERE vote = 'down')::int AS down_votes
         FROM braming_node_votes
         WHERE session_id = $1::uuid
+          AND node_id IN (
+              SELECT id FROM braming_nodes WHERE session_id = $1::uuid
+                AND metadata->>'deleted_at' IS NULL
+          )
         GROUP BY node_id
         """,
         session_id,
@@ -179,6 +203,10 @@ async def _load_vote_maps(
             SELECT node_id::text AS node_id, vote
             FROM braming_node_votes
             WHERE session_id = $1::uuid AND user_id = $2
+              AND node_id IN (
+                  SELECT id FROM braming_nodes WHERE session_id = $1::uuid
+                    AND metadata->>'deleted_at' IS NULL
+              )
             """,
             session_id,
             current_user_id,
@@ -202,12 +230,14 @@ async def _build_node_detail(
     return _to_plain_dict(row, vote_summaries=vote_summaries, my_votes=my_votes)
 
 
-async def _fetch_session(conn, session_id: str):
+async def _fetch_session(conn, session_id: str, *, for_update: bool = False):
+    lock = "FOR UPDATE" if for_update else ""
     row = await conn.fetchrow(
-        """
-        SELECT id, title, topic, status, config, summary, total_cost, created_at, updated_at
+        f"""
+        SELECT {_SESSION_SELECT_FIELDS}
         FROM braming_sessions
         WHERE id = $1::uuid
+        {lock}
         """,
         session_id,
     )
@@ -216,17 +246,17 @@ async def _fetch_session(conn, session_id: str):
     return row
 
 
-async def _fetch_node(conn, session_id: str, node_id: str):
+async def _fetch_node(conn, session_id: str, node_id: str, *, required: bool = True):
     row = await conn.fetchrow(
         f"""
         SELECT {_NODE_SELECT_FIELDS}
         FROM braming_nodes
-        WHERE session_id = $1::uuid AND id = $2::uuid
+        WHERE session_id = $1::uuid AND id = $2::uuid AND {_ACTIVE_NODE}
         """,
         session_id,
         node_id,
     )
-    if not row:
+    if not row and required:
         raise ValueError(f"브레인스토밍 노드를 찾을 수 없습니다: {node_id}")
     return row
 
@@ -236,7 +266,7 @@ async def _fetch_root_node(conn, session_id: str):
         f"""
         SELECT {_NODE_SELECT_FIELDS}
         FROM braming_nodes
-        WHERE session_id = $1::uuid AND node_type = 'topic'
+        WHERE session_id = $1::uuid AND node_type = 'topic' AND {_ACTIVE_NODE}
         ORDER BY created_at ASC
         LIMIT 1
         """,
@@ -290,16 +320,85 @@ def _estimate_cost(text: Optional[str], multiplier: float = 0.00002) -> float:
     return round(len((text or "").strip()) * multiplier, 6)
 
 
-async def _call_json_llm(prompt: str, system: str, fallback: Any) -> Any:
-    result = await call_llm_with_fallback(
-        prompt=prompt,
-        model=_DEFAULT_MODEL,
-        max_tokens=1400,
-        system=system,
-    )
-    if not result:
-        return fallback
-    return _extract_json_object(result, fallback)
+async def list_braming_models() -> dict[str, Any]:
+    models = {
+        _DEFAULT_MODEL: {"value": _DEFAULT_MODEL, "label": "Claude Haiku 4.5", "provider": "anthropic"},
+    }
+    for row in await list_registered_models(active_only=True):
+        provider = row["provider"]
+        model_id = row["model_id"]
+        if provider not in {"anthropic", "codex"}:
+            continue
+        if not all(row.get(flag) for flag in ("is_active", "is_selectable", "is_executable")):
+            continue
+        if (
+            model_id in _MODEL_ALIASES
+            or model_id.endswith("-latest")
+            or _json_mapping(row.get("metadata")).get("compatibility_alias")
+        ):
+            continue
+        if not _is_text_model_candidate(provider, model_id):
+            continue
+        capabilities = _json_mapping(row.get("capabilities"))
+        if row.get("category") in {"vision", "image"} or row.get("supports_vision") or capabilities.get("vision"):
+            continue
+        value = f"codex:{model_id}" if provider == "codex" else model_id
+        models.setdefault(value, {"value": value, "label": row.get("display_name") or model_id, "provider": provider})
+    return {"default_model": _DEFAULT_MODEL, "models": list(models.values())}
+
+
+async def _validate_model(model: Any, *, unavailable_status: int = 400) -> str:
+    if model == _DEFAULT_MODEL:
+        return _DEFAULT_MODEL
+    if isinstance(model, str) and model:
+        catalog = await list_braming_models()
+        if any(model == row["value"] for row in catalog["models"]):
+            return model
+    detail = _MODEL_UNAVAILABLE if unavailable_status == 503 else "선택할 수 없는 브레인스토밍 모델입니다."
+    raise BramingError(unavailable_status, detail)
+
+
+async def _session_model(session) -> str:
+    model = _json_mapping(session["config"]).get("model", _DEFAULT_MODEL)
+    return await _validate_model(model, unavailable_status=503)
+
+
+async def set_session_model(session_id: str, model: str) -> dict[str, Any]:
+    model = await _validate_model(model)
+    async with get_pool().acquire() as conn, conn.transaction():
+        session = await _fetch_session(conn, session_id, for_update=True)
+        config = _json_mapping(session["config"])
+        config["model"] = model
+        row = await conn.fetchrow(
+            f"""
+            UPDATE braming_sessions
+            SET config = $2::jsonb, updated_at = NOW()
+            WHERE id = $1::uuid
+            RETURNING {_SESSION_SELECT_FIELDS}
+            """,
+            session_id,
+            json.dumps(config, ensure_ascii=False),
+        )
+    return _to_session_dict(row)
+
+
+async def _call_json_llm(prompt: str, system: str, model: str) -> Any:
+    # 두 호출 경로 모두 응답 텍스트만 반환하므로 노드에는 요청 모델을 기록한다.
+    if model == _DEFAULT_MODEL:
+        call = call_llm_with_fallback(prompt=prompt, model=model, max_tokens=1400, system=system)
+    else:
+        call = _call_configured_model(
+            model_candidate=model, prompt=prompt, max_tokens=1400, system=system,
+            tenant_id=None, user_id=None,
+        )
+    try:
+        result = await asyncio.wait_for(call, timeout=_GENERATION_TIMEOUT)
+    except Exception:
+        logger.warning("braming model call failed for %s", model, exc_info=True)
+        raise BramingError(502, _AI_FAILED) from None
+    if not isinstance(result, str):
+        raise BramingError(502, _AI_FAILED)
+    return _extract_json_object(result, None)
 
 
 def _build_tree_text(nodes: list[dict[str, Any]]) -> str:
@@ -375,8 +474,10 @@ async def create_braming_session(topic: str, config: Optional[dict[str, Any]] = 
     session_title = (topic or "").strip()
     if not session_title:
         raise ValueError("topic은 비어 있을 수 없습니다.")
+    if config and "model" in config:
+        await _validate_model(config["model"])
 
-    async with pool.acquire() as conn:
+    async with pool.acquire() as conn, conn.transaction():
         session_row = await conn.fetchrow(
             """
             INSERT INTO braming_sessions (title, topic, config)
@@ -403,190 +504,255 @@ async def create_braming_session(topic: str, config: Optional[dict[str, Any]] = 
     return {"session": _to_session_dict(session_row), "root_node": _to_plain_dict(root_row)}
 
 
-async def generate_perspectives(session_id: str, topic: str) -> list[dict[str, Any]]:
-    """주제를 분석해 관점 노드 생성."""
+async def _fetch_active_nodes(conn, session_id: str):
+    return await conn.fetch(
+        f"""
+        SELECT {_NODE_SELECT_FIELDS}
+        FROM braming_nodes
+        WHERE session_id = $1::uuid AND {_ACTIVE_NODE}
+        ORDER BY created_at ASC, id
+        """,
+        session_id,
+    )
+
+
+async def _fetch_children(conn, session_id: str, node_type: str, parent_id: str | None):
+    return await conn.fetch(
+        f"""
+        SELECT {_NODE_SELECT_FIELDS}
+        FROM braming_nodes
+        WHERE session_id = $1::uuid AND node_type = $2
+          AND ($3::uuid IS NULL OR parent_id = $3::uuid) AND {_ACTIVE_NODE}
+        ORDER BY created_at ASC, id
+        """,
+        session_id,
+        node_type,
+        parent_id,
+    )
+
+
+async def _topic_context(conn, session, target, *, topic: str | None = None) -> str:
+    ancestors = []
+    if target["parent_id"]:
+        ancestors = await conn.fetch(
+            f"""
+            WITH RECURSIVE ancestors AS (
+                SELECT id, parent_id, node_type, label, content, 1 AS distance
+                FROM braming_nodes
+                WHERE session_id = $1::uuid AND id = $2::uuid AND {_ACTIVE_NODE}
+                UNION ALL
+                SELECT parent.id, parent.parent_id, parent.node_type, parent.label,
+                       parent.content, child.distance + 1
+                FROM ancestors AS child
+                JOIN braming_nodes AS parent ON parent.id = child.parent_id
+                WHERE parent.session_id = $1::uuid AND parent.metadata->>'deleted_at' IS NULL
+            )
+            SELECT node_type, label, content FROM ancestors ORDER BY distance DESC
+            """,
+            str(session["id"]),
+            str(target["parent_id"]),
+        )
+    path = "\n".join(
+        f"- [{node['node_type']}] {node['label'][:500]}: {(node['content'] or '')[:500]}"
+        for node in [*ancestors, target]
+    )
+    return f"주제: {topic or session['topic']}\n\n상자 경로 (주제부터 대상까지):\n{path}\n\n주제의 뜻을 벗어나지 말 것."
+
+
+def _with_instruction(prompt: str, instruction: str | None) -> str:
+    if instruction and instruction.strip():
+        return f"{prompt}\n\n추가 지시 (주제의 뜻을 벗어나지 않는 범위에서 적용):\n{instruction.strip()}"
+    return prompt
+
+
+def _clean_text(value: Any, limit: int) -> str:
+    return value.strip()[:limit] if isinstance(value, str) else ""
+
+
+def _node_items(generated: Any, node_type: str, *, multiple: bool) -> list[dict[str, str]]:
+    if not multiple:
+        generated = [generated]
+    items = []
+    seen = set()
+    if isinstance(generated, list):
+        for entry in generated:
+            if not isinstance(entry, dict):
+                continue
+            label = _clean_text(entry.get("label"), 120)
+            content = _clean_text(entry.get("content"), 1200 if node_type == "perspective" else 1500)
+            if not label or not content:
+                continue
+            if node_type == "perspective":
+                if label.casefold() in seen:
+                    continue
+                seen.add(label.casefold())
+            items.append({
+                "label": label,
+                "content": content,
+                "agent_role": _clean_text(entry.get("agent_role"), 50),
+            })
+    if not items:
+        raise BramingError(502, _AI_FAILED)
+    return items
+
+
+async def _lock_generation_target(conn, session, target):
+    session_id = str(session["id"])
+    current_session = await _fetch_session(conn, session_id, for_update=True)
+    current = await _fetch_node(conn, session_id, str(target["id"]), required=False)
+    if (
+        not current
+        or (current["label"], current["content"]) != (target["label"], target["content"])
+        or current_session["topic"] != session["topic"]
+    ):
+        raise BramingError(409, _NODE_CHANGED)
+    return current
+
+
+_CHILD_PROMPTS = {
+    "perspective": (
+        "주제에 대해 서로 다른 관점 3~5개를 설계하세요.",
+        "당신은 브레인스토밍 퍼실리테이터입니다. 중복 없는 관점만 제시하고 JSON만 반환하세요.",
+        '{"label": "관점명", "content": "관점이 중요한 이유와 살필 내용 2~3문장", "agent_role": "strategist"}',
+    ),
+    "idea": (
+        "다음 관점에서 실행 가능한 브레인스토밍 아이디어 2~3개를 제안하세요.",
+        "당신은 실무형 브레인스토밍 코치입니다. 실행 가능한 아이디어만 JSON으로 반환하세요.",
+        '{"label": "짧은 아이디어 제목", "content": "구체적인 아이디어 설명 2~4문장"}',
+    ),
+    "expansion": (
+        "다음 상자를 더 깊게 확장하는 하위 아이디어 2~3개를 제안하세요.",
+        "당신은 CEO가 선택한 아이디어를 실행 단계로 확장하는 전략가입니다. JSON만 반환하세요.",
+        '{"label": "확장 아이디어 제목", "content": "구체적 확장 설명 2~4문장"}',
+    ),
+}
+
+_CHILD_TYPES = {
+    "topic": "perspective",
+    "perspective": "idea",
+    "idea": "expansion",
+    "counter": "expansion",
+    "expansion": "expansion",
+}
+
+
+async def _generate_children(
+    session_id: str,
+    node_id: str | None,
+    child_type: str | None = None,
+    *,
+    topic: str | None = None,
+    instruction: str | None = None,
+    replace: bool = False,
+) -> dict[str, Any]:
     pool = get_pool()
     async with pool.acquire() as conn:
         session = await _fetch_session(conn, session_id)
-        root_node = await _fetch_root_node(conn, session_id)
-        existing_rows = await conn.fetch(
-            f"""
-            SELECT {_NODE_SELECT_FIELDS}
-            FROM braming_nodes
-            WHERE session_id = $1::uuid AND node_type = 'perspective'
-            ORDER BY created_at ASC
-            """,
-            session_id,
+        target = (
+            await _fetch_node(conn, session_id, node_id)
+            if node_id is not None else await _fetch_root_node(conn, session_id)
         )
-        if existing_rows:
-            return [_to_plain_dict(row) for row in existing_rows]
+        parent_id = str(target["id"])
+        if replace:
+            child_type = _CHILD_TYPES.get(target["node_type"])
+        if child_type is None:
+            raise BramingError(400, "하위 상자를 다시 생성할 수 없는 유형입니다.")
+        if child_type == "idea" and target["node_type"] != "perspective":
+            raise ValueError("idea 생성 대상은 perspective 노드여야 합니다.")
 
-    prompt = f"""주제에 대해 서로 다른 관점 3~5개를 설계하세요.
+        # 기존 관점 생성은 세션 전체에서, 아이디어 생성은 대상의 자식에서 중복을 확인한다.
+        existing_parent = None if child_type == "perspective" else parent_id
+        reuse_existing = not replace and child_type in {"perspective", "idea"}
+        if reuse_existing:
+            existing = await _fetch_children(conn, session_id, child_type, existing_parent)
+            if existing:
+                return {"items": [_to_plain_dict(row) for row in existing]}
 
-주제: {topic or session['topic']}
+        context = await _topic_context(conn, session, target, topic=topic)
 
-반드시 아래 JSON 배열만 반환하세요.
-[
-  {{
-    "label": "관점명",
-    "content": "이 관점이 중요하고 무엇을 볼지 2~3문장",
-    "agent_role": "strategist"
-  }}
-]"""
-    system = "당신은 브레인스토밍 퍼실리테이터입니다. 중복 없는 관점만 제시하고 JSON만 반환하세요."
-    generated = await _call_json_llm(prompt, system, [])
-    if not isinstance(generated, list):
-        generated = []
+    task, system, example = _CHILD_PROMPTS[child_type]
+    if replace:
+        task = f"{task} 기존 하위 상자를 교체할 새 결과를 작성하세요."
+    prompt = _with_instruction(
+        f"{task}\n\n{context}\n\n아래 형태의 JSON 배열만 반환하세요.\n[{example}]",
+        instruction,
+    )
+    model = await _session_model(session)
+    items = _node_items(await _call_json_llm(prompt, system, model), child_type, multiple=True)
 
-    cleaned_items: list[dict[str, str]] = []
-    seen_labels: set[str] = set()
-    for item in generated:
-        if not isinstance(item, dict):
-            continue
-        label = str(item.get("label") or "").strip()
-        content = str(item.get("content") or "").strip()
-        agent_role = str(item.get("agent_role") or "strategist").strip() or "strategist"
-        if not label or label.lower() in seen_labels:
-            continue
-        seen_labels.add(label.lower())
-        cleaned_items.append({
-            "label": label[:120],
-            "content": content[:1200] or label,
-            "agent_role": agent_role[:50],
-        })
+    async with pool.acquire() as conn, conn.transaction():
+        target = await _lock_generation_target(conn, session, target)
+        replaced_batch = None
+        if reuse_existing:
+            existing = await _fetch_children(conn, session_id, child_type, existing_parent)
+            if existing:
+                return {"items": [_to_plain_dict(row) for row in existing]}
+        if replace:
+            replaced = await _fetch_children(conn, session_id, child_type, parent_id)
+            if replaced:
+                _, replaced_batch = await _mark_deleted(conn, session_id, [str(row["id"]) for row in replaced])
 
-    if not cleaned_items:
-        cleaned_items = [
-            {"label": "사용자 가치", "content": "최종 사용자가 실제로 얻는 가치와 채택 장벽을 분석합니다.", "agent_role": "strategist"},
-            {"label": "실행 가능성", "content": "구현 난이도, 운영 비용, 필요한 리소스를 검토합니다.", "agent_role": "architect"},
-            {"label": "리스크", "content": "실패 시나리오, 품질 저하, 조직적 병목을 점검합니다.", "agent_role": "qa"},
-        ]
+        metadata = {"generated_from": "perspectives", "model": model}
+        if child_type == "idea":
+            metadata.update(generated_from="ideas", perspective=target["label"])
+        elif child_type == "expansion":
+            metadata.update(generated_from="expand", picked_from=parent_id)
 
-    created_nodes: list[dict[str, Any]] = []
-    async with pool.acquire() as conn:
-        for index, item in enumerate(cleaned_items):
-            x = _ROOT_X + ((index - ((len(cleaned_items) - 1) / 2)) * _MIN_HORIZONTAL_GAP)
+        base_x = float(target["position_x"] or _ROOT_X)
+        fallback_y = _ROOT_Y if child_type == "perspective" else _ROOT_Y + _LEVEL_GAP_Y
+        if child_type == "expansion":
+            fallback_y = _ROOT_Y
+        base_y = float(target["position_y"] or fallback_y)
+        nodes = []
+        for index, item in enumerate(items):
+            role = item["agent_role"] if child_type == "perspective" else target["agent_role"]
             row = await _insert_node(
                 conn,
                 session_id=session_id,
-                parent_id=str(root_node["id"]),
-                node_type="perspective",
+                parent_id=parent_id,
+                node_type=child_type,
                 label=item["label"],
                 content=item["content"],
-                agent_role=item["agent_role"],
-                position_x=x,
-                position_y=_ROOT_Y + _LEVEL_GAP_Y,
-                metadata={"generated_from": "perspectives"},
+                agent_role=role or "strategist",
+                position_x=base_x + (index - (len(items) - 1) / 2) * _MIN_HORIZONTAL_GAP,
+                position_y=base_y + _LEVEL_GAP_Y,
+                metadata=metadata,
                 cost=_estimate_cost(item["content"]),
             )
-            created_nodes.append(_to_plain_dict(row))
-        await conn.execute(
-            """
-            UPDATE braming_sessions
-            SET total_cost = total_cost + $2, updated_at = NOW()
-            WHERE id = $1::uuid
-            """,
-            session_id,
-            sum(item["cost"] for item in created_nodes),
-        )
-    return created_nodes
+            nodes.append(_to_plain_dict(row))
+        await _add_session_cost(conn, session_id, sum(node["cost"] for node in nodes))
+    return {"items": nodes, "replaced_batch": replaced_batch}
+
+
+async def generate_perspectives(session_id: str, topic: str) -> list[dict[str, Any]]:
+    return (await _generate_children(session_id, None, "perspective", topic=topic))["items"]
 
 
 async def generate_ideas(session_id: str, perspective_node_id: str) -> list[dict[str, Any]]:
-    """관점 기준으로 아이디어 노드 생성."""
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        perspective = await _fetch_node(conn, session_id, perspective_node_id)
-        if perspective["node_type"] != "perspective":
-            raise ValueError("idea 생성 대상은 perspective 노드여야 합니다.")
-        existing_rows = await conn.fetch(
-            f"""
-            SELECT {_NODE_SELECT_FIELDS}
-            FROM braming_nodes
-            WHERE session_id = $1::uuid AND parent_id = $2::uuid AND node_type = 'idea'
-            ORDER BY created_at ASC
-            """,
-            session_id,
-            perspective_node_id,
-        )
-        if existing_rows:
-            return [_to_plain_dict(row) for row in existing_rows]
+    return (await _generate_children(session_id, perspective_node_id, "idea"))["items"]
 
-    prompt = f"""다음 관점에서 실행 가능한 브레인스토밍 아이디어 2~3개를 제안하세요.
 
-관점명: {perspective['label']}
-관점 설명: {perspective['content']}
+async def expand_node(session_id: str, node_id: str) -> list[dict[str, Any]]:
+    return (await _generate_children(session_id, node_id, "expansion"))["items"]
 
-아래 JSON 배열만 반환하세요.
-[
-  {{
-    "label": "짧은 아이디어 제목",
-    "content": "구체적인 아이디어 설명 2~4문장"
-  }}
-]"""
-    system = "당신은 실무형 브레인스토밍 코치입니다. 추상적인 미사여구 없이 실행 가능한 아이디어만 JSON으로 반환하세요."
-    generated = await _call_json_llm(prompt, system, [])
-    if not isinstance(generated, list):
-        generated = []
 
-    items: list[dict[str, str]] = []
-    for item in generated:
-        if not isinstance(item, dict):
-            continue
-        label = str(item.get("label") or "").strip()
-        content = str(item.get("content") or "").strip()
-        if label and content:
-            items.append({"label": label[:120], "content": content[:1500]})
-
-    if not items:
-        items = [
-            {"label": f"{perspective['label']} 핵심 아이디어 1", "content": perspective["content"] or perspective["label"]},
-            {"label": f"{perspective['label']} 핵심 아이디어 2", "content": f"{perspective['label']} 관점에서 실행 단계를 더 세분화합니다."},
-        ]
-
-    created_nodes: list[dict[str, Any]] = []
-    async with pool.acquire() as conn:
-        base_x = float(perspective["position_x"] or _ROOT_X)
-        base_y = float(perspective["position_y"] or (_ROOT_Y + _LEVEL_GAP_Y))
-        for index, item in enumerate(items):
-            x = base_x + ((index - ((len(items) - 1) / 2)) * _MIN_HORIZONTAL_GAP)
-            row = await _insert_node(
-                conn,
-                session_id=session_id,
-                parent_id=perspective_node_id,
-                node_type="idea",
-                label=item["label"],
-                content=item["content"],
-                agent_role=perspective["agent_role"] or "strategist",
-                position_x=x,
-                position_y=base_y + _LEVEL_GAP_Y,
-                metadata={"generated_from": "ideas", "perspective": perspective["label"]},
-                cost=_estimate_cost(item["content"]),
-            )
-            created_nodes.append(_to_plain_dict(row))
-        await conn.execute(
-            """
-            UPDATE braming_sessions
-            SET total_cost = total_cost + $2, updated_at = NOW()
-            WHERE id = $1::uuid
-            """,
-            session_id,
-            sum(item["cost"] for item in created_nodes),
-        )
-    return created_nodes
+async def regenerate_children(session_id: str, node_id: str, instruction: str | None = None) -> dict[str, Any]:
+    return await _generate_children(session_id, node_id, replace=True, instruction=instruction)
 
 
 async def generate_counter(session_id: str, target_node_id: str) -> dict[str, Any]:
     """아이디어에 대한 반박 노드 생성."""
     pool = get_pool()
     async with pool.acquire() as conn:
+        session = await _fetch_session(conn, session_id)
         target = await _fetch_node(conn, session_id, target_node_id)
+        context = await _topic_context(conn, session, target)
         sibling_context_rows = await conn.fetch(
-            """
+            f"""
             SELECT label, content
             FROM braming_nodes
-            WHERE session_id = $1::uuid AND node_type = 'perspective'
-              AND id <> COALESCE($2::uuid, '00000000-0000-0000-0000-000000000000'::uuid)
+            WHERE session_id = $1::uuid AND node_type = 'perspective' AND {_ACTIVE_NODE}
+              AND id IS DISTINCT FROM $2::uuid
             ORDER BY created_at ASC
             LIMIT 3
             """,
@@ -595,12 +761,11 @@ async def generate_counter(session_id: str, target_node_id: str) -> dict[str, An
         )
 
     other_context = "\n".join(
-        f"- {row['label']}: {(row['content'] or '')[:250]}" for row in sibling_context_rows
+        f"- {row['label'][:500]}: {(row['content'] or '')[:250]}" for row in sibling_context_rows
     )
     prompt = f"""다음 아이디어에 대한 강한 반박 또는 맹점 지적을 작성하세요.
 
-대상 노드: [{target['node_type']}] {target['label']}
-내용: {target['content']}
+{context}
 
 다른 관점 참고:
 {other_context or '- 추가 참고 관점 없음'}
@@ -610,106 +775,27 @@ async def generate_counter(session_id: str, target_node_id: str) -> dict[str, An
   "label": "반박 제목",
   "content": "핵심 반박 내용 2~4문장"
 }}"""
-    system = "당신은 비판적 리뷰어입니다. 감정적 표현 없이 약점과 반례를 명확히 지적하고 JSON만 반환하세요."
-    generated = await _call_json_llm(prompt, system, {})
-    label = str(generated.get("label") or "핵심 반박").strip()[:120]
-    content = str(generated.get("content") or "이 아이디어는 추가 검증이 필요합니다.").strip()[:1500]
+    system = "당신은 비판적 리뷰어입니다. 약점과 반례를 명확히 지적하고 JSON만 반환하세요."
+    model = await _session_model(session)
+    item = _node_items(await _call_json_llm(prompt, system, model), "counter", multiple=False)[0]
 
-    async with pool.acquire() as conn:
+    async with pool.acquire() as conn, conn.transaction():
+        target = await _lock_generation_target(conn, session, target)
         row = await _insert_node(
             conn,
             session_id=session_id,
             parent_id=target_node_id,
             node_type="counter",
-            label=label,
-            content=content,
+            label=item["label"],
+            content=item["content"],
             agent_role="critic",
             position_x=float(target["position_x"] or _ROOT_X),
             position_y=float(target["position_y"] or _ROOT_Y) + _LEVEL_GAP_Y,
-            metadata={"target_node_id": target_node_id},
-            cost=_estimate_cost(content),
+            metadata={"target_node_id": target_node_id, "model": model},
+            cost=_estimate_cost(item["content"]),
         )
-        await conn.execute(
-            """
-            UPDATE braming_sessions
-            SET total_cost = total_cost + $2, updated_at = NOW()
-            WHERE id = $1::uuid
-            """,
-            session_id,
-            float(row["cost"] or 0),
-        )
+        await _add_session_cost(conn, session_id, float(row["cost"] or 0))
     return _to_plain_dict(row)
-
-
-async def expand_node(session_id: str, node_id: str) -> list[dict[str, Any]]:
-    """선택된 노드를 확장."""
-    pool = get_pool()
-    async with pool.acquire() as conn:
-        node = await _fetch_node(conn, session_id, node_id)
-
-    prompt = f"""다음 노드를 더 깊게 확장하세요.
-
-노드 유형: {node['node_type']}
-제목: {node['label']}
-내용: {node['content']}
-
-아래 JSON 배열만 반환하세요.
-[
-  {{
-    "label": "확장 아이디어 제목",
-    "content": "구체적 확장 설명 2~4문장"
-  }}
-]"""
-    system = "당신은 CEO가 선택한 아이디어를 실행 단계로 확장하는 전략가입니다. 2~3개의 하위 확장 아이디어만 JSON으로 반환하세요."
-    generated = await _call_json_llm(prompt, system, [])
-    if not isinstance(generated, list):
-        generated = []
-
-    items: list[dict[str, str]] = []
-    for item in generated:
-        if not isinstance(item, dict):
-            continue
-        label = str(item.get("label") or "").strip()
-        content = str(item.get("content") or "").strip()
-        if label and content:
-            items.append({"label": label[:120], "content": content[:1500]})
-
-    if not items:
-        items = [
-            {"label": f"{node['label']} 확장 1", "content": "핵심 실행 단계를 세분화합니다."},
-            {"label": f"{node['label']} 확장 2", "content": "실험과 검증 방법을 구체화합니다."},
-        ]
-
-    created_nodes: list[dict[str, Any]] = []
-    async with pool.acquire() as conn:
-        base_x = float(node["position_x"] or _ROOT_X)
-        base_y = float(node["position_y"] or _ROOT_Y)
-        for index, item in enumerate(items):
-            x = base_x + ((index - ((len(items) - 1) / 2)) * _MIN_HORIZONTAL_GAP)
-            row = await _insert_node(
-                conn,
-                session_id=session_id,
-                parent_id=node_id,
-                node_type="expansion",
-                label=item["label"],
-                content=item["content"],
-                agent_role=node["agent_role"] or "strategist",
-                position_x=x,
-                position_y=base_y + _LEVEL_GAP_Y,
-                metadata={"generated_from": "expand", "picked_from": node_id},
-                cost=_estimate_cost(item["content"]),
-            )
-            created_nodes.append(_to_plain_dict(row))
-        await conn.execute(
-            """
-            UPDATE braming_sessions
-            SET total_cost = total_cost + $2, updated_at = NOW()
-            WHERE id = $1::uuid
-            """,
-            session_id,
-            sum(item["cost"] for item in created_nodes),
-        )
-    return created_nodes
 
 
 async def synthesize_session(session_id: str) -> dict[str, Any]:
@@ -717,18 +803,10 @@ async def synthesize_session(session_id: str) -> dict[str, Any]:
     pool = get_pool()
     async with pool.acquire() as conn:
         session = await _fetch_session(conn, session_id)
-        node_rows = await conn.fetch(
-            f"""
-            SELECT {_NODE_SELECT_FIELDS}
-            FROM braming_nodes
-            WHERE session_id = $1::uuid
-            ORDER BY created_at ASC
-            """,
-            session_id,
-        )
-        nodes = [_to_plain_dict(row) for row in node_rows]
+        root_node = await _fetch_root_node(conn, session_id)
+        node_rows = await _fetch_active_nodes(conn, session_id)
 
-    tree_text = _build_tree_text(nodes)
+    tree_text = _build_tree_text([_to_plain_dict(row) for row in node_rows])
     prompt = f"""다음 브레인스토밍 세션을 종합하세요.
 
 주제: {session['topic']}
@@ -743,14 +821,24 @@ async def synthesize_session(session_id: str) -> dict[str, Any]:
   "content": "CEO가 바로 판단할 수 있는 형태의 종합 분석"
 }}"""
     system = "당신은 CEO 보고용 종합 분석가입니다. 중복을 제거하고 실행 우선순위가 드러나게 정리하세요. JSON만 반환하세요."
-    generated = await _call_json_llm(prompt, system, {})
-    label = str(generated.get("label") or "최종 종합").strip()[:120]
-    summary = str(generated.get("summary") or "").strip()[:3000]
-    content = str(generated.get("content") or summary or "세션 종합 결과를 생성하지 못했습니다.").strip()[:5000]
+    model = await _session_model(session)
+    generated = await _call_json_llm(prompt, system, model)
+    if not isinstance(generated, dict):
+        raise BramingError(502, _AI_FAILED)
+    label = _clean_text(generated.get("label"), 120)
+    summary = _clean_text(generated.get("summary"), 3000)
+    content = _clean_text(generated.get("content"), 5000) or summary
+    if not label or not content:
+        raise BramingError(502, _AI_FAILED)
     node_cost = _estimate_cost(content)
 
-    async with pool.acquire() as conn:
-        root_node = await _fetch_root_node(conn, session_id)
+    async with pool.acquire() as conn, conn.transaction():
+        root_node = await _lock_generation_target(conn, session, root_node)
+        current_rows = await _fetch_active_nodes(conn, session_id)
+        if [(n["id"], n["label"], n["content"]) for n in current_rows] != [
+            (n["id"], n["label"], n["content"]) for n in node_rows
+        ]:
+            raise BramingError(409, _NODE_CHANGED)
         row = await _insert_node(
             conn,
             session_id=session_id,
@@ -761,7 +849,7 @@ async def synthesize_session(session_id: str) -> dict[str, Any]:
             agent_role="synthesizer",
             position_x=_ROOT_X,
             position_y=_ROOT_Y + _LEVEL_GAP_Y,
-            metadata={"summary": summary},
+            metadata={"summary": summary, "model": model},
             cost=node_cost,
         )
         await conn.execute(
@@ -778,6 +866,170 @@ async def synthesize_session(session_id: str) -> dict[str, Any]:
             node_cost,
         )
     return {"session_id": session_id, "summary": summary or content[:1000], "node": _to_plain_dict(row)}
+
+
+async def _add_session_cost(conn, session_id: str, cost: float) -> None:
+    await conn.execute(
+        """
+        UPDATE braming_sessions
+        SET total_cost = total_cost + $2, updated_at = NOW()
+        WHERE id = $1::uuid
+        """,
+        session_id,
+        cost,
+    )
+
+
+async def _mark_deleted(conn, session_id: str, root_ids: list[str]) -> tuple[list[str], str]:
+    batch = str(uuid4())
+    rows = await conn.fetch(
+        f"""
+        WITH RECURSIVE subtree(id) AS (
+            SELECT id FROM braming_nodes WHERE session_id = $1::uuid AND id = ANY($2::uuid[])
+            UNION
+            SELECT child.id
+            FROM braming_nodes AS child JOIN subtree ON child.parent_id = subtree.id
+            WHERE child.session_id = $1::uuid
+        )
+        UPDATE braming_nodes
+        SET metadata = (CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata ELSE '{{}}'::jsonb END)
+                       || jsonb_build_object('deleted_at', NOW(), 'deleted_batch', $3::text)
+        WHERE session_id = $1::uuid AND id IN (SELECT id FROM subtree) AND {_ACTIVE_NODE}
+        RETURNING id
+        """,
+        session_id,
+        root_ids,
+        batch,
+    )
+    return sorted(str(row["id"]) for row in rows), batch
+
+
+async def delete_node(session_id: str, node_id: str) -> dict[str, Any]:
+    async with get_pool().acquire() as conn, conn.transaction():
+        await _fetch_session(conn, session_id, for_update=True)
+        node = await _fetch_node(conn, session_id, node_id)
+        if node["node_type"] == "topic":
+            raise BramingError(400, "주제 상자는 삭제할 수 없습니다.")
+        deleted_ids, batch = await _mark_deleted(conn, session_id, [str(node["id"])])
+        await _touch_session(conn, session_id)
+    return {"deleted_ids": deleted_ids, "batch": batch}
+
+
+async def restore_batch(session_id: str, batch: str) -> list[str]:
+    try:
+        batch = str(UUID(batch))
+    except ValueError:
+        raise BramingError(400, "유효한 삭제 묶음 ID가 필요합니다.") from None
+    async with get_pool().acquire() as conn, conn.transaction():
+        await _fetch_session(conn, session_id, for_update=True)
+        blocked = await conn.fetchval(
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM braming_nodes AS node
+                JOIN braming_nodes AS parent ON parent.id = node.parent_id
+                WHERE node.session_id = $1::uuid AND node.metadata->>'deleted_batch' = $2
+                  AND node.metadata->>'deleted_at' IS NOT NULL
+                  AND parent.metadata->>'deleted_at' IS NOT NULL
+                  AND parent.metadata->>'deleted_batch' IS DISTINCT FROM $2
+            )
+            """,
+            session_id,
+            batch,
+        )
+        if blocked:
+            raise BramingError(409, "상위 상자가 아직 삭제 상태입니다.")
+        rows = await conn.fetch(
+            """
+            UPDATE braming_nodes
+            SET metadata = metadata - 'deleted_at' - 'deleted_batch'
+            WHERE session_id = $1::uuid AND metadata->>'deleted_batch' = $2
+              AND metadata->>'deleted_at' IS NOT NULL
+            RETURNING id
+            """,
+            session_id,
+            batch,
+        )
+        if rows:
+            await _touch_session(conn, session_id)
+    return sorted(str(row["id"]) for row in rows)
+
+
+async def _save_node_version(conn, session_id: str, node_id: str, version, metadata) -> None:
+    await conn.execute(
+        """
+        UPDATE braming_nodes
+        SET label = $3, content = $4, metadata = $5::jsonb
+        WHERE session_id = $1::uuid AND id = $2::uuid
+        """,
+        session_id,
+        node_id,
+        version["label"],
+        version["content"],
+        json.dumps(metadata, ensure_ascii=False),
+    )
+
+
+async def regenerate_node(session_id: str, node_id: str, instruction: str | None = None) -> dict[str, Any]:
+    pool = get_pool()
+    async with pool.acquire() as conn:
+        session = await _fetch_session(conn, session_id)
+        target = await _fetch_node(conn, session_id, node_id)
+        if target["node_type"] == "topic":
+            raise BramingError(400, "주제 상자는 다시 생성할 수 없습니다.")
+        context = await _topic_context(conn, session, target)
+
+    prompt = _with_instruction(
+        f"""대상 상자의 유형({target['node_type']})을 유지하면서 제목과 내용을 새로 작성하세요.
+
+{context}
+
+아래 JSON 객체만 반환하세요.
+{{"label": "새 제목", "content": "새 내용"}}""",
+        instruction,
+    )
+    system = "당신은 브레인스토밍 퍼실리테이터입니다. 대상 상자 하나만 JSON으로 다시 작성하세요."
+    model = await _session_model(session)
+    generated = await _call_json_llm(prompt, system, model)
+    item = _node_items(generated, target["node_type"], multiple=False)[0]
+
+    async with pool.acquire() as conn, conn.transaction():
+        current = await _lock_generation_target(conn, session, target)
+        metadata = _json_mapping(current["metadata"])
+        history = metadata.get("history")
+        if not isinstance(history, list):
+            history = []
+        previous = {
+            "label": current["label"],
+            "content": current["content"],
+            "model": metadata.get("model"),
+            "saved_at": datetime.now(UTC).isoformat(),
+        }
+        metadata["history"] = [*history[-4:], previous]
+        metadata["model"] = model
+        await _save_node_version(conn, session_id, node_id, item, metadata)
+        await _add_session_cost(conn, session_id, _estimate_cost(item["content"]))
+        node = await _build_node_detail(conn, session_id, node_id)
+    return _to_public_node(node)
+
+
+async def revert_node(session_id: str, node_id: str) -> dict[str, Any]:
+    async with get_pool().acquire() as conn, conn.transaction():
+        await _fetch_session(conn, session_id, for_update=True)
+        target = await _fetch_node(conn, session_id, node_id)
+        metadata = _json_mapping(target["metadata"])
+        history = metadata.get("history")
+        if not isinstance(history, list) or not history:
+            raise BramingError(400, "되돌릴 상자 이력이 없습니다.")
+        version = history[-1]
+        metadata["history"] = history[:-1]
+        if version.get("model") is None:
+            metadata.pop("model", None)
+        else:
+            metadata["model"] = version["model"]
+        await _save_node_version(conn, session_id, node_id, version, metadata)
+        await _touch_session(conn, session_id)
+        node = await _build_node_detail(conn, session_id, node_id)
+    return _to_public_node(node)
 
 
 async def _touch_session(conn, session_id: str) -> None:
@@ -819,6 +1071,7 @@ async def update_node_content(
         raise ValueError("제목은 비어 있을 수 없습니다.")
     pool = get_pool()
     async with pool.acquire() as conn, conn.transaction():
+        await _fetch_session(conn, session_id, for_update=True)
         await _fetch_node(conn, session_id, node_id)
         sets: list[str] = []
         params: list[Any] = [session_id, node_id]
@@ -876,7 +1129,8 @@ async def save_node_ceo_opinion(
 ) -> dict[str, Any]:
     pool = get_pool()
     normalized_comment = (comment or "").strip()
-    async with pool.acquire() as conn:
+    async with pool.acquire() as conn, conn.transaction():
+        await _fetch_session(conn, session_id, for_update=True)
         await _fetch_node(conn, session_id, node_id)
         if normalized_comment:
             await conn.execute(
@@ -924,7 +1178,8 @@ async def set_node_vote(
         raise ValueError("유효한 user_id가 필요합니다.")
 
     pool = get_pool()
-    async with pool.acquire() as conn:
+    async with pool.acquire() as conn, conn.transaction():
+        await _fetch_session(conn, session_id, for_update=True)
         await _fetch_node(conn, session_id, node_id)
         if normalized_vote:
             current_row = await conn.fetchrow(
@@ -996,7 +1251,8 @@ async def set_node_pick(
     current_user_id: Optional[str] = None,
 ) -> dict[str, Any]:
     pool = get_pool()
-    async with pool.acquire() as conn:
+    async with pool.acquire() as conn, conn.transaction():
+        await _fetch_session(conn, session_id, for_update=True)
         await _fetch_node(conn, session_id, node_id)
         if picked:
             await conn.execute(
@@ -1043,15 +1299,7 @@ async def get_session_graph(
     pool = get_pool()
     async with pool.acquire() as conn:
         session_row = await _fetch_session(conn, session_id)
-        node_rows = await conn.fetch(
-            f"""
-            SELECT {_NODE_SELECT_FIELDS}
-            FROM braming_nodes
-            WHERE session_id = $1::uuid
-            ORDER BY created_at ASC
-            """,
-            session_id,
-        )
+        node_rows = await _fetch_active_nodes(conn, session_id)
         vote_summaries, my_votes = await _load_vote_maps(conn, session_id, current_user_id)
 
     raw_nodes = [
