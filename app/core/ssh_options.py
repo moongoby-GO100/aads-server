@@ -25,13 +25,16 @@ def ssh_mux_opts() -> list[str]:
 async def run_ssh(
     args: Sequence[str], *, timeout: float, multiplex: bool = True,
 ) -> CompletedProcess[bytes]:
-    """Run SSH with one time budget shared by the initial and direct attempts."""
+    """Run SSH without stdin, sharing one time budget across both attempts."""
     options = ssh_mux_opts() if multiplex else []
 
     async def run(ssh_options: Sequence[str]) -> CompletedProcess[bytes]:
-        argv = ["ssh", *ssh_options, *args]
+        argv = ["ssh", "-n", *ssh_options, *args]
         proc = await asyncio.create_subprocess_exec(
-            *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            *argv,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
         try:
             stdout, stderr = await proc.communicate()

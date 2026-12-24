@@ -24,6 +24,7 @@ def fake_ssh(monkeypatch, *responses):
     pending = iter(responses)
 
     async def create(*argv, **kwargs):
+        assert kwargs["stdin"] == asyncio.subprocess.DEVNULL
         calls.append(list(argv))
         code, stdout, stderr = next(pending)
         return SimpleNamespace(communicate=AsyncMock(return_value=(stdout, stderr)), returncode=code)
@@ -45,7 +46,7 @@ async def test_mux_options_default_and_disabled(monkeypatch):
     calls = fake_ssh(monkeypatch, (255, b"", MUX_ERRORS[0]))
 
     assert (await ssh_options.run_ssh(SSH_ARGS, timeout=1)).returncode == 255
-    assert calls == [["ssh", *SSH_ARGS]]
+    assert calls == [["ssh", "-n", *SSH_ARGS]]
 
 
 @pytest.mark.parametrize("stderr", MUX_ERRORS)
@@ -56,8 +57,8 @@ async def test_mux_failure_retries_only_once(monkeypatch, stderr):
     result = await ssh_options.run_ssh(SSH_ARGS, timeout=1)
 
     assert calls == [
-        ["ssh", *ssh_options.ssh_mux_opts(), *SSH_ARGS],
-        ["ssh", *DIRECT_OPTIONS, *SSH_ARGS],
+        ["ssh", "-n", *ssh_options.ssh_mux_opts(), *SSH_ARGS],
+        ["ssh", "-n", *DIRECT_OPTIONS, *SSH_ARGS],
     ]
     assert (result.returncode, result.stdout, result.stderr) == (255, b"second", MUX_ERRORS[0])
 
@@ -75,7 +76,7 @@ async def test_other_exit_results_are_unchanged(monkeypatch, code, stderr):
 
     result = await ssh_options.run_ssh(SSH_ARGS, timeout=1)
 
-    assert calls == [["ssh", *ssh_options.ssh_mux_opts(), *SSH_ARGS]]
+    assert calls == [["ssh", "-n", *ssh_options.ssh_mux_opts(), *SSH_ARGS]]
     assert (result.returncode, result.stdout, result.stderr) == (code, b"original", stderr)
 
 
@@ -127,6 +128,50 @@ async def test_run_remote_command_uses_shared_runner(monkeypatch, project):
         "stderr": "probe warning",
         "text": f"[{project} 명령 실행 — exit=3]\n$ false\ninactive\n[STDERR] probe warning",
     }
+
+
+@pytest.mark.parametrize(("tool", "args", "output"), [
+    ("tool_list_remote_dir", ("GO100",), b"test.txt\n"),
+    ("tool_read_remote_file", ("GO100", "test.txt"), b"1\n---SEPARATOR---\ncontent\n"),
+    ("_read_raw_file", ("GO100", "test.txt"), b"content\n"),
+    ("_read_raw_file", ("AADS", "test.txt"), b"content\n"),
+])
+async def test_remote_file_reads_do_not_inherit_stdin(monkeypatch, tool, args, output):
+    from app.api import ceo_chat_tools
+
+    communicate = AsyncMock(return_value=(output, b""))
+    launch = AsyncMock(return_value=SimpleNamespace(returncode=0, communicate=communicate))
+    monkeypatch.setattr(ceo_chat_tools.asyncio, "create_subprocess_exec", launch)
+
+    assert not (await getattr(ceo_chat_tools, tool)(*args)).startswith("[ERROR]")
+
+    launch.assert_awaited_once()
+    assert launch.await_args.args[:2] == ("ssh", "-n")
+    assert launch.await_args.kwargs["stdin"] == asyncio.subprocess.DEVNULL
+    communicate.assert_awaited_once_with()
+
+
+async def test_remote_file_backup_is_noninteractive_but_upload_pipes_content(monkeypatch):
+    from app.api import ceo_chat_tools
+
+    backup = AsyncMock(return_value=(b"", b""))
+    upload = AsyncMock(return_value=(b"", b""))
+    launch = AsyncMock(side_effect=[
+        SimpleNamespace(returncode=0, communicate=backup),
+        SimpleNamespace(returncode=0, communicate=upload),
+    ])
+    monkeypatch.setattr(ceo_chat_tools.asyncio, "create_subprocess_exec", launch)
+
+    result = await ceo_chat_tools._write_remote_file_impl("GO100", "test.txt", "파일\n")
+
+    assert "파일 쓰기 완료" in result
+    backup_call, upload_call = launch.await_args_list
+    assert backup_call.args[:2] == ("ssh", "-n")
+    assert backup_call.kwargs["stdin"] == asyncio.subprocess.DEVNULL
+    assert upload_call.args[0] == "ssh" and "-n" not in upload_call.args
+    assert upload_call.kwargs["stdin"] == asyncio.subprocess.PIPE
+    backup.assert_awaited_once_with()
+    upload.assert_awaited_once_with(input="파일\n".encode())
 
 
 async def test_health_checker_only_adds_mux_options(monkeypatch):

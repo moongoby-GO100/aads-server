@@ -2493,6 +2493,7 @@ class ToolExecutor:
                 "-C",
                 repo_dir,
                 *args,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -3133,6 +3134,7 @@ class ToolExecutor:
             completed = await asyncio.to_thread(
                 subprocess.run,
                 parts,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 shell=False,

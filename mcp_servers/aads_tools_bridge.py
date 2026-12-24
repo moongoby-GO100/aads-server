@@ -19,6 +19,7 @@ import os
 import sys
 from pathlib import Path
 
+import anyio
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 import mcp.types as types
@@ -497,7 +498,7 @@ async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
     return [types.TextContent(type="text", text=result)]
 
 
-async def main():
+async def main(stdin: anyio.AsyncFile[str], stdout: anyio.AsyncFile[str]):
     """stdio 모드로 MCP 서버 실행. 끊김 시 자동 재시작 (최대 5회)."""
     global _db_initialized
     os.environ["AADS_MCP_BRIDGE"] = "1"
@@ -508,7 +509,7 @@ async def main():
     for attempt in range(1, max_retries + 1):
         try:
             logger.warning(f"MCP server starting (attempt {attempt}/{max_retries})")
-            async with stdio_server() as (read_stream, write_stream):
+            async with stdio_server(stdin=stdin, stdout=stdout) as (read_stream, write_stream):
                 heartbeat_task = asyncio.create_task(_heartbeat(30.0))
                 try:
                     await server.run(
@@ -547,5 +548,18 @@ async def main():
             sys.exit(1)
 
 
+def _run_stdio() -> None:
+    # os.dup() creates non-inheritable descriptors for the MCP transport.
+    with (
+        open(os.dup(0), "r", encoding="utf-8", errors="replace") as stdin,
+        open(os.dup(1), "w", encoding="utf-8") as stdout,
+    ):
+        # Keep inherited stdin away from the MCP client and send ordinary output to stderr.
+        with open(os.devnull, "rb") as devnull:
+            os.dup2(devnull.fileno(), 0)
+        os.dup2(2, 1)
+        asyncio.run(main(anyio.wrap_file(stdin), anyio.wrap_file(stdout)))
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    _run_stdio()

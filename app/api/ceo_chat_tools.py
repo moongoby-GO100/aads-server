@@ -2411,6 +2411,7 @@ async def tool_search_logs(source: str, keyword: Optional[str] = None) -> str:
 
         result = subprocess.run(
             cmd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=15,
@@ -2574,7 +2575,11 @@ async def tool_list_remote_dir(
                 find_cmd += f" -name {shlex.quote('*' + keyword + '*')}"
             find_cmd += f" | head -{_SSH_MAX_FILES}"
             proc = await asyncio.create_subprocess_shell(
-                find_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                find_cmd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
             output = stdout.decode("utf-8", errors="replace")
             if not output.strip():
@@ -2615,9 +2620,10 @@ async def tool_list_remote_dir(
 
     try:
         proc = await asyncio.create_subprocess_exec(
-            "ssh", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=no",
+            "ssh", "-n", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=no",
             "-p", ssh_port,
             f"root@{server}", find_cmd,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -2720,9 +2726,10 @@ async def tool_read_remote_file(project: str, file_path: str, offset: int = 1, l
         # 전체 줄 수도 함께 조회
         full_cmd = f"wc -l < {shlex.quote(resolved)} && echo '---SEPARATOR---' && {cmd}"
         proc = await asyncio.create_subprocess_exec(
-            "ssh", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=no",
+            "ssh", "-n", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=no",
             "-p", ssh_port,
             f"root@{server}", full_cmd,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -2979,9 +2986,10 @@ async def _write_remote_file_impl(project: str, file_path: str, content: str, ba
                 f"cp {shlex.quote(resolved)} {shlex.quote(resolved + '.bak_aads')}"
             )
             proc = await asyncio.create_subprocess_exec(
-                "ssh", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=no",
+                "ssh", "-n", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=no",
                 "-p", ssh_port,
                 f"root@{server}", backup_cmd,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -3046,8 +3054,9 @@ async def _read_raw_file(project: str, file_path: str) -> str:
         cmd = f"cat {shlex.quote(resolved)}"
         try:
             proc = await asyncio.create_subprocess_exec(
-                "ssh", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=no",
+                "ssh", "-n", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=no",
                 "root@host.docker.internal", cmd,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             )
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=15)
@@ -3078,9 +3087,10 @@ async def _read_raw_file(project: str, file_path: str) -> str:
     cmd = f"cat {shlex.quote(resolved)}"
     try:
         proc = await asyncio.create_subprocess_exec(
-            "ssh", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=no",
+            "ssh", "-n", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=no",
             "-p", port, f"root@{host}",
             cmd,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=15)

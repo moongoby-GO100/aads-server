@@ -1,12 +1,76 @@
 """aads_tools_bridge 단위 테스트."""
+import asyncio
+import json
 import os
 import sys
-import json
+from textwrap import dedent
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))
+
+
+async def test_stdio_entrypoint_keeps_protocol_fds_away_from_children():
+    probe = dedent("""
+        import asyncio
+        import runpy
+        import subprocess
+        import sys
+        from mcp.server import Server
+
+        original_run = Server.run
+
+        def tick():
+            # Sandboxes may block asyncio's socketpair wakeups from AnyIO worker threads.
+            asyncio.get_running_loop().call_later(0.01, tick)
+
+        async def run(self, *args, **kwargs):
+            subprocess.run([
+                sys.executable, "-c",
+                "import os; assert os.read(0, 1) == b''; os.write(1, b'child stdout ')",
+            ], check=True, timeout=5)
+            print("bridge stdout", flush=True)
+            tick()
+            return await original_run(self, *args, **kwargs)
+
+        Server.run = run
+        runpy.run_module("mcp_servers.aads_tools_bridge", run_name="__main__")
+    """)
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", probe,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    async def request(method, **fields):
+        message = {"jsonrpc": "2.0", "method": method, **fields}
+        proc.stdin.write(json.dumps(message).encode() + b"\n")
+        await proc.stdin.drain()
+        if "id" in fields:
+            line = await asyncio.wait_for(proc.stdout.readline(), timeout=10)
+            return json.loads(line)
+
+    try:
+        initialized = await request("initialize", id=1, params={
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "stdio-test", "version": "1"},
+        })
+        await request("notifications/initialized")
+        pong = await request("ping", id=2)
+    finally:
+        proc.stdin.close()
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=10)
+
+    assert initialized["id"] == 1 and initialized["result"]["serverInfo"]["name"] == "aads-tools"
+    assert pong == {"jsonrpc": "2.0", "id": 2, "result": {}}
+    assert proc.returncode == 0, stderr.decode()
+    assert stdout == b""
+    assert b"child stdout" in stderr
+    assert b"bridge stdout" in stderr
+    assert b"clean shutdown" in stderr
 
 
 @pytest.mark.asyncio
