@@ -8,6 +8,9 @@ import pytest
 
 from app.services import spec_ref as spec
 
+# runner_env 픽스처가 bind_runner_specs 를 noop 으로 끄므로 실제 함수를 먼저 잡아 둔다.
+_REAL_BIND_RUNNER_SPECS = spec.bind_runner_specs
+
 
 def test_parse():
     assert spec.parse_spec_refs('SPEC_REF: first@r2\nSPEC_REF: second\nSPEC_REF: bad@rX\nSPEC_REFF: typo') == [
@@ -127,7 +130,7 @@ runner_env = _gate_entry.runner_env
 def test_real_submission_binds_goal_specs(runner_env, monkeypatch, entrypoint):
     from tests.unit.test_canonical_gate_entrypoints import _submit, _batch
     pool = Pool([dict(document_key='spec', revision=7, approved=True, title='명세', content='## 완료 기준\n완료')])
-    original = spec.bind_runner_specs
+    original = _REAL_BIND_RUNNER_SPECS
     async def bind_here(**kwargs):
         return await original(**kwargs, pool=pool)
     monkeypatch.setattr(spec, 'bind_runner_specs', bind_here)

@@ -73,8 +73,9 @@ class _Db:
                         if r["status"] == "pending" and r["attempts"] >= 8:
                             r["status"] = "failed"
                 elif "SET status = 'pending'" in query and "GREATEST(attempts - 1, 0)" in query:
+                    ids = {str(i) for i in (args[0] if isinstance(args[0], list) else [args[0]])}
                     for r in db.queue:
-                        if r["id"] == str(args[0]) and r["claimed_by"] == args[1]:
+                        if r["id"] in ids and r["claimed_by"] == args[1]:
                             r.update(status="pending", attempts=max(r["attempts"] - 1, 0),
                                      claimed_by=None, lease_expired=False)
                 elif "'skipped_stale'" in query:
@@ -112,6 +113,8 @@ class _Db:
             async def fetchval(self, query, *args):
                 if "information_schema.columns" in query:
                     return True
+                if "-- followup:priority" in query:
+                    return False
                 if "FROM pipeline_jobs" in query:
                     db.pipeline_status_reads += 1
                     return db.job_status
@@ -171,7 +174,7 @@ def env(monkeypatch):
     async def _no_orphans(*_a, **_k):
         return []
 
-    async def _model(session_id, content):
+    async def _model(session_id, content, **_kwargs):
         st.model_calls.append((session_id, content))
         return None
 
