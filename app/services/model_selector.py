@@ -5356,7 +5356,7 @@ async def _stream_codex_relay_once(
                             "cancel_scope": event.get("cancel_scope", ""),
                             "raw_error": event.get("raw_error", "")[:500],
                         }
-                        if not tool_event.get("error_type"):
+                        if tool_event.get("is_error") and not tool_event.get("error_type"):
                             tool_event.update(_classify_relay_tool_result(
                                 tool_event.get("content", ""),
                                 session_id=session_id,
@@ -6455,7 +6455,7 @@ def _map_cli_event(event: dict, session_id: Optional[str] = None,
                     "cancel_scope": block.get("aads_cancel_scope", ""),
                     "raw_error": block.get("aads_raw_error", "")[:500],
                 }
-                if not tool_event.get("error_type"):
+                if tool_event.get("is_error") and not tool_event.get("error_type"):
                     tool_event.update(_classify_relay_tool_result(
                         tool_event.get("content", ""),
                         session_id=session_id,
@@ -6482,7 +6482,7 @@ def _map_cli_event(event: dict, session_id: Optional[str] = None,
             "cancel_scope": event.get("cancel_scope", ""),
             "raw_error": event.get("raw_error", "")[:500],
         }
-        if not payload.get("error_type"):
+        if payload.get("is_error") and not payload.get("error_type"):
             payload.update(_classify_relay_tool_result(
                 payload.get("content", ""),
                 session_id=session_id,

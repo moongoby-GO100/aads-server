@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 import types
 from pathlib import Path
 
+import pytest
+
+from app.services import model_selector
 from app.services.model_selector import _classify_relay_tool_result
 from app.services.model_selector import _is_internal_cli_command_tool
 from app.services.model_selector import _normalize_codex_project as _normalize_model_selector_codex_project
@@ -210,3 +214,90 @@ def test_relay_tool_result_connection_closed_is_not_db_failure() -> None:
     assert classified["error_type"] == "relay_transport_closed"
     assert classified["cancel_scope"] == "relay"
     assert "direct fallback" in classified["content"]
+
+
+@pytest.mark.parametrize("path", ["codex", "claude_user", "claude_direct"])
+@pytest.mark.parametrize(
+    "fields, expected_type, expected_scope",
+    [
+        ({}, "", ""),
+        ({"is_error": False}, "", ""),
+        ({"is_error": True}, "relay_transport_closed", "relay"),
+        ({"is_error": True, "content": "user cancelled MCP tool call"},
+         "session_cancelled_mcp_tool_call", "session"),
+        ({"is_error": True, "error_type": "explicit_error", "cancel_scope": "tool",
+          "raw_error": "original error"}, "explicit_error", "tool"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_relay_tool_result_conversion_preserves_success_and_errors(
+    monkeypatch, path, fields, expected_type, expected_scope,
+) -> None:
+    content = fields.get("content", "handover_search exit=0: connection closed in historical log")
+    incoming = {"type": "tool_result", "tool_name": "handover_search", "tool_use_id": "t1",
+                "content": content, **fields}
+    if path == "codex":
+        class Response:
+            status_code = 200
+
+            async def aiter_lines(self):
+                yield json.dumps(incoming)
+                yield json.dumps({"type": "result", "result": "done"})
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return False
+
+        class Client:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return False
+
+            async def get(self, *_args, **_kwargs):
+                return Response()
+
+            def stream(self, *_args, **_kwargs):
+                return Response()
+
+        async def project(_session_id):
+            return "AADS"
+
+        async def account_order(_project):
+            return None
+
+        monkeypatch.setattr(model_selector, "_resolve_codex_project", project)
+        monkeypatch.setattr(model_selector, "_codex_account_order_for_project", account_order)
+        monkeypatch.setattr(model_selector, "_relay_turn_execution_id", lambda: "test-execution")
+        monkeypatch.setattr(model_selector, "_CODEX_MODEL_DISPLAY", {})
+        monkeypatch.setattr(model_selector, "_load_relay_shared_secret", lambda: "")
+        monkeypatch.setattr(model_selector.httpx, "AsyncClient", Client)
+        events = [event async for event in model_selector._stream_codex_relay_once(
+            "gpt-6.1-sol", "", [{"role": "user", "content": "hi"}], session_id="test-session",
+        )]
+        result = next(event for event in events if event["type"] == "tool_result")
+    elif path == "claude_user":
+        block = {**incoming}
+        for key in ("error_type", "cancel_scope", "raw_error"):
+            if key in block:
+                block["aads_" + key] = block.pop(key)
+        result = model_selector._map_cli_event(
+            {"type": "user", "message": {"content": [block]}},
+            session_id="test-session", tool_names={"t1": "handover_search"},
+        )[0]
+    else:
+        result = model_selector._map_cli_event(incoming, session_id="test-session")[0]
+
+    assert result["is_error"] is bool(fields.get("is_error"))
+    assert result["error_type"] == expected_type
+    assert result["cancel_scope"] == expected_scope
+    if not expected_type or expected_type == "explicit_error":
+        assert result["content"] == content
+    if expected_type == "explicit_error":
+        assert result["raw_error"] == "original error"
