@@ -43,6 +43,50 @@ def test_scripts_are_byte_identical():
     assert (ROOT / "scripts/pipeline-runner.sh").read_bytes() == (ROOT / "scripts/pipeline-runner.sh.local").read_bytes()
 
 
+def _status_parser(name: str, sample: str, rc: int = 0) -> str:
+    source = _read(name)
+    start = source.index("get_job_status() {")
+    end = source.index("\n# ── 원격 종료 자기 감시 BEGIN", start)
+    # Pass the sample and return code as distinct argv values. This preserves
+    # real LF/CRLF bytes and avoids source interpolation or printf %b.
+    harness = source[start:end] + r'''
+SAMPLE="$1"; RC="$2"
+db_exec() { printf '%s' "$SAMPLE"; return "$RC"; }
+get_job_status test-job
+'''
+    result = subprocess.run(
+        ["bash", "-c", harness, "bash", sample, str(rc)],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=True,
+    )
+    return result.stdout.rstrip("\n")
+
+
+@pytest.mark.parametrize("name", SCRIPTS)
+@pytest.mark.parametrize(
+    ("sample", "rc", "expected"),
+    [
+        ("before\nrunning\n", 0, "running"),
+        ("running\nclaude_code_work\n", 0, "running"),
+        ("deploy_queued\r\ncancelled\r\n", 0, "cancelled"),
+        ("queued\n", 0, "queued"),
+        ("error\n", 0, "error"),
+        ("running now\n", 0, ""),
+        ("\t running \t\r\n", 0, "running"),
+        ("\n \t\r\n", 0, ""),
+        ("phase_only\n", 0, ""),
+        ("running\nrunning\n", 0, ""),
+        ("running\ncancelled\n", 0, ""),
+        ("error\n", 1, ""),  # output followed by db_exec failure
+        ("running\\n", 0, ""),  # literal backslash+n is not a newline
+    ],
+)
+def test_get_job_status_parses_only_one_exact_status_row(name, sample, rc, expected):
+    assert _status_parser(name, sample, rc) == expected
+
+
 # ── 배선(정적): 시도 직전 / 모델 종료 직후 / codex 재시도 직전 ───────────────────────────
 
 @pytest.mark.parametrize("name", SCRIPTS)

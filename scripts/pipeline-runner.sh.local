@@ -2092,9 +2092,33 @@ wait_runner_cli_process() {
 get_job_status() {
     local _job_id="$1"
     [[ -z "$_job_id" ]] && { echo ""; return 0; }
-    local _status=""
-    _status=$(db_exec "SELECT status FROM pipeline_jobs WHERE job_id='${_job_id}' LIMIT 1;" 2>/dev/null | head -n1 | tr -d '[:space:]') || _status=""
-    echo "$_status"
+    local _output="" _line="" _status="" _row_count=0
+    # Capture stdout and db_exec's exit status together. Partial output from a
+    # failed query must never be interpreted as a current job status.
+    if ! _output=$(db_exec "SELECT status FROM pipeline_jobs WHERE job_id='${_job_id}' LIMIT 1;" 2>/dev/null); then
+        printf '\n'
+        return 0
+    fi
+    while IFS= read -r _line || [[ -n "$_line" ]]; do
+        # PostgreSQL's CLI may emit CRLF. Strip only spaces, tabs and CR at
+        # the row edges; internal whitespace remains significant.
+        while [[ "$_line" == ' '* || "$_line" == $'\t'* || "$_line" == $'\r'* ]]; do
+            _line="${_line:1}"
+        done
+        while [[ "$_line" == *' ' || "$_line" == *$'\t' || "$_line" == *$'\r' ]]; do
+            _line="${_line:0:${#_line}-1}"
+        done
+        [[ -z "$_line" ]] && continue
+        case "$_line" in
+            queued|claimed|running|awaiting_approval|approved|deploying|rolling_back|review_hold|rejected|rejected_done|completed|done|error|cancelled) ;;
+            # db_exec callers can emit phase/event diagnostics on stdout.
+            # They are not job status rows and must not hide one valid row.
+            *) continue ;;
+        esac
+        _row_count=$((_row_count + 1))
+        _status="$_line"
+    done <<< "$_output"
+    [[ "$_row_count" -eq 1 ]] && printf '%s\n' "$_status" || printf '\n'
 }
 
 # ── 원격 종료 자기 감시 BEGIN (AADS-RUNNER-REMOTE-TERMINATE-CANCEL-POLL-20261013) ──
