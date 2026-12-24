@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from app.auth import get_current_user, require_internal_admin, verify_token
 from app.services.braming_service import (
     BramingError,
+    create_manual_node,
     create_braming_session,
     delete_node,
     expand_node,
@@ -48,6 +49,13 @@ class PerspectiveGenerateRequest(BaseModel):
 
 class IdeaGenerateRequest(BaseModel):
     perspective_node_id: str = Field(..., description="아이디어 생성 대상 perspective 노드 ID")
+
+
+class ManualNodeCreateRequest(BaseModel):
+    parent_id: str
+    node_type: str
+    label: str
+    content: Optional[str] = None
 
 
 class CounterGenerateRequest(BaseModel):
@@ -172,6 +180,14 @@ async def create_ideas(session_id: str, req: IdeaGenerateRequest):
         return {"items": await generate_ideas(session_id, req.perspective_node_id)}
     except Exception as e:
         raise _service_error(e) from e
+
+
+@router.post("/sessions/{session_id}/nodes")
+async def create_node_manually(session_id: str, req: ManualNodeCreateRequest):
+    try:
+        return {"node": await create_manual_node(session_id, req.parent_id, req.node_type, req.label, req.content)}
+    except Exception as e:
+        raise _service_error(e, value_status=404) from e
 
 
 @router.post("/sessions/{session_id}/counter")

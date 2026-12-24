@@ -684,6 +684,10 @@ async def _generate_children(
         reuse_existing = not replace and child_type in {"perspective", "idea"}
         if reuse_existing:
             existing = await _fetch_children(conn, session_id, child_type, existing_parent)
+            existing = [
+                row for row in existing
+                if _json_mapping(row.get("metadata")).get("generated_from") != "manual"
+            ]
             if existing:
                 return {"items": [_to_plain_dict(row) for row in existing]}
 
@@ -704,10 +708,37 @@ async def _generate_children(
         replaced_batch = None
         if reuse_existing:
             existing = await _fetch_children(conn, session_id, child_type, existing_parent)
+            existing = [
+                row for row in existing
+                if _json_mapping(row.get("metadata")).get("generated_from") != "manual"
+            ]
             if existing:
                 return {"items": [_to_plain_dict(row) for row in existing]}
         if replace:
             replaced = await _fetch_children(conn, session_id, child_type, parent_id)
+            replaced = [
+                row for row in replaced
+                if _json_mapping(row.get("metadata")).get("generated_from") != "manual"
+            ]
+            if replaced:
+                protected = await conn.fetch(
+                    """
+                    WITH RECURSIVE subtree(root_id, id, metadata) AS (
+                        SELECT id, id, metadata FROM braming_nodes
+                        WHERE session_id = $1::uuid AND id = ANY($2::uuid[])
+                        UNION
+                        SELECT subtree.root_id, child.id, child.metadata
+                        FROM braming_nodes AS child JOIN subtree ON child.parent_id = subtree.id
+                        WHERE child.session_id = $1::uuid
+                    )
+                    SELECT DISTINCT root_id FROM subtree
+                    WHERE metadata->>'generated_from' = 'manual'
+                      AND metadata->>'deleted_at' IS NULL
+                    """,
+                    session_id, [str(row["id"]) for row in replaced],
+                )
+                protected_ids = {str(row["root_id"]) for row in protected}
+                replaced = [row for row in replaced if str(row["id"]) not in protected_ids]
             if replaced:
                 _, replaced_batch = await _mark_deleted(conn, session_id, [str(row["id"]) for row in replaced])
 
@@ -749,6 +780,55 @@ async def generate_perspectives(session_id: str, topic: str) -> list[dict[str, A
 
 async def generate_ideas(session_id: str, perspective_node_id: str) -> list[dict[str, Any]]:
     return (await _generate_children(session_id, perspective_node_id, "idea"))["items"]
+
+
+async def create_manual_node(
+    session_id: str, parent_id: str, node_type: str, label: str, content: str | None = None,
+) -> dict[str, Any]:
+    label = (label or "").strip()
+    if not label:
+        raise BramingError(400, "상자 제목은 비어 있을 수 없습니다.")
+    if len(label) > 500:
+        raise BramingError(400, "상자 제목은 500자까지 입력할 수 있습니다.")
+    content = content or ""
+    if len(content) > 10000:
+        raise BramingError(400, "상자 내용은 10000자까지 입력할 수 있습니다.")
+
+    async with get_pool().acquire() as conn, conn.transaction():
+        await _fetch_session(conn, session_id, for_update=True)
+        parent = await _fetch_node(conn, session_id, parent_id)
+        allowed = {
+            "topic": {"perspective"},
+            "perspective": {"idea"},
+            "idea": {"expansion", "counter"},
+            "counter": {"expansion", "counter"},
+            "expansion": {"expansion", "counter"},
+        }
+        if node_type not in allowed.get(parent["node_type"], set()):
+            raise BramingError(400, "상위 상자와 하위 상자 유형 조합이 올바르지 않습니다.")
+
+        nodes = []
+        for row in await _fetch_active_nodes(conn, session_id):
+            item = dict(row)
+            item["id"] = str(item["id"])
+            item["parent_id"] = str(item["parent_id"]) if item.get("parent_id") else None
+            nodes.append(item)
+        marker = "__manual_new_node__"
+        nodes.append({
+            "id": marker, "parent_id": str(parent["id"]), "node_type": node_type,
+            "created_at": datetime.max.replace(tzinfo=UTC),
+        })
+        position = _compute_layout(nodes).get(marker, {
+            "x": float(parent["position_x"] or _ROOT_X),
+            "y": float(parent["position_y"] or _ROOT_Y) + _LEVEL_GAP_Y,
+        })
+        row = await _insert_node(
+            conn, session_id=session_id, parent_id=parent_id, node_type=node_type,
+            label=label, content=content, agent_role="ceo", position_x=position["x"],
+            position_y=position["y"], metadata={"generated_from": "manual"}, cost=0,
+        )
+        await _touch_session(conn, session_id)
+        return _to_public_node(_to_plain_dict(row))
 
 
 async def expand_node(session_id: str, node_id: str) -> list[dict[str, Any]]:

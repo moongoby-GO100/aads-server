@@ -294,6 +294,53 @@ def _registered(model_id, provider="anthropic", **overrides):
 
 
 @pytest.mark.asyncio
+async def test_create_manual_node_locks_session_and_saves_manual_metadata(db):
+    parent = dict(_node_row(node_id="parent", session_id="session"), node_type="topic", parent_id=None)
+    inserted = dict(_node_row(node_id="new", session_id="session", parent_id="parent", label="직접 작성"),
+                    node_type="perspective", metadata={"generated_from": "manual"}, agent_role="ceo", cost=0)
+    db.fetchrow.side_effect = [_session_row("session"), parent, inserted]
+
+    result = await braming_service.create_manual_node("session", "parent", "perspective", " 직접 작성 ")
+
+    assert result["label"] == "직접 작성"
+    assert result["metadata"] == {"generated_from": "manual"}
+    assert result["agentRole"] == "ceo"
+    assert result["nodeType"] == "perspective"
+    assert result["cost"] == 0
+    assert "FOR UPDATE" in db.fetchrow.await_args_list[0].args[0]
+    assert db.fetchrow.await_args_list[-1].args[9] == json.dumps({"generated_from": "manual"})
+    db.execute.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("node_type", ["idea", "counter"])
+async def test_create_manual_node_rejects_invalid_combination(db, node_type):
+    db.fetchrow.side_effect = [_session_row("session"), dict(_node_row(node_id="p", session_id="session"), node_type="topic")]
+    with pytest.raises(braming_service.BramingError) as error:
+        await braming_service.create_manual_node("session", "p", node_type, "제목")
+    assert error.value.status_code == 400
+    assert db.fetchrow.await_count == 2
+    assert all("INSERT INTO braming_nodes" not in call.args[0] for call in db.fetchrow.await_args_list)
+    db.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_create_manual_node_rejects_blank_or_too_long_fields(db):
+    for label, content in [("  ", ""), ("x" * 501, ""), ("제목", "x" * 10001)]:
+        with pytest.raises(braming_service.BramingError) as error:
+            await braming_service.create_manual_node("session", "p", "idea", label, content)
+        assert error.value.status_code == 400
+    db.fetchrow.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_create_manual_node_rejects_deleted_parent(db):
+    db.fetchrow.side_effect = [_session_row("session"), None]
+    with pytest.raises(ValueError, match="노드를 찾을 수 없습니다"):
+        await braming_service.create_manual_node("session", "deleted", "perspective", "제목")
+
+
+@pytest.mark.asyncio
 async def test_braming_model_list_filters_registry(fake_models):
     _, _, registry = fake_models
     default = braming_service._DEFAULT_MODEL
@@ -628,7 +675,7 @@ async def test_regenerate_children_replaces_only_matching_type_after_ai(db, fake
     old = dict(_node_row(node_id="old", session_id="session", parent_id="parent"), node_type=child_type)
     new = dict(old, id="new", label="새 자식")
     db.fetchrow.side_effect = [session, target, session, target, new]
-    db.fetch.side_effect = [[old], [{"id": "old"}, {"id": "descendant"}]]
+    db.fetch.side_effect = [[old], [], [{"id": "old"}, {"id": "descendant"}]]
 
     async def respond(**kwargs):
         assert session["topic"] in kwargs["prompt"]
@@ -641,13 +688,51 @@ async def test_regenerate_children_replaces_only_matching_type_after_ai(db, fake
     result = await braming_service.regenerate_children("session", "parent", "추가 검토")
 
     assert result["items"][0]["id"] == "new"
-    assert result["replaced_batch"] == db.fetch.await_args_list[1].args[-1]
+    assert result["replaced_batch"] == db.fetch.await_args_list[2].args[-1]
     assert db.fetch.await_args_list[0].args[1:] == ("session", child_type, "parent")
-    assert db.fetch.await_args_list[1].args[2] == ["old"]
+    assert db.fetch.await_args_list[2].args[2] == ["old"]
     insert = db.fetchrow.await_args_list[-1].args
     assert "INSERT INTO braming_nodes" in insert[0]
     assert insert[1:4] == ("session", "parent", child_type)
     db.transaction.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "protected_roots,expected_deleted",
+    [([{"root_id": "with_manual_grandchild"}], ["without_manual", "deleted_manual_only"]),
+     ([], ["with_manual_grandchild", "without_manual", "deleted_manual_only"]),
+     ([{"root_id": "with_manual_grandchild"}, {"root_id": "without_manual"},
+       {"root_id": "deleted_manual_only"}], [])],
+)
+async def test_regenerate_children_preserves_branches_with_live_manual_descendants(
+    db, fake_models, protected_roots, expected_deleted,
+):
+    session = _session_row("session")
+    target = dict(_node_row(node_id="parent", session_id="session"), node_type="topic")
+    children = [dict(_node_row(node_id=node_id, session_id="session", parent_id="parent"),
+                     node_type="perspective")
+                for node_id in ("with_manual_grandchild", "without_manual", "deleted_manual_only")]
+    new = dict(children[0], id="new")
+    db.fetchrow.side_effect = [session, target, session, target, new]
+    db.fetch.side_effect = [children, protected_roots] + ([[{"id": node_id} for node_id in expected_deleted]] if expected_deleted else [])
+    fake_models[0].return_value = '[{"label":"새 자식","content":"새 내용"}]'
+
+    result = await braming_service.regenerate_children("session", "parent")
+
+    query, session_arg, roots = db.fetch.await_args_list[1].args
+    assert "WITH RECURSIVE subtree" in query
+    assert "child.parent_id = subtree.id" in query
+    assert "metadata->>'generated_from' = 'manual'" in query
+    assert "metadata->>'deleted_at' IS NULL" in query
+    assert session_arg == "session"
+    assert roots == [child["id"] for child in children]
+    if expected_deleted:
+        assert db.fetch.await_args_list[2].args[2] == expected_deleted
+        assert result["replaced_batch"] == db.fetch.await_args_list[2].args[-1]
+    else:
+        assert db.fetch.await_count == 2
+        assert result["replaced_batch"] is None
 
 
 @pytest.mark.asyncio

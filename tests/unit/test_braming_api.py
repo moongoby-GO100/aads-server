@@ -133,6 +133,8 @@ def client_app(monkeypatch):
 @pytest.mark.parametrize(
     "method,path,body,service,args,service_result,response",
     [
+        ("POST", "/sessions/s/nodes", {"parent_id": "p", "node_type": "idea", "label": "수동", "content": "본문"},
+         "create_manual_node", ("s", "p", "idea", "수동", "본문"), {"id": "n"}, {"node": {"id": "n"}}),
         ("GET", "/models", None, "list_braming_models", (), {"default_model": "model", "models": []},
          {"default_model": "model", "models": []}),
         ("PUT", "/sessions/s/model", {"model": "codex:gpt-6.2-sol"}, "set_session_model",
