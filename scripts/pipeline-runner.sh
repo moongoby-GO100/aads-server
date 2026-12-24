@@ -6321,7 +6321,9 @@ for path in paths:
             fi
         fi
         out=$(mktemp)
-        local acquired="${out}.acquired" dir_ready="${out}.dir-ready" executor_file="${out}.executor"
+        local acquired="${out}.acquired" dir_ready="${out}.dir-ready" executor_file="${out}.executor" node_reason="${out}.node-reason"
+        local node_helper="${RUNNER_BUILD_VERIFY_PY:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/runner_build_verify.py}" node_base="$base" node_args
+        [[ -f "$node_helper" ]] || node_helper="/root/aads/aads-server/scripts/runner_build_verify.py"
         rc=0
         lock_start=$SECONDS
         lock_attempts=0
@@ -6336,6 +6338,31 @@ for path in paths:
             (( lock_try >= 1 )) || break
             lock_attempts=$(( lock_attempts + 1 ))
             rc=0
+            if [[ "${argv[0]:-}" =~ ^(npx|npm|node)$ && ! -e "$run_cwd/node_modules" && ! -L "$run_cwd/node_modules" && -f "$run_cwd/package.json" && -f "$run_cwd/package-lock.json" ]]; then
+                [[ -n "$node_base" ]] || node_base=$(resolve_job_base_sha "$dir")
+            fi
+            if [[ "${argv[0]:-}" =~ ^(npx|npm|node)$ && ! -e "$run_cwd/node_modules" && ! -L "$run_cwd/node_modules" && -f "$run_cwd/package.json" && -f "$run_cwd/package-lock.json" ]] && python3 -c '
+import json, os, subprocess, sys
+worktree, cwd, base = sys.argv[1:]
+try:
+    rel = os.path.relpath(os.path.realpath(cwd), os.path.realpath(worktree))
+    if not base or rel == ".." or rel.startswith("../"):
+        sys.exit(1)
+    path = "package.json" if rel == "." else rel + "/package.json"
+    data = subprocess.check_output(["git", "-C", worktree, "show", base + ":" + path], stderr=subprocess.DEVNULL)
+    sys.exit(0 if json.loads(data).get("name") == "aads-dashboard" else 1)
+except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+    sys.exit(1)
+' "$dir" "$run_cwd" "$node_base"; then
+                node_args=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "${argv[@]}")
+                if [[ -f "$node_helper" ]]; then
+                    python3 "$node_helper" self-node "$run_cwd" "$dir" "$node_base" "$node_reason" "$lock_try" "$acquired" "$dir_ready" "$secs" "$node_args" "$is_tsc,$has_project" >"$out" 2>&1 || rc=$?
+                else
+                    : >"$dir_ready"
+                    printf '%s' '준비 도구 없음' >"$node_reason"
+                    rc=125
+                fi
+            else
             (
                 cd "$run_cwd" || exit 1
                 lane="${RUNNER_HEAVY_DIR:-/run/aads-runner-heavy}"
@@ -6355,12 +6382,24 @@ for path in paths:
                     timeout "$secs" "${run_argv[@]}" </dev/null
                 fi
             ) >"$out" 2>&1 || rc=$?
+            fi
+            [[ -f "$node_reason" ]] && break
             [[ -f "$dir_ready" && ! -f "$acquired" ]] || break
             lock_left=$(( lock_budget - (SECONDS - lock_start) ))
             (( lock_left > 0 )) || break
             sleep 1
         done
         lock_waited=$(( SECONDS - lock_start ))
+        if [[ -f "$node_reason" ]]; then
+            local reason
+            reason=$(<"$node_reason")
+            record_runner_event "$jid" "self_verify_unavailable" || true
+            SELF_VERIFY_BAD=1
+            summary+="[Runner self-verify] verdict=unavailable — node_modules 준비 불가: ${reason}(러너 환경 사유 — 작업자 결함 아님)"$'\n'
+            db_update "UPDATE pipeline_jobs SET review_feedback=COALESCE(review_feedback,'') || E'\n' || $(sql_escape "node_modules 준비 불가: ${reason}(러너 환경 사유 — 작업자 결함 아님)"), updated_at=NOW() WHERE job_id=$(sql_escape "$jid");"
+            rm -f "$out" "$acquired" "$dir_ready" "$executor_file" "$node_reason"
+            continue
+        fi
         if [[ ! -f "$dir_ready" ]]; then
             record_runner_event "$jid" "self_verify_skipped_bad_dir" || true
             SELF_VERIFY_BAD=1

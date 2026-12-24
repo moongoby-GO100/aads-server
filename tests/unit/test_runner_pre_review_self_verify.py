@@ -74,7 +74,7 @@ def test_rc_table(command, rc, expected):
 def gate(tmp_path, instruction, raw=False, **env):
     instruction = with_section(instruction, raw)
     (tmp_path / 'target').touch(exist_ok=True)
-    return run('pre_review_self_verify job session "$DIR" "$INST"; '
+    return run('pre_review_self_verify job session "$DIR" "$INST" "${BASE:-}"; '
                'printf "PREFIX:%s" "$SELF_VERIFY_PREFIX"',
                DIR=str(tmp_path), INST=instruction, RUNNER_HEAVY_DIR=str(tmp_path / 'lane'), **env)
 
@@ -942,3 +942,87 @@ def test_prose_before_backticked_command_emits_only_command(tmp_path):
     rows = result.stdout.splitlines()
     assert rows == ['command\tpytest tests/a.py']
     assert sum(row.startswith('trimmed_prose\t') for row in rows) == 0
+
+
+def test_node_preparation_unavailable_does_not_fail_job(tmp_path):
+    (tmp_path / 'package.json').write_text('{}')
+    (tmp_path / 'package-lock.json').write_text('{}')
+    helper = tmp_path / 'helper.py'
+    helper.write_text('import sys\nopen(sys.argv[5], "w").write("가짜 준비 실패")\n')
+    path = fake_base_git(tmp_path, '{"name":"aads-dashboard"}')
+    result = gate(tmp_path, 'npx vitest run', RUNNER_BUILD_VERIFY_PY=str(helper), PATH=path, BASE='base')
+    assert result.returncode == 0
+    assert 'self_verify_unavailable' in result.stdout
+    assert 'node_modules 준비 불가: 가짜 준비 실패(러너 환경 사유 — 작업자 결함 아님)' in result.stdout
+    assert 'self_verify_failed' not in result.stdout
+
+
+def fake_base_git(tmp_path, content, fail=False):
+    bin_dir = tmp_path / 'fake-bin'
+    bin_dir.mkdir()
+    git = bin_dir / 'git'
+    git.write_text('#!' + sys.executable + '\nimport sys\n'
+                   + ('sys.exit(1)\n' if fail else f'print({content!r})\n'))
+    git.chmod(0o755)
+    return f'{bin_dir}:{os.environ["PATH"]}'
+
+
+@pytest.mark.parametrize(('base_content', 'fail', 'current_name', 'called'), [
+    ('{"name":"aads-dashboard"}', False, 'go100-frontend', True),
+    ('{"name":"go100-frontend"}', False, 'aads-dashboard', False),
+    ('{}', False, 'aads-dashboard', False),
+    ('{"name":"aads-dashboard"}', True, 'aads-dashboard', False),
+])
+@pytest.mark.parametrize('command', ['npx tsc --noEmit', 'npx vitest run'])
+def test_node_preparation_only_for_base_dashboard(tmp_path, base_content, fail, current_name, called, command):
+    (tmp_path / 'package.json').write_text(json.dumps({'name': current_name}))
+    (tmp_path / 'package-lock.json').write_text('{}')
+    helper = tmp_path / 'helper.py'
+    marker = tmp_path / 'helper-called'
+    helper.write_text('import pathlib, sys\npathlib.Path(sys.argv[5]).write_text("helper called")\n'
+                      + f'pathlib.Path({str(marker)!r}).touch()\n')
+    path = fake_base_git(tmp_path, base_content, fail)
+    npx = tmp_path / 'fake-bin' / 'npx'
+    npx.write_text('#!/bin/sh\nexit 1\n')
+    npx.chmod(0o755)
+    cache = tmp_path / 'cache'
+    result = gate(tmp_path, command, RUNNER_BUILD_VERIFY_PY=str(helper), PATH=path,
+                  BASE='base', PIPELINE_SELF_VERIFY_NODE_MODULES_CACHE=str(cache))
+    assert result.returncode == (1 if not called and 'vitest' in command else 0), result.stderr
+    assert marker.exists() == called
+    assert not cache.exists()
+    if called:
+        assert 'node_modules 준비 불가: helper called' in result.stdout
+    elif 'tsc' in command:
+        assert 'self_verify_unavailable' in result.stdout
+        assert 'self_verify_failed' not in result.stdout
+    else:
+        assert 'self_verify_failed' in result.stdout
+        assert 'node_modules 준비 불가' not in result.stdout
+
+
+def test_node_preparation_without_base_uses_existing_path(tmp_path):
+    (tmp_path / 'package.json').write_text('{"name":"aads-dashboard"}')
+    (tmp_path / 'package-lock.json').write_text('{}')
+    helper = tmp_path / 'helper.py'
+    marker = tmp_path / 'helper-called'
+    helper.write_text(f'from pathlib import Path\nPath({str(marker)!r}).touch()\n')
+    path = fake_base_git(tmp_path, '{}', fail=True)
+    result = gate(tmp_path, 'npx tsc --noEmit', RUNNER_BUILD_VERIFY_PY=str(helper), PATH=path)
+    assert result.returncode == 0
+    assert 'self_verify_unavailable' in result.stdout
+    assert not marker.exists()
+
+
+def test_existing_node_modules_keeps_actual_import_failure(tmp_path):
+    (tmp_path / 'package.json').write_text('{}')
+    (tmp_path / 'package-lock.json').write_text('{}')
+    (tmp_path / 'node_modules').mkdir()
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    npx = bin_dir / 'npx'
+    npx.write_text('#!/bin/sh\necho ERR_MODULE_NOT_FOUND\nexit 1\n')
+    npx.chmod(0o755)
+    result = gate(tmp_path, 'npx vitest run', PATH=f'{bin_dir}:{os.environ["PATH"]}')
+    assert 'self_verify_failed' in result.stdout
+    assert (tmp_path / 'node_modules').is_dir()

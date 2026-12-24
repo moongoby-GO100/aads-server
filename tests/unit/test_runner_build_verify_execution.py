@@ -255,3 +255,177 @@ def test_signal_during_link_creation_removes_link(tmp_path, monkeypatch):
     assert run_direct(tmp_path, monkeypatch) == 128 + signal.SIGTERM
     assert not os.path.lexists(tmp_path / "node_modules")
     assert (source / "marker").read_text() == "unchanged"
+
+
+def test_self_node_cache_reuse_and_failures(tmp_path, monkeypatch):
+    import shutil
+    from collections import namedtuple
+    project = tmp_path / 'project'
+    project.mkdir()
+    package = b'{"dependencies":{"example":"1"}}'
+    lock = b'{"lockfileVersion":3}'
+    (project / 'package.json').write_bytes(package)
+    (project / 'package-lock.json').write_bytes(lock)
+    monkeypatch.setenv('PIPELINE_SELF_VERIFY_NODE_MODULES_CACHE', str(tmp_path / 'cache'))
+    monkeypatch.setenv('RUNNER_HEAVY_DIR', str(tmp_path / 'lane'))
+    disk = namedtuple('usage', 'total used free')
+    monkeypatch.setattr(rbv.shutil, 'disk_usage', lambda _: disk(40 * 1024**3, 0, 40 * 1024**3))
+    def check(args, **kwargs):
+        if args[0] == 'node':
+            return 'v20.1.0'
+        return lock if args[-1].endswith('package-lock.json') else package
+    monkeypatch.setattr(rbv.subprocess, 'check_output', check)
+    npm = tmp_path / 'npm'
+    npm.write_text('#!' + sys.executable + '\nimport os\nos.mkdir("node_modules")\n')
+    npm.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{tmp_path}:{os.environ["PATH"]}')
+    def run(command):
+        return rbv.self_node(str(project), str(project), 'base', str(tmp_path / 'reason'), 1,
+                             str(tmp_path / 'acquired'), str(tmp_path / 'ready'), 3,
+                             command, 0, 0)
+    assert run([sys.executable, '-c', 'import os; assert os.path.isdir("node_modules")']) == 0
+    assert not os.path.lexists(project / 'node_modules')
+    entries = [p for p in (tmp_path / 'cache').iterdir() if not p.name.startswith('.')]
+    assert len(entries) == 1 and (entries[0] / 'node_modules').is_dir()
+    npm.unlink()
+    assert run([sys.executable, '-c', 'raise SystemExit(1)']) == 1
+    assert not os.path.lexists(project / 'node_modules')
+    assert (entries[0] / 'node_modules').is_dir()
+    (project / 'package.json').write_text('{"dependencies":{"example":"2"}}')
+    assert run([sys.executable, '-c', 'raise SystemExit(99)']) == 125
+    assert '의존성 변경' in (tmp_path / 'reason').read_text()
+    assert not os.path.lexists(project / 'node_modules')
+
+
+def test_self_node_disk_and_install_failure(tmp_path, monkeypatch):
+    from collections import namedtuple
+    project = tmp_path / 'project'
+    project.mkdir()
+    (project / 'package.json').write_text('{}')
+    (project / 'package-lock.json').write_text('{}')
+    monkeypatch.setenv('PIPELINE_SELF_VERIFY_NODE_MODULES_CACHE', str(tmp_path / 'cache'))
+    monkeypatch.setattr(rbv.subprocess, 'check_output', lambda args, **kw: 'v20.0.0' if args[0] == 'node' else b'{}')
+    usage = namedtuple('usage', 'total used free')
+    monkeypatch.setattr(rbv.shutil, 'disk_usage', lambda _: usage(1, 0, 1))
+    def run():
+        return rbv.self_node(str(project), str(project), 'base', str(tmp_path / 'reason'), 1,
+                             str(tmp_path / 'acquired'), str(tmp_path / 'ready'), 1, ['unused'], 0, 0)
+    assert run() == 125
+    assert '20GB' in (tmp_path / 'reason').read_text()
+    monkeypatch.setattr(rbv.shutil, 'disk_usage', lambda _: usage(30 * 1024**3, 0, 30 * 1024**3))
+    npm = tmp_path / 'npm'
+    npm.write_text('#!' + sys.executable + '\nraise SystemExit(1)\n')
+    npm.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{tmp_path}:{os.environ["PATH"]}')
+    assert run() == 125
+    assert 'npm ci 실패' in (tmp_path / 'reason').read_text()
+    assert not list((tmp_path / 'cache').glob('.tmp-*'))
+
+
+def test_self_node_install_timeout_cleans_temporary_directory(tmp_path, monkeypatch):
+    from collections import namedtuple
+    project = tmp_path / 'project'
+    project.mkdir()
+    for name in ('package.json', 'package-lock.json'):
+        (project / name).write_text('{}')
+    monkeypatch.setenv('PIPELINE_SELF_VERIFY_NODE_MODULES_CACHE', str(tmp_path / 'cache'))
+    monkeypatch.setattr(rbv.subprocess, 'check_output', lambda args, **kw: 'v20.0.0' if args[0] == 'node' else b'{}')
+    usage = namedtuple('usage', 'total used free')
+    monkeypatch.setattr(rbv.shutil, 'disk_usage', lambda _: usage(30 * 1024**3, 0, 30 * 1024**3))
+    npm = tmp_path / 'npm'
+    npm.write_text('#!' + sys.executable + '\nimport time\ntime.sleep(30)\n')
+    npm.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{tmp_path}:{os.environ["PATH"]}')
+    popen = rbv.subprocess.Popen
+    def short_timeout(*args, **kwargs):
+        proc = popen(*args, **kwargs)
+        wait = proc.wait
+        proc.wait = lambda timeout=None: wait(timeout=.1 if timeout == 300 else timeout)
+        return proc
+    monkeypatch.setattr(rbv.subprocess, 'Popen', short_timeout)
+    rc = rbv.self_node(str(project), str(project), 'base', str(tmp_path / 'reason'), 1,
+                       str(tmp_path / 'acquired'), str(tmp_path / 'ready'), 1, ['unused'], 0, 0)
+    assert rc == 125
+    assert '시간 초과' in (tmp_path / 'reason').read_text()
+    assert not list((tmp_path / 'cache').glob('.tmp-*'))
+    assert not os.path.lexists(project / 'node_modules')
+
+
+def test_self_node_concurrent_install_and_signal_cleanup(tmp_path, monkeypatch):
+    import multiprocessing
+    from collections import namedtuple
+    projects = [tmp_path / 'p1', tmp_path / 'p2']
+    for project in projects:
+        project.mkdir()
+        for name in ('package.json', 'package-lock.json'):
+            (project / name).write_text('{}')
+    monkeypatch.setenv('PIPELINE_SELF_VERIFY_NODE_MODULES_CACHE', str(tmp_path / 'cache'))
+    monkeypatch.setenv('RUNNER_HEAVY_DIR', str(tmp_path / 'lane'))
+    monkeypatch.setattr(rbv.subprocess, 'check_output', lambda args, **kw: 'v20.0.0' if args[0] == 'node' else b'{}')
+    usage = namedtuple('usage', 'total used free')
+    monkeypatch.setattr(rbv.shutil, 'disk_usage', lambda _: usage(30 * 1024**3, 0, 30 * 1024**3))
+    npm = tmp_path / 'npm'
+    counter = tmp_path / 'installs'
+    npm.write_text('#!' + sys.executable + '\nimport os,time\n' +
+                   f'open({str(counter)!r}, "a").write("install\\n")\n' +
+                   'time.sleep(.3)\nos.mkdir("node_modules")\n')
+    npm.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{tmp_path}:{os.environ["PATH"]}')
+    ctx = multiprocessing.get_context('fork')
+    def worker(project, duration):
+        rc = rbv.self_node(str(project), str(project), 'base', str(project / 'reason'), 5,
+                           str(project / 'acquired'), str(project / 'ready'), 20,
+                           [sys.executable, '-c', f'import time; time.sleep({duration})'], 0, 0)
+        os._exit(rc)
+    processes = [ctx.Process(target=worker, args=(project, .1)) for project in projects]
+    for proc in processes:
+        proc.start()
+    for proc in processes:
+        proc.join(10)
+        assert proc.exitcode == 0
+    assert counter.read_text().splitlines() == ['install']
+    assert all(not os.path.lexists(p / 'node_modules') for p in projects)
+    proc = ctx.Process(target=worker, args=(projects[0], 15))
+    proc.start()
+    deadline = time.monotonic() + 5
+    while not (projects[0] / 'node_modules').is_symlink() and time.monotonic() < deadline:
+        time.sleep(.02)
+    assert (projects[0] / 'node_modules').is_symlink()
+    proc.terminate()
+    proc.join(5)
+    assert proc.exitcode == 143
+    assert not os.path.lexists(projects[0] / 'node_modules')
+    assert len([p for p in (tmp_path / 'cache').iterdir() if not p.name.startswith('.')]) == 1
+
+
+def test_self_node_pruning_preserves_in_use_cache(tmp_path, monkeypatch):
+    import hashlib
+    from collections import namedtuple
+    project = tmp_path / 'project'
+    project.mkdir()
+    for name in ('package.json', 'package-lock.json'):
+        (project / name).write_text('{}')
+    cache = tmp_path / 'cache'
+    cache.mkdir()
+    active_key = 'a' * 64 + '-20'
+    other_key = 'b' * 64 + '-20'
+    for index, key in enumerate((active_key, other_key)):
+        (cache / key / 'node_modules').mkdir(parents=True)
+        os.utime(cache / key, (index + 1, index + 1))
+    monkeypatch.setenv('PIPELINE_SELF_VERIFY_NODE_MODULES_CACHE', str(cache))
+    monkeypatch.setenv('RUNNER_HEAVY_DIR', str(tmp_path / 'lane'))
+    monkeypatch.setattr(rbv.subprocess, 'check_output', lambda args, **kw: 'v20.0.0' if args[0] == 'node' else b'{}')
+    usage = namedtuple('usage', 'total used free')
+    monkeypatch.setattr(rbv.shutil, 'disk_usage', lambda _: usage(30 * 1024**3, 0, 30 * 1024**3))
+    npm = tmp_path / 'npm'
+    npm.write_text('#!' + sys.executable + '\nimport os\nos.mkdir("node_modules")\n')
+    npm.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{tmp_path}:{os.environ["PATH"]}')
+    with (cache / ('.' + active_key + '.lock')).open('a') as active:
+        fcntl.flock(active, fcntl.LOCK_SH)
+        rc = rbv.self_node(str(project), str(project), 'base', str(tmp_path / 'reason'), 1,
+                           str(tmp_path / 'acquired'), str(tmp_path / 'ready'), 2,
+                           [sys.executable, '-c', 'pass'], 0, 0)
+    assert rc == 0
+    assert (cache / active_key / 'node_modules').is_dir()
+    assert (cache / (hashlib.sha256(b'{}').hexdigest() + '-20') / 'node_modules').is_dir()
