@@ -556,6 +556,7 @@ class BrowserRecipeExecutor:
             browser_session_id=self.browser_session_id,
             # Lane chooses runtime; work key chooses the same page as browser tools.
             browser_work_key=self.browser_work_key,
+            tenant_id=str(self._tenant_id or ""),
             url=str(payload.get("url") or "about:blank"),
             prefer_headless=route["runtime"] == "browser_agent",
             browser_lane="pc" if route["runtime"] == "pc_agent" else "server",

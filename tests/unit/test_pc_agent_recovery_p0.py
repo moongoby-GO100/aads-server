@@ -62,15 +62,17 @@ def test_event_metadata_dict_accepts_jsonb_dict_or_string(raw, expected) -> None
 
 
 @pytest.mark.asyncio
-async def test_work_session_failure_uses_explicit_headless_fallback(monkeypatch) -> None:
-    headless_context = object()
+async def test_work_session_failure_never_uses_headless_fallback(monkeypatch) -> None:
+    headless_calls = []
 
     class FakeService:
+        sessions = SimpleNamespace(find_by_work_key=lambda key: None)
+
         async def ensure_work_session(self, **_kwargs):
             raise RuntimeError("PC_AGENT_OFFLINE")
 
         async def _headless_fallback_context(self):
-            return headless_context
+            headless_calls.append(True)
 
     monkeypatch.setattr(aads_adapter, "get_browser_bridge_service", FakeService)
 
@@ -80,8 +82,9 @@ async def test_work_session_failure_uses_explicit_headless_fallback(monkeypatch)
         browser_lane="pc",
     )
 
-    assert context is headless_context
-    assert error is None
+    assert context is None
+    assert "PC_AGENT_OFFLINE" in error
+    assert headless_calls == []
 
 
 @pytest.mark.asyncio
@@ -117,12 +120,14 @@ async def test_explicit_browser_context_identifiers_keep_bridge_routing(monkeypa
     calls: list[dict[str, object]] = []
 
     class FakeService:
+        sessions = SimpleNamespace(get=lambda sid: None, find_by_work_key=lambda key: None, touch=lambda session: None)
+
         async def acquire_playwright_context(self, **kwargs):
             calls.append(kwargs)
             return object(), None
 
         async def ensure_work_session(self, **_kwargs):
-            return SimpleNamespace(session_id="bb-work")
+            return SimpleNamespace(session_id="bb-work", endpoint=SimpleNamespace(metadata={}))
 
     monkeypatch.setattr(aads_adapter, "get_browser_bridge_service", FakeService)
 
@@ -130,11 +135,18 @@ async def test_explicit_browser_context_identifiers_keep_bridge_routing(monkeypa
         browser_session_id="bb-explicit",
         prefer_headless=True,
     )
-    work_context, work_error = await aads_adapter.acquire_browser_context(
-        browser_work_key="explicit-work",
-        prefer_headless=True,
-        browser_lane="pc",
-    )
+    from app.services.tool_executor import current_chat_session_id
+
+    token = current_chat_session_id.set("chat-pc")
+    try:
+        work_context, work_error = await aads_adapter.acquire_browser_context(
+            browser_work_key="explicit-work",
+            prefer_headless=True,
+            browser_lane="pc",
+            tenant_id="tenant-pc",
+        )
+    finally:
+        current_chat_session_id.reset(token)
 
     assert session_context is not None
     assert session_error is None
@@ -144,6 +156,7 @@ async def test_explicit_browser_context_identifiers_keep_bridge_routing(monkeypa
 
 
 def test_offline_local_agent_session_is_not_reused(monkeypatch) -> None:
+    monkeypatch.setattr(BrowserBridgeService, "_active_api_ports", lambda: [])
     session = BrowserBridgeSession(
         session_id="bb-offline",
         label="offline PC",

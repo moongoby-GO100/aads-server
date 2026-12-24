@@ -3615,6 +3615,7 @@ async def _acquire_pw_context(
     url: str = "about:blank",
     prefer_headless: bool = True,
     browser_lane: str = "",
+    tenant_id: str = "",
 ) -> Tuple[Any, Optional[str]]:
     """Playwright 컨텍스트 싱글턴 취득. 실패 시 (None, 에러메시지).
 
@@ -3624,6 +3625,14 @@ async def _acquire_pw_context(
     (정책: "일반 사이트는 서버 Playwright 1순위, PC Agent는 로컬 PC 필수 작업만").
     """
     from app.browser_bridge.aads_adapter import acquire_browser_context
+    from app.browser_bridge.aads_adapter import normalize_browser_lane
+
+    # Some ToolExecutor read-only methods forward only the bound chat, even in MCP.
+    if not tenant_id and (browser_session_id or normalize_browser_lane(browser_lane) == "pc"):
+        from app.services.tool_executor import current_chat_session_id, resolve_bound_tenant_id
+
+        if current_chat_session_id.get(""):
+            tenant_id = await resolve_bound_tenant_id()
 
     return await acquire_browser_context(
         browser_session_id=browser_session_id or None,
@@ -3631,6 +3640,7 @@ async def _acquire_pw_context(
         url=url or "about:blank",
         prefer_headless=prefer_headless,
         browser_lane=browser_lane or "server",
+        tenant_id=tenant_id,
     )
 
 
@@ -3644,8 +3654,7 @@ def _pc_agent_deadline(fn: Callable[..., Any]) -> Callable[..., Any]:
 
         arguments = sig.bind_partial(*args, **kwargs).arguments
         uses_pc = bool(arguments.get("browser_session_id")) or (
-            bool(arguments.get("browser_work_key"))
-            and normalize_browser_lane(arguments.get("browser_lane")) == "pc"
+            normalize_browser_lane(arguments.get("browser_lane")) == "pc"
         )
         if not uses_pc:
             return await fn(*args, **kwargs)
@@ -4123,7 +4132,9 @@ async def tool_browser_navigate(
     blocked = _browser_domain_ok(url)
     if blocked:
         return blocked
-    ctx, err = await _acquire_pw_context(browser_session_id, browser_work_key, url, browser_lane=browser_lane)
+    ctx, err = await _acquire_pw_context(
+        browser_session_id, browser_work_key, url, browser_lane=browser_lane, tenant_id=tenant_id,
+    )
     if err:
         return err
     try:
@@ -4284,7 +4295,7 @@ async def tool_browser_connect(
                 work_key=work_key or "",
             )
             from app.browser_bridge.aads_adapter import claim_bridge_session
-            error = claim_bridge_session(session, tenant_id=tenant_id, issue=True)
+            error = claim_bridge_session(session, tenant_id=tenant_id, issue=True, registry=service.sessions)
             if error:
                 return f"[ERROR] {error}"
             endpoint = session.endpoint.public_dict()
@@ -4351,7 +4362,7 @@ async def tool_browser_connect(
                 preferred_port=preferred_port,
             )
             from app.browser_bridge.aads_adapter import claim_bridge_session
-            error = claim_bridge_session(session, tenant_id=tenant_id, issue=True)
+            error = claim_bridge_session(session, tenant_id=tenant_id, issue=True, registry=service.sessions)
             if error:
                 return f"[ERROR] {error}"
             endpoint = session.endpoint.public_dict()
@@ -4617,9 +4628,13 @@ async def _read_server_snapshot(page: Any) -> str:
 
 
 @_pc_agent_deadline
-async def tool_browser_snapshot(browser_session_id: str = "", browser_work_key: str = "", browser_lane: str = "") -> str:
+async def tool_browser_snapshot(
+    browser_session_id: str = "", browser_work_key: str = "", browser_lane: str = "", tenant_id: str = "",
+) -> str:
     """현재 페이지를 텍스트로 관측. PC 레인은 href+본문+컨트롤 상태, 서버 레인은 ARIA 스냅샷(비밀번호 값은 [filled]/[empty])."""
-    ctx, err = await _acquire_pw_context(browser_session_id, browser_work_key, browser_lane=browser_lane)
+    ctx, err = await _acquire_pw_context(
+        browser_session_id, browser_work_key, browser_lane=browser_lane, tenant_id=tenant_id,
+    )
     if err:
         return err
     try:
@@ -4654,7 +4669,9 @@ async def tool_browser_screenshot(
     browser_session_id: str = "", browser_work_key: str = "", browser_lane: str = "", tenant_id: str = "",
 ) -> str:
     """현재 페이지 PNG 스크린샷을 접근 통제 아티팩트로 저장하고 참조만 반환 (base64 본문 없음, 새로 탐색하지 않음)."""
-    ctx, err = await _acquire_pw_context(browser_session_id, browser_work_key, browser_lane=browser_lane)
+    ctx, err = await _acquire_pw_context(
+        browser_session_id, browser_work_key, browser_lane=browser_lane, tenant_id=tenant_id,
+    )
     if err:
         return err
     try:
@@ -4716,6 +4733,7 @@ async def tool_capture_screenshot(
         url,
         prefer_headless=not bool(browser_session_id or (capture_work_key and pc_lane)),
         browser_lane=browser_lane,
+        tenant_id=tenant_id,
     )
     if err:
         return err
@@ -5145,7 +5163,9 @@ async def tool_browser_click(
         except (TypeError, ValueError):
             return "[ERROR] 클릭 실패 (INVALID_NTH): nth 는 정수여야 합니다"
     strict_value = strict not in (False, "false", "False", 0, "0")
-    ctx, err = await _acquire_pw_context(browser_session_id, browser_work_key, browser_lane=browser_lane)
+    ctx, err = await _acquire_pw_context(
+        browser_session_id, browser_work_key, browser_lane=browser_lane, tenant_id=tenant_id,
+    )
     if err:
         return err
     try:
@@ -5393,7 +5413,9 @@ async def tool_browser_fill(
     credential_id: str = "",
 ) -> str:
     """입력 필드에 텍스트 채우기. value 가 {{vault:password}}/{{vault:username}} 이면 Vault 값으로 채운다."""
-    ctx, err = await _acquire_pw_context(browser_session_id, browser_work_key, browser_lane=browser_lane)
+    ctx, err = await _acquire_pw_context(
+        browser_session_id, browser_work_key, browser_lane=browser_lane, tenant_id=tenant_id,
+    )
     if err:
         return err
     secret = ""
@@ -5507,7 +5529,9 @@ async def tool_browser_press_key(
     """키 입력."""
     if not key:
         return "[ERROR] key 필수"
-    ctx, err = await _acquire_pw_context(browser_session_id, browser_work_key, browser_lane=browser_lane)
+    ctx, err = await _acquire_pw_context(
+        browser_session_id, browser_work_key, browser_lane=browser_lane, tenant_id=tenant_id,
+    )
     if err:
         return err
     try:
@@ -5545,11 +5569,14 @@ async def tool_browser_select_option(
     browser_session_id: str = "",
     browser_work_key: str = "",
     browser_lane: str = "",
+    tenant_id: str = "",
 ) -> str:
     """select 옵션 선택."""
     if not selector:
         return "[ERROR] selector 필수"
-    ctx, err = await _acquire_pw_context(browser_session_id, browser_work_key, browser_lane=browser_lane)
+    ctx, err = await _acquire_pw_context(
+        browser_session_id, browser_work_key, browser_lane=browser_lane, tenant_id=tenant_id,
+    )
     if err:
         return err
     try:
@@ -5567,11 +5594,14 @@ async def tool_browser_check(
     browser_session_id: str = "",
     browser_work_key: str = "",
     browser_lane: str = "",
+    tenant_id: str = "",
 ) -> str:
     """체크박스/라디오 상태 설정."""
     if not selector:
         return "[ERROR] selector 필수"
-    ctx, err = await _acquire_pw_context(browser_session_id, browser_work_key, browser_lane=browser_lane)
+    ctx, err = await _acquire_pw_context(
+        browser_session_id, browser_work_key, browser_lane=browser_lane, tenant_id=tenant_id,
+    )
     if err:
         return err
     try:
@@ -5594,6 +5624,7 @@ async def tool_browser_upload_file(
     browser_session_id: str = "",
     browser_work_key: str = "",
     browser_lane: str = "",
+    tenant_id: str = "",
 ) -> str:
     """file input에 파일 지정."""
     if not selector:
@@ -5601,7 +5632,9 @@ async def tool_browser_upload_file(
     paths = _browser_file_paths(file_paths, file_path)
     if not paths:
         return "[ERROR] file_path 또는 file_paths 필수"
-    ctx, err = await _acquire_pw_context(browser_session_id, browser_work_key, browser_lane=browser_lane)
+    ctx, err = await _acquire_pw_context(
+        browser_session_id, browser_work_key, browser_lane=browser_lane, tenant_id=tenant_id,
+    )
     if err:
         return err
     try:
@@ -5620,11 +5653,14 @@ async def tool_browser_download(
     browser_session_id: str = "",
     browser_work_key: str = "",
     browser_lane: str = "",
+    tenant_id: str = "",
 ) -> str:
     """다운로드를 유발하는 요소 클릭 후 파일 저장."""
     if not selector:
         return "[ERROR] selector 필수"
-    ctx, err = await _acquire_pw_context(browser_session_id, browser_work_key, browser_lane=browser_lane)
+    ctx, err = await _acquire_pw_context(
+        browser_session_id, browser_work_key, browser_lane=browser_lane, tenant_id=tenant_id,
+    )
     if err:
         return err
     try:
@@ -5651,9 +5687,13 @@ async def tool_browser_download(
 
 
 @_pc_agent_deadline
-async def tool_browser_tab_list(browser_session_id: str = "", browser_work_key: str = "", browser_lane: str = "") -> str:
+async def tool_browser_tab_list(
+    browser_session_id: str = "", browser_work_key: str = "", browser_lane: str = "", tenant_id: str = "",
+) -> str:
     """열린 탭 목록 반환."""
-    ctx, err = await _acquire_pw_context(browser_session_id, browser_work_key, browser_lane=browser_lane)
+    ctx, err = await _acquire_pw_context(
+        browser_session_id, browser_work_key, browser_lane=browser_lane, tenant_id=tenant_id,
+    )
     if err:
         return err
     try:
@@ -6511,6 +6551,7 @@ async def tool_credential_test_login(
                         browser_work_key=work_key if not browser_session_id else None,
                         url=agent_cred["origin"],
                         browser_lane="pc",
+                        tenant_id=tenant_id,
                     ),
                     timeout=_AGENT_VAULT_BROWSER_TEST_TIMEOUT_SECONDS,
                 )
@@ -6618,7 +6659,7 @@ async def tool_credential_test_login(
                     "prefer_headless": True,
                 }
             ctx, err = await asyncio.wait_for(
-                acquire_browser_context(url=cred["login_url"], **acquire_kwargs),
+                acquire_browser_context(url=cred["login_url"], tenant_id=tenant_id, **acquire_kwargs),
                 timeout=e2e_timeout,
             )
             if err:
@@ -7083,6 +7124,7 @@ async def execute_tool(name: str, params: Dict[str, Any], dsn: str, chat_session
             browser_session_id=params.get("browser_session_id", ""),
             browser_work_key=params.get("browser_work_key", ""),
             browser_lane=str(params.get("browser_lane") or ""),
+            tenant_id=str(params.get("tenant_id") or ""),
         )
     elif name == "browser_screenshot":
         return await tool_browser_screenshot(
@@ -7128,6 +7170,7 @@ async def execute_tool(name: str, params: Dict[str, Any], dsn: str, chat_session
             browser_session_id=params.get("browser_session_id", ""),
             browser_work_key=params.get("browser_work_key", ""),
             browser_lane=str(params.get("browser_lane") or ""),
+            tenant_id=str(params.get("tenant_id") or ""),
         )
     elif name == "browser_check":
         return await tool_browser_check(
@@ -7136,6 +7179,7 @@ async def execute_tool(name: str, params: Dict[str, Any], dsn: str, chat_session
             browser_session_id=params.get("browser_session_id", ""),
             browser_work_key=params.get("browser_work_key", ""),
             browser_lane=str(params.get("browser_lane") or ""),
+            tenant_id=str(params.get("tenant_id") or ""),
         )
     elif name == "browser_upload_file":
         return await tool_browser_upload_file(
@@ -7145,6 +7189,7 @@ async def execute_tool(name: str, params: Dict[str, Any], dsn: str, chat_session
             browser_session_id=params.get("browser_session_id", ""),
             browser_work_key=params.get("browser_work_key", ""),
             browser_lane=str(params.get("browser_lane") or ""),
+            tenant_id=str(params.get("tenant_id") or ""),
         )
     elif name == "browser_download":
         return await tool_browser_download(
@@ -7154,12 +7199,14 @@ async def execute_tool(name: str, params: Dict[str, Any], dsn: str, chat_session
             browser_session_id=params.get("browser_session_id", ""),
             browser_work_key=params.get("browser_work_key", ""),
             browser_lane=str(params.get("browser_lane") or ""),
+            tenant_id=str(params.get("tenant_id") or ""),
         )
     elif name == "browser_tab_list":
         return await tool_browser_tab_list(
             browser_session_id=params.get("browser_session_id", ""),
             browser_work_key=params.get("browser_work_key", ""),
             browser_lane=str(params.get("browser_lane") or ""),
+            tenant_id=str(params.get("tenant_id") or ""),
         )
     elif name == "browser_clear_site_session":
         return await tool_browser_clear_site_session(

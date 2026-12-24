@@ -706,7 +706,7 @@ async def run_financial_recipe(
             ledger,
         )
         executor = forbid_step_reexecution(orch.BrowserRecipeExecutor(
-            browser_session_id=browser_session_id, browser_work_key=browser_work_key))
+            browser_session_id=browser_session_id, browser_work_key=browser_work_key, tenant_id=tenant_id))
         step_executor = ShinhanStageExecutor(orch.GenericVerificationExecutor(executor, recipe), ledger)
         return await orch.play_recipe(
             recipe,

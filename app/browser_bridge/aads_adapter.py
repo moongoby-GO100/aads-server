@@ -8,8 +8,9 @@ import os
 import re
 from typing import Any, Optional
 
-from .pc_agent_budget import begin_call_budget, end_call_budget
-from .service import get_browser_bridge_service, headless_work_context_ttl_seconds
+from .pc_agent_budget import begin_call_budget, current_call_budget, end_call_budget, ensure_open
+from .registry import SessionRegistry
+from .service import get_browser_bridge_service, headless_work_context_ttl_seconds, normalize_work_key
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +23,7 @@ _HEADLESS_LAUNCH_TIMEOUT_SECONDS = float(
 
 
 def claim_bridge_session(session: Any, *, tenant_id: str = "", session_id: str = "",
-                         issue: bool = False) -> str:
+                         issue: bool = False, registry: SessionRegistry | None = None) -> str:
     """Bind only freshly acquired sessions; selecting cannot manufacture ownership."""
     from app.services.browser_login_autosave import _bound_context
     from app.services.tool_executor import current_tenant_id
@@ -33,16 +34,16 @@ def claim_bridge_session(session: Any, *, tenant_id: str = "", session_id: str =
         return "" if owner == [tenant_id, session_id] else "bridge_session_owner_mismatch"
     if not issue or not tenant_id or not session_id:
         return "bridge_session_owner_unverified"
-    session.endpoint.metadata = dict(session.endpoint.metadata or {},
-                                     aads_input_owner=[tenant_id, session_id])
+    previous = session.endpoint.metadata
+    session.endpoint.metadata = dict(previous or {}, aads_input_owner=[tenant_id, session_id])
+    if registry is not None:
+        try:
+            registry.touch(session)
+        except Exception:
+            session.endpoint.metadata = previous
+            logger.exception("bridge_session_owner_save_failed")
+            return "bridge_session_owner_save_failed"
     return ""
-
-
-async def _headless_context_with_timeout(service: Any) -> Any:
-    return await asyncio.wait_for(
-        service._headless_fallback_context(),
-        timeout=_HEADLESS_LAUNCH_TIMEOUT_SECONDS,
-    )
 
 
 def server_lane_scope_key(browser_work_key: str | None = None) -> str:
@@ -126,6 +127,7 @@ async def run_with_pc_agent_deadline(awaitable: Any, stage: str = "") -> Any:
         )
         return pc_agent_timeout_message(stage)
     finally:
+        budget.cancel()
         cancel_timer.cancel()
         end_call_budget(token)
 
@@ -135,54 +137,54 @@ async def _acquire_pc_context(
     browser_session_id: str | None,
     browser_work_key: str | None,
     url: str,
+    tenant_id: str = "",
 ) -> tuple[Any, Optional[str]]:
     budget = PC_AGENT_BROWSER_TOTAL_TIMEOUT_SECONDS
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + budget
 
     async def _acquire() -> tuple[Any, Optional[str]]:
         session_id = browser_session_id
-        if browser_work_key and not session_id:
-            try:
-                session = await service.ensure_work_session(
-                    work_key=browser_work_key,
-                    url=url or "about:blank",
-                    queue_wait_timeout_seconds=min(20.0, budget / 3),
-                    command_timeout_seconds=max(10.0, budget / 2),
-                )
-            except Exception as exc:
-                logger.warning(
-                    "browser_work_session_unavailable_headless_fallback "
-                    "work_key=%s error=%s",
-                    browser_work_key,
-                    exc,
-                )
-                # An unavailable LOCAL_AGENT must not make browser-only work fail
-                # outright. Use a fresh server-side headless context explicitly;
-                # session_id=None could otherwise select a stale active session.
-                try:
-                    return await _headless_context_with_timeout(service), None
-                except asyncio.TimeoutError:
-                    return None, (
-                        f"[브라우저 업무 세션 확보 실패] {exc}; "
-                        f"headless fallback도 {_HEADLESS_LAUNCH_TIMEOUT_SECONDS:.0f}s 안에 "
-                        "끝나지 않았습니다"
-                    )
-                except Exception as fallback_exc:
-                    return None, (
-                        f"[브라우저 업무 세션 확보 실패] {exc}; "
-                        f"headless fallback 실패: {fallback_exc}"
-                    )
-            error = claim_bridge_session(session, issue=True)
-            if error == "bridge_session_owner_mismatch":
+        if not session_id and not browser_work_key:
+            return None, "pc_browser_session_or_work_key_required"
+        # Check ownership before selecting a pinned session or retiring a stale one.
+        registry = getattr(service, "sessions", None)
+        if session_id:
+            existing = registry.get(session_id) if registry is not None else None
+        else:
+            existing = registry.find_by_work_key(normalize_work_key(browser_work_key))
+        if existing and (existing.endpoint.metadata or {}).get("aads_input_owner"):
+            error = claim_bridge_session(existing, tenant_id=tenant_id)
+            if error:
+                return None, error
+        if not session_id:
+            session = await service.ensure_work_session(
+                work_key=browser_work_key,
+                url=url or "about:blank",
+                queue_wait_timeout_seconds=min(20.0, budget / 3),
+                command_timeout_seconds=max(10.0, budget / 2),
+            )
+            ensure_open("browser_launch")
+            error = claim_bridge_session(session, tenant_id=tenant_id, issue=True, registry=registry)
+            if error:
                 return None, error
             session_id = session.session_id
-        return await service.acquire_playwright_context(session_id=session_id or None)
+        if not session_id:
+            return None, "bridge_session_owner_unverified"
+        return await service.acquire_playwright_context(session_id=session_id)
 
+    # Recipe calls can enter here directly, outside the chat tool deadline wrapper.
+    local_budget = None
+    if current_call_budget() is None:
+        local_budget, token = begin_call_budget(budget, "acquire")
     try:
-        return await asyncio.wait_for(_acquire(), timeout=max(1.0, deadline - loop.time()))
+        return await asyncio.wait_for(_acquire(), timeout=budget)
     except asyncio.TimeoutError:
         return None, pc_agent_timeout_message("acquire")
+    except Exception as exc:
+        return None, f"[브라우저 업무 세션 확보 실패] {exc}"
+    finally:
+        if local_budget is not None:
+            local_budget.cancel()
+            end_call_budget(token)
 
 
 async def acquire_browser_context(
@@ -191,6 +193,7 @@ async def acquire_browser_context(
     url: str = "about:blank",
     prefer_headless: bool = False,
     browser_lane: str | None = "server",
+    tenant_id: str = "",
 ) -> tuple[Any, Optional[str]]:
     """브라우저 컨텍스트 확보.
 
@@ -200,10 +203,8 @@ async def acquire_browser_context(
     """
     service = get_browser_bridge_service()
     lane = normalize_browser_lane(browser_lane)
-    if browser_session_id:
-        return await _acquire_pc_context(service, browser_session_id, None, url)
-    if browser_work_key and lane == "pc":
-        return await _acquire_pc_context(service, None, browser_work_key, url)
+    if browser_session_id or lane == "pc":
+        return await _acquire_pc_context(service, browser_session_id, browser_work_key, url, tenant_id)
     # A URL-only capture is independent server work.  Do not let an unrelated
     # active LOCAL_AGENT/CDP session become its implicit execution target.
     if browser_work_key or prefer_headless:

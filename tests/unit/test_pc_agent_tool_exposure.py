@@ -333,6 +333,11 @@ async def test_apply_aads_e2e_url_injects_token_and_preserves_fragment() -> None
 async def test_agent_vault_login_uses_generic_form_and_marks_used(monkeypatch: pytest.MonkeyPatch) -> None:
     marked: dict[str, object] = {}
 
+    async def unavailable_token(*args, **kwargs):
+        return False
+
+    monkeypatch.setattr(ceo_chat_tools, "_inject_agent_vault_api_login_token", unavailable_token)
+
     async def fake_mark_agent_credential_used(**kwargs):  # noqa: ANN003
         marked.update(kwargs)
         return True
@@ -478,6 +483,7 @@ async def test_capture_screenshot_headless_only_without_explicit_bridge_identifi
         url="about:blank",
         prefer_headless=False,
         browser_lane="",
+        tenant_id="",
     ):
         calls.append(
             {
@@ -485,6 +491,7 @@ async def test_capture_screenshot_headless_only_without_explicit_bridge_identifi
                 "browser_work_key": browser_work_key,
                 "url": url,
                 "prefer_headless": prefer_headless,
+                "tenant_id": tenant_id,
             }
         )
         return _FakeContext(), None
@@ -526,6 +533,7 @@ async def test_capture_screenshot_headless_only_without_explicit_bridge_identifi
     # work_key 단독은 서버 Playwright(headless), session_id 또는 lane=pc 만 PC 경로.
     assert [call["prefer_headless"] for call in calls] == [True, True, False, True, False]
     assert calls[1]["browser_work_key"] == ""
+    assert calls[1]["tenant_id"] == "tenant-1"
     assert calls[2]["browser_session_id"] == "bb-explicit"
     assert calls[3]["browser_work_key"] == "work-explicit"
     assert calls[4]["browser_work_key"] == "work-pc"

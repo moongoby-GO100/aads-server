@@ -1,5 +1,5 @@
 {
-  "version": "1.0.80",
+  "version": "1.0.81",
   "files": [
     "CHANGELOG",
     "RELEASE.md",
@@ -49,5 +49,5 @@
     "tray.py",
     "updater.py"
   ],
-  "sha256": "eba5edf45261e12eacdb5bdc4d0ec5a303c2b023656b589152c2adcaf336a5d3"
+  "sha256": "2702e73fcb112bdabd43c805677f041f06603aaa3632cac6bbb9b75cce5b5672"
 }

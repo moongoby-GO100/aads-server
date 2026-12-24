@@ -29,6 +29,7 @@ class _FakeService:
     """acquire_browser_context가 실제로 건드리는 메서드만 흉내낸다."""
 
     def __init__(self) -> None:
+        self.sessions = SimpleNamespace(get=lambda sid: None, find_by_work_key=lambda key: None, touch=lambda session: None)
         self.headless_calls = 0
         self.playwright_context_calls: list[str | None] = []
         self.ensure_work_session_calls: list[str] = []
@@ -186,9 +187,15 @@ async def test_same_work_key_reuses_same_server_context(fake_service) -> None:
 
 @pytest.mark.asyncio
 async def test_lane_pc_with_work_key_routes_to_pc_agent(fake_service) -> None:
-    ctx, err = await aads_adapter.acquire_browser_context(
-        browser_work_key="wk-pc", browser_lane="pc", prefer_headless=True
-    )
+    from app.services.tool_executor import current_chat_session_id
+
+    token = current_chat_session_id.set("chat-pc")
+    try:
+        ctx, err = await aads_adapter.acquire_browser_context(
+            browser_work_key="wk-pc", browser_lane="pc", prefer_headless=True, tenant_id="tenant-pc"
+        )
+    finally:
+        current_chat_session_id.reset(token)
 
     assert err is None
     assert isinstance(ctx, _FakeSessionContext)
@@ -286,7 +293,7 @@ async def test_server_lane_tool_call_is_not_wrapped_by_pc_deadline(monkeypatch) 
 
 
 @pytest.mark.asyncio
-async def test_headless_work_context_is_isolated_per_key_and_reused() -> None:
+async def test_headless_work_context_is_isolated_per_key_and_reused(monkeypatch) -> None:
     from app.browser_bridge.service import BrowserBridgeService
 
     class _Ctx:
@@ -310,6 +317,10 @@ async def test_headless_work_context_is_isolated_per_key_and_reused() -> None:
 
     service = BrowserBridgeService()
     browser = _Browser()
+    async def fake_playwright():
+        return SimpleNamespace()
+
+    monkeypatch.setattr(service, "_ensure_playwright", fake_playwright)
     service._headless_browser = browser
     service._headless_context = _Ctx()
 

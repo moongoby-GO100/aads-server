@@ -156,6 +156,7 @@ async def test_browser_close_session_refuses_unmanaged_user_profile(monkeypatch)
 @pytest.mark.asyncio
 async def test_browser_launch_navigates_existing_work_key_session(monkeypatch):
     CDPSessionManager._sessions.clear()
+    monkeypatch.setattr("browser_auto._running_profile", lambda profile: (9444, 1234))
     CDPSessionManager.register(
         "yeoljeong-delivery-coupangeats-biz-junghwa-test",
         9444,
@@ -242,6 +243,7 @@ async def test_bank_work_key_port_accepts_requested_bank_target(monkeypatch):
 @pytest.mark.asyncio
 async def test_browser_launch_registers_ownerless_matching_bank_port(monkeypatch):
     CDPSessionManager._sessions.clear()
+    monkeypatch.setattr("browser_auto._running_profile", lambda profile: (9222, 4321))
 
     async def fake_probe(port):
         if port == 9222:
@@ -273,6 +275,7 @@ async def test_browser_launch_registers_ownerless_matching_bank_port(monkeypatch
             "work_key": "yeoljeong-bank-shinhan-individual-abc",
             "url": "https://bank.shinhan.com/rib/easy/index.jsp",
             "isolated_profile": True,
+            "isolation_id": "yeoljeong-bank-shinhan-individual-abc",
         }
     )
 

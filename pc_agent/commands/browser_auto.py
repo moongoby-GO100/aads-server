@@ -372,7 +372,9 @@ async def _probe_cdp_version(port: int) -> Dict[str, Any] | None:
         payload = await _http_get_json(port, "/json/version", timeout=1.5)
         if isinstance(payload, dict) and payload.get("webSocketDebuggerUrl"):
             return payload
-    except Exception:
+    except Exception as exc:
+        if isinstance(exc, PermissionError) or isinstance(getattr(exc, "reason", None), PermissionError):
+            raise CDPCommandError("CDP_PROFILE_UNVERIFIED", "CDP port access denied") from exc
         return None
     return None
 
@@ -386,12 +388,12 @@ async def _list_cdp_targets(port: int) -> list[dict[str, Any]]:
 
 async def _is_port_open(port: int) -> bool:
     try:
-        reader, writer = await asyncio.open_connection(CDP_HOST, port)
-        writer.close()
-        await writer.wait_closed()
-        return True
-    except Exception:
+        _, writer = await asyncio.open_connection(CDP_HOST, port)
+    except ConnectionRefusedError:
         return False
+    writer.close()
+    await writer.wait_closed()
+    return True
 
 
 def _find_free_port() -> int:
@@ -2415,7 +2417,10 @@ async def browser_health(params: Dict[str, Any]) -> Dict[str, Any]:
         CDPCommandGuardManager.force_release(guard_key)
         guard_released = True
 
-    version = await _probe_cdp_version(port)
+    try:
+        version = await _probe_cdp_version(port)
+    except CDPCommandError as exc:
+        return {"status": "error", "data": {"error_code": exc.code, "error": str(exc), "port": port}}
     if version is None:
         if do_cleanup and session:
             CDPSessionManager.release(work_key)
@@ -2679,10 +2684,160 @@ async def browser_close_session(params: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-async def browser_launch(params: Dict[str, Any]) -> Dict[str, Any]:
-    """Chrome CDP 전용 세션 시작 (전용 프로필 + 동적 포트 충돌 회피)."""
+def _profile_path(path: str) -> str:
+    return os.path.normcase(os.path.realpath(path))
+
+
+def _running_profile(profile_dir: str) -> tuple[int, int] | None:
+    """Find the browser process and prove that it owns the local CDP listener."""
+    import psutil
+
+    match = None
+    expected = _profile_path(profile_dir)
+    for proc in psutil.process_iter(["name"]):
+        name = proc.info["name"]
+        if name is None:
+            raise CDPCommandError("CDP_PROFILE_UNVERIFIED", "Cannot verify Chrome process name")
+        if name.lower() not in {
+            "chrome.exe", "chrome", "google chrome", "chromium", "chromium.exe", "chromium-browser",
+        }:
+            continue
+        try:
+            args = proc.cmdline()
+            if any(arg.startswith("--type=") for arg in args):
+                continue
+            profiles = [arg.partition("=")[2] for arg in args if arg.startswith("--user-data-dir=")]
+            if not any(os.path.isabs(path) and _profile_path(path) == expected for path in profiles):
+                continue
+            ports = [arg.partition("=")[2] for arg in args if arg.startswith("--remote-debugging-port=")]
+            if match or len(profiles) != 1 or len(ports) != 1:
+                raise CDPCommandError("CDP_PROFILE_UNVERIFIED", "Chrome profile or debug port is ambiguous")
+            try:
+                port = _parse_port_strict(ports[0])
+            except InvalidPortError as exc:
+                raise CDPCommandError("CDP_PROFILE_UNVERIFIED", "Invalid Chrome debug port") from exc
+            connections = getattr(proc, "net_connections", None) or proc.connections
+            if not any(
+                conn.status == psutil.CONN_LISTEN and conn.laddr.port == port
+                and conn.laddr.ip in {"127.0.0.1", "::1"}
+                for conn in connections(kind="tcp")
+            ):
+                raise CDPCommandError("CDP_PROFILE_UNVERIFIED", "Chrome profile has no verified CDP listener")
+            match = (port, proc.pid)
+        except psutil.NoSuchProcess:
+            continue
+    return match
+
+
+async def _lookup_running_profile(profile_dir: str) -> tuple[int, int] | None:
+    try:
+        return await asyncio.to_thread(_running_profile, profile_dir)
+    except CDPCommandError:
+        raise
+    except Exception as exc:
+        raise CDPCommandError("CDP_PROFILE_UNVERIFIED", "Cannot verify running Chrome profiles") from exc
+
+
+def _launch_deadline(params: dict[str, Any]) -> float:
+    remaining = float(params.get("command_timeout_seconds", 180))
+    if "upper_deadline_seconds" in params:
+        remaining = min(remaining, float(params["upper_deadline_seconds"]))
+    if "deadline_epoch_seconds" in params:
+        remaining = min(remaining, float(params["deadline_epoch_seconds"]) - _time())
+    return _monotonic() + remaining
+
+
+def _check_launch_deadline(deadline: float) -> float:
+    remaining = deadline - _monotonic()
+    if remaining <= 0:
+        raise asyncio.TimeoutError
+    return remaining
+
+
+_launch_lock = asyncio.Lock()
+
+
+async def browser_launch(params: dict[str, Any]) -> dict[str, Any]:
+    """Serialize profile discovery and startup so concurrent calls cannot open two windows."""
+    try:
+        deadline = _launch_deadline(params)
+
+        async def launch_locked():
+            async with _launch_lock:
+                _check_launch_deadline(deadline)
+                return await _launch_chrome(params, deadline)
+
+        remaining = _check_launch_deadline(deadline)
+        return await asyncio.wait_for(launch_locked(), timeout=remaining)
+    except asyncio.TimeoutError:
+        return {"status": "error", "data": {
+            "error_code": "COMMAND_TIMEOUT", "error": "Chrome CDP launch deadline exceeded",
+        }}
+    except CDPCommandError as exc:
+        return {"status": "error", "data": {"error_code": exc.code, "error": str(exc)}}
+    except PermissionError:
+        return {"status": "error", "data": {
+            "error_code": "CDP_PROFILE_UNVERIFIED", "error": "Chrome profile or port access denied",
+        }}
+    except (TypeError, ValueError):
+        return {"status": "error", "data": {"error_code": "INVALID_LAUNCH_PARAMS"}}
+
+
+async def _launch_chrome(params: dict[str, Any], deadline: float) -> dict[str, Any]:
     url = params.get("url", "about:blank")
-    work_key = CDPSessionManager.normalize_work_key(str(params.get("work_key", "general")))
+    work_key = _work_key_from_params(params)
+    existing_session = CDPSessionManager.get_session(work_key)
+    profile_dir = _resolve_profile_dir(params)
+    if existing_session and not any(k in params for k in ("user_data_dir", "isolated_profile", "isolation_id")):
+        profile_dir = existing_session.profile_dir
+    profile_dir = os.path.abspath(profile_dir)
+    for owner in CDPSessionManager.get_all().values():
+        if owner.work_key != work_key and _profile_path(owner.profile_dir) == _profile_path(profile_dir):
+            raise CDPCommandError("CDP_PROFILE_OWNER_MISMATCH", "Chrome profile belongs to another work key")
+
+    running = await _lookup_running_profile(profile_dir)
+    _check_launch_deadline(deadline)
+    if running:
+        port, pid = running
+        root = _profile_path(_default_profile_root())
+        actual = _profile_path(profile_dir)
+        if actual != root and not actual.startswith(root + os.sep):
+            raise CDPCommandError("CDP_PROFILE_UNVERIFIED", "Chrome profile is outside the managed directory")
+        owner = CDPSessionManager.get_by_port(port)
+        if owner and owner.work_key != work_key:
+            raise CDPCommandError("CDP_PROFILE_OWNER_MISMATCH", "CDP port belongs to another work key")
+        version = await _probe_cdp_version(port)
+        if not version:
+            raise CDPCommandError("CDP_PROFILE_UNVERIFIED", "Running Chrome profile has no CDP response")
+        bank = work_key.startswith("yeoljeong-bank-")
+        if bank and not await _bank_work_key_port_matches_url(port, str(url or "")):
+            raise CDPCommandError("CDP_PROFILE_UNVERIFIED", "Bank portal does not match the requested URL")
+        await asyncio.sleep(0)
+        _check_launch_deadline(deadline)
+        if not existing_session or existing_session.port != port or existing_session.pid != pid:
+            CDPSessionManager.register(work_key, port, profile_dir, pid=pid)
+        data = {
+            "message": f"기존 CDP 세션 {'사용' if existing_session else '재등록'} (port {port})",
+            "port": port,
+            "user_data_dir": profile_dir,
+            "cdp_ready": True,
+            "websocket_debugger_url": version.get("webSocketDebuggerUrl", ""),
+        }
+        if (existing_session or bank) and str(url or "").strip() not in {"", "about:blank"}:
+            try:
+                result = await browser_navigate({
+                    **params, "port": port, "work_key": work_key, "reuse_tab": False,
+                })
+                data["navigated"] = result.get("status") == "success"
+                if not data["navigated"]:
+                    detail = result.get("data") or {}
+                    data["navigate_error"] = str(
+                        detail.get("error") or detail.get("message") or detail.get("error_code") or ""
+                    )[:200]
+            except Exception as exc:
+                data.update(navigated=False, navigate_error=str(exc)[:200])
+        _check_launch_deadline(deadline)
+        return {"status": "success", "data": data}
 
     # OS별 Chrome 경로
     if sys.platform == "win32":
@@ -2705,7 +2860,6 @@ async def browser_launch(params: Dict[str, Any]) -> Dict[str, Any]:
         if not chrome_exe:
             chrome_exe = chrome_paths[0]  # 기본값 시도
 
-    profile_dir = _resolve_profile_dir(params)
     ports = _candidate_ports(params)
     preferred = _coerce_port(params.get("preferred_port", params.get("port", CDP_PORT)), CDP_PORT)
     new_window = _as_bool(params.get("new_window", False), default=False)
@@ -2714,139 +2868,24 @@ async def browser_launch(params: Dict[str, Any]) -> Dict[str, Any]:
 
     try:
         os.makedirs(profile_dir, exist_ok=True)
-
-        existing_session = CDPSessionManager.get_session(work_key)
-        if existing_session:
-            existing = await _probe_cdp_version(existing_session.port)
-            if existing is not None:
-                if work_key.startswith("yeoljeong-bank-") and not await _bank_work_key_port_matches_url(
-                    existing_session.port,
-                    str(url or ""),
-                ):
-                    logger.warning(
-                        "browser_launch_bank_work_key_port_mismatch work_key=%s port=%d url=%s",
-                        work_key,
-                        existing_session.port,
-                        str(url or "")[:160],
-                    )
-                    CDPSessionManager.release(work_key)
-                    existing = None
-                else:
-                    navigated = False
-                    navigate_error = ""
-                    if str(url or "").strip() and str(url).strip() != "about:blank":
-                        try:
-                            navigate_result = await browser_navigate(
-                                {
-                                    **params,
-                                    "url": str(url),
-                                    "port": existing_session.port,
-                                    "work_key": work_key,
-                                    "reuse_tab": False,
-                                }
-                            )
-                            navigated = isinstance(navigate_result, dict) and navigate_result.get("status") == "success"
-                            if not navigated:
-                                navigate_data = navigate_result.get("data") if isinstance(navigate_result, dict) else {}
-                                if isinstance(navigate_data, dict):
-                                    navigate_error = str(
-                                        navigate_data.get("error")
-                                        or navigate_data.get("message")
-                                        or navigate_data.get("error_code")
-                                        or ""
-                                    )[:200]
-                        except Exception as exc:
-                            navigate_error = str(exc)[:200]
-                    return {
-                        "status": "success",
-                        "data": {
-                            "message": f"기존 CDP 세션 사용 (port {existing_session.port})",
-                            "port": existing_session.port,
-                            "user_data_dir": existing_session.profile_dir,
-                            "cdp_ready": True,
-                            "websocket_debugger_url": existing.get("webSocketDebuggerUrl", ""),
-                            "navigated": navigated,
-                            "navigate_error": navigate_error,
-                        },
-                    }
-            CDPSessionManager.release(work_key)
-
         first_port = CDPSessionManager.allocate_port(work_key, preferred=preferred, candidates=ports)
         ports = [first_port] + [p for p in ports if p != first_port]
-
         for port in ports:
-            existing = await _probe_cdp_version(port)
-            if existing is not None:
-                owner = CDPSessionManager.get_by_port(port)
-                if owner and owner.work_key == work_key:
-                    if work_key.startswith("yeoljeong-bank-") and not await _bank_work_key_port_matches_url(
-                        port,
-                        str(url or ""),
-                    ):
-                        CDPSessionManager.release(work_key)
-                        continue
-                    CDPSessionManager.register(work_key, port, profile_dir, pid=owner.pid)
-                    return {
-                        "status": "success",
-                        "data": {
-                            "message": f"기존 CDP 세션 사용 (port {port})",
-                            "port": port,
-                            "user_data_dir": profile_dir,
-                            "cdp_ready": True,
-                            "websocket_debugger_url": existing.get("webSocketDebuggerUrl", ""),
-                        },
-                    }
-                if work_key == "general" and owner is None:
-                    CDPSessionManager.register(work_key, port, profile_dir)
-                    return {
-                        "status": "success",
-                        "data": {
-                            "message": f"기존 CDP 세션 사용 (port {port})",
-                            "port": port,
-                            "user_data_dir": profile_dir,
-                            "cdp_ready": True,
-                            "websocket_debugger_url": existing.get("webSocketDebuggerUrl", ""),
-                        },
-                    }
-                if (
-                    work_key.startswith("yeoljeong-bank-")
-                    and owner is None
-                    and await _bank_work_key_port_matches_url(port, str(url or ""))
-                ):
-                    CDPSessionManager.register(work_key, port, profile_dir)
-                    navigated = False
-                    navigate_error = ""
-                    if str(url or "").strip() and str(url).strip() != "about:blank":
-                        try:
-                            navigate_result = await browser_navigate(
-                                {
-                                    **params,
-                                    "url": str(url),
-                                    "port": port,
-                                    "work_key": work_key,
-                                    "reuse_tab": False,
-                                }
-                            )
-                            navigated = isinstance(navigate_result, dict) and navigate_result.get("status") == "success"
-                        except Exception as exc:
-                            navigate_error = str(exc)[:200]
-                    return {
-                        "status": "success",
-                        "data": {
-                            "message": f"기존 은행 CDP 세션 재등록 (port {port})",
-                            "port": port,
-                            "user_data_dir": profile_dir,
-                            "cdp_ready": True,
-                            "websocket_debugger_url": existing.get("webSocketDebuggerUrl", ""),
-                            "navigated": navigated,
-                            "navigate_error": navigate_error,
-                        },
-                    }
-                # 다른 work_key 또는 외부 CDP가 이미 점유한 포트는 재사용하지 않는다.
+            _check_launch_deadline(deadline)
+            owner = CDPSessionManager.get_by_port(port)
+            if owner and owner.work_key != work_key:
+                if port == preferred and not _as_bool(params.get("dynamic_port")):
+                    raise CDPCommandError("CDP_PROFILE_OWNER_MISMATCH", "CDP port belongs to another work key")
                 continue
-
-            if await _is_port_open(port):
-                # 열려 있지만 /json/version 미응답이면 다른 포트로 우회
+            try:
+                occupied = await _probe_cdp_version(port) or await _is_port_open(port)
+            except asyncio.TimeoutError:
+                raise
+            except Exception as exc:
+                raise CDPCommandError("CDP_PROFILE_UNVERIFIED", "Cannot verify CDP port availability") from exc
+            if occupied:
+                if port == preferred and not _as_bool(params.get("dynamic_port")):
+                    raise CDPCommandError("CDP_PROFILE_UNVERIFIED", "CDP port belongs to another profile")
                 continue
 
             cmd = [
@@ -2861,12 +2900,22 @@ async def browser_launch(params: Dict[str, Any]) -> Dict[str, Any]:
                 cmd.append("--new-window")
             cmd.append(url)
 
-            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            ready = await _wait_cdp_ready(port, ready_timeout)
+            # Deliver pending cancellation before the irreversible process launch.
+            await asyncio.sleep(0)
+            _check_launch_deadline(deadline)
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            ready = await _wait_cdp_ready(port, min(ready_timeout, _check_launch_deadline(deadline)))
+            _check_launch_deadline(deadline)
             if ready is None:
-                continue
+                # Chrome may still be starting on this profile. Never launch it a second time.
+                raise CDPCommandError("COMMAND_TIMEOUT", "Chrome CDP endpoint did not become ready")
 
-            CDPSessionManager.register(work_key, port, profile_dir, pid=int(proc.pid or 0))
+            # A different process could have acquired the port between the probe and Popen.
+            listener = await _lookup_running_profile(profile_dir)
+            if not listener or listener[0] != port:
+                raise CDPCommandError("CDP_PROFILE_UNVERIFIED", "New CDP listener does not match the requested profile")
+            _check_launch_deadline(deadline)
+            CDPSessionManager.register(work_key, port, profile_dir, pid=listener[1])
             logger.info("Chrome CDP 시작 완료 (port=%d profile=%s work_key=%s)", port, profile_dir, work_key)
             logger.info(
                 "browser_launch_window_layout work_key=%s port=%d position=%s size=%s policy=%s",
@@ -2888,41 +2937,11 @@ async def browser_launch(params: Dict[str, Any]) -> Dict[str, Any]:
                 },
             }
 
-        if work_key != "general":
-            # 명시적 업무 키는 기존 전역 9222를 훔쳐 쓰지 않고, OS 빈 포트로 한 번 더 격리 시도한다.
-            port = _find_free_port()
-            cmd = [
-                chrome_exe,
-                f"--remote-debugging-port={port}",
-                f"--user-data-dir={profile_dir}",
-                "--no-first-run",
-                "--no-default-browser-check",
-            ]
-            cmd.extend(window_args)
-            if new_window:
-                cmd.append("--new-window")
-            cmd.append(url)
-            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            ready = await _wait_cdp_ready(port, ready_timeout)
-            if ready is not None:
-                CDPSessionManager.register(work_key, port, profile_dir, pid=int(proc.pid or 0))
-                return {
-                    "status": "success",
-                    "data": {
-                        "message": f"Chrome CDP 준비 완료 (port {port})",
-                        "port": port,
-                        "user_data_dir": profile_dir,
-                        "cdp_ready": True,
-                        "websocket_debugger_url": ready.get("webSocketDebuggerUrl", ""),
-                        **window_metadata,
-                    },
-                }
-
         return {
             "status": "error",
             "data": {
                 "error": "CDP endpoint 준비 실패 (/json/version 응답 없음)",
-                "error_code": "CDP_NOT_READY",
+                "error_code": "CDP_PROFILE_UNVERIFIED",
                 "port_candidates": ports,
                 "hint": "포트를 변경하거나 이미 실행 중인 Chrome 충돌 여부를 확인하세요",
             },
@@ -2935,6 +2954,8 @@ async def browser_launch(params: Dict[str, Any]) -> Dict[str, Any]:
                 "hint": "chrome_path 파라미터로 Chrome 경로를 지정하거나 Chrome을 설치하세요",
             },
         }
+    except (asyncio.TimeoutError, CDPCommandError, PermissionError):
+        raise
     except Exception as e:
         return {"status": "error", "data": {"error": str(e), "error_code": "CDP_NOT_READY"}}
 

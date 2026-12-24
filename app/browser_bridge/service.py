@@ -992,6 +992,7 @@ class BrowserBridgeService:
         """
         from app.services.pc_agent_manager import pc_agent_manager
 
+        remaining = pc_agent_budget.ensure_open("browser_launch")
         normalized_work_key = normalize_work_key(work_key) if work_key else ""
         is_protected = bool(protected or normalized_work_key in PROTECTED_WORK_KEYS or looks_like_protected_label(label))
         launch_params: dict[str, Any] = {
@@ -1025,6 +1026,12 @@ class BrowserBridgeService:
             launch_params["url"] = "about:blank"
         elif normalized_work_key:
             launch_params["work_key"] = normalized_work_key
+
+        # The manager consumes upper_deadline_seconds for late results. The PC
+        # needs an absolute deadline that also covers time spent in the queue.
+        if remaining is not None:
+            launch_params["upper_deadline_seconds"] = remaining
+            launch_params["deadline_epoch_seconds"] = time.time() + remaining
 
         if force_recreate and normalized_work_key and shared_agent_key:
             logger.info(
@@ -1096,6 +1103,7 @@ class BrowserBridgeService:
                     exc,
                 )
 
+        pc_agent_budget.ensure_open("browser_launch")
         if self._route_pc_agent_via_active_api_first():
             active_queue_wait = (
                 float(queue_wait_timeout_seconds)
@@ -1138,6 +1146,7 @@ class BrowserBridgeService:
                 command_timeout_seconds=direct_command_timeout,
             )
             if routed.get("status") != "success" and str(routed.get("error_code") or "") in {"PC_AGENT_OFFLINE", "NO_CAPABLE_AGENT"}:
+                pc_agent_budget.ensure_open("browser_launch")
                 active_routed = await self._execute_pc_agent_route_via_active_api(
                     command_type="browser_launch",
                     params=launch_params,
@@ -1147,6 +1156,7 @@ class BrowserBridgeService:
                 )
                 if active_routed is not None:
                     routed = active_routed
+        pc_agent_budget.ensure_open("browser_launch")
         routed = self._coerce_pc_agent_embedded_success(routed)
         if routed.get("status") != "success":
             launch_error_code, _launch_error_message, _launch_error_detail = self._extract_pc_agent_route_error(routed)
@@ -1162,7 +1172,11 @@ class BrowserBridgeService:
                         "hint": "소유자 없는 Chrome 이 이미 고정 프로필을 점유 중이면 그 Chrome 창을 닫고 다시 시도",
                     },
                 )
-            if launch_error_code in {"CDP_NOT_READY", "COMMAND_TIMEOUT"}:
+            if launch_error_code == "COMMAND_TIMEOUT":
+                raise BrowserBridgeError(
+                    _launch_error_message, error_code=launch_error_code, detail=_launch_error_detail,
+                )
+            if launch_error_code == "CDP_NOT_READY":
                 health_timeout = max(10.0, min(30.0, float(command_timeout_seconds or 30.0)))
                 health_params: dict[str, Any] = {
                     "work_key": normalized_work_key or launch_params.get("work_key") or "",
@@ -1377,6 +1391,8 @@ class BrowserBridgeService:
         if extai_tab.get("target_id"):
             metadata["extai_target_id"] = extai_tab["target_id"]
         if existing:
+            if (existing.endpoint.metadata or {}).get("aads_input_owner"):
+                metadata["aads_input_owner"] = existing.endpoint.metadata["aads_input_owner"]
             existing.endpoint.metadata = metadata
             existing.label = label or existing.label
             if normalized_work_key:
@@ -1432,7 +1448,7 @@ class BrowserBridgeService:
             existing
             and not lane_migration
             and existing_agent_matches
-            and self._session_reusable(existing)
+            and await asyncio.to_thread(self._session_reusable, existing)
             and self._work_session_url_usable(existing, url)
         ):
             existing.mark_used()
@@ -1446,6 +1462,7 @@ class BrowserBridgeService:
             )
             return existing
 
+        pc_agent_budget.ensure_open("browser_launch")
         stale_existing = self.sessions.find_by_work_key(normalized_work_key) if force_recreate else existing
         if stale_existing:
             stale_reason = (
@@ -1746,11 +1763,21 @@ class BrowserBridgeService:
 
             metadata = dict(session.endpoint.metadata or {})
             agent_id = str(metadata.get("agent_id") or "").strip()
-            return bool(agent_id and pc_agent_manager.get_agent(agent_id) is not None)
+            if not agent_id:
+                return False
+            if pc_agent_manager.get_agent(agent_id) is not None:
+                return True
         except Exception:
-            # Preserve availability if manager introspection itself is broken;
-            # command routing will still perform the authoritative check.
-            return True
+            logger.warning("browser_bridge_local_agent_lookup_failed", exc_info=True)
+            return False
+        cls = BrowserBridgeService
+        for port in cls._active_api_ports():
+            for url in cls._active_api_route_urls(port):
+                if cls._active_api_online_agent_id_for_route_url(
+                    url, [], 2.0, expected_agent_id=agent_id,
+                ):
+                    return True
+        return False
 
     def _extract_pc_agent_route_error(self, result: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
         detail = dict(result or {})
@@ -2037,6 +2064,8 @@ class BrowserBridgeService:
                 min(300.0, float(queue_wait_timeout_seconds) + float(command_timeout_seconds) + 5.0),
             )
             for url in deduped_urls:
+                if command_type == "browser_launch":
+                    pc_agent_budget.ensure_open(command_type)
                 body = json.dumps(payload).encode("utf-8")
                 req = urllib.request.Request(
                     url,
@@ -2070,6 +2099,8 @@ class BrowserBridgeService:
                                     request_timeout_seconds,
                                 )
                             if fallback_agent_id:
+                                if command_type == "browser_launch":
+                                    pc_agent_budget.ensure_open(command_type)
                                 retry_payload = dict(payload)
                                 retry_payload["agent_id"] = fallback_agent_id
                                 retry_req = urllib.request.Request(
@@ -2084,6 +2115,11 @@ class BrowserBridgeService:
                                     self._active_api_route_url_cache = url
                                     return json.loads(retry_raw)
                                 except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as retry_exc:
+                                    if command_type == "browser_launch" and (
+                                        isinstance(retry_exc, TimeoutError)
+                                        or isinstance(getattr(retry_exc, "reason", None), TimeoutError)
+                                    ):
+                                        return {"status": "error", "error_code": "COMMAND_TIMEOUT", "message": str(retry_exc)}
                                     logger.warning(
                                         "browser_bridge_active_pc_agent_fallback_online_agent_retry_failed "
                                         "url=%s agent_id=%s err=%s",
@@ -2101,6 +2137,10 @@ class BrowserBridgeService:
                     logger.warning("browser_bridge_active_pc_agent_fallback_http_bad_detail url=%s err=%s", url, exc)
                     continue
                 except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                    if command_type == "browser_launch" and (
+                        isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError)
+                    ):
+                        return {"status": "error", "error_code": "COMMAND_TIMEOUT", "message": str(exc)}
                     logger.warning("browser_bridge_active_pc_agent_fallback_failed url=%s err=%s", url, exc)
                     continue
                 try:
@@ -2156,6 +2196,8 @@ class BrowserBridgeService:
         route_url: str,
         required_capabilities: list[str],
         timeout_seconds: float,
+        *,
+        expected_agent_id: str = "",
     ) -> str:
         """Find an online browser-capable PC Agent from the active API status endpoint.
 
@@ -2167,7 +2209,7 @@ class BrowserBridgeService:
         status_url = str(route_url).replace("/route-execute", "/status")
         required = {str(cap or "").strip().lower() for cap in required_capabilities if str(cap or "").strip()}
         try:
-            with urllib.request.urlopen(status_url, timeout=max(5.0, min(15.0, timeout_seconds))) as resp:
+            with urllib.request.urlopen(status_url, timeout=max(0.1, min(15.0, timeout_seconds))) as resp:
                 raw = resp.read().decode("utf-8")
             data = json.loads(raw)
         except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
@@ -2185,6 +2227,10 @@ class BrowserBridgeService:
             if required and not required.issubset(capabilities):
                 continue
             agent_id = str(item.get("agent_id") or "").strip()
+            if expected_agent_id:
+                if agent_id == expected_agent_id:
+                    return agent_id
+                continue
             if agent_id:
                 candidates.append(item)
         candidates.sort(key=lambda item: float(item.get("heartbeat_age_seconds") or 999999))

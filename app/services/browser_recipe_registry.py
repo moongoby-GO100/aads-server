@@ -383,7 +383,7 @@ async def attest_coupangeats_live_screen(
         "verify": observed_verify,
     })
     executor = BrowserRecipeExecutor(
-        browser_session_id=browser_session_id, browser_work_key=browser_work_key
+        browser_session_id=browser_session_id, browser_work_key=browser_work_key, tenant_id=tenant_id
     )
     page = await executor._get_page({
         "url": COUPANGEATS_LOGIN_URL,

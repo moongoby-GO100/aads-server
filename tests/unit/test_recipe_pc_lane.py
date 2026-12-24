@@ -99,7 +99,10 @@ def _run(monkeypatch, recipe, **kwargs):
         return recipe
 
     monkeypatch.setattr(orchestrator, "resolve_recipe", resolve)
-    intent = SimpleNamespace(tenant_id=TENANT, payload={"directive": recipe.name, "inputs": {}})
+    intent = SimpleNamespace(
+        tenant_id=TENANT, session_id="s1", authenticated_provenance={"user_id": "user-1"},
+        payload={"directive": recipe.name, "inputs": {}},
+    )
     return asyncio.run(orchestrator.run_directive(
         recipe.name, TENANT, action_intent=intent, triggered_by="chat:s1", **kwargs))
 
@@ -130,6 +133,7 @@ def test_pc_lane_with_local_agent_session_runs_that_session(env, monkeypatch):
     result = _run(monkeypatch, _recipe(LOGIN, lane="pc"), browser_session_id="pc-1")
     assert result.to_dict()["status"] == "success"
     assert env.executor_kwargs[0]["browser_session_id"] == "pc-1"
+    assert env.executor_kwargs[0]["tenant_id"] == TENANT
     assert env.played[0]["smart_browser"]["server_access_blocked"] is True
 
 
@@ -180,7 +184,7 @@ def test_non_pc_lane_recipes_behave_as_before(env, monkeypatch, meta):
     env.kind = "headless"
     result = _run(monkeypatch, _recipe(FRAGMENT, **meta))
     assert result.to_dict()["status"] == "success"
-    assert env.executor_kwargs == [{"browser_session_id": None, "browser_work_key": None}]
+    assert env.executor_kwargs == [{"browser_session_id": None, "browser_work_key": None, "tenant_id": TENANT}]
     assert env.played[0]["smart_browser"] == {
         "native_auth_required": False,
         "requires_local_security_programs": False,

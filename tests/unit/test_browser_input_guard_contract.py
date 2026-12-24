@@ -186,23 +186,25 @@ def test_bridge_owner_uses_bound_tenant_over_tool_argument():
     assert adapter.claim_bridge_session(session, tenant_id='other-tenant') == 'bridge_session_owner_mismatch'
 
 
-async def test_unbound_acquisition_keeps_fill_available():
+async def test_unbound_acquisition_rejects_before_context_use():
     tenant = current_tenant_id.set('')
     chat = current_chat_session_id.set('')
     session = SimpleNamespace(session_id='bridge', endpoint=SimpleNamespace(metadata={}))
-    context = SimpleNamespace(pages=[Page()])
+    calls = []
 
     async def ensure(**kwargs):
         return session
 
     async def acquire(**kwargs):
-        return context, None
+        calls.append(kwargs)
 
     try:
         actual, error = await adapter._acquire_pc_context(
-            SimpleNamespace(ensure_work_session=ensure, acquire_playwright_context=acquire),
+            SimpleNamespace(ensure_work_session=ensure, acquire_playwright_context=acquire,
+                            sessions=SimpleNamespace(find_by_work_key=lambda key: None)),
             None, 'wk', 'about:blank')
-        assert actual is context and error is None
+        assert actual is None and error == 'bridge_session_owner_unverified'
+        assert calls == []
         assert session.endpoint.metadata == {}
         assert adapter.claim_bridge_session(session) == 'bridge_session_owner_unverified'
     finally:
