@@ -755,12 +755,165 @@ def test_boundary_correction_mixed_with_original_row_uses_effective_order(day, r
 
 
 def test_manual_attendance_save_feedback_calendar_record_and_single_person():
-    # 2026-11-04 운영 E2E 재현: 수동 등록 후 안내 없음, 달력 "일정없음", 직원 선택 중복.
-    html = Path("app/static/apps/obys/admin.html").read_text()
-    # 저장 결과가 재렌더 뒤에도 남아야 반영 여부를 확인할 수 있다.
-    assert 'id="attendanceManualStatus">${esc(state.attendanceManualNotice||"")}</p>' in html
-    assert "저장 완료 · " in html and '"(익일)"' in html and "아래 표와 출근 달력에 표시됩니다" in html
-    # 근무표가 없어도 기록이 있으면 달력에 기록 시각을 보여준다.
-    assert '(r?`기록 ${attendanceTimeV41(raw(r).check_in_at||raw(r).start_at)}' in html
-    # 기록 이메일은 마스킹되므로, 이름이 유일할 때만 같은 사람으로 잇는다(동명이인은 분리 유지).
-    assert "sameName.length===1&&approvedPeople.filter(" in html
+    assert shutil.which("node"), "Node 실행 환경 없음 — 필수 달력 검증 불가"
+    script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const html = fs.readFileSync('app/static/apps/obys/admin.html', 'utf8');
+const inline = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)]
+  .map(match => match[1]).find(script => script.includes('function renderPeopleV41('));
+assert.ok(inline);
+const startup = /routeFromHashV41\(\);startWorkspaceV41\(\)\.then[^\n]+$/m;
+assert.match(inline, startup);
+
+const elements = new Map();
+const button = {};
+const fields = {employee_name: {}, employee_email: {}, branch: {}};
+const form = {
+  isConnected: true, elements: fields, querySelector: selector => selector === 'button' ? button : null,
+  addEventListener: (event, callback) => { assert.equal(event, 'formdata'); form.onFormData = callback; },
+};
+const page = {
+  innerHTML: '', querySelectorAll: () => [],
+  insertAdjacentHTML(position, markup) { assert.equal(position, 'beforeend'); this.innerHTML += markup; },
+};
+const personSelect = {addEventListener: (event, callback) => {
+  assert.equal(event, 'change');
+  personSelect.onchange = callback;
+}};
+const document = {
+  querySelectorAll: () => [], addEventListener() {},
+  getElementById(id) {
+    if (id === 'page') return page;
+    if (id === 'attendanceManual') return form;
+    if (id === 'peoplePersonSelect') return personSelect;
+    if (!elements.has(id)) elements.set(id, {addEventListener() {}});
+    return elements.get(id);
+  },
+};
+class FormDataFixture extends Map {
+  constructor(target) {
+    super(Object.entries({
+      employee_name: fields.employee_name.value, employee_email: fields.employee_email.value,
+      branch: fields.branch.value, work_date: '2026-10-26', start_at: '22:00', end_at: '06:00',
+      break_minutes: '60', memo: '격리 시험',
+    }));
+    assert.equal(target, form);
+    form.onFormData({formData: this});
+  }
+}
+const context = vm.createContext({
+  document, window: {addEventListener() {}}, FormData: FormDataFixture, assert, setImmediate,
+});
+
+// Run the whole inline script with network startup disabled, then exercise the actual handlers.
+vm.runInContext(inline.replace(startup, ''), context, {filename: 'admin.html'});
+vm.runInContext(String.raw`
+(async () => {
+  const kim = {name: '김직원', email: 'kim@example.test', branch: '시험점'};
+  const leeEast = {id: 'lee-east', name: '이직원', email: 'lee-east@example.test', branch: '동쪽점'};
+  const leeWest = {id: 'lee-west', name: '이직원', email: 'lee-west@example.test', branch: '서쪽점'};
+  const employees = [kim, leeEast, leeWest];
+  const biz = 'fixture-business';
+  const attendance = configs.attendance;
+  Object.assign(state, {
+    route: 'attendance', peopleTab: 'detail', peopleMonth: '2026-10',
+    readRole: 'admin', businessId: biz, peoplePerson: 'kim-record',
+    peopleEmployees: {[biz]: employees}, workSchedules: {month: {rows: []}},
+  });
+  kstDateV41 = () => '2026-10-30';
+  const record = (key, day, employee, values = {}) => {
+    const raw = {employee_email: 'x***@example.test', employee_name: employee.name,
+      employee_id: employee.id, branch: employee.branch, work_date: day,
+      start_at: '08:15', end_at: '17:30', status: 'approved', judgment: {status: '일정없음'}, ...values};
+    return liveRow({id: key + day + raw.status, employee_key: key, raw, display: {'직원': employee.name}}, attendance);
+  };
+  attendance.data = [
+    record('kim-record', '2026-10-27', kim),
+    record('kim-record', '2026-10-28', kim),
+    record('kim-record', '2026-10-28', kim, {status: 'rejected', memo: '결근(대표 확인)'}),
+    record('east-record', '2026-10-27', leeEast, {check_in_at: '09:10'}),
+    record('west-record', '2026-10-27', leeWest, {check_in_at: '10:20'}),
+  ];
+  let attempts = 0, reloads = 0, saved;
+  financeApiV41 = async path => {
+    if (path === '/employees/approved?business_id=' + biz) return {employees};
+    assert.equal(path, '/tenant-registry/businesses');
+    return {businesses: [{id: biz, branches: [{name: kim.branch}]}]};
+  };
+  workspaceApi = async (path, options) => {
+    assert.equal(path, '/' + biz + '/attendance/records');
+    assert.equal(options.method, 'POST');
+    const payload = JSON.parse(options.body);
+    assert.deepEqual(payload, {
+      employee_name: kim.name, employee_email: kim.email, branch: kim.branch,
+      work_date: '2026-10-26', start_at: '22:00', end_at: '06:00',
+      break_minutes: 60, memo: '격리 시험', status: 'pending',
+    });
+    if (++attempts === 1) throw Error('모의 저장 실패');
+    saved = {...payload, employee_email: 'k***@example.test', worked_minutes: 420};
+    return {record: {raw: saved}};
+  };
+  const render = () => renderPeopleV41(attendance);
+  loadLiveRoute = async () => {
+    reloads++;
+    attendance.data.push(record('kim-record', saved.work_date, kim, saved));
+    render();
+  };
+  renderPageV41 = render;
+  render();
+
+  const dayStatus = day => page.innerHTML
+    .match(new RegExp('data-day="' + day + '"[^>]*>[\\s\\S]*?<br>([^<]*)</button>'))?.[1];
+  const optionKeys = () => {
+    const options = page.innerHTML.match(/id="peoplePersonSelect">([\s\S]*?)<\/select>/)?.[1];
+    assert.ok(options);
+    return [...options.matchAll(/<option value="([^"]+)"/g)].map(match => match[1]);
+  };
+  assert.deepEqual(optionKeys(), ['kim-record', 'east-record', 'west-record']);
+  assert.equal(dayStatus('2026-10-27'), '기록 08:15→17:30 · 승인');
+  assert.equal(dayStatus('2026-10-28'), '결근');
+  assert.equal(dayStatus('2026-10-29'), '일정없음');
+  state.workSchedules.month.rows = [{employee_key: 'kim-record', work_date: '2026-10-28',
+    kind: 'work', judgment: {status: '출근(기본)'}}];
+  render();
+  assert.equal(dayStatus('2026-10-28'), '결근');
+  state.workSchedules.month.rows = [];
+  const select = key => document.getElementById('peoplePersonSelect').onchange({target: {value: key}});
+  select('east-record');
+  assert.equal(dayStatus('2026-10-27'), '기록 09:10→17:30 · 승인');
+  select('west-record');
+  assert.equal(dayStatus('2026-10-27'), '기록 10:20→17:30 · 승인');
+  select('kim-record');
+
+  await new Promise(setImmediate);
+  const form = document.getElementById('attendanceManual');
+  form.elements.employee_name.value = '0';
+  form.elements.employee_name.onchange();
+  const submit = () => form.onsubmit({preventDefault() {}, currentTarget: form});
+  await submit();
+  assert.equal(document.getElementById('attendanceManualStatus').textContent, '모의 저장 실패');
+  assert.equal(form.querySelector('button').disabled, false);
+  assert.equal(reloads, 0);
+  assert.equal(dayStatus('2026-10-26'), '일정없음');
+  await submit();
+  assert.equal(attempts, 2);
+  assert.equal(reloads, 1);
+  assert.match(page.innerHTML,
+    /id="attendanceManualStatus">저장 완료 · 김직원 · 2026-10-26 22:00→06:00\(익일\) · 순근무 7시간 0분 · 확인대기 — 아래 표와 출근 달력에 표시됩니다<\/p>/);
+  assert.equal(dayStatus('2026-10-26'), '기록 22:00→06:00 · 확인대기');
+
+  attendance.data = [record('unlinked-lee', '2026-10-27', leeEast, {employee_id: undefined})];
+  select('employee:' + biz + ':' + leeEast.email);
+  assert.deepEqual(optionKeys(), ['unlinked-lee', ...employees.map(e => 'employee:' + biz + ':' + e.email)]);
+  assert.equal(dayStatus('2026-10-27'), '일정없음');
+  select('employee:' + biz + ':' + leeWest.email);
+  assert.equal(dayStatus('2026-10-27'), '일정없음');
+  select('unlinked-lee');
+  assert.equal(dayStatus('2026-10-27'), '기록 08:15→17:30 · 승인');
+})()
+`, context).catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr

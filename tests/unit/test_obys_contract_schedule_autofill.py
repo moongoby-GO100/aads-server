@@ -7,7 +7,37 @@ import shutil
 import subprocess
 
 import pytest
+from fastapi import HTTPException
+
 from app.api import obys_workspaces as api
+
+
+TENANT = '10000000-0000-0000-0000-000000000001'
+OTHER_TENANT = '10000000-0000-0000-0000-000000000002'
+STAFF_EMAIL = 'staff@example.test'
+
+
+@pytest.fixture
+def manager():
+    return {'tenant_id': TENANT, 'email': 'admin@example.test',
+            'current_membership': {'tenant_id': TENANT, 'status': 'active', 'role': 'admin'}}
+
+
+@pytest.fixture
+def contract_storage(monkeypatch):
+    # Stub storage while keeping both membership checks and HR tenant filtering in place.
+    employee = {'id': 'employee-a', 'tenant_id': TENANT, 'business_id': 'biz-a',
+                'email': STAFF_EMAIL, 'status': 'approved', 'employment_status': 'active'}
+    hr_rows = [employee]
+
+    def read_hr_file(name):
+        assert name == 'employee_join_requests'
+        return hr_rows
+
+    monkeypatch.setattr(api.upload_svc, 'list_businesses', AsyncMock(return_value=[{'id': 'biz-a'}]))
+    monkeypatch.setattr(api.finance_svc, '_db_available', lambda: False)
+    monkeypatch.setattr(api.finance_svc, '_read_file_rows', read_hr_file)
+    return hr_rows
 
 
 def test_daily_schedule():
@@ -62,32 +92,31 @@ class Connection:
 
 
 @pytest.mark.asyncio
-async def test_preserve_existing_and_scope(monkeypatch):
+async def test_preserve_existing_and_scope(monkeypatch, manager, contract_storage):
     conn = Connection({'daily_work_schedule': '월 09:00-21:00 (휴게 90분)'})
-    monkeypatch.setattr(api, '_require_attendance_admin', lambda u: None)
-    monkeypatch.setattr(api, '_schedule_business', AsyncMock())
-    monkeypatch.setattr(api.upload_svc, '_tenant', lambda u: 'tenant-a')
     monkeypatch.setattr(api.upload_svc, '_connect', AsyncMock(return_value=conn))
     save = AsyncMock()
     monkeypatch.setattr(api, '_save_work_schedule', save)
     payload = api.ContractSchedulesIn(date_from='2026-10-26', date_to='2026-10-26')
-    result = await api._contract_schedules('biz-a', payload, {}, apply=True)
+    result = await api._contract_schedules('biz-a', payload, manager, apply=True)
     assert result['employees'][0]['skipped'] == 1
     save.assert_not_awaited()
     sql, args = conn.calls[0]
     assert 'tenant_id=$1::uuid AND business_id=$2' in sql
     assert "status='signed' AND deleted_at IS NULL" in sql
-    assert args[:2] == ('tenant-a', 'biz-a')
+    assert args == (TENANT, 'biz-a', [])
+    sql, args = conn.calls[1]
+    assert 'business_id=$1 AND deleted_at IS NULL' in sql
+    assert args == ('biz-a', date(2026, 10, 26), date(2026, 10, 26))
 
 
 @pytest.mark.asyncio
-async def test_freelancer_reason(monkeypatch):
+async def test_freelancer_reason(monkeypatch, manager, contract_storage):
     conn = Connection({'daily_work_schedule': '상호 협의', 'work_time': '회차별 22:00~익일 10:00'})
-    monkeypatch.setattr(api, '_require_attendance_admin', lambda u: None)
-    monkeypatch.setattr(api, '_schedule_business', AsyncMock())
-    monkeypatch.setattr(api.upload_svc, '_tenant', lambda u: 'tenant-a')
     monkeypatch.setattr(api.upload_svc, '_connect', AsyncMock(return_value=conn))
-    result = await api._contract_schedules('biz-a', api.ContractSchedulesIn(date_from='2026-10-26', date_to='2026-10-26'), {})
+    payload = api.ContractSchedulesIn(date_from='2026-10-26', date_to='2026-10-26')
+    result = await api._contract_schedules('biz-a', payload, manager)
+    assert result['applied'] is False
     employee = result['employees'][0]
     assert employee['created'] == 0 and employee['unparseable'] == 1
     assert '직접 등록' in employee['reason']
@@ -116,17 +145,14 @@ def test_browser_script_syntax(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_contract_dates_and_overwrite(monkeypatch):
-    conn = Connection({'daily_work_schedule': '월 09:00-21:00 (휴게 90분)\n화 09:00-21:00 (휴게 90분)',
+async def test_contract_dates_and_overwrite(monkeypatch, manager, contract_storage):
+    conn = Connection({'daily_work_schedule': '\n'.join(f'{day} 09:00-21:00 (휴게 90분)' for day in '일월화'),
                        'start_date': '2026-10-26', 'end_date': '2026-10-26'})
-    monkeypatch.setattr(api, '_require_attendance_admin', lambda u: None)
-    monkeypatch.setattr(api, '_schedule_business', AsyncMock())
-    monkeypatch.setattr(api.upload_svc, '_tenant', lambda u: 'tenant-a')
     monkeypatch.setattr(api.upload_svc, '_connect', AsyncMock(return_value=conn))
     save = AsyncMock(return_value={'id': 'existing'})
     monkeypatch.setattr(api, '_save_work_schedule', save)
     payload = api.ContractSchedulesIn(date_from='2026-10-25', date_to='2026-10-28', overwrite=True)
-    result = await api._contract_schedules('biz-a', payload, {}, apply=True)
+    result = await api._contract_schedules('biz-a', payload, manager, apply=True)
     assert result['employees'][0]['updated'] == 1
     assert save.await_count == 1
     assert save.call_args.args[2].work_date == date(2026, 10, 26)
@@ -135,13 +161,45 @@ async def test_contract_dates_and_overwrite(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_admin_denied_before_database(monkeypatch):
-    from fastapi import HTTPException
+async def test_contract_dates_stop_at_separation_and_ignore_foreign_hr_rows(monkeypatch, manager, contract_storage):
+    employee = contract_storage[0]
+    contract_storage.extend([
+        {**employee, 'id': 'other-tenant', 'tenant_id': OTHER_TENANT},
+        {**employee, 'id': 'other-business', 'business_id': 'biz-other'},
+    ])
+    employee.update(employment_status='separated', last_work_date='2026-10-26')
+    conn = Connection({'daily_work_schedule': '\n'.join(f'{day} 09:00-21:00 (휴게 90분)' for day in '월화')})
+    monkeypatch.setattr(api.upload_svc, '_connect', AsyncMock(return_value=conn))
+    save = AsyncMock(return_value={'id': 'last-day'})
+    monkeypatch.setattr(api, '_save_work_schedule', save)
+    payload = api.ContractSchedulesIn(date_from='2026-10-26', date_to='2026-10-27', overwrite=True)
+
+    preview = await api._contract_schedules('biz-a', payload, manager)
+    assert [row['work_date'] for row in preview['employees'][0]['schedules']] == ['2026-10-26']
+    save.assert_not_awaited()
+    applied = await api._contract_schedules('biz-a', payload, manager, apply=True)
+    assert applied['employees'][0]['skipped'] == 1
+    save.assert_awaited_once()
+    assert save.call_args.args[2].work_date == date(2026, 10, 26)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('membership', [
+    None,
+    {'tenant_id': TENANT, 'status': 'inactive', 'role': 'admin'},
+    {'tenant_id': OTHER_TENANT, 'status': 'active', 'role': 'admin'},
+    {'tenant_id': TENANT, 'status': 'active', 'role': 'member'},
+])
+async def test_admin_denied_before_database(monkeypatch, manager, membership):
     connect = AsyncMock()
+    businesses = AsyncMock()
+    monkeypatch.setattr(api.upload_svc, 'list_businesses', businesses)
     monkeypatch.setattr(api.upload_svc, '_connect', connect)
+    payload = api.ContractSchedulesIn(date_from='2026-10-26', date_to='2026-10-26')
     with pytest.raises(HTTPException) as error:
-        await api._contract_schedules('biz-other', api.ContractSchedulesIn(date_from='2026-10-26', date_to='2026-10-26'), {})
+        await api._contract_schedules('biz-a', payload, {**manager, 'current_membership': membership}, apply=True)
     assert error.value.status_code == 403
+    businesses.assert_not_awaited()
     connect.assert_not_awaited()
 
 
@@ -184,14 +242,14 @@ def test_hour_break_and_daily_priority():
 
 
 @pytest.mark.asyncio
-async def test_http_preview_apply_and_foreign_business(monkeypatch):
+async def test_http_preview_apply_and_foreign_business(monkeypatch, manager):
     import httpx
-    from fastapi import FastAPI, HTTPException
+    from fastapi import FastAPI
     from app.auth import get_current_user
     app = FastAPI()
     app.include_router(api.router)
     async def current_user():
-        return {'role': 'owner'}
+        return manager
     app.dependency_overrides[get_current_user] = current_user
     handler = AsyncMock(return_value={'employees': [], 'applied': False})
     monkeypatch.setattr(api, '_contract_schedules', handler)
@@ -205,11 +263,10 @@ async def test_http_preview_apply_and_foreign_business(monkeypatch):
         assert handler.call_args.args[1].overwrite is False
     # Real service must reject a foreign business before connecting to contract storage.
     monkeypatch.undo()
-    monkeypatch.setattr(api, '_require_attendance_admin', lambda u: None)
-    monkeypatch.setattr(api, '_business', AsyncMock(side_effect=HTTPException(404, 'foreign')))
+    monkeypatch.setattr(api.upload_svc, 'list_businesses', AsyncMock(return_value=[{'id': 'biz-a'}]))
     connect = AsyncMock()
     monkeypatch.setattr(api.upload_svc, '_connect', connect)
     with pytest.raises(HTTPException) as error:
-        await api._contract_schedules('foreign', api.ContractSchedulesIn(date_from='2026-10-01', date_to='2026-10-31'), {})
+        await api._contract_schedules('foreign', api.ContractSchedulesIn(date_from='2026-10-01', date_to='2026-10-31'), manager)
     assert error.value.status_code == 403
     connect.assert_not_awaited()
