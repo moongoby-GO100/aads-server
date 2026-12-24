@@ -6,7 +6,7 @@ from typing import Any, Literal, Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from app.auth import get_current_user, verify_token
+from app.auth import get_current_user, require_internal_admin, verify_token
 from app.services.braming_service import (
     BramingError,
     create_braming_session,
@@ -31,7 +31,10 @@ from app.services.braming_service import (
     update_node_content,
 )
 
-router = APIRouter(prefix="/api/v1/braming", tags=["braming"])
+router = APIRouter(
+    prefix="/api/v1/braming", tags=["braming"],
+    dependencies=[Depends(require_internal_admin)],
+)
 
 
 class BramingSessionCreateRequest(BaseModel):

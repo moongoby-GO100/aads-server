@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import inspect
+import re
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -7,12 +9,65 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 
-def _build_client():
+def _build_client(*, override_admin=True):
     import app.api.braming as braming_api
 
     app = FastAPI()
     app.include_router(braming_api.router)
+    if override_admin:
+        app.dependency_overrides[braming_api.require_internal_admin] = lambda: {"is_internal_admin": True}
     return app, braming_api
+
+
+@pytest.mark.asyncio
+async def test_all_routes_reject_non_admin_without_calling_services(monkeypatch):
+    monkeypatch.setenv("JWT_SECRET_KEY", "test-secret")
+    app, api = _build_client(override_admin=False)
+    app.dependency_overrides[api.get_current_user] = lambda: {"user_id": "user", "is_internal_admin": False}
+    services = []
+    for name, value in vars(api).copy().items():
+        if inspect.iscoroutinefunction(value) and value.__module__ == "app.services.braming_service":
+            mock = AsyncMock()
+            monkeypatch.setattr(api, name, mock)
+            services.append(mock)
+
+    assert services
+    assert api.router.routes
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+        for route in api.router.routes:
+            path = re.sub(r"\{[^}]+\}", "test-id", route.path)
+            for method in route.methods:
+                response = await client.request(method, path, json={})
+                assert response.status_code == 403, (method, path, response.text)
+
+    for service in services:
+        service.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_unauthenticated_request_is_rejected(monkeypatch):
+    monkeypatch.setenv("JWT_SECRET_KEY", "test-secret")
+    import app.auth as auth
+
+    monkeypatch.setattr(auth, "JWT_AVAILABLE", True)
+    app, _ = _build_client(override_admin=False)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+        response = await client.get("/api/v1/braming/sessions")
+    assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_internal_admin_can_access_braming(monkeypatch):
+    monkeypatch.setenv("JWT_SECRET_KEY", "test-secret")
+    app, api = _build_client(override_admin=False)
+    app.dependency_overrides[api.get_current_user] = lambda: {"user_id": "admin", "is_internal_admin": True}
+    service = AsyncMock(return_value=[{"id": "session-1"}])
+    monkeypatch.setattr(api, "list_sessions", service)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+        response = await client.get("/api/v1/braming/sessions")
+    assert response.status_code == 200
+    assert response.json() == {"items": [{"id": "session-1"}]}
+    service.assert_awaited_once_with(limit=20)
 
 
 @pytest.mark.asyncio
