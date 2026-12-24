@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 import uuid
 
 import pytest
@@ -201,3 +201,54 @@ async def test_set_node_pick_marks_node_as_picked():
     assert result["pickedBy"] == "ceo-1"
     update_query = conn.execute.await_args_list[0].args[0]
     assert "SET picked = TRUE" in update_query
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "node_type,label,content,stored_label,stored_content,expected_topic",
+    [
+        ("topic", "새 제목", "새 내용", "새 제목", "새 내용", "새 제목\n새 내용"),
+        ("topic", "새 제목", None, "새 제목", "기존 내용", "새 제목\n기존 내용"),
+        ("topic", None, "기존 제목의 상세 내용", "기존 제목", "기존 제목의 상세 내용", "기존 제목의 상세 내용"),
+        ("topic", None, "", "기존 제목", "", "기존 제목"),
+        ("topic", "가" * 501, None, "가" * 500, "", "가" * 500),
+        ("idea", "새 제목", "새 내용", "새 제목", "새 내용", None),
+    ],
+)
+async def test_update_node_content_syncs_only_topic(
+    node_type, label, content, stored_label, stored_content, expected_topic
+):
+    session_id = str(uuid.uuid4())
+    node_id = str(uuid.uuid4())
+    original = _node_row(node_id=node_id, session_id=session_id, label="기존 제목")
+    original.update(node_type=node_type, content="기존 내용")
+    updated = dict(original, label=stored_label, content=stored_content)
+    conn = AsyncMock()
+    conn.transaction = MagicMock(return_value=_AcquireCtx(conn))
+    conn.fetchrow = AsyncMock(side_effect=[original, updated, updated])
+    conn.fetch = AsyncMock(return_value=[])
+    conn.execute = AsyncMock(return_value="UPDATE 1")
+
+    with patch("app.services.braming_service.get_pool", return_value=_Pool(conn)):
+        result = await braming_service.update_node_content(session_id, node_id, label, content)
+
+    assert result["label"] == stored_label
+    assert result["content"] == stored_content
+    assert conn.transaction.call_count == 1
+    session_update = conn.execute.await_args_list[1].args
+    assert "UPDATE braming_sessions" in session_update[0]
+    if node_type == "topic":
+        assert "SET title = $2, topic = $3, updated_at = NOW()" in session_update[0]
+        assert session_update[1:] == (session_id, stored_label[:200], expected_topic)
+    else:
+        assert "SET updated_at = NOW()" in session_update[0]
+        assert session_update[1:] == (session_id,)
+
+
+@pytest.mark.asyncio
+async def test_update_node_content_rejects_blank_label_without_update():
+    conn = AsyncMock()
+    with patch("app.services.braming_service.get_pool", return_value=_Pool(conn)):
+        with pytest.raises(ValueError, match="제목은 비어 있을 수 없습니다\\."):
+            await braming_service.update_node_content("session", "node", label=" \t\n")
+    conn.execute.assert_not_awaited()

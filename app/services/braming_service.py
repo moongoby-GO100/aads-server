@@ -815,8 +815,10 @@ async def update_node_content(
     content: Optional[str] = None,
 ) -> dict[str, Any]:
     """노드의 label/content를 CEO가 직접 수정."""
+    if label is not None and not label.strip():
+        raise ValueError("제목은 비어 있을 수 없습니다.")
     pool = get_pool()
-    async with pool.acquire() as conn:
+    async with pool.acquire() as conn, conn.transaction():
         await _fetch_node(conn, session_id, node_id)
         sets: list[str] = []
         params: list[Any] = [session_id, node_id]
@@ -839,7 +841,28 @@ async def update_node_content(
             """,
             *params,
         )
-        await _touch_session(conn, session_id)
+        updated_node = await _fetch_node(conn, session_id, node_id)
+        if updated_node["node_type"] == "topic":
+            final_label = updated_node["label"]
+            final_content = updated_node["content"] or ""
+            if not final_content:
+                topic = final_label
+            elif final_content.startswith(final_label):
+                topic = final_content
+            else:
+                topic = f"{final_label}\n{final_content}"
+            await conn.execute(
+                """
+                UPDATE braming_sessions
+                SET title = $2, topic = $3, updated_at = NOW()
+                WHERE id = $1::uuid
+                """,
+                session_id,
+                final_label[:200],
+                topic,
+            )
+        else:
+            await _touch_session(conn, session_id)
         node = await _build_node_detail(conn, session_id, node_id)
     return _to_public_node(node)
 
