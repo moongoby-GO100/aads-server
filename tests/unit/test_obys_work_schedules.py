@@ -613,9 +613,24 @@ async def test_save_keep_and_overwrite_postgres_temp_fixture(monkeypatch):
         ddl = ddl.replace("CREATE TABLE IF NOT EXISTS", "CREATE TEMP TABLE")
         ddl = ddl.replace(" REFERENCES yeoljeong_businesses(id)", "")
         await conn.execute(ddl)
+        await conn.execute("""
+            CREATE TEMP TABLE obys_attendance_month_closes (
+                business_id text, month text, status text
+            )
+        """)
+        await conn.execute("""
+            CREATE TEMP TABLE yeoljeong_payroll_statements (
+                id text, payroll_month text, status text, employee_email text,
+                employee_name text, tenant_id uuid, business_id text,
+                deleted_at timestamptz, statement_payload jsonb
+            )
+        """)
         await conn.execute("SET search_path TO pg_temp")
         monkeypatch.setattr(api, "_attendance_audit", AsyncMock())
-        user = {"email": "fixture@example.test"}
+        user = {
+            "email": "fixture@example.test",
+            "tenant_id": "7d4e4fe7-2d61-4f10-bf91-5f8845dd1e42",
+        }
         first = api.WorkScheduleIn(employee_email="fixture@example.test", work_date="2026-11-02",
             start_time="09:00", end_time="18:00", break_minutes=60)
         updated = api.WorkScheduleIn(**{**first.model_dump(), "start_time": "10:00", "break_minutes": 45})
