@@ -339,8 +339,7 @@ async def list_braming_models() -> dict[str, Any]:
             continue
         if not _is_text_model_candidate(provider, model_id):
             continue
-        capabilities = _json_mapping(row.get("capabilities"))
-        if row.get("category") in {"vision", "image"} or row.get("supports_vision") or capabilities.get("vision"):
+        if model_id == "claude-vision" or row.get("category") == "image":
             continue
         value = f"codex:{model_id}" if provider == "codex" else model_id
         models.setdefault(value, {"value": value, "label": row.get("display_name") or model_id, "provider": provider})
