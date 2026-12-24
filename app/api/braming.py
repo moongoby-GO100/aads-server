@@ -51,6 +51,9 @@ class PerspectiveGenerateRequest(BaseModel):
 
 class IdeaGenerateRequest(BaseModel):
     perspective_node_id: str = Field(..., description="아이디어 생성 대상 perspective 노드 ID")
+    additional: bool = False
+    count: int = Field(default=3, ge=1, le=5)
+    instruction: str | None = Field(default=None, max_length=1000)
 
 
 class ManualNodeCreateRequest(BaseModel):
@@ -195,7 +198,10 @@ async def create_perspectives(session_id: str, req: PerspectiveGenerateRequest):
 @router.post("/sessions/{session_id}/ideas")
 async def create_ideas(session_id: str, req: IdeaGenerateRequest):
     try:
-        return {"items": await generate_ideas(session_id, req.perspective_node_id)}
+        return {"items": await generate_ideas(
+            session_id, req.perspective_node_id, additional=req.additional,
+            count=req.count, instruction=req.instruction,
+        )}
     except Exception as e:
         raise _service_error(e) from e
 

@@ -249,3 +249,36 @@ async def test_deleted_node_maps_to_existing_not_found_status(client_app, monkey
         resp = await client.get("/api/v1/braming/sessions/s/nodes/n")
 
     assert resp.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_generate_ideas_passes_additional_options(client_app, monkeypatch):
+    app, api = client_app
+    service = AsyncMock(return_value=[])
+    monkeypatch.setattr(api, "generate_ideas", service)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+        resp = await client.post(
+            "/api/v1/braming/sessions/s/ideas",
+            json={"perspective_node_id": "p", "additional": True, "count": 2, "instruction": "방향"},
+        )
+
+    assert resp.status_code == 200
+    service.assert_awaited_once_with("s", "p", additional=True, count=2, instruction="방향")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [0, 6])
+async def test_generate_ideas_rejects_invalid_count(client_app, monkeypatch, count):
+    app, api = client_app
+    service = AsyncMock()
+    monkeypatch.setattr(api, "generate_ideas", service)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+        resp = await client.post(
+            "/api/v1/braming/sessions/s/ideas",
+            json={"perspective_node_id": "p", "count": count},
+        )
+
+    assert resp.status_code == 422
+    service.assert_not_awaited()

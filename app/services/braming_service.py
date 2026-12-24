@@ -584,6 +584,10 @@ def _clean_text(value: Any, limit: int) -> str:
     return value.strip()[:limit] if isinstance(value, str) else ""
 
 
+def _title_key(label: str) -> str:
+    return " ".join(label.split()).casefold()
+
+
 def _synthesis_text(value: Any, limit: int) -> str:
     def render(item: Any) -> str:
         if isinstance(item, dict):
@@ -679,6 +683,8 @@ async def _generate_children(
     topic: str | None = None,
     instruction: str | None = None,
     replace: bool = False,
+    additional: bool = False,
+    count: int = 3,
 ) -> dict[str, Any]:
     pool = get_pool()
     async with pool.acquire() as conn:
@@ -698,7 +704,10 @@ async def _generate_children(
 
         # 기존 관점 생성은 세션 전체에서, 아이디어 생성은 대상의 자식에서 중복을 확인한다.
         existing_parent = None if child_type == "perspective" else parent_id
-        reuse_existing = not replace and child_type in {"perspective", "idea"}
+        reuse_existing = not replace and not additional and child_type in {"perspective", "idea"}
+        existing_ideas = []
+        if additional and child_type == "idea":
+            existing_ideas = await _fetch_children(conn, session_id, child_type, parent_id)
         if reuse_existing:
             existing = await _fetch_children(conn, session_id, child_type, existing_parent)
             existing = [
@@ -711,6 +720,13 @@ async def _generate_children(
         context = await _topic_context(conn, session, target, topic=topic)
 
     task, system, example = _CHILD_PROMPTS[child_type]
+    if additional and child_type == "idea":
+        titles = [row["label"] for row in existing_ideas]
+        task = (
+            f"다음 관점에서 실행 가능한 브레인스토밍 아이디어를 최대 {count}개 제안하세요. "
+            "기존 아이디어와 겹치지 않는 새로운 내용만 작성하세요."
+        )
+        task += "\n기존 아이디어 제목:\n" + ("\n".join(f"- {label}" for label in titles) if titles else "- 없음")
     if replace:
         task = f"{task} 기존 하위 상자를 교체할 새 결과를 작성하세요."
     prompt = _with_instruction(
@@ -718,7 +734,22 @@ async def _generate_children(
         instruction,
     )
     model = await _session_model(session)
-    items = _node_items(await _call_json_llm(prompt, system, model), child_type, multiple=True)
+    items = _node_items(
+        await _call_json_llm(prompt, system, model, max_tokens=3500 if additional and child_type == "idea" else 1400),
+        child_type, multiple=True,
+    )
+    if additional and child_type == "idea":
+        seen_titles = {_title_key(row["label"]) for row in existing_ideas}
+        unique_items = []
+        for item in items:
+            title = _title_key(item["label"])
+            if title in seen_titles:
+                continue
+            seen_titles.add(title)
+            unique_items.append(item)
+        items = unique_items
+        if not items:
+            raise BramingError(502, "새로운 아이디어를 만들지 못했습니다. 추가 지시를 넣어 다시 시도해 주세요.")
 
     async with pool.acquire() as conn, conn.transaction():
         target = await _lock_generation_target(conn, session, target)
@@ -731,6 +762,21 @@ async def _generate_children(
             ]
             if existing:
                 return {"items": [_to_plain_dict(row) for row in existing]}
+        if additional and child_type == "idea":
+            latest = await _fetch_children(conn, session_id, child_type, parent_id)
+            seen_titles = {_title_key(row["label"]) for row in latest}
+            unique_items = []
+            for item in items:
+                title = _title_key(item["label"])
+                if title in seen_titles:
+                    continue
+                seen_titles.add(title)
+                unique_items.append(item)
+                if len(unique_items) == count:
+                    break
+            items = unique_items
+            if not items:
+                raise BramingError(502, "새로운 아이디어를 만들지 못했습니다. 추가 지시를 넣어 다시 시도해 주세요.")
         if replace:
             replaced = await _fetch_children(conn, session_id, child_type, parent_id)
             replaced = [
@@ -795,8 +841,14 @@ async def generate_perspectives(session_id: str, topic: str) -> list[dict[str, A
     return (await _generate_children(session_id, None, "perspective", topic=topic))["items"]
 
 
-async def generate_ideas(session_id: str, perspective_node_id: str) -> list[dict[str, Any]]:
-    return (await _generate_children(session_id, perspective_node_id, "idea"))["items"]
+async def generate_ideas(
+    session_id: str, perspective_node_id: str, *, additional: bool = False,
+    count: int = 3, instruction: str | None = None,
+) -> list[dict[str, Any]]:
+    return (await _generate_children(
+        session_id, perspective_node_id, "idea", additional=additional, count=count,
+        instruction=instruction if additional else None,
+    ))["items"]
 
 
 async def create_manual_node(

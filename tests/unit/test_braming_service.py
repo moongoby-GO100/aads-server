@@ -1048,3 +1048,98 @@ async def test_box_edit_checks_topic_membership_before_writing(db):
     assert args == ["session", "foreign-node"]
     db.execute.assert_not_awaited()
     db.fetch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_additional_ideas_normalizes_titles_caps_count_and_matches_saved_labels(db, fake_models):
+    perspective = dict(_node_row(node_id="view", session_id="session", parent_id="root"), node_type="perspective")
+    manual = dict(_node_row(node_id="m", session_id="session", parent_id="view", label="기존  수동"), metadata={"generated_from": "manual"})
+    ai = dict(_node_row(node_id="a0", session_id="session", parent_id="view", label="기존 AI"), metadata={"generated_from": "ideas"})
+    concurrent = _node_row(node_id="racing", session_id="session", parent_id="view", label="동시 추가")
+    inserted_rows = [dict(_node_row(node_id=f"n{i}", session_id="session", parent_id="view", label=label)) for i, label in enumerate(["A", "B"])]
+    db.fetchrow.side_effect = [_session_row("session"), perspective, _session_row("session"), perspective, *inserted_rows]
+    db.fetch.side_effect = [[manual, ai], [{"node_type": "topic", "label": "주제", "content": "본문"}], [manual, ai, concurrent]]
+    fake_models[0].return_value = json.dumps([
+        {"label": "기존\t수동", "content": "dup"},
+        {"label": "기존 ai", "content": "dup"},
+        {"label": "동시  추가", "content": "race"},
+        {"label": "A", "content": "first"},
+        {"label": "a  ", "content": "candidate duplicate"},
+        {"label": "B", "content": "second"},
+        {"label": "초과", "content": "extra"},
+    ], ensure_ascii=False)
+
+    result = await braming_service.generate_ideas("session", "view", additional=True, count=2)
+
+    assert [row["label"] for row in result] == ["A", "B"]
+    inserts = [call for call in db.fetchrow.await_args_list if "INSERT INTO braming_nodes" in call.args[0]]
+    assert [call.args[4] for call in inserts] == [row["label"] for row in result] == ["A", "B"]
+    assert "기존  수동" in fake_models[0].await_args.kwargs["prompt"]
+    assert "기존 AI" in fake_models[0].await_args.kwargs["prompt"]
+    assert fake_models[0].await_args.kwargs["max_tokens"] == 3500
+
+
+@pytest.mark.asyncio
+async def test_additional_ideas_rejects_candidates_that_became_duplicates_under_lock(db, fake_models):
+    perspective = dict(_node_row(node_id="view", session_id="session", parent_id="root"), node_type="perspective")
+    concurrent = _node_row(node_id="racing", session_id="session", parent_id="view", label="동시 추가")
+    also_concurrent = _node_row(node_id="racing2", session_id="session", parent_id="view", label="새")
+    db.fetchrow.side_effect = [_session_row("session"), perspective, _session_row("session"), perspective]
+    db.fetch.side_effect = [[], [{"node_type": "topic", "label": "주제", "content": "본문"}], [concurrent, also_concurrent]]
+    fake_models[0].return_value = json.dumps([
+        {"label": "동시  추가", "content": "race"}, {"label": "새", "content": "new"},
+    ], ensure_ascii=False)
+
+    with pytest.raises(braming_service.BramingError, match="새로운 아이디어를 만들지 못했습니다") as error:
+        await braming_service.generate_ideas("session", "view", additional=True, count=2)
+
+    assert error.value.status_code == 502
+    assert not any("INSERT INTO braming_nodes" in call.args[0] for call in db.fetchrow.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_additional_ideas_saves_remaining_candidate_under_lock(db, fake_models):
+    perspective = dict(_node_row(node_id="view", session_id="session"), node_type="perspective")
+    concurrent = _node_row(node_id="racing", session_id="session", parent_id="view", label="동시 추가")
+    saved = _node_row(node_id="saved", session_id="session", parent_id="view", label="새")
+    db.fetchrow.side_effect = [_session_row("session"), perspective, _session_row("session"), perspective, saved]
+    db.fetch.side_effect = [[], [concurrent]]
+    fake_models[0].return_value = json.dumps([
+        {"label": "동시  추가", "content": "race"}, {"label": "새", "content": "new"},
+    ], ensure_ascii=False)
+
+    result = await braming_service.generate_ideas("session", "view", additional=True, count=2)
+
+    assert [row["label"] for row in result] == ["새"]
+    inserts = [call for call in db.fetchrow.await_args_list if "INSERT INTO braming_nodes" in call.args[0]]
+    assert [call.args[4] for call in inserts] == [row["label"] for row in result] == ["새"]
+
+
+@pytest.mark.asyncio
+async def test_additional_ideas_all_duplicate_candidates_do_not_insert(db, fake_models):
+    perspective = dict(_node_row(node_id="view", session_id="session", parent_id="root"), node_type="perspective")
+    manual = dict(_node_row(node_id="m", session_id="session", parent_id="view", label="기존  수동"), metadata={"generated_from": "manual"})
+    db.fetchrow.side_effect = [_session_row("session"), perspective]
+    db.fetch.side_effect = [[manual], [{"node_type": "topic", "label": "주제", "content": "본문"}]]
+    fake_models[0].return_value = json.dumps([{"label": "기존\t수동", "content": "dup"}], ensure_ascii=False)
+
+    with pytest.raises(braming_service.BramingError, match="새로운 아이디어를 만들지 못했습니다") as error:
+        await braming_service.generate_ideas("session", "view", additional=True)
+
+    assert error.value.status_code == 502
+    assert not any("INSERT INTO braming_nodes" in call.args[0] for call in db.fetchrow.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_additional_ideas_ai_failure_preserves_existing_ideas(db, fake_models):
+    perspective = dict(_node_row(node_id="view", session_id="session", parent_id="root"), node_type="perspective")
+    existing = _node_row(node_id="manual", session_id="session", parent_id="view", label="직접 작성")
+    db.fetchrow.side_effect = [_session_row("session"), perspective]
+    db.fetch.side_effect = [[existing], [{"node_type": "topic", "label": "주제", "content": "본문"}]]
+    fake_models[0].return_value = "JSON 아님"
+
+    with pytest.raises(braming_service.BramingError) as error:
+        await braming_service.generate_ideas("session", "view", additional=True)
+
+    assert error.value.status_code == 502
+    assert not any("INSERT INTO braming_nodes" in call.args[0] for call in db.fetchrow.await_args_list)
