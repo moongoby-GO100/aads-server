@@ -605,6 +605,44 @@ else
     echo "[run_unit_tests] 대시보드 소스를 찾지 못했습니다 — 대시보드 정적 테스트는 낡은 사본을 검증하게 됩니다." >&2
 fi
 
+# Worktree .git files point to host paths. Expose only the Git metadata needed
+# by tests, read-only, and only when each path is a canonical absolute directory.
+unit_test_git_mount_args() {
+    local common_dir git_dir candidate canonical
+    common_dir="$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 0
+    [[ "$common_dir" != "$REPO_ROOT/.git" ]] || return 0
+    if [[ "$common_dir" != /* || "$common_dir" == *"/../"* || "$common_dir" == */.. || ! -d "$common_dir" ]]; then
+        echo "[run_unit_tests] worktree git common dir 경로가 안전하지 않아 메타데이터 마운트를 건너뜁니다." >&2
+        return 0
+    fi
+    canonical="$(readlink -f -- "$common_dir" 2>/dev/null)"
+    if [[ "$canonical" != "$common_dir" ]]; then
+        echo "[run_unit_tests] worktree git common dir 경로가 안전하지 않아 메타데이터 마운트를 건너뜁니다." >&2
+        return 0
+    fi
+    printf '%s\n%s\n' -v "$common_dir:$common_dir:ro"
+
+    git_dir="$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --absolute-git-dir 2>/dev/null)" || return 0
+    if [[ "$git_dir" == "$common_dir" || "$git_dir" == "$common_dir"/* ]]; then
+        return 0
+    fi
+    if [[ "$git_dir" != /* || "$git_dir" == *"/../"* || "$git_dir" == */.. || ! -d "$git_dir" ]]; then
+        echo "[run_unit_tests] worktree git dir 경로가 안전하지 않아 추가 마운트를 건너뜁니다." >&2
+        return 0
+    fi
+    candidate="$(readlink -f -- "$git_dir" 2>/dev/null)"
+    if [[ "$candidate" != "$git_dir" ]]; then
+        echo "[run_unit_tests] worktree git dir 경로가 안전하지 않아 추가 마운트를 건너뜁니다." >&2
+        return 0
+    fi
+    printf '%s\n%s\n' -v "$git_dir:$git_dir:ro"
+}
+
+git_metadata_mount=()
+while IFS= read -r -d '' item; do git_metadata_mount+=("$item"); done < <(
+    unit_test_git_mount_args | while IFS= read -r item; do printf '%s\0' "$item"; done
+)
+
 # 원격 파일 도구 테스트는 host.docker.internal 로 SSH 를 건다.
 # 운영 컨테이너가 가진 것과 같은 조건을 임시 컨테이너에도 준다.
 test_network_args=(--add-host host.docker.internal:host-gateway)
@@ -625,11 +663,15 @@ ut_run_tests \
     -e REVIEW_EVIDENCE_TEST_DB_URL \
     -v /root/.ssh:/root/.ssh:ro \
     -v "$REPO_ROOT":/app \
+    ${git_metadata_mount[@]+"${git_metadata_mount[@]}"} \
     "${dashboard_mount[@]}" \
     ${UT_NODE_MOUNT[@]+"${UT_NODE_MOUNT[@]}"} \
     -v "$TESTDEPS_DIR":/testdeps \
     -w /app \
     -e PYTHONPATH=/testdeps \
+    -e GIT_CONFIG_COUNT=1 \
+    -e GIT_CONFIG_KEY_0=safe.directory \
+    -e GIT_CONFIG_VALUE_0=/app \
     -e PYTHONDONTWRITEBYTECODE=1 \
     -e JWT_SECRET_KEY="${JWT_SECRET_KEY:-unit-test-secret-not-for-production}" \
     -e OBYS_COLLECTION_TEST_DB_URL="${OBYS_COLLECTION_TEST_DB_URL:-}" \
