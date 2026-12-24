@@ -318,6 +318,43 @@ def test_actionable_quoted_instruction_does_not_promote_plain_quotes():
     assert chat_service._promote_actionable_quoted_instruction(content) == content
 
 
+@pytest.mark.parametrize("header", [
+    "📨 **담당의 답이 도착했습니다**",
+    "[시스템] 다음 단계 승인 알림",
+    "[담당에게 — 팀(1234abcd)의 질문]",
+])
+@pytest.mark.parametrize("intent", [None, "system_trigger"])
+def test_automatic_quote_promotion_is_skipped(header, intent):
+    original = f'{header}\n응답이 없어서 "환경변수만 보고 감사를 끄는 스위치"를 두지 않습니다'
+    content = f'[이전 추가 지시] 확인해줘\n\n{original}'
+    assert chat_service._promote_turn_quoted_instruction(content, original, intent, False, []) == content
+
+
+def test_human_automatic_path_still_promotes_quote():
+    original = '[시스템] 응답이 없어서 "화면을 확인하고 조치해줘"'
+    assert "[응답 누락 지적에서 추출한 현재 실행 지시]" in chat_service._promote_turn_quoted_instruction(
+        original, original, "system_trigger", True, []
+    )
+    assert chat_service._promote_turn_quoted_instruction(original, original, None, True, [1]) == original
+
+
+@pytest.mark.parametrize("ending", ["를 두지 않습니다", "를 넣지 않는다", "를 쓰지 않도록", " 하지 마세요", " 하지 말 것", " 금지", " 안 됩니다", " 안 된다"])
+def test_forbidden_quote_is_not_promoted_or_used_as_line_fallback(ending):
+    content = f'응답이 없는데 "환경변수만 보고 감사를 끄는 스위치"{ending}'
+    assert chat_service._promote_actionable_quoted_instruction(content) == content
+
+
+def test_forbidden_quote_does_not_hide_next_instruction():
+    content = '응답이 없는데 "환경변수만 보고 감사를 끄는 스위치"를 두지 않습니다. "화면을 확인하고 조치해줘"'
+    assert chat_service._extract_actionable_quoted_instruction(content) == "화면을 확인하고 조치해줘"
+
+
+@pytest.mark.parametrize("ending", ["를 처리하지 않았어", "가 반영되지 않았는데"])
+def test_past_complaint_still_promotes_quote(ending):
+    content = f'응답이 없는데 "화면을 확인하고 조치해줘"{ending}'
+    assert chat_service._extract_actionable_quoted_instruction(content) == "화면을 확인하고 조치해줘"
+
+
 def test_visible_message_filter_allows_hidden_streaming_placeholder_when_requested():
     active_filter = chat_service._visible_message_filter(is_active=True, include_streaming=True)
     inactive_filter = chat_service._visible_message_filter(is_active=False, include_streaming=True)

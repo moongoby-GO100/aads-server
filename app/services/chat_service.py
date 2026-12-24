@@ -1288,16 +1288,27 @@ def _extract_actionable_quoted_instruction(content: str) -> Optional[str]:
         return None
 
     candidates: list[str] = []
+    quoted_matches = []
     for pattern in (
         r'"([^"\n]{12,1200})"',
         r"'([^'\n]{12,1200})'",
         r"“([^”]{12,1200})”",
         r"‘([^’]{12,1200})’",
     ):
-        candidates.extend(match.strip() for match in re.findall(pattern, text, flags=re.DOTALL))
+        quoted_matches.extend(re.finditer(pattern, text, flags=re.DOTALL))
+
+    for match in sorted(quoted_matches, key=lambda item: item.start()):
+        suffix = re.split(r"[.!?。\n]", text[match.end():match.end() + 30], maxsplit=1)[0]
+        if re.search(
+            r"(?:을|를)\s*[^.!?。\n]{0,20}?지\s*않(?:습니다|는다|도록|아야|아요|고|는)"
+            r"|하지\s*(?:마|말)|금지|안\s*됩니?다|안\s*된다",
+            suffix,
+        ):
+            continue
+        candidates.append(match.group(1).strip())
 
     # Fallback for copied chat text pasted on its own line after the complaint.
-    if not candidates:
+    if not quoted_matches:
         for line in text.splitlines():
             cleaned = line.strip(" \t>\"'“”‘’")
             if 12 <= len(cleaned) <= 1200:
@@ -13655,6 +13666,22 @@ def _is_automatic_turn_input(content: str, intent_override: Optional[str]) -> bo
     return _looks_like_runner_notification(content) or str(content or "").startswith("[세션 자동보고]")
 
 
+def _promote_turn_quoted_instruction(
+    content: str, original_content: str, intent_override: Optional[str],
+    fact_input_is_human: bool, followup_ids: list,
+) -> str:
+    if followup_ids:
+        return content
+    automatic = _is_automatic_turn_input(original_content, intent_override)
+    if intent_override is None:
+        from app.services.session_relay import _looks_like_relay
+
+        automatic = automatic or _looks_like_relay(original_content) or original_content.startswith("[시스템] ")
+    if automatic and not fact_input_is_human:
+        return content
+    return _promote_actionable_quoted_instruction(content)
+
+
 async def _defer_automatic_input_for_protected_turn(
     session_id: str,
     content: str,
@@ -15265,7 +15292,9 @@ async def send_message_stream(
             content = f"{_pending_text}\n\n{content}"
             logger.info(f"[PENDING_INTERRUPT] session={session_id[:8]} injected={len(_pending)} items")
 
-        promoted_content = content if _followup_ids else _promote_actionable_quoted_instruction(content)
+        promoted_content = _promote_turn_quoted_instruction(
+            content, _followup_prompt, intent_override, fact_input_is_human, _followup_ids,
+        )
         if promoted_content != content:
             content = promoted_content
             logger.info("actionable_quoted_instruction_promoted session=%s", session_id[:8])
@@ -18488,7 +18517,7 @@ async def send_message_stream(
         # F2: Fact Extraction (핵심사실 추출)
         # 자동 턴(system_trigger/auto_reaction/자동보고)은 시스템 문구라 사실 추출을
         # 예약하지 않는다. 대표님 판정·개입처럼 사람 지시를 시스템 경로로 싣는
-        # 호출만 fact_input_is_human=True 로 보존한다. 이 값은 추출 판정에만 쓴다.
+        # 호출만 fact_input_is_human=True 로 보존한다.
         if _is_automatic_turn_input(content, intent_override) and not fact_input_is_human:
             logger.info(
                 "fact_extraction_skipped_auto_turn session=%s source=%s",
