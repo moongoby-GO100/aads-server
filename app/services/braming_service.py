@@ -382,13 +382,13 @@ async def set_session_model(session_id: str, model: str) -> dict[str, Any]:
     return _to_session_dict(row)
 
 
-async def _call_json_llm(prompt: str, system: str, model: str) -> Any:
+async def _call_json_llm(prompt: str, system: str, model: str, max_tokens: int = 1400) -> Any:
     # 두 호출 경로 모두 응답 텍스트만 반환하므로 노드에는 요청 모델을 기록한다.
     if model == _DEFAULT_MODEL:
-        call = call_llm_with_fallback(prompt=prompt, model=model, max_tokens=1400, system=system)
+        call = call_llm_with_fallback(prompt=prompt, model=model, max_tokens=max_tokens, system=system)
     else:
         call = _call_configured_model(
-            model_candidate=model, prompt=prompt, max_tokens=1400, system=system,
+            model_candidate=model, prompt=prompt, max_tokens=max_tokens, system=system,
             tenant_id=None, user_id=None,
         )
     try:
@@ -569,6 +569,22 @@ def _clean_text(value: Any, limit: int) -> str:
     return value.strip()[:limit] if isinstance(value, str) else ""
 
 
+def _synthesis_text(value: Any, limit: int) -> str:
+    def render(item: Any) -> str:
+        if isinstance(item, dict):
+            return "\n\n".join(
+                f"{key}\n{body}" for key, child in item.items()
+                if (body := render(child))
+            )
+        if isinstance(item, list):
+            return "\n".join(f"- {body}" for child in item if (body := render(child)))
+        return str(item).strip() if isinstance(item, (str, int, float, bool)) else ""
+
+    text = render(value).strip()
+    suffix = "(이하 생략)"
+    return text[:limit - len(suffix)] + suffix if len(text) > limit else text
+
+
 def _node_items(generated: Any, node_type: str, *, multiple: bool) -> list[dict[str, str]]:
     if not multiple:
         generated = [generated]
@@ -579,7 +595,11 @@ def _node_items(generated: Any, node_type: str, *, multiple: bool) -> list[dict[
             if not isinstance(entry, dict):
                 continue
             label = _clean_text(entry.get("label"), 120)
-            content = _clean_text(entry.get("content"), 1200 if node_type == "perspective" else 1500)
+            content = (
+                _synthesis_text(entry.get("content"), 5000)
+                if node_type == "synthesis"
+                else _clean_text(entry.get("content"), 1200 if node_type == "perspective" else 1500)
+            )
             if not label or not content:
                 continue
             if node_type == "perspective":
@@ -814,6 +834,7 @@ async def synthesize_session(session_id: str) -> dict[str, Any]:
 노드 트리:
 {tree_text}
 
+summary 와 content 는 반드시 문자열이며 content 는 소제목과 줄바꿈이 있는 한국어 본문이어야 합니다.
 아래 JSON 객체만 반환하세요.
 {{
   "label": "최종 종합",
@@ -822,12 +843,12 @@ async def synthesize_session(session_id: str) -> dict[str, Any]:
 }}"""
     system = "당신은 CEO 보고용 종합 분석가입니다. 중복을 제거하고 실행 우선순위가 드러나게 정리하세요. JSON만 반환하세요."
     model = await _session_model(session)
-    generated = await _call_json_llm(prompt, system, model)
+    generated = await _call_json_llm(prompt, system, model, max_tokens=6000)
     if not isinstance(generated, dict):
         raise BramingError(502, _AI_FAILED)
     label = _clean_text(generated.get("label"), 120)
-    summary = _clean_text(generated.get("summary"), 3000)
-    content = _clean_text(generated.get("content"), 5000) or summary
+    summary = _synthesis_text(generated.get("summary"), 3000)
+    content = _synthesis_text(generated.get("content"), 5000) or summary
     if not label or not content:
         raise BramingError(502, _AI_FAILED)
     node_cost = _estimate_cost(content)
@@ -987,9 +1008,13 @@ async def regenerate_node(session_id: str, node_id: str, instruction: str | None
 {{"label": "새 제목", "content": "새 내용"}}""",
         instruction,
     )
+    if target["node_type"] == "synthesis":
+        prompt += "\nsummary 와 content 는 반드시 문자열이며 content 는 소제목과 줄바꿈이 있는 한국어 본문이어야 합니다."
     system = "당신은 브레인스토밍 퍼실리테이터입니다. 대상 상자 하나만 JSON으로 다시 작성하세요."
     model = await _session_model(session)
-    generated = await _call_json_llm(prompt, system, model)
+    generated = await _call_json_llm(
+        prompt, system, model, max_tokens=6000 if target["node_type"] == "synthesis" else 1400
+    )
     item = _node_items(generated, target["node_type"], multiple=False)[0]
 
     async with pool.acquire() as conn, conn.transaction():

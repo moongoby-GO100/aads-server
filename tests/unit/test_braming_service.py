@@ -419,9 +419,11 @@ async def test_generate_ideas_routes_selected_model_and_uses_topic_path(db, fake
     assert "FOR UPDATE" in db.fetchrow.await_args_list[2].args[0]
     if model:
         assert relay.await_args.kwargs["model_candidate"] == model
+        assert relay.await_args.kwargs["max_tokens"] == 1400
         primary.assert_not_awaited()
     else:
         assert primary.await_args.kwargs["model"] == expected
+        assert primary.await_args.kwargs["max_tokens"] == 1400
         relay.assert_not_awaited()
 
 
@@ -716,14 +718,55 @@ async def test_synthesis_uses_selected_model_and_active_graph(db, fake_models, r
         assert error.value.status_code == expected_status
         assert db.fetchrow.await_count == 2
         db.execute.assert_not_awaited()
+        db.transaction.assert_not_called()
     else:
         result = await braming_service.synthesize_session("session")
         assert result["summary"] == "요약"
         assert json.loads(db.fetchrow.await_args.args[9])["model"] == "codex:gpt-6.2-sol"
 
     assert relay.await_args.kwargs["model_candidate"] == "codex:gpt-6.2-sol"
+    assert relay.await_args.kwargs["max_tokens"] == 6000
+    assert "summary 와 content 는 반드시 문자열" in relay.await_args.kwargs["prompt"]
     assert "활성 아이디어" in relay.await_args.kwargs["prompt"]
     assert "metadata->>'deleted_at' IS NULL" in db.fetch.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_synthesis_formats_structured_output_and_truncates_content(db, fake_models):
+    session = _session_row("session")
+    root = dict(_node_row(node_id="root", session_id="session"), node_type="topic")
+    synthesis = dict(root, id="synthesis", node_type="synthesis")
+    db.fetchrow.side_effect = [session, root, session, root, synthesis]
+    db.fetch.return_value = [root]
+    fake_models[0].return_value = json.dumps({
+        "label": "종합", "summary": {"요약": ["첫째", "둘째"]},
+        "content": {"전략": ["실행", {"세부": "가" * 5000}]},
+    }, ensure_ascii=False)
+
+    result = await braming_service.synthesize_session("session")
+
+    inserted = db.fetchrow.await_args.args
+    assert result["summary"] == "요약\n- 첫째\n- 둘째"
+    assert inserted[5].startswith("전략\n- 실행\n- 세부\n")
+    assert len(inserted[5]) == 5000 and inserted[5].endswith("(이하 생략)")
+    assert fake_models[0].await_args.kwargs["max_tokens"] == 6000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("node_type, tokens", [("synthesis", 6000), ("idea", 1400)])
+async def test_regenerate_node_uses_type_specific_limit(db, fake_models, node_type, tokens):
+    session = _session_row("session")
+    node = dict(_node_row(node_id="node", session_id="session"), node_type=node_type)
+    db.fetchrow.side_effect = [session, node, session, node, node]
+    fake_models[0].return_value = json.dumps({"label": "새 제목", "content": {"계획": ["실행"]} if node_type == "synthesis" else "본문"}, ensure_ascii=False)
+
+    await braming_service.regenerate_node("session", "node")
+
+    assert fake_models[0].await_args.kwargs["max_tokens"] == tokens
+    saved = db.execute.await_args_list[0].args
+    assert saved[4] == ("계획\n- 실행" if node_type == "synthesis" else "본문")
+    if node_type == "synthesis":
+        assert "summary 와 content 는 반드시 문자열" in fake_models[0].await_args.kwargs["prompt"]
 
 
 @pytest.mark.asyncio
