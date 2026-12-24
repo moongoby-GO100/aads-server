@@ -27,6 +27,29 @@ if [[ "${1:-}" == "--review-evidence-isolated" ]]; then
     exit "$isolated_rc"
 fi
 
+chromium_mode=false
+chromium_cache=false
+if [[ "${1:-}" == "--chromium-preflight" ]]; then
+    chromium_mode=true
+    shift
+    if [[ "${1:-}" == "--use-browser-cache" ]]; then
+        chromium_cache=true
+        shift
+    fi
+    if [[ $# == 0 || "${AADS_TEST_NO_NODE:-}" == 1 ]]; then
+        echo "[run_unit_tests] chromium: explicit pytest target and Node required" >&2
+        exit 2
+    fi
+    for target in "$@"; do
+        file="${target%%::*}"
+        if [[ ! "$file" =~ ^tests/unit/test_[a-zA-Z0-9_]+\.py$ || ! -f "$REPO_ROOT/$file" ||
+              "$(readlink -f "$REPO_ROOT/$file")" != "$REPO_ROOT/$file" ]]; then
+            echo "[run_unit_tests] chromium: invalid pytest target" >&2
+            exit 2
+        fi
+    done
+fi
+
 targets=("$@")
 if [ ${#targets[@]} -eq 0 ]; then
     targets=("tests/unit")
@@ -295,11 +318,213 @@ fi
 
 echo "[run_unit_tests] 선택된 이미지: $IMAGE"
 
+# 브라우저 모드는 이미지의 Playwright에 동봉된 Node만 사용한다.
+# 호스트 경로를 인자로 받지 않고, 기존 전용 캐시는 명시적으로 요청한 경우만 연결한다.
+ut_trusted_directory() {
+    local dir="$1" mode
+    [[ -d "$dir" && "$(readlink -f "$dir")" == "$dir" ]] || return 1
+    [[ "$(stat -c %u "$dir")" == 0 ]] || return 1
+    mode="$(stat -c %a "$dir")" || return 1
+    (( (8#$mode & 022) == 0 ))
+}
+
+ut_prepare_chromium() {
+    local cache=/root/.cache/ms-playwright
+    if [[ "$REPO_ROOT" == *,* || "$TESTDEPS_DIR" != /root/aads/.testdeps ||
+          -e "$REPO_ROOT/.env" || -e "$REPO_ROOT/.ssh" ||
+          -e "$REPO_ROOT/.env.local" || -e "$REPO_ROOT/.env.production" ]]; then
+        echo "[run_unit_tests] chromium: unsafe worktree or testdeps path" >&2
+        return 2
+    fi
+    test_args=(--pull=never --user 65534:65534 --network none --read-only
+        --tmpfs /tmp:rw,nosuid,nodev,mode=1777
+        --mount "type=bind,src=$REPO_ROOT,dst=/app,readonly"
+        -w /app -e PYTHONDONTWRITEBYTECODE=1 -e JWT_SECRET_KEY=unit-test-secret-not-for-production)
+    if [[ -e "$TESTDEPS_DIR" || -L "$TESTDEPS_DIR" ]]; then
+        if ! ut_trusted_directory "$TESTDEPS_DIR"; then
+            echo "[run_unit_tests] chromium: untrusted testdeps directory" >&2
+            return 2
+        fi
+        test_args+=(--mount "type=bind,src=$TESTDEPS_DIR,dst=/testdeps,readonly" -e PYTHONPATH=/testdeps)
+    fi
+    if "$chromium_cache"; then
+        if ! ut_trusted_directory "$cache"; then
+            echo "[run_unit_tests] chromium: missing or untrusted browser cache" >&2
+            return 2
+        fi
+        test_args+=(--mount "type=bind,src=$cache,dst=/ms-playwright,readonly"
+            -e PLAYWRIGHT_BROWSERS_PATH=/ms-playwright)
+    fi
+
+    # 선검증과 pytest가 같은 프로세스 환경을 공유한다. tmpfs는 컨테이너와 함께 회수된다.
+    local entry
+    read -r -d '' entry <<'CHROMIUM_ENTRY' || :
+set -u
+fail() { echo "[run_unit_tests] chromium: $1" >&2; exit 1; }
+[[ "$(id -u)" == 65534 && "$(id -g)" == 65534 ]] || fail "permission: unexpected uid/gid"
+HOME=$(mktemp -d /tmp/aads-chromium.XXXXXXXX) || fail "permission: temporary HOME"
+export HOME
+cd "$HOME" || fail "permission: temporary HOME"
+unset NODE_OPTIONS NODE_PATH PLAYWRIGHT_NODEJS_PATH
+driver=$(python3 -I -c 'import importlib.util, pathlib
+spec = importlib.util.find_spec("playwright")
+if not spec or not spec.origin:
+    raise SystemExit("missing Playwright")
+print(pathlib.Path(spec.origin).parent / "driver")') || fail "Playwright unavailable"
+export PATH="$driver:$PATH" PLAYWRIGHT_MODULE="$driver/package" PLAYWRIGHT_NODEJS_PATH="$driver/node"
+[[ -f "$driver/node" ]] || fail "missing Node"
+[[ -x "$driver/node" ]] || fail "permission: Node"
+node --version || fail "Node unavailable"
+
+# Playwright의 기본값이나 시험 코드가 샌드박스를 끄거나 다른 Chromium을 고르면
+# 브라우저 프로세스를 시작하기 전에 거부한다. 시험의 launch 옵션은 변경하지 않는다.
+cat > "$HOME/guard.cjs" <<'CHROMIUM_GUARD'
+const cp = require("node:child_process");
+const spawn = cp.spawn;
+cp.spawn = function (file, args, ...rest) {
+    if (Array.isArray(args) && args.some(arg => arg.startsWith("--remote-debugging-"))) {
+        if (file !== process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ||
+            args.some(arg => /^--(no-sandbox|disable-.*sandbox)(=|$)/.test(arg))) {
+            throw new Error("chromium: browser mismatch or sandbox disabled");
+        }
+    }
+    return spawn.call(this, file, args, ...rest);
+};
+CHROMIUM_GUARD
+export NODE_OPTIONS="--require=$HOME/guard.cjs"
+
+node <<'CHROMIUM_PROBE'
+const fs = require("node:fs");
+const path = require("node:path");
+const pkg = process.env.PLAYWRIGHT_MODULE;
+let stage = "Playwright";
+async function probe() {
+    const {version} = require(path.join(pkg, "package.json"));
+    const {browsers} = require(path.join(pkg, "browsers.json"));
+    const shell = browsers.find(b => b.name === "chromium-headless-shell");
+    if (version !== "1.62.0" || shell?.revision !== "1234" || !shell.browserVersion)
+        throw new Error("Playwright or Chromium revision mismatch");
+
+    stage = "browser path";
+    const roots = ["/ms-playwright", path.join(pkg, ".local-browsers"), "/root/.cache/ms-playwright"];
+    const configured = process.env.PLAYWRIGHT_BROWSERS_PATH;
+    if (configured && !roots.includes(configured)) throw new Error("untrusted browser path");
+    const root = configured || roots.find(dir => fs.statSync(dir, {throwIfNoEntry: false}));
+    if (!root) throw new Error("missing browser installation");
+    const dir = path.join(root, "chromium_headless_shell-" + shell.revision);
+    const installed = fs.readdirSync(root);
+    if (!installed.includes(path.basename(dir))) {
+        if (installed.some(name => name.startsWith("chromium_headless_shell-")))
+            throw new Error("Chromium revision mismatch");
+        throw new Error("missing headless shell");
+    }
+    const executable = path.join(dir, "chrome-headless-shell-linux64", "chrome-headless-shell");
+    const binary = fs.statSync(executable);
+    if (fs.realpathSync(executable) !== executable || !binary.isFile() ||
+        (root === "/ms-playwright" && binary.uid !== 0) || (binary.mode & 0o022))
+        throw new Error("untrusted browser executable");
+    fs.accessSync(executable, fs.constants.X_OK);
+    process.env.PLAYWRIGHT_BROWSERS_PATH = root;
+    process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE = executable;
+    const {chromium} = require(pkg);
+    stage = "launch";
+    const browser = await chromium.launch({
+        headless: true, chromiumSandbox: true, executablePath: executable, timeout: 30000,
+    });
+    try {
+        stage = "browser version";
+        if (browser.version() !== shell.browserVersion) throw new Error("Chromium version mismatch");
+        stage = "DOM";
+        const page = await browser.newPage();
+        await page.setContent('<main id="probe">aads-local</main>');
+        if (await page.locator("#probe").textContent() !== "aads-local") throw new Error("DOM mismatch");
+    } finally {
+        try {
+            await browser.close();
+        } catch (error) {
+            stage = "close";
+            throw error;
+        }
+    }
+    fs.writeFileSync(path.join(process.env.HOME, "browser-path"), executable);
+    console.log("[run_unit_tests] chromium: sandbox DOM and close OK");
+}
+probe().catch(error => {
+    const message = String(error.message);
+    if (/timeout|timed out/i.test(message)) stage = "timeout";
+    else if (/no usable sandbox|sandboxing failed|sandbox_host|failed to move to new namespace/i.test(message)) stage = "sandbox";
+    else if (/EACCES|EPERM|permission denied|operation not permitted/i.test(message)) stage = "permission";
+    else if (/ENOENT|cannot find module|does not exist|missing (browser|headless)/i.test(message)) stage = "missing";
+    console.error("[run_unit_tests] chromium: " + stage + ": " + message.slice(0, 1500));
+    process.exitCode = 1;
+});
+CHROMIUM_PROBE
+PLAYWRIGHT_CHROMIUM_EXECUTABLE=$(cat "$HOME/browser-path") || fail "browser path missing"
+export PLAYWRIGHT_CHROMIUM_EXECUTABLE
+export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_CHROMIUM_EXECUTABLE%/chromium_headless_shell-*}"
+cd /app || fail "permission: worktree"
+# pytest의 정상 종료(0)에도 skip/xfail이 섞일 수 있다. 수집 단계의 skip도 차단한다.
+exec python3 -c '
+import sys
+import pytest
+
+class RequireExecution:
+    skipped = False
+
+    def pytest_collectreport(self, report):
+        self.skipped |= report.skipped
+
+    def pytest_runtest_logreport(self, report):
+        self.skipped |= report.skipped
+
+gate = RequireExecution()
+rc = pytest.main(sys.argv[1:], plugins=[gate])
+if gate.skipped:
+    print("[run_unit_tests] chromium: skipped tests", file=sys.stderr)
+    sys.exit(1)
+sys.exit(rc)
+' "$@" -q --tb=line -p no:cacheprovider
+CHROMIUM_ENTRY
+    test_args+=("$IMAGE" timeout -k 10 "$UT_TIMEOUT" bash -ec "$entry" chromium "${targets[@]}")
+}
+
+ut_run_tests() {
+    ut_docker_run "$@"
+    rc=$?
+
+    if ! "$chromium_mode"; then
+        echo "[run_unit_tests] node: $UT_NODE_STATUS"
+    fi
+
+    # 124(timeout 의 TERM) / 137(-k 후 KILL 또는 클라이언트 SIGKILL) = 시간 상한 초과 또는 강제 종료.
+    # 검증이 끝나지 않았으므로 테스트 실패(1)로 본다.
+    if [ $rc -eq 124 ] || [ $rc -eq 137 ]; then
+        echo "[run_unit_tests] 단위 테스트가 끝나지 못했습니다 (rc=$rc: ${UT_TIMEOUT}초 상한 초과 또는 강제 종료; UNIT_TEST_TIMEOUT 로 조정)." >&2
+        exit 1
+    fi
+
+    # pytest 5 = 수집된 테스트 없음. 게이트 입장에서는 검증이 안 된 것이므로 실행 불가로 본다.
+    if [ $rc -eq 5 ]; then
+        echo "[run_unit_tests] 수집된 테스트가 없습니다 — 게이트가 아무것도 검증하지 못했습니다." >&2
+        exit 2
+    fi
+}
+
+if [[ "${chromium_mode:-false}" == true ]]; then
+    ut_prepare_chromium || exit 2
+    ut_run_tests "${test_args[@]}"
+    exit $rc
+fi
+
+ut_run_testdeps() {
+    ut_docker_run -v "$TESTDEPS_DIR":/testdeps "$IMAGE" "$@"
+}
+
 mkdir -p "$TESTDEPS_DIR"
-if ! ut_docker_run -v "$TESTDEPS_DIR":/testdeps "$IMAGE" \
+if ! ut_run_testdeps \
         timeout 60 python3 -c 'import sys; sys.path.insert(0, "/testdeps"); import pytest' >/dev/null 2>&1; then
     echo "[run_unit_tests] pytest 준비 중 (런타임 이미지 미포함 — 별도 경로에 설치)..."
-    if ! ut_docker_run -v "$TESTDEPS_DIR":/testdeps "$IMAGE" \
+    if ! ut_run_testdeps \
             timeout 600 pip install --no-cache-dir --target /testdeps \
             pytest==9.1.1 pytest-asyncio==1.4.0 >/dev/null 2>&1; then
         echo "[run_unit_tests] pytest 설치 실패 — 단위 테스트를 실행할 수 없습니다." >&2
@@ -394,7 +619,7 @@ host_gitleaks="$(readlink -f "$(command -v gitleaks 2>/dev/null)" 2>/dev/null ||
 if [ -n "$host_gitleaks" ] && [ -f "$host_gitleaks" ] && [ -x "$host_gitleaks" ]; then
     gitleaks_mount=(-v "$host_gitleaks":/usr/local/bin/gitleaks:ro)
 fi
-ut_docker_run \
+ut_run_tests \
     "${test_network_args[@]}" \
     ${gitleaks_mount[@]+"${gitleaks_mount[@]}"} \
     -e REVIEW_EVIDENCE_TEST_DB_URL \
@@ -410,20 +635,4 @@ ut_docker_run \
     -e OBYS_COLLECTION_TEST_DB_URL="${OBYS_COLLECTION_TEST_DB_URL:-}" \
     -e GOAL_GRANT_TEST_ADMIN_URL="${GOAL_GRANT_TEST_ADMIN_URL:-}" \
     "$IMAGE" timeout -k 10 "$UT_TIMEOUT" python3 -m pytest "${targets[@]}" -q --tb=line -p no:cacheprovider
-rc=$?
-
-echo "[run_unit_tests] node: $UT_NODE_STATUS"
-
-# 124(timeout 의 TERM) / 137(-k 후 KILL 또는 클라이언트 SIGKILL) = 시간 상한 초과 또는 강제 종료.
-# 검증이 끝나지 않았으므로 테스트 실패(1)로 본다.
-if [ $rc -eq 124 ] || [ $rc -eq 137 ]; then
-    echo "[run_unit_tests] 단위 테스트가 끝나지 못했습니다 (rc=$rc: ${UT_TIMEOUT}초 상한 초과 또는 강제 종료; UNIT_TEST_TIMEOUT 로 조정)." >&2
-    exit 1
-fi
-
-# pytest 5 = 수집된 테스트 없음. 게이트 입장에서는 검증이 안 된 것이므로 실행 불가로 본다.
-if [ $rc -eq 5 ]; then
-    echo "[run_unit_tests] 수집된 테스트가 없습니다 — 게이트가 아무것도 검증하지 못했습니다." >&2
-    exit 2
-fi
 exit $rc
