@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import os
@@ -15,8 +16,8 @@ import structlog
 
 from app.core.db_pool import get_pool
 from app.core.feature_flags import get_flag
-from app.services import ohvis_alert, session_auto_approve_policy, todo_nudge
-from app.services.chat_todo_service import todo_priority
+from app.services import ohvis_alert, runner_todo_sync, session_auto_approve_policy, todo_nudge
+from app.services.chat_todo_service import _normalize_metadata, todo_priority
 from app.services.goal_failure_retry import parse_supersede_markers
 from app.services.runner_todo_sync import title_of
 
@@ -209,6 +210,13 @@ SELECT 'todo' AS kind, t.id::text AS item_id, s.tenant_id, s.id::text AS session
  LIMIT 500
 """
 
+_APPROVED_CARD_TODO = """
+SELECT id, session_id, status, metadata
+  FROM chat_todo_items
+ WHERE session_id = $1::uuid AND source = 'approved_card' AND metadata->>'card_id' = $2
+ ORDER BY id DESC LIMIT 1
+"""
+
 _DEPLOYS = """
 SELECT 'deploy' AS kind, d.id::text AS item_id,
        COALESCE(s.tenant_id, j.tenant_id, public.aads_internal_tenant_id()) AS tenant_id,
@@ -252,8 +260,8 @@ _ORDER = {
 }
 
 _MESSAGES = {
-    "expiring_approval": ("만료 임박 승인 카드", "만료 전에 승인 범위와 실행 근거를 확인하세요."),
-    "approval": ("승인 뒤 실행 근거가 없는 카드", "승인 범위와 실행이 멈춘 지점을 확인하세요."),
+    "expiring_approval": ("만료 임박 승인 카드", "먼저 실제 상태(배포 원장·커밋·러너·파일·서버)를 조회해 이미 끝났는지 확인하세요. 끝났으면 다시 실행하지 말고 확인한 근거만 보고하세요. 확인할 수 없으면 실행하지 말고 사유를 보고하세요. 끝나지 않은 것이 확인된 경우에만 승인 범위 안에서 진행하세요."),
+    "approval": ("승인 뒤 실행 근거가 없는 카드", "먼저 실제 상태(배포 원장·커밋·러너·파일·서버)를 조회해 이미 끝났는지 확인하세요. 끝났으면 다시 실행하지 말고 확인한 근거만 보고하세요. 확인할 수 없으면 실행하지 말고 사유를 보고하세요. 끝나지 않은 것이 확인된 경우에만 승인 범위 안에서 진행하세요."),
     "document": ("검토·승인 대기 정본 문서", "최신 판본의 교차검토 결과와 남은 승인 단계를 확인하세요."),
     "deploy": ("멈춘 배포 단계", "배포 단계의 차단 사유와 최근 상태 기록을 확인하세요."),
     "runner_job": ("후속 작업이 없는 러너 오류", "실패 로그를 확인하고 재작업 필요 여부를 판단하세요."),
@@ -570,6 +578,8 @@ async def _scan(conn, now, todo_settings):
             return [], set()
 
     candidates = []
+    approval_card_ids = set()
+    approval_deadline = asyncio.get_running_loop().time() + _OUTCOME_SECONDS
     for name, query in _SCANS.items():
         if name == "todos" and not todo_locked:
             continue
@@ -579,9 +589,39 @@ async def _scan(conn, now, todo_settings):
                 for record in rows:
                     row = dict(record)
                     if name == "approvals":
+                        if row.get("item_id"):
+                            approval_card_ids.add(row["item_id"])
                         row["kind"] = _approval_kind(row, now)
                         if row["kind"] is None:
                             continue
+                        if (row.get("evidence_status") == "approved" and not row.get("executed")
+                                and not row.get("replacement_id") and row.get("session_id")):
+                            card_id = row["item_id"]
+                            try:
+                                remaining = approval_deadline - asyncio.get_running_loop().time()
+                                if remaining < _QUERY_SECONDS:
+                                    raise TimeoutError("approval outcome deadline exceeded")
+                                async with conn.transaction(), asyncio.timeout(min(_QUERY_SECONDS, remaining)):
+                                    todo = await conn.fetchrow(
+                                        _APPROVED_CARD_TODO, UUID(row["session_id"]), card_id,
+                                    )
+                                    if todo and str(todo["status"]).lower() in {
+                                        "completed", "skipped", "failed",
+                                    }:
+                                        continue
+                                    if todo:
+                                        metadata = copy.deepcopy(_normalize_metadata(todo["metadata"]))
+                                        outcome = await runner_todo_sync._handoff_outcome(
+                                            conn, todo, metadata, now,
+                                        )
+                                        if outcome and outcome[0] in {
+                                            "completed", "skipped", "in_progress", "failed",
+                                        }:
+                                            continue
+                            except Exception as exc:
+                                logger.warning("stuck_work_patrol_approval_outcome_lookup_failed",
+                                               card_id=card_id, error=str(exc) or type(exc).__name__)
+                                continue
                     if row["session_id"] in nudge_sessions and not _human_decision(row):
                         continue
                     if name == "runner_jobs":
@@ -593,6 +633,11 @@ async def _scan(conn, now, todo_settings):
         except Exception as exc:
             logger.exception("stuck_work_patrol_scan_failed", scan=name, error_type=type(exc).__name__,
                              error_message=str(exc), traceback=traceback.format_exc())
+    if approval_card_ids:
+        candidates = [row for row in candidates if not (
+            row["kind"] == "todo"
+            and _normalize_metadata(row.get("metadata")).get("card_id") in approval_card_ids
+        )]
     return sorted(candidates, key=_sort_key), nudge_sessions
 
 

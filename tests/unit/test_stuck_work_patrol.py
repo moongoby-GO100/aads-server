@@ -67,6 +67,7 @@ class Connection:
         self.sql = []
         self.history = []
         self.outcomes = {}
+        self.approved_todos = {}
         self.messages = []
         self.alerts = {}
         self.settings = {}
@@ -102,8 +103,12 @@ class Connection:
             alert = next(alert for alert in self.alerts.values() if alert["id"] == alert_id)
             alert["message"] = body
 
-    async def fetchrow(self, sql, category, title):
+    async def fetchrow(self, sql, *args):
         self.sql.append(sql)
+        if sql == patrol._APPROVED_CARD_TODO:
+            category, title = args
+            return self.approved_todos.get((str(category), title))
+        category, title = args
         assert sql == patrol._DAILY_REPORT
         alert = self.alerts.get(title)
         return alert if alert and alert["category"] == category else None
@@ -229,6 +234,81 @@ async def test_runner_completed_rework_with_comma_after_parent_is_suppressed(con
     )]
     rows, _ = await patrol._scan(conn, NOW, (False, set()))
     assert rows == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [
+    ("completed", "확인 완료"), ("skipped", "취소"),
+    ("in_progress", "진행 중"), ("failed", "러너 실패"),
+])
+async def test_approved_card_handoff_outcome_suppresses_notice(conn, monkeypatch, outcome):
+    card = item("approval", item_id="5bb9957b-0000-0000-0000-000000000001", project="CEO")
+    todo = {"id": 44, "session_id": UUID(SESSION), "status": "pending",
+            "metadata": json.dumps({"card_id": card["item_id"], "kind": "approved_card"})}
+    conn.rows[patrol._APPROVALS] = [card]
+    conn.approved_todos[SESSION, card["item_id"]] = todo
+    handoff = AsyncMock(return_value=outcome)
+    monkeypatch.setattr(patrol.runner_todo_sync, "_handoff_outcome", handoff)
+
+    rows, _ = await patrol._scan(conn, NOW, (False, set()))
+
+    assert rows == []
+    handoff.assert_awaited_once()
+    assert handoff.await_args.args[1] is todo
+    assert handoff.await_args.args[2] == {"card_id": card["item_id"], "kind": "approved_card"}
+    assert json.loads(todo["metadata"]) == {"card_id": card["item_id"], "kind": "approved_card"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["completed", "skipped", "failed"])
+async def test_terminal_approved_card_todo_suppresses_without_handoff(conn, monkeypatch, status):
+    card = item("approval", item_id="terminal-card")
+    todo = {"id": 44, "session_id": UUID(SESSION), "status": status,
+            "metadata": {"card_id": card["item_id"]}}
+    conn.rows[patrol._APPROVALS] = [card]
+    conn.approved_todos[SESSION, card["item_id"]] = todo
+    handoff = AsyncMock()
+    monkeypatch.setattr(patrol.runner_todo_sync, "_handoff_outcome", handoff)
+    rows, _ = await patrol._scan(conn, NOW, (False, set()))
+    assert rows == []
+    handoff.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_approved_card_without_todo_remains_and_matching_todo_is_deduplicated(conn):
+    first = item("approval", item_id="card-without-todo")
+    second = item("approval", item_id="card-and-todo")
+    conn.rows[patrol._APPROVALS] = [first, second]
+    conn.rows[patrol._TODOS] = [
+        item("todo", item_id="todo-card", metadata=json.dumps({"priority": "P1", "kind": "approved_card", "card_id": second["item_id"]})),
+        item("todo", item_id="unrelated", metadata=json.dumps({"priority": "P1", "kind": "approved_card", "card_id": "other"})),
+    ]
+    rows, _ = await patrol._scan(conn, NOW, (False, set()))
+    assert [(row["kind"], row["item_id"]) for row in rows] == [
+        ("todo", "unrelated"), ("approval", "card-and-todo"), ("approval", "card-without-todo"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_approved_card_lookup_error_suppresses_only_that_card(conn, monkeypatch):
+    bad = item("approval", item_id="bad-card")
+    good = item("approval", item_id="good-card")
+    conn.rows[patrol._APPROVALS] = [bad, good]
+    conn.approved_todos[SESSION, bad["item_id"]] = {
+        "id": 1, "session_id": UUID(SESSION), "status": "pending", "metadata": {"card_id": bad["item_id"]},
+    }
+    conn.approved_todos[SESSION, good["item_id"]] = {
+        "id": 2, "session_id": UUID(SESSION), "status": "pending", "metadata": {"card_id": good["item_id"]},
+    }
+
+    async def outcome(_conn, todo, _metadata, _now):
+        if todo["id"] == 1:
+            raise RuntimeError("one card failed")
+        return None
+
+    monkeypatch.setattr(patrol.runner_todo_sync, "_handoff_outcome", outcome)
+    rows, _ = await patrol._scan(conn, NOW, (False, set()))
+    assert [row["item_id"] for row in rows] == ["good-card"]
 
 
 @pytest.mark.asyncio
