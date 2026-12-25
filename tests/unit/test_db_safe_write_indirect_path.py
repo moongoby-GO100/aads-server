@@ -254,7 +254,8 @@ async def test_builtin_function_write_is_executed():
         result = await ToolExecutor()._db_safe_write({"sql": sql, "params": [1], "dry_run": False})
     assert result["success"] is True
     assert "write" in conn.log
-    assert "set" not in conn.log  # 보호 경로(SET LOCAL)를 타지 않는다
+    # set 은 감사 출처 set_config 1회뿐 — 보호 경로(SET LOCAL lock_timeout)를 타지 않는다
+    assert conn.log == ["begin", "set", "write", "commit"]
 
 
 @pytest.mark.asyncio
@@ -323,7 +324,7 @@ async def test_unresolved_target_forces_protection_check(sql):
         result = await ToolExecutor()._db_safe_write({"sql": sql})
     assert result["vault_guard"] is True and result["success"] is True
     assert seen == ["snapshot", "reload"]
-    assert conn.log == ["begin", "set", "write", "commit"]
+    assert conn.log == ["begin", "set", "set", "write", "commit"]
 
 
 @pytest.mark.asyncio
@@ -372,7 +373,7 @@ async def test_direct_protected_write_still_guarded(sql):
         result = await ToolExecutor()._db_safe_write({"sql": sql, "params": []})
     assert result["blocked"] is True and result["vault_guard"] is True
     assert seen == ["snapshot", "reload"]
-    assert conn.log == ["begin", "set", "write", "rollback"]
+    assert conn.log == ["begin", "set", "set", "write", "rollback"]
 
 
 @pytest.mark.asyncio
@@ -385,7 +386,7 @@ async def test_direct_protected_write_allowed_when_login_preserved():
             patch("app.services.vault_cleanup_guard.reload_snapshot", after):
         result = await ToolExecutor()._db_safe_write({"sql": sql, "params": ["n", "u1"]})
     assert result["success"] is True and result["vault_guard"] is True
-    assert conn.log == ["begin", "set", "write", "commit"]
+    assert conn.log == ["begin", "set", "set", "write", "commit"]
 
 
 @pytest.mark.asyncio

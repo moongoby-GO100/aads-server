@@ -366,7 +366,8 @@ async def test_guarded_dry_run_rolls_back_even_when_allowed():
     assert dry["success"] is True and dry["dry_run"] is True
     assert real["success"] is True and real["dry_run"] is False
     assert dry["vault_protected_accounts"] == real["vault_protected_accounts"] == 1
-    assert conn.log == ["begin", "set", "write", "rollback", "begin", "set", "write", "commit"]
+    # set 두 번: lock_timeout + 감사 출처 set_config
+    assert conn.log == ["begin", "set", "set", "write", "rollback", "begin", "set", "set", "write", "commit"]
 
 
 @pytest.mark.asyncio

@@ -143,7 +143,10 @@ async def test_db_safe_write_execute_returns_counts():
     assert result["table"] == "users"
     assert result["pre_count"] == 10
     assert result["post_count"] == 10
-    assert len(conn.execute_calls) == 1
+    # 감사 출처 set_config 1회 + 쓰기 1회
+    assert len(conn.execute_calls) == 2
+    assert "set_config" in conn.execute_calls[0][0]
+    assert conn.execute_calls[1][0] == "UPDATE users SET active = true WHERE id = 1"
 
 
 @pytest.mark.asyncio

@@ -4,6 +4,9 @@
 로 실패했다. project 라우팅을 추가하되, (1) 지원 외 project 는 AADS 로 폴백하지 않고 차단,
 (2) 가드 체인은 AADS 경로와 동일, (3) live_trading_guard 는 db_safe_write 를 계속
 프로젝트 미상으로 취급해 goal/project 자동승인이 걸리지 않아야 한다.
+
+2026-12-25: GO100/KIS(contabo14) 쓰기는 DB 연결 전에 차단한다. 기존 라우팅은
+DB_SAFE_WRITE_ALLOW_GO100=1 일 때만 살아 있다.
 """
 from __future__ import annotations
 
@@ -17,6 +20,21 @@ from app.services.tool_executor import ToolExecutor
 
 GO100_CONFIG = {"host": "h", "port": "5432", "database": "kisautotrade", "user": "u", "password": "p"}
 UPDATE_SQL = "UPDATE accounts SET active = false WHERE id = 1"
+ALLOW_ENV = "DB_SAFE_WRITE_ALLOW_GO100"
+BLOCKED_MESSAGE = (
+    "db_safe_write 는 contabo14(GO100/KIS) DB 에 쓰지 않습니다. "
+    "14번 쓰기는 GO100 담당이 14번에서 승인 카드를 거쳐 직접 실행하십시오."
+)
+
+
+@pytest.fixture(autouse=True)
+def _block_switch_unset(monkeypatch):
+    monkeypatch.delenv(ALLOW_ENV, raising=False)
+
+
+@pytest.fixture
+def allow_go100(monkeypatch):
+    monkeypatch.setenv(ALLOW_ENV, "1")
 
 
 class _Row:
@@ -121,9 +139,46 @@ async def test_explicit_aads_uses_aads_pool():
     assert result["project"] == "AADS"
 
 
+async def _assert_blocked_before_connect(inp):
+    borrow = MagicMock()
+    connect = MagicMock()
+    with (
+        patch("app.api.ceo_chat_tools_db._get_project_db_config", return_value=GO100_CONFIG),
+        patch("app.api.ceo_chat_tools_db._borrow_pg_pool", borrow),
+        patch("app.services.tool_executor._db_safe_write_conn", connect),
+        _aads_pool_must_not_be_used() as get_pool,
+    ):
+        result = await ToolExecutor()._db_safe_write(inp)
+    connect.assert_not_called()
+    borrow.assert_not_called()
+    get_pool.assert_not_called()
+    assert result == {"error": BLOCKED_MESSAGE, "blocked": True, "project": inp["project"]}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name,expected_alias", [("GO100", "GO100"), ("go100", "GO100"), ("KIS", "GO100")])
 async def test_go100_and_kis_route_to_project_pool(name, expected_alias):
+    """기본(스위치 미설정)은 라우팅하지 않고 차단한다."""
+    await _assert_blocked_before_connect({"sql": UPDATE_SQL, "project": name})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["GO100", "go100", " go100 ", "KIS", "kis"])
+@pytest.mark.parametrize("dry_run", [False, True])
+async def test_go100_and_kis_blocked_for_real_and_dry_run(name, dry_run):
+    await _assert_blocked_before_connect({"sql": UPDATE_SQL, "project": name, "dry_run": dry_run})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["", "0", "true"])
+async def test_only_exact_one_opens_go100(monkeypatch, value):
+    monkeypatch.setenv(ALLOW_ENV, value)
+    await _assert_blocked_before_connect({"sql": UPDATE_SQL, "project": "GO100"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["GO100", "go100", "KIS"])
+async def test_switch_on_keeps_go100_routing(allow_go100, name):
     conn = _Conn()
     calls: list = []
     with (
@@ -132,13 +187,24 @@ async def test_go100_and_kis_route_to_project_pool(name, expected_alias):
         _aads_pool_must_not_be_used() as get_pool,
     ):
         result = await ToolExecutor()._db_safe_write({"sql": UPDATE_SQL, "project": name})
-    assert calls == [expected_alias]  # KIS 는 _PROJECT_ALIAS 로 GO100 해석
+    assert calls == ["GO100"]  # KIS 는 _PROJECT_ALIAS 로 GO100 해석
     get_pool.assert_not_called()
     assert result["success"] is True
     assert result["project"] == "GO100"
     assert result["table"] == "accounts"
     assert conn.tx_entered == 1  # 트랜잭션 강제
     assert conn.executed and conn.executed[0][0] == UPDATE_SQL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", [None, "AADS"])
+async def test_switch_on_does_not_change_aads_path(allow_go100, name):
+    conn = _Conn()
+    with patch("app.core.db_pool.get_pool", return_value=_Pool(conn)) as get_pool:
+        result = await ToolExecutor()._db_safe_write({"sql": UPDATE_SQL, "project": name})
+    get_pool.assert_called_once()
+    assert result["project"] == "AADS"
+    assert result["success"] is True
 
 
 @pytest.mark.asyncio
@@ -166,7 +232,7 @@ async def test_non_string_project_is_blocked():
 
 
 @pytest.mark.asyncio
-async def test_missing_project_config_is_blocked_without_fallback():
+async def test_missing_project_config_is_blocked_without_fallback(allow_go100):
     with (
         patch("app.api.ceo_chat_tools_db._get_project_db_config", return_value=None),
         _aads_pool_must_not_be_used() as get_pool,
@@ -175,10 +241,11 @@ async def test_missing_project_config_is_blocked_without_fallback():
     get_pool.assert_not_called()
     assert result["blocked"] is True
     assert result["project"] == "GO100"
+    assert "접속 정보 미설정" in result["error"]
 
 
 @pytest.mark.asyncio
-async def test_pool_failure_does_not_fall_back_to_aads():
+async def test_pool_failure_does_not_fall_back_to_aads(allow_go100):
     @asynccontextmanager
     async def _boom(project):
         raise ValueError("프로젝트 GO100 DB 설정 없음")
@@ -191,12 +258,18 @@ async def test_pool_failure_does_not_fall_back_to_aads():
     ):
         result = await ToolExecutor()._db_safe_write({"sql": UPDATE_SQL, "project": "GO100"})
     get_pool.assert_not_called()
-    assert "error" in result and "success" not in result
+    assert "DB 설정 없음" in result["error"] and "success" not in result
     assert result["project"] == "GO100"
 
 
 @pytest.mark.asyncio
 async def test_go100_dry_run_does_not_execute():
+    """기본(스위치 미설정)은 dry_run 도 차단한다."""
+    await _assert_blocked_before_connect({"sql": UPDATE_SQL, "project": "GO100", "dry_run": True})
+
+
+@pytest.mark.asyncio
+async def test_switch_on_go100_dry_run_does_not_execute(allow_go100):
     conn = _Conn(pre_count=8)
     with (
         patch("app.api.ceo_chat_tools_db._get_project_db_config", return_value=GO100_CONFIG),
@@ -218,7 +291,7 @@ async def test_go100_dry_run_does_not_execute():
     "UPDATE accounts SET a = 1; DROP TABLE x",
     "TRUNCATE accounts",
 ])
-async def test_go100_guards_still_block_ddl_and_multi_statement(sql):
+async def test_go100_guards_still_block_ddl_and_multi_statement(allow_go100, sql):
     conn = _Conn()
     with (
         patch("app.api.ceo_chat_tools_db._get_project_db_config", return_value=GO100_CONFIG),
@@ -227,11 +300,12 @@ async def test_go100_guards_still_block_ddl_and_multi_statement(sql):
     ):
         result = await ToolExecutor()._db_safe_write({"sql": sql, "project": "GO100"})
     assert "error" in result and "success" not in result
+    assert result["error"] != BLOCKED_MESSAGE
     assert conn.executed == []
 
 
 @pytest.mark.asyncio
-async def test_go100_still_runs_vault_view_guard():
+async def test_go100_still_runs_vault_view_guard(allow_go100):
     """가드 체인 보존: 쓰기 대상이 뷰이면 GO100 경로에서도 차단된다."""
     from app.services.vault_cleanup_guard import VaultLoginProtected
 

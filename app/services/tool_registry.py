@@ -3133,7 +3133,7 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
                 },
                 "project": {
                     "type": "string",
-                    "description": "대상 프로젝트 DB (선택). 생략 시 AADS DB. GO100/KIS 는 contabo14 kisautotrade 로 라우팅. SF/NTV2/ACCT 미지원 (지원 외 값은 차단되며 AADS 로 폴백하지 않음)",
+                    "description": "대상 프로젝트 DB (선택). 생략 시 AADS DB. GO100/KIS 는 차단(14번 쓰기는 14번에서 직접). SF/NTV2/ACCT 미지원 (지원 외 값은 차단되며 AADS 로 폴백하지 않음)",
                 },
             },
             "required": ["sql"],

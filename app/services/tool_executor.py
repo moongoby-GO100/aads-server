@@ -67,9 +67,14 @@ async def _execute_single_statement(conn: Any, sql: str, params: list) -> str:
 # 미등록·미지원 값은 AADS 로 폴백하지 않고 차단한다 — 엉뚱한 DB 에 쓰는 것이 최악의 실패다.
 _DB_SAFE_WRITE_PROJECTS = frozenset({"GO100"})
 
+_DB_SAFE_WRITE_GO100_BLOCKED_MESSAGE = (
+    "db_safe_write 는 contabo14(GO100/KIS) DB 에 쓰지 않습니다. "
+    "14번 쓰기는 GO100 담당이 14번에서 승인 카드를 거쳐 직접 실행하십시오."
+)
+
 
 def _resolve_db_safe_write_project(raw: Any) -> tuple[Optional[str], Optional[str]]:
-    """(resolved, error). 생략/AADS → 'AADS', KIS → GO100. 지원 외·접속정보 없음은 error."""
+    """(resolved, error). 생략/AADS → 'AADS'. GO100/KIS 는 차단, 지원 외·접속정보 없음도 error."""
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return "AADS", None
     name = str(raw).strip().upper()
@@ -79,10 +84,13 @@ def _resolve_db_safe_write_project(raw: Any) -> tuple[Optional[str], Optional[st
         _PROJECT_ALIAS, _get_db_type, _get_project_db_config,
     )
     resolved = _PROJECT_ALIAS.get(name, name)
+    # DB_SAFE_WRITE_ALLOW_GO100=1 은 되돌리기 전용 스위치다(.env·compose 에 넣지 않는다).
+    if resolved == "GO100" and os.getenv("DB_SAFE_WRITE_ALLOW_GO100") != "1":
+        return None, _DB_SAFE_WRITE_GO100_BLOCKED_MESSAGE
     if resolved not in _DB_SAFE_WRITE_PROJECTS or _get_db_type(resolved) != "postgresql":
         return None, (
             f"db_safe_write 미지원 project: {raw} "
-            "(지원: 생략/AADS, GO100/KIS. SF/NTV2/ACCT 미지원)"
+            "(지원: 생략/AADS. GO100/KIS 차단, SF/NTV2/ACCT 미지원)"
         )
     config = _get_project_db_config(resolved)
     if not config or not config.get("database"):
@@ -4763,7 +4771,7 @@ class ToolExecutor:
     async def _db_safe_write(self, inp: Dict[str, Any]) -> Any:
         """DB 쓰기 안전 실행 (트랜잭션 강제, 사전/사후 카운트 검증, dry-run).
 
-        - project 생략/AADS 는 AADS DB, GO100/KIS 는 contabo14 kisautotrade 로 라우팅한다.
+        - project 생략/AADS 는 AADS DB. GO100/KIS 는 차단(14번 쓰기는 14번에서 직접)한다.
           지원 외 project 는 차단하며 AADS 로 폴백하지 않는다. 반환에 쓴 DB(project)를 싣는다.
         - 단일 INSERT/UPDATE/DELETE 만 받는다. 다중 문장·트랜잭션 제어는 DB 연결 전에
           거부한다(P1-B, db_write_sql_guard). dry_run 도 같은 검사를 거친다.
