@@ -2,12 +2,14 @@
 AADS-191: Pipeline Jobs 자동 정리 + 중복 병합.
 
 1시간마다 실행:
-- 1시간 이상 된 종료 작업(done/error/cancelled/rejected/rejected_done)을
-  pipeline_jobs_archive 로 이관 (2026-09-15부터 삭제 아님)
+- 보관 기준일이 지난 종료 작업(done/error/cancelled/rejected_done)을
+  pipeline_jobs_archive 로 이관 (2026-09-15부터 삭제 아님, PIPELINE_ARCHIVE_ENABLED=1 일 때만)
 - 보관 기간(180일) 지난 아카이브 행 삭제
 - 동일 project+instruction_hash로 approved가 2개 이상이면 최신 1개만 남기고 나머지 취소
 """
 from __future__ import annotations
+
+import os
 
 import structlog
 
@@ -21,9 +23,41 @@ _TERMINAL_STATUSES = ("done", "error", "cancelled", "rejected", "rejected_done")
 # 아카이브 보관 기간. 이력 집계(성공률·소요시간)는 이 범위 안에서 낸다.
 _ARCHIVE_RETENTION_DAYS = 180
 
+# rejected 는 러너의 claim_rejected_job 이 큐에서 집어 원복해야 하므로 옮기지 않는다.
+_ARCHIVE_STATUSES = tuple(s for s in _TERMINAL_STATUSES if s != "rejected")
+
+_DEFAULT_ARCHIVE_AFTER_DAYS = 30
+_DEFAULT_ARCHIVE_BATCH_LIMIT = 200
+
+# $1=이동 대상 상태, $2=기준 일수, $3=종료 상태. 대상 세기와 이동이 같은 조건을 쓴다.
+# 미종료 작업의 선행이 큐에서 빠지면 러너가 그 작업을 고아로 취소한다.
+_ARCHIVE_ELIGIBLE_SQL = """
+    WHERE p.status = ANY($1::text[])
+      AND p.updated_at < NOW() - make_interval(days => $2::int)
+      AND NOT EXISTS (
+          SELECT 1 FROM pipeline_jobs child
+          WHERE child.depends_on = p.job_id
+            AND child.status <> ALL($3::text[])
+      )
+"""
+
+
+def _archive_enabled() -> bool:
+    return os.getenv("PIPELINE_ARCHIVE_ENABLED", "0").strip().lower() in {"1", "true", "on", "yes"}
+
+
+def _positive_int_env(name: str, default: int) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
 
 async def cleanup_stale_jobs() -> dict:
-    """1시간 이상 된 종료 작업을 아카이브로 옮긴다(삭제 아님).
+    """보관 기준일이 지난 종료 작업을 아카이브로 옮긴다(삭제 아님).
+
+    PIPELINE_ARCHIVE_ENABLED 가 꺼져 있으면(기본) 대상 건수만 센다.
 
     예전에는 그냥 DELETE 했다. 그래서 성공한 작업은 1시간 뒤 흔적이 없어졌고
     프로젝트별 성공률·소요시간을 pipeline_jobs 로 낼 수가 없었다(ACCT 는 전 기간 0건).
@@ -32,6 +66,18 @@ async def cleanup_stale_jobs() -> dict:
     from app.core.db_pool import get_pool
     from app.services.runner_repeat_guard import SELF_VERIFY_COMMAND_PATTERN, repeat_guard_enabled
     pool = get_pool()
+    after_days = _positive_int_env("PIPELINE_ARCHIVE_AFTER_DAYS", _DEFAULT_ARCHIVE_AFTER_DAYS)
+
+    if not _archive_enabled():
+        async with pool.acquire() as conn:
+            candidates = await conn.fetchval(
+                "SELECT count(*) FROM pipeline_jobs p" + _ARCHIVE_ELIGIBLE_SQL,
+                list(_ARCHIVE_STATUSES), after_days, list(_TERMINAL_STATUSES),
+            )
+        logger.info("pipeline_cleanup.stale_archive_disabled", candidates=candidates)
+        return {"deleted": 0, "archived": 0, "candidates": candidates}
+
+    batch_limit = _positive_int_env("PIPELINE_ARCHIVE_BATCH_LIMIT", _DEFAULT_ARCHIVE_BATCH_LIMIT)
 
     async with pool.acquire() as conn:
         # DELETE ... RETURNING 을 CTE 로 감싸 한 문장으로 옮긴다 — 중간에 끊겨도
@@ -46,8 +92,12 @@ async def cleanup_stale_jobs() -> dict:
             """
             WITH moved AS (
                 DELETE FROM pipeline_jobs
-                WHERE status = ANY($1::text[])
-                  AND updated_at < NOW() - INTERVAL '1 hour'
+                WHERE job_id = ANY(ARRAY(
+                    SELECT p.job_id FROM pipeline_jobs p""" + _ARCHIVE_ELIGIBLE_SQL + """
+                    ORDER BY p.updated_at
+                    LIMIT $4
+                    FOR UPDATE SKIP LOCKED
+                ))
                 RETURNING *
             )
             INSERT INTO pipeline_jobs_archive
@@ -58,19 +108,20 @@ async def cleanup_stale_jobs() -> dict:
                            jsonb_set(
                                to_jsonb(moved) - 'logs' - 'result_output',
                                '{git_diff}',
-                               to_jsonb(
+                               -- jsonb_set 은 값이 SQL NULL 이면 row_data 전체를 NULL 로 만든다.
+                               COALESCE(to_jsonb(
                                    CASE
                                        WHEN length(moved.git_diff) > 262144
                                        THEN left(moved.git_diff, 262144)
                                             || E'\\n…[truncated at 262144 chars]'
                                        ELSE moved.git_diff
                                    END
-                               )
+                               ), 'null'::jsonb)
                            )
                        ELSE
                            to_jsonb(moved) - 'git_diff' - 'logs' - 'result_output'
-                   END || CASE WHEN $2::boolean AND moved.error_detail = 'self_verify_failed'
-                           THEN jsonb_build_object('self_verify_command_key', md5(substring(moved.result_output from $3)))
+                   END || CASE WHEN $5::boolean AND moved.error_detail = 'self_verify_failed'
+                           THEN jsonb_build_object('self_verify_command_key', md5(substring(moved.result_output from $6)))
                            ELSE '{}'::jsonb END
             FROM moved
             ON CONFLICT (job_id) DO UPDATE SET
@@ -82,7 +133,8 @@ async def cleanup_stale_jobs() -> dict:
                 row_data    = EXCLUDED.row_data,
                 archived_at = NOW()
             """,
-            list(_TERMINAL_STATUSES), repeat_guard_enabled(), SELF_VERIFY_COMMAND_PATTERN,
+            list(_ARCHIVE_STATUSES), after_days, list(_TERMINAL_STATUSES), batch_limit,
+            repeat_guard_enabled(), SELF_VERIFY_COMMAND_PATTERN,
         )
 
     # DO NOTHING 이 아니라 DO UPDATE 다 (2026-09-21 수정).
