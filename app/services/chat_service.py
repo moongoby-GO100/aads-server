@@ -22,6 +22,7 @@ from anthropic import APIStatusError
 from app.config import Settings
 from app.core.anthropic_client import get_client
 from app.core.db_pool import get_pool
+from app.services import patrol_guard as _patrol_guard
 from app.services import plan_mode_guard as _plan_mode_guard
 from app.services import chat_interrupt_lifecycle as _interrupt_lifecycle
 from app.services.client_env import (
@@ -9654,6 +9655,7 @@ async def _resume_single_stream(
             raise ResumeFencedOut(f"resume_lease_lost_while_{stage}")
 
     _resume_plan_token: Any = None
+    _resume_patrol_token = _patrol_guard.bind_resume()
     _pinned_exhaustion_notice = ""
     try:
         _current_execution_id.set(execution_id)
@@ -10719,6 +10721,7 @@ async def _resume_single_stream(
     finally:
         if _resume_plan_token is not None:
             _plan_mode_guard.reset_response_mode(_resume_plan_token)
+        _patrol_guard.reset_turn(_resume_patrol_token)
         _resume_lease_stop.set()
         if _resume_lease_task is not None:
             try:
@@ -14450,6 +14453,9 @@ async def _process_deferred_reactions_once(max_rows: int = 3) -> int:
     for row in ready:
         # Each instruction receives a dedicated turn rather than unrelated queue inputs.
         batch_key = row["id"] if str(row.get("dedupe_key") or "").startswith("ceo_followup:") else row["session_id"]
+        # 순찰과 일반 알림을 한 실행에 합치면 출처와 권한 범위를 구분할 수 없다.
+        if str(row["system_message"]).startswith(_patrol_guard.NOTICE_PREFIX):
+            batch_key = row["id"]
         batches.setdefault(batch_key, []).append(row)
     for batch in batches.values():
         row = batch[0]
@@ -15212,6 +15218,7 @@ async def send_message_stream(
     _todo_context_token_mid: Any = None  # AADS: L5246 set() 토큰 추적 (역순 reset용)
     # 모든 모드에서 명시적으로 설정한다 — 같은 Context 에 남은 이전 턴의 plan 값이 새 턴에 새지 않게 한다.
     _plan_mode_token = _plan_mode_guard.set_response_mode(response_mode)
+    _patrol_token = _patrol_guard.bind_turn(content, intent_override, session_id)
 
     try:
         from app.services.tool_executor import current_chat_session_id, current_tenant_id, resolve_bound_tenant_id
@@ -16335,7 +16342,7 @@ async def send_message_stream(
 
         if intent == "discussion":
             from app.services.intent_router import _discussion_guard_fallback, is_explicit_debate_request
-            if not is_explicit_debate_request(content):
+            if _patrol_guard.active() or not is_explicit_debate_request(content):
                 guarded_intent = _discussion_guard_fallback(content)
                 intent = guarded_intent
                 intent_result.intent = guarded_intent
@@ -16669,6 +16676,7 @@ async def send_message_stream(
         )
         if (
             response_mode != _RESPONSE_MODE_PLAN
+            and not _patrol_guard.active()
             and intent in _RUNNER_DELEGATION_INTENTS
             and any(t in content for t in _DIRECT_EXECUTION_TRIGGERS)
             and not _turn_contract.user_pinned
@@ -18634,6 +18642,7 @@ async def send_message_stream(
         _safe_reset_context_var(_current_todo_context, _todo_context_token_mid, label=f"todo_mid:{session_id[:8]}")
         _safe_reset_context_var(_current_todo_context, _todo_context_token, label=f"todo_init:{session_id[:8]}")
         _plan_mode_guard.reset_response_mode(_plan_mode_token)
+        _patrol_guard.reset_turn(_patrol_token)
         # `set_streaming` 은 함수 중간(≈11234행)에서 import 한다. 그 전에
         # 예외가 나면 이 finally 가 `UnboundLocalError: set_streaming` 을
         # 던지고 **진짜 오류를 가린다.**

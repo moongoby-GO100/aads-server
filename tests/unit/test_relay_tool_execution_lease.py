@@ -9,6 +9,8 @@ import asyncio
 
 import pytest
 
+from app.services import patrol_guard
+
 TENANT = "00000000-0000-0000-0000-000000000001"
 CHANGE_SET = "00000000-0000-0000-0000-000000000020"
 TARGET = "00000000-0000-0000-0000-000000000010"
@@ -21,7 +23,7 @@ GREEN = "aads-server-green"
 
 def _turn(**kw):
     base = {"id": TURN, "session_id": SESSION, "owner_instance": GREEN, "owner_epoch": 1,
-            "status": "running", "lease_ok": True}
+            "status": "running", "lease_ok": True, "intent": None, "content": "일반 대화"}
     base.update(kw)
     return base
 
@@ -49,6 +51,10 @@ class FakeConn:
         return t["status"] in ("running", "retrying") and t["lease_ok"]
 
     async def fetchrow(self, sql, *args):
+        if sql in (patrol_guard._TURN, patrol_guard._SESSION_TURN):
+            # 출처 조회와 변경안 lease 조회는 별개다.
+            execution_id = args[0] if sql == patrol_guard._TURN else self.current_execution_id
+            return next((t for t in self.turns if t["id"] == execution_id), None)
         if "FROM chat_sessions WHERE id" in sql:
             return {"tenant_id": TENANT, "user_id": "user-1"}
         if "FROM work_item_change_sets WHERE id" in sql:
@@ -159,6 +165,17 @@ def test_actual_bridge_lease_binding(env, execution_id, turns, ok):
     assert conn.current_execution_lookups == 0
     if execution_id is None:
         assert conn.resolve_calls == 0
+
+
+@pytest.mark.parametrize("execution_id", [TURN, None])
+def test_bridge_patrol_blocks_change_set_before_lease_lookup(env, execution_id):
+    content = f"{patrol_guard.NOTICE_PREFIX}1건\n순찰 키 {'a' * 64}"
+    conn = FakeConn([_turn(intent="system_trigger", content=content)])
+    conn.current_execution_id = TURN
+    result = _bridge_run(env, conn, execution_id)
+    assert result["reason_code"] == "patrol_tool_not_allowed"
+    assert conn.resolve_calls == 0
+    assert conn.writes == []
 
 
 def test_chat_context_path_unchanged(env):

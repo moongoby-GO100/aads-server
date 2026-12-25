@@ -16,14 +16,14 @@ import structlog
 
 from app.core.db_pool import get_pool
 from app.core.feature_flags import get_flag
-from app.services import ohvis_alert, runner_todo_sync, session_auto_approve_policy, todo_nudge
+from app.services import ohvis_alert, patrol_guard, runner_todo_sync, session_auto_approve_policy, todo_nudge
 from app.services.chat_todo_service import _normalize_metadata, todo_priority
 from app.services.goal_failure_retry import parse_supersede_markers
 from app.services.runner_todo_sync import title_of
 
 logger = structlog.get_logger(__name__)
 
-_FLAG = "stuck_work_patrol"
+_FLAG = patrol_guard.FLAG
 _QUERY_SECONDS = 5
 _CYCLE_SECONDS = 30
 _OUTCOME_SECONDS = 10
@@ -44,6 +44,7 @@ class _Notice:
     message: str
     evidence: list[tuple[str, str]]
     idempotency_key: str
+    projects: set[str]
 
 
 # requested_by 는 next_step 의 세션 키다. 다른 종류의 카드는 메시지나 브라우저
@@ -274,8 +275,8 @@ _REPORT_INSTRUCTIONS = (
 )
 _ACT_INSTRUCTIONS = (
     "이 세션의 자동승인 범위(허용: {labels}) 안의 다음 조치는 실제로 진행하세요. "
-    "실행은 propose_next_steps 로 올려 자동승인을 거치거나 이미 승인된 범위의 도구를 쓰세요. "
-    "범위 밖(실매매·삭제·자격증명·운영 배포·DB 쓰기 중 허용되지 않은 것)은 카드만 올리고 멈추세요. "
+    "담당 프로젝트에서 순찰 허용 목록과 자동승인 범주에 모두 해당하는 도구만 쓰세요. "
+    "범위 밖(실매매·삭제·자격증명·운영 배포·DB 쓰기 중 허용되지 않은 것)은 필요한 조치만 보고하세요. "
     "이번 순찰에서 실행하는 조치는 1건까지입니다. 결과(job_id·커밋·문서 key)를 보고하세요."
 )
 
@@ -467,7 +468,7 @@ def _history_marker(item_key, fingerprint):
 
 
 def _bundle_header(shown, deferred):
-    return f"[멈춘 일] 총 {shown}건\n이번 {shown}건, 다음 순찰 {deferred}건"
+    return f"{patrol_guard.NOTICE_PREFIX}{shown}건\n이번 {shown}건, 다음 순찰 {deferred}건"
 
 
 def _bundle_message(items, now):
@@ -738,8 +739,9 @@ async def _prepare(conn, rows, now, *, limit, nudge_sessions):
         message, shown = _bundle_message(items, now)
         if shown:
             first_row, _, first_key = items[0]
+            projects = {row["project"] for row, _, _ in items[:shown] if row.get("project")}
             notices.append(_Notice(sid, first_row["tenant_id"], message,
-                                   [keys for _, keys, _ in items[:shown]], first_key))
+                                   [keys for _, keys, _ in items[:shown]], first_key, projects))
     return notices, len(skipped_disabled)
 
 
@@ -779,7 +781,9 @@ async def _send(notice, *, allowed_categories):
                            for category in allowed_categories)
         instructions = _ACT_INSTRUCTIONS.format(labels=labels or "없음")
     # 스탠바이 핸드오프와 진행 중인 지시 보호 경로는 큐에 원문만 보존한다.
-    content = f"{notice.message}\n{instructions}\n" + "\n".join(
+    header, body = notice.message.split("\n\n", 1)
+    scope = patrol_guard.scope_line(notice.projects, act=bool(allowed_categories))
+    content = f"{header}\n{scope}\n\n{body}\n{instructions}\n" + "\n".join(
         _history_marker(*keys) for keys in notice.evidence
     )
     session_id = notice.session_id

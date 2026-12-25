@@ -6927,16 +6927,46 @@ async def tool_get_e2e_login_url(project: str = "", redirect: str = "", role: st
         return f"[ERROR] get_e2e_login_url 실패: {e}"
 
 
+async def _bind_work_item_job(params: Dict[str, Any], chat_session_id: str) -> str:
+    """두 실행기가 공통으로 쓰는 핸들러. 호출 측에서 관문을 한 번 통과한다."""
+    from fastapi import HTTPException
+    from app.core.db_pool import get_pool
+    from app.services.tool_executor import resolve_bound_tenant_id, _resolve_bound_chat_session_id
+    from app.services.goal_work_item_sync import bind_job
+
+    sid = _resolve_bound_chat_session_id(chat_session_id)
+    tenant = await resolve_bound_tenant_id("", sid)
+    if not sid or not tenant:
+        return json.dumps({"error": "session_context_required"})
+    try:
+        async with get_pool().acquire() as conn:
+            result = await bind_job(conn, params["job_id"], params["work_item_id"], tenant, sid)
+        return json.dumps(result, ensure_ascii=False)
+    except HTTPException as exc:
+        return json.dumps({"status_code": exc.status_code, **exc.detail}, ensure_ascii=False)
+
+
 async def execute_tool(name: str, params: Dict[str, Any], dsn: str, chat_session_id: str = "") -> str:
     """도구 이름과 파라미터로 실제 실행."""
     params = dict(params or {})
-    from app.services import plan_mode_guard
+    from app.services import patrol_guard, plan_mode_guard
     _plan_block = plan_mode_guard.check(name, params)
     if _plan_block:
         return _plan_block
     chat_session_id = str(chat_session_id or "").strip()
     if not chat_session_id:
         chat_session_id = str(os.getenv("AADS_MCP_CHAT_SESSION_ID", "") or "").strip()
+    patrol = await patrol_guard.preflight(name, chat_session_id=chat_session_id)
+    if isinstance(patrol, str):
+        return patrol
+    if patrol:
+        # 레거시 SQL·별칭·직접 실행 분기에 들어가기 전에 공통 실행기로 보낸다.
+        from app.services.tool_executor import ToolExecutor
+
+        if chat_session_id and chat_session_id != patrol.session_id:
+            return patrol_guard.blocked(name, "patrol_target_not_owned")
+        with patrol_guard.bind_resolved(patrol):
+            return await ToolExecutor().execute(name, params)
     if not str(params.get("tenant_id") or "").strip():
         try:
             from app.services.tool_executor import resolve_bound_tenant_id
@@ -7244,20 +7274,7 @@ async def execute_tool(name: str, params: Dict[str, Any], dsn: str, chat_session
         )
     # ── Pipeline Runner 도구 (호스트 독립 실행) ─────────────────────────────
     elif name == "work_item_bind_job":
-        from fastapi import HTTPException
-        from app.core.db_pool import get_pool
-        from app.services.tool_executor import resolve_bound_tenant_id, _resolve_bound_chat_session_id
-        from app.services.goal_work_item_sync import bind_job
-        sid = _resolve_bound_chat_session_id(chat_session_id)
-        tenant = await resolve_bound_tenant_id("", sid)
-        if not sid or not tenant:
-            return json.dumps({"error": "session_context_required"})
-        try:
-            async with get_pool().acquire() as conn:
-                result = await bind_job(conn, params["job_id"], params["work_item_id"], tenant, sid)
-            return json.dumps(result, ensure_ascii=False)
-        except HTTPException as exc:
-            return json.dumps({"status_code": exc.status_code, **exc.detail}, ensure_ascii=False)
+        return await _bind_work_item_job(params, chat_session_id)
     elif name == "pipeline_runner_submit":
         from app.services.runner_repeat_guard import submission_headers
         from app.services.pipeline_runner_client import (

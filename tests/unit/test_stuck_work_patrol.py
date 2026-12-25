@@ -15,6 +15,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from app import services
+from app.services import patrol_guard
 from app.services import session_auto_approve_policy as policy
 from app.services import stuck_work_patrol as patrol
 
@@ -600,6 +601,7 @@ async def test_cycle_uses_chat_stream_after_returning_connection_without_sql_wri
     assert sent["response_mode"] == "quality"
     evidence = patrol._message_keys(conn.rows[patrol._DEPLOYS][0])
     assert sent["content"].endswith(patrol._history_marker(*evidence))
+    assert patrol_guard.parse_notice(sent["content"]) == patrol_guard.PatrolNotice(frozenset({"AADS"}), False)
     assert sent["idempotency_key"] == patrol._available_key(evidence, None, now)
     delivery.assert_awaited_once_with(SESSION, sent["content"], source="stuck_work_patrol")
     assert any("SET LOCAL statement_timeout = '5s'" in sql for sql in conn.sql)
@@ -632,6 +634,9 @@ async def test_policy_validity_controls_patrol_prompt(conn, delivery, overrides,
 
     sent, = conn.messages
     instructions, key_line, fingerprint = sent["content"].splitlines()[-3:]
+    scope = patrol_guard.parse_notice(sent["content"])
+    assert scope.projects == {"AADS"}
+    assert scope.act is (allowed_labels not in (None, "없음"))
     assert f"{key_line}\n{fingerprint}" == patrol._history_marker(
         *patrol._message_keys(conn.rows[patrol._DEPLOYS][0]),
     )
@@ -641,8 +646,9 @@ async def test_policy_validity_controls_patrol_prompt(conn, delivery, overrides,
         )
     else:
         assert f"자동승인 범위(허용: {allowed_labels}) 안의 다음 조치는 실제로 진행하세요." in instructions
-        assert "propose_next_steps 로 올려 자동승인을 거치거나 이미 승인된 범위의 도구를 쓰세요." in instructions
-        assert "범위 밖(실매매·삭제·자격증명·운영 배포·DB 쓰기 중 허용되지 않은 것)은 카드만 올리고 멈추세요." in instructions
+        assert "담당 프로젝트에서 순찰 허용 목록과 자동승인 범주에 모두 해당하는 도구만 쓰세요." in instructions
+        assert "범위 밖(실매매·삭제·자격증명·운영 배포·DB 쓰기 중 허용되지 않은 것)은 필요한 조치만 보고하세요." in instructions
+        assert "propose_next_steps" not in instructions
         assert "이번 순찰에서 실행하는 조치는 1건까지입니다. 결과(job_id·커밋·문서 key)를 보고하세요." in instructions
 
 
@@ -953,6 +959,9 @@ async def test_standby_handoff_leaves_key_for_deferred_history(conn, delivery):
     assert delivery.await_args.args[0] == SESSION
     keys = patrol._message_keys(row)
     assert delivery.await_args.args[1].endswith(patrol._history_marker(*keys))
+    assert patrol_guard.parse_notice(delivery.await_args.args[1]) == patrol_guard.PatrolNotice(
+        frozenset({"AADS"}), True,
+    )
     assert "다음 조치는 실제로 진행하세요." in delivery.await_args.args[1]
     assert "FROM chat_deferred_reactions q" in patrol._HISTORY
     conn.record_history([keys], now)

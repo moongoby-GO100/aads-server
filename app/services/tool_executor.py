@@ -19,12 +19,14 @@ import shutil
 import subprocess
 import uuid
 from collections import OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 from urllib.parse import unquote, urlparse, urlsplit, urlunsplit
 
 import httpx
+
+from app.services import patrol_guard
 
 logger = logging.getLogger(__name__)
 
@@ -614,6 +616,30 @@ async def _fetch_internal_db_rows_with_connection(conn: Any, clean_query: str, s
         return await conn.fetch(clean_query, timeout=statement_timeout)
 
 
+async def _patrol_query_database(tool: str, inp: Dict[str, Any]) -> Any:
+    """순찰의 SQL은 내부 풀에서 READ ONLY로 시작한 단일 트랜잭션 안에서만 실행한다."""
+    from app.core.db_pool import get_pool
+
+    try:
+        sql = inp.get("sql") or inp.get("query")
+        limit = min(max(int(inp.get("limit", 20)), 1), 100)
+        timeout = _bounded_db_statement_timeout()
+        async with get_pool().acquire(timeout=_bounded_db_acquire_timeout()) as conn:
+            if conn.is_in_transaction():
+                return patrol_guard.blocked(tool, "patrol_sql_not_readonly")
+            async with conn.transaction(readonly=True):
+                if await conn.fetchval("SELECT current_setting('transaction_read_only')") != "on":
+                    return patrol_guard.blocked(tool, "patrol_sql_not_readonly")
+                await conn.execute("SELECT set_config('statement_timeout', $1, true)", str(int(timeout * 1000)))
+                # 확장 프로토콜로 한 문장만 준비하고 서버 커서에서 필요한 행만 가져온다.
+                cursor = await conn.cursor(sql, timeout=timeout)
+                rows = await cursor.fetch(limit, timeout=timeout)
+                return [dict(row) for row in rows]
+    except Exception as exc:
+        logger.warning("patrol_sql_rejected error=%s", type(exc).__name__)
+        return patrol_guard.blocked(tool, "patrol_sql_not_readonly")
+
+
 async def _fetch_internal_db_rows_direct(clean_query: str, connect_timeout: float, statement_timeout: float) -> list[Any]:
     import asyncpg
     from app.core.db_pool import _db_url
@@ -962,6 +988,11 @@ class ToolExecutor:
             _plan_block = plan_mode_guard.check(tool_name, tool_input)
             if _plan_block:
                 return _plan_block
+            patrol = await patrol_guard.preflight(tool_name)
+            if isinstance(patrol, str):
+                return patrol
+            if patrol and not tool_input.get("session_id"):
+                tool_input["session_id"] = patrol.session_id
             # Tool calls are an execution boundary.  Observations supplied to
             # an LLM carry a structural taint marker and must never be promoted
             # into a tool argument, even if a model emits a plausible call.
@@ -1026,12 +1057,20 @@ class ToolExecutor:
             # 읽기·조회·백테스트는 통과한다. 정상 작업을 막으면 담당들이
             # 게이트를 우회할 길을 찾는다 — 그게 규칙이 무시되는 방식이다.
             try:
-                from app.services.live_trading_guard import check as _lt_check
+                from app.services import live_trading_guard
 
-                _lt_blocked = await _lt_check(tool_name, tool_input)
-                if _lt_blocked:
-                    return _lt_blocked
+                if patrol:
+                    # 순찰 도구가 승인 카드나 외부 알림을 부수적으로 생성하지 않게 한다.
+                    tier, _, _ = await live_trading_guard.classify_execution_tier(tool_name, tool_input)
+                    if tier != live_trading_guard.TIER_PASS:
+                        return patrol_guard.blocked(tool_name, "patrol_category_not_allowed")
+                else:
+                    _lt_blocked = await live_trading_guard.check(tool_name, tool_input)
+                    if _lt_blocked:
+                        return _lt_blocked
             except Exception as _lt_err:
+                if patrol:
+                    return patrol_guard.blocked(tool_name, "patrol_guard_error")
                 # 게이트가 고장 나면 **막는 쪽**으로 실패한다. 돈이 걸린
                 # 경로에서 "검사 못 했으니 통과" 는 안 된다.
                 from app.services.live_trading_guard import classify as _lt_classify
@@ -1110,7 +1149,7 @@ class ToolExecutor:
                         },
                         ensure_ascii=False,
                     )
-            if tool_name in {"pipeline_runner_submit", "pipeline_runner_submit_batch", "pipeline_c_start"}:
+            if not patrol and tool_name in {"pipeline_runner_submit", "pipeline_runner_submit_batch", "pipeline_c_start"}:
                 current_session = str(current_chat_session_id.get("") or "").strip()
                 supplied_session = str(tool_input.get("session_id", "") or "").strip()
                 if current_session:
@@ -1122,7 +1161,7 @@ class ToolExecutor:
                             supplied_session[:8],
                             current_session[:8],
                         )
-            if tool_name in _PROJECT_SCOPED_TOOLS and not str(tool_input.get("project") or "").strip():
+            if not patrol and tool_name in _PROJECT_SCOPED_TOOLS and not str(tool_input.get("project") or "").strip():
                 session_id = str(tool_input.get("session_id", "") or current_chat_session_id.get("")).strip()
                 inferred_project = await _infer_project_from_session(session_id)
                 if inferred_project:
@@ -1136,7 +1175,7 @@ class ToolExecutor:
 
             execution_id = ""
             cache_key = ""
-            if tool_name in _EXECUTION_CACHEABLE_TOOLS:
+            if not patrol and tool_name in _EXECUTION_CACHEABLE_TOOLS:
                 execution_id = await self._resolve_execution_id(tool_input)
                 if execution_id:
                     cache_key = self._build_execution_cache_key(execution_id, tool_name, tool_input)
@@ -1155,10 +1194,11 @@ class ToolExecutor:
                         return _redact_and_truncate(decorated_result)
 
             _timeout = _DIRECT_APPROVAL_TOOL_TIMEOUT if direct else _timeout_for_tool(tool_name)
-            result = await asyncio.wait_for(
-                self._dispatch(tool_name, tool_input),
-                timeout=_timeout,
-            )
+            with patrol_guard.bind_resolved(patrol) if patrol else nullcontext():
+                result = await asyncio.wait_for(
+                    self._dispatch(tool_name, tool_input),
+                    timeout=_timeout,
+                )
             if direct:
                 return result
             result_str = _redact_and_truncate(result)
@@ -1198,6 +1238,9 @@ class ToolExecutor:
         _plan_block = plan_mode_guard.check(tool_name, tool_input)
         if _plan_block:
             return _plan_block
+        patrol = await patrol_guard.preflight(tool_name)
+        if isinstance(patrol, str):
+            return patrol
         dispatch = {
             "health_check":           self._health_check,
             "todo_write":             self._todo_write,
@@ -1396,6 +1439,18 @@ class ToolExecutor:
         fn = dispatch.get(tool_name)
         if fn is None:
             return {"error": f"unknown_tool: {tool_name}"}
+        if patrol:
+            tool_input = dict(tool_input)
+            denial = await patrol_guard.authorize(patrol, tool_name, tool_input)
+            if denial:
+                return denial
+            if tool_name in patrol_guard.SQL_TOOLS:
+                return await _patrol_query_database(tool_name, tool_input)
+            if tool_name == "work_item_bind_job":
+                # 레거시 실행기로 재진입하면 같은 작업이 두 번 차감된다.
+                from app.api.ceo_chat_tools import _bind_work_item_job
+
+                return await _bind_work_item_job(tool_input, patrol.session_id)
         return await self._auto_record_wrap(tool_name, fn)(tool_input)
 
     def _auto_record_wrap(self, tool_name: str, fn: Any) -> Any:
