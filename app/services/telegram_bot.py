@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 
+import httpx
 import structlog
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
@@ -87,11 +88,11 @@ class TelegramBot:
         text = "\n".join(lines)
         await self._send(text)
 
-    async def send_message(self, text: str) -> None:
-        """일반 텍스트 메시지 발송."""
+    async def send_message(self, text: str) -> Dict[str, Any]:
+        """일반 텍스트 메시지 발송. {"ok": True} 또는 {"ok": False, "reason", "error"}."""
         if not self.is_ready:
-            return
-        await self._send(text)
+            return {"ok": False, "reason": "not_configured", "error": "텔레그램 봇 미설정"}
+        return await self._send(text)
 
     # ─── 일일 요약 ────────────────────────────────────────────────────────────
 
@@ -240,7 +241,7 @@ class TelegramBot:
 
     # ─── 내부 발송 ────────────────────────────────────────────────────────────
 
-    async def _send(self, text: str) -> None:
+    async def _send(self, text: str) -> Dict[str, Any]:
         """실제 Telegram API 호출."""
         try:
             await self._bot.send_message(
@@ -249,8 +250,21 @@ class TelegramBot:
                 parse_mode="Markdown",
             )
             logger.debug("telegram_message_sent", length=len(text))
+            return {"ok": True}
         except Exception as e:
             logger.warning("telegram_send_failed", error=str(e))
+            detail = str(e).replace(self._token, "***") if self._token else str(e)
+            return {"ok": False, "reason": _send_failure_reason(e), "error": detail[:200]}
+
+
+def _send_failure_reason(exc: BaseException) -> str:
+    # PTB 는 전송 계층 실패와 API 거절을 모두 NetworkError 로 올릴 수 있어 원인 사슬로 가른다.
+    cause: Optional[BaseException] = exc
+    while cause is not None:
+        if isinstance(cause, (httpx.TransportError, OSError)):
+            return "connect_failed"
+        cause = cause.__cause__
+    return "api_error"
 
 
 # ─── 싱글턴 ──────────────────────────────────────────────────────────────────

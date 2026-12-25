@@ -4933,15 +4933,22 @@ class ToolExecutor:
         results = {}
         if channel in ("telegram", "all"):
             try:
-                from app.api.ceo_chat_tools import tool_send_telegram
-                tg_result = await tool_send_telegram(formatted)
-                results["telegram"] = {"success": True, "result": str(tg_result)[:200]}
+                tg_result = await self._send_telegram({"message": formatted})
+                if isinstance(tg_result, dict):
+                    results["telegram"] = {"success": False, **tg_result}
+                else:
+                    results["telegram"] = {"success": True, "result": str(tg_result)[:200]}
             except Exception as e:
                 results["telegram"] = {"success": False, "error": str(e)}
         if channel in ("slack", "all"):
-            results["slack"] = {"success": False, "error": "슬랙 미구현 — 텔레그램으로 전송됨"}
+            results["slack"] = {"success": False, "error": "슬랙 미구현"}
         self._notify_dedup_cache[cache_key] = now
-        return {"sent": True, "channel": channel, "level": level, "dedup_key": msg_hash, "results": results}
+        sent = any(r["success"] for r in results.values())
+        response = {"sent": sent, "channel": channel, "level": level, "dedup_key": msg_hash, "results": results}
+        reason = results.get("telegram", {}).get("reason")
+        if not sent and reason:
+            response["reason"] = reason
+        return response
 
     async def _query_decision_graph(self, inp: Dict[str, Any]) -> Any:
         """C4: 결정 의존관계 그래프 탐색."""
@@ -7754,9 +7761,11 @@ class ToolExecutor:
         from app.services.telegram_bot import get_telegram_bot
         bot = get_telegram_bot()
         if bot and bot.is_ready:
-            await bot.send_message(inp.get("message", ""))
-            return "텔레그램 전송 완료"
-        return {"error": "텔레그램 봇 미설정"}
+            outcome = await bot.send_message(inp.get("message", ""))
+            if outcome["ok"]:
+                return "텔레그램 전송 완료"
+            return {"error": f"텔레그램 전송 실패({outcome['reason']}): {outcome['error']}", "reason": outcome["reason"]}
+        return {"error": "텔레그램 봇 미설정", "reason": "not_configured"}
 
     async def _fact_check(self, inp: Dict[str, Any]) -> Any:
         """단일 팩트체크."""
@@ -7794,9 +7803,11 @@ class ToolExecutor:
         level = inp.get("level", "info")
         msg = f"[{level.upper()}] {inp.get('message', '')}"
         if bot and bot.is_ready:
-            await bot.send_message(msg)
-            return f"알림 발송 완료: {msg[:100]}"
-        return {"error": "텔레그램 봇 미설정"}
+            outcome = await bot.send_message(msg)
+            if outcome["ok"]:
+                return f"알림 발송 완료: {msg[:100]}"
+            return {"error": f"텔레그램 전송 실패({outcome['reason']}): {outcome['error']}", "reason": outcome["reason"]}
+        return {"error": "텔레그램 봇 미설정", "reason": "not_configured"}
 
     async def _evaluate_alerts(self, inp: Dict[str, Any]) -> Any:
         """알림 규칙 평가 및 발송."""

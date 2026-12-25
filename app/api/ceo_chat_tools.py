@@ -7531,9 +7531,11 @@ async def execute_tool(name: str, params: Dict[str, Any], dsn: str, chat_session
         from app.services.telegram_bot import get_telegram_bot
         bot = get_telegram_bot()
         if bot and bot.is_ready:
-            await bot.send_message(params.get("message", ""))
-            return "텔레그램 전송 완료"
-        return "[ERROR] 텔레그램 봇 미설정"
+            outcome = await bot.send_message(params.get("message", ""))
+            if outcome["ok"]:
+                return "텔레그램 전송 완료"
+            return f"[ERROR] 텔레그램 전송 실패({outcome['reason']}): {outcome['error']}"
+        return "[ERROR] 텔레그램 봇 미설정(not_configured)"
     elif name == "search_kakao":
         from app.services.kakao_search_service import KakaoSearchService
         svc = KakaoSearchService()
@@ -7570,9 +7572,11 @@ async def execute_tool(name: str, params: Dict[str, Any], dsn: str, chat_session
         level = params.get("level", "info")
         msg = f"[{level.upper()}] {params.get('message', '')}"
         if bot and bot.is_ready:
-            await bot.send_message(msg)
-            return f"알림 발송 완료: {msg[:100]}"
-        return "[ERROR] 텔레그램 봇 미설정"
+            outcome = await bot.send_message(msg)
+            if outcome["ok"]:
+                return f"알림 발송 완료: {msg[:100]}"
+            return f"[ERROR] 텔레그램 전송 실패({outcome['reason']}): {outcome['error']}"
+        return "[ERROR] 텔레그램 봇 미설정(not_configured)"
     # ── 원격 쓰기/실행 도구 (AADS-190 Phase 1) ─────────────────────────────
     elif name == "write_remote_file":
         return await tool_write_remote_file(

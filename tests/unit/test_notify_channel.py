@@ -34,7 +34,7 @@ async def test_notify_channel_rejects_invalid_channel():
 async def test_notify_channel_sends_telegram():
     mock_send = AsyncMock(return_value="ok")
 
-    with patch("app.api.ceo_chat_tools.tool_send_telegram", mock_send, create=True):
+    with patch.object(ToolExecutor, "_send_telegram", mock_send):
         result = await ToolExecutor()._notify_channel({
             "message": "서버 경고",
             "channel": "telegram",
@@ -51,7 +51,7 @@ async def test_notify_channel_sends_telegram():
 async def test_notify_channel_dedup_skips_second():
     mock_send = AsyncMock(return_value="ok")
 
-    with patch("app.api.ceo_chat_tools.tool_send_telegram", mock_send, create=True):
+    with patch.object(ToolExecutor, "_send_telegram", mock_send):
         executor = ToolExecutor()
         first = await executor._notify_channel({
             "message": "disk alert",
@@ -76,7 +76,7 @@ async def test_notify_channel_slack_not_implemented():
         "channel": "slack",
     })
 
-    assert result["sent"] is True
+    assert result["sent"] is False
     assert result["results"]["slack"]["success"] is False
 
 
@@ -84,7 +84,7 @@ async def test_notify_channel_slack_not_implemented():
 async def test_notify_channel_all_sends_to_both():
     mock_send = AsyncMock(return_value="ok")
 
-    with patch("app.api.ceo_chat_tools.tool_send_telegram", mock_send, create=True):
+    with patch.object(ToolExecutor, "_send_telegram", mock_send):
         result = await ToolExecutor()._notify_channel({
             "message": "전체 알림",
             "channel": "all",
@@ -99,13 +99,13 @@ async def test_notify_channel_all_sends_to_both():
 async def test_notify_channel_telegram_error_captured():
     mock_send = AsyncMock(side_effect=Exception("bot down"))
 
-    with patch("app.api.ceo_chat_tools.tool_send_telegram", mock_send, create=True):
+    with patch.object(ToolExecutor, "_send_telegram", mock_send):
         result = await ToolExecutor()._notify_channel({
             "message": "에러 테스트",
             "channel": "telegram",
         })
 
-    assert result["sent"] is True
+    assert result["sent"] is False
     assert result["results"]["telegram"]["success"] is False
     assert "bot down" in result["results"]["telegram"]["error"]
 
