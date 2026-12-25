@@ -66,6 +66,7 @@ repo="${RUNNER_WT_REPO:-/root/aads/aads-server}"
 retention="${RUNNER_WT_RETENTION_HOURS:-24}"
 reclaimed=0 freed=0 archived=0 skipped_active=0 skipped_recent=0 skipped_unknown=0 skipped_unknown_repo=0 skipped_archive_failed=0
 reclaimed_over_cap=0 preserved_unclean=0 preserved_marker=0
+pinned=0 skipped_pin_failed=0
 only_job="${RUNNER_WT_ONLY_JOB:-}"
 only_status="${RUNNER_WT_ONLY_STATUS:-}"
 only_phase="${RUNNER_WT_ONLY_PHASE-__unset__}"
@@ -250,14 +251,15 @@ _budget_exhausted() {
 
 # Query once for the whole run. Unknown job status is preserved by default.
 declare -A job_status=() job_phase=() job_completed=() job_rework=() job_ambiguous=()
+declare -A job_commit=()
 db_rows=""
 db_ready=0
 status_source=none
 # Completed jobs move to pipeline_jobs_archive after a few hours; archived rows
 # keep their original status in row_data. Prefer a live row if both exist.
-sql="SELECT job_id || '|' || status || '|' || COALESCE(phase, '') || '|' || COALESCE(EXTRACT(EPOCH FROM completed_at)::bigint::text, '') || '|' || CASE WHEN COALESCE(error_detail, '') = '' THEN '' ELSE 'protected' END FROM pipeline_jobs WHERE job_id LIKE 'runner-%'
+sql="SELECT job_id || '|' || status || '|' || COALESCE(phase, '') || '|' || COALESCE(EXTRACT(EPOCH FROM completed_at)::bigint::text, '') || '|' || CASE WHEN COALESCE(error_detail, '') = '' THEN '' ELSE 'protected' END || '|' || COALESCE(commit_hash, '') FROM pipeline_jobs WHERE job_id LIKE 'runner-%'
 UNION ALL
-SELECT a.job_id || '|' || (a.row_data->>'status') || '|' || COALESCE(a.row_data->>'phase', '') || '|' || COALESCE(EXTRACT(EPOCH FROM (a.row_data->>'completed_at')::timestamptz)::bigint::text, '') || '|' || CASE WHEN COALESCE(a.row_data->>'error_detail', '') = '' THEN '' ELSE 'protected' END FROM pipeline_jobs_archive a
+SELECT a.job_id || '|' || (a.row_data->>'status') || '|' || COALESCE(a.row_data->>'phase', '') || '|' || COALESCE(EXTRACT(EPOCH FROM (a.row_data->>'completed_at')::timestamptz)::bigint::text, '') || '|' || CASE WHEN COALESCE(a.row_data->>'error_detail', '') = '' THEN '' ELSE 'protected' END || '|' || COALESCE(a.row_data->>'commit_hash', '') FROM pipeline_jobs_archive a
 WHERE a.job_id LIKE 'runner-%'
 AND NOT EXISTS (SELECT 1 FROM pipeline_jobs p WHERE p.job_id = a.job_id)"
 # 즉시 회수 모드는 호출자(러너)가 종료 상태를 넘기므로 DB 를 조회하지 않는다.
@@ -316,10 +318,11 @@ elif [[ -n "${RUNNER_WT_STATUS_FILE:-}" ]]; then
     fi
 fi
 if (( db_ready )) && [[ "$status_source" == db ]]; then
-    while IFS='|' read -r id status phase completed detail; do
+    while IFS='|' read -r id status phase completed detail commit_hash; do
         [[ "$id" =~ ^runner-[0-9a-zA-Z_-]+$ && -n "$status" ]] || continue
         job_phase["$id"]="$phase"; job_completed["$id"]="$completed"; job_rework["$id"]="$detail"
         job_status["$id"]="$status"
+        job_commit["$id"]="$commit_hash"
     done <<< "$db_rows"
 elif (( ! db_ready )) && [[ -z "$only_job" ]]; then
     echo "[reclaim-wt] DB unavailable; preserving unknown jobs by default (tried: docker=${pg_container:-none}, psql=${PGHOST:-local-socket}${PGPORT:+:$PGPORT})" >&2
@@ -625,6 +628,33 @@ SPACE
     fi
 }
 
+# 기존 산출물 ref를 보존한다. 조회와 생성 사이에 다른 프로세스가 ref를
+# 만들어도 old SHA를 0으로 지정한 update-ref는 기존 값을 덮어쓰지 않는다.
+_pin_artifact() {
+    local common="$1" job="$2" sha="$3" ref="refs/runner-artifacts/$2" current
+    if _wt_git current --git-dir="$common" rev-parse --verify --quiet "$ref"; then
+        [[ "$current" == "$sha" ]] && return 0
+        ref+="-reclaim-${sha:0:12}"
+        if _wt_git current --git-dir="$common" rev-parse --verify --quiet "$ref"; then
+            [[ "$current" == "$sha" ]] && return 0
+            echo "[reclaim-wt] pin conflict ref=$ref" >&2
+            return 1
+        fi
+    fi
+    [[ "$_wt_rc" == 1 ]] || return 1
+    if [[ "${DRY_RUN:-0}" == 1 ]]; then
+        echo "[reclaim-wt] would_pin=$job $sha"
+        return 0
+    fi
+    _wt_git - --git-dir="$common" update-ref --no-deref "$ref" "$sha" "${sha//?/0}" || return 1
+    pinned=$((pinned + 1))
+}
+
+_pin_failed() {
+    skipped_pin_failed=$((skipped_pin_failed + 1))
+    echo "[reclaim-wt] preserved (pin failed) path=$1 $(_wt_git_fail_desc)" >&2
+}
+
 _reclaim_path() {
     local path="$1" job_id="$2" common_real="$3" cap_pass="$4" clean_only="${5:-0}"
     local dirty head_sha needs_bundle merge_base size archive_ok staging item ignored_noncache ignored_count full_idx full_kb budget_total remove_limit
@@ -706,6 +736,9 @@ _reclaim_path() {
         return 1
     fi
     if [[ "${DRY_RUN:-0}" == 1 ]]; then
+        if (( needs_bundle )); then
+            _pin_artifact "$common_real" "$job_id" "$head_sha" || { _pin_failed "$path"; return 1; }
+        fi
         echo "[reclaim-wt] DRY_RUN candidate=$path size=${size}MB bundle=$needs_bundle dirty=$([[ -n "$dirty" ]] && echo 1 || echo 0)$([[ "$cap_pass" == 1 ]] && echo ' over_cap=1')"
         return 1
     fi
@@ -812,6 +845,9 @@ _reclaim_path() {
     fi
     # A locked or otherwise protected worktree must remain protected if Git
     # refuses removal; a filesystem fallback would bypass Git's decision.
+    if (( needs_bundle )); then
+        _pin_artifact "$common_real" "$job_id" "$head_sha" || { _pin_failed "$path"; return 1; }
+    fi
     if _wt_git - --git-dir="$common_real" worktree remove --force "$path"; then
         reclaimed=$((reclaimed + 1))
         freed=$((freed + size))
@@ -870,6 +906,37 @@ _long_terminal_eligible() {
     recent="$(timeout -k "$_kill_grace" "$_cap_secs" find "$path" -xdev -newermt "@$((now - (retention + dirty_grace) * 3600))" -print -quit 2>/dev/null)" || return 1
     [[ -z "$recent" ]]
 }
+# 끊어진 gitdir 링크에서 공통 저장소를 찾는다. 등록 이름이 바뀐 경우
+# 폴더 이름으로 남은 HEAD를 먼저 읽고, 그 다음 DB의 커밋을 확인한다.
+_pin_orphan() {
+    local path="$1" target="$2" job="${1##*/aads-wt-}" common head_file head="" object sha
+    common="${target%/worktrees/*}"
+    if [[ "$common" == "$target" || ! -d "$common" ]]; then
+        _wt_git common -C "$repo" rev-parse --path-format=absolute --git-common-dir || return 1
+    fi
+    head_file="$common/worktrees/${path##*/}/HEAD"
+    if [[ -f "$head_file" && ! -L "$head_file" ]]; then
+        IFS= read -r head < "$head_file" || [[ -n "$head" ]] || return 1
+        if [[ "$head" == 'ref: refs/'* ]]; then
+            _wt_git head --git-dir="$common" rev-parse --verify --quiet "${head#ref: }" || [[ "$_wt_rc" == 1 ]] || return 1
+        fi
+    fi
+    for sha in "$head" "${job_commit[$job]:-}"; do
+        [[ "$sha" =~ ^[0-9a-fA-F]{7,64}$ ]] || continue
+        # batch-check는 없는 객체도 정상 응답으로 구분하므로 Git 오류는 보존한다.
+        _wt_git object --git-dir="$common" cat-file --batch-check='%(objectname) %(objecttype)' <<< "$sha" || return 1
+        [[ "$object" == *' commit' ]] || continue
+        sha="${object% commit}"
+        if _wt_git - --git-dir="$common" merge-base --is-ancestor "$sha" origin/main; then
+            return 0
+        fi
+        [[ "$_wt_rc" == 1 ]] || return 1
+        _pin_artifact "$common" "$job" "$sha"
+        return $?
+    done
+    echo "[reclaim-wt] path=$path reason=pin_no_head" >&2
+}
+
 _reclaim_orphan() {
     local path="$1" link target inventory orphan_common
     # Only a broken runner worktree gitdir link qualifies, never arbitrary git errors.
@@ -910,6 +977,7 @@ print(f'[reclaim-wt] orphan inventory total_files={count} total_bytes={total}')
 INVENTORY
 )" || return 1
     printf '%s\n' "$inventory"
+    _pin_orphan "$path" "$target" || { _pin_failed "$path"; return 1; }
     [[ "${DRY_RUN:-0}" != 1 ]] || return 1
     [[ ! -L "$path" && ! -e "$path/.preserve" ]] || return 1
     _budget_cap 30 || return 1
@@ -1086,7 +1154,7 @@ _resolve_unset_phase() {
             if [[ -n "$l_phase" ]]; then only_phase="$l_phase"; phase_source=file; else phase_source=file_phase_empty; fi
         fi
     elif row="$(_db_query_rows "SELECT r FROM ( $sql ) AS t(r) WHERE split_part(r, '|', 1) = '${only_job}'")" && [[ -n "$row" ]]; then
-        IFS='|' read -r id l_status l_phase l_completed l_detail <<< "$row"
+        IFS='|' read -r id l_status l_phase l_completed l_detail _x1 <<< "$row"
         if [[ "$row" != *$'\n'* && "$id" == "$only_job" && "$l_status" =~ ^[a-z][a-z0-9_]*$ ]]; then
             lookup_status="$l_status"
             if [[ "$phase_source" != marker ]]; then
@@ -1355,7 +1423,7 @@ if [[ -n "$only_job" ]]; then
         _marker_write "$only_job" "$only_status" "$only_phase" "$only_is_rework" "$m_first" "$m_att" "$next_state"
         marker_note="retry_marker=written attempts=${m_att}"
     fi
-    echo "[reclaim-wt] immediate job=${only_job} status=${only_status:-none} result=${result} reason=${done_reason:-caller_status} reclaimed=${reclaimed} freed=${freed}MB preserved_unclean=${preserved_unclean} skipped_active=${skipped_active} skipped_archive_failed=${skipped_archive_failed} archived=${archived} phase=${only_phase} busy_by=${_busy_info:--} phase_source=${phase_source}${marker_note:+ $marker_note}"
+    echo "[reclaim-wt] immediate job=${only_job} status=${only_status:-none} result=${result} reason=${done_reason:-caller_status} reclaimed=${reclaimed} pinned=${pinned} skipped_pin_failed=${skipped_pin_failed} freed=${freed}MB preserved_unclean=${preserved_unclean} skipped_active=${skipped_active} skipped_archive_failed=${skipped_archive_failed} archived=${archived} phase=${only_phase} busy_by=${_busy_info:--} phase_source=${phase_source}${marker_note:+ $marker_note}"
     exit 0
 fi
 
@@ -1557,7 +1625,7 @@ fi
 if _budget_exhausted; then
     echo "[reclaim-wt] time budget exhausted (RUNNER_WT_TOTAL_BUDGET=${RUNNER_WT_TOTAL_BUDGET:-270}s): in-progress and remaining candidates preserved for the next run"
 fi
-echo "[reclaim-wt] reclaimed=${reclaimed} freed=${freed}MB archived=${archived} skipped_active=${skipped_active} skipped_recent=${skipped_recent} skipped_unknown=${skipped_unknown} skipped_unknown_repo=${skipped_unknown_repo} skipped_archive_failed=${skipped_archive_failed} reclaimed_over_cap=${reclaimed_over_cap} status_source=${status_source} skipped_cached=${skipped_cached}"
+echo "[reclaim-wt] reclaimed=${reclaimed} freed=${freed}MB archived=${archived} skipped_active=${skipped_active} skipped_recent=${skipped_recent} skipped_unknown=${skipped_unknown} skipped_unknown_repo=${skipped_unknown_repo} skipped_archive_failed=${skipped_archive_failed} reclaimed_over_cap=${reclaimed_over_cap} status_source=${status_source} skipped_cached=${skipped_cached} pinned=${pinned} skipped_pin_failed=${skipped_pin_failed}"
 
 # Opt-in scratch sweep is isolated from the registered-worktree result above.
 # Python handles byte-safe /proc reads; all filesystem scans have bounded runtimes.
