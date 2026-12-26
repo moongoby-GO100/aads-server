@@ -540,6 +540,46 @@ def test_card_approval_submits_chosen_option_once(world):
     assert again["idempotent"] is True and len(world.db.jobs) == 1
 
 
+def test_card_revise_includes_minor_findings_and_choice_text(world):
+    world.state["rows"] = [rrow([issue("minor", problem="표본 수 근거를 보완하세요",
+                                         location="3절 표본", fixt="표본 수와 근거를 추가")])]
+    resolve(world)
+    out = asyncio.run(res.on_card_approved(world.db, TENANT, _card_summary(world, "revise")))
+    assert out["job_id"] and len(world.db.jobs) == 1
+    instruction = world.db.jobs[0]["instruction"]
+    assert "대표님이 고른 안" in instruction
+    assert "표본 수 근거를 보완하세요" in instruction
+    assert "3절 표본" in instruction
+
+
+def test_card_revise_excludes_invalid_adjudicated_minor(world):
+    minor = issue("minor", problem="이미 해결된 지적 문구", location="4절", fixt="수정")
+    rows = [rrow([minor])]
+    issue_id = auto.indexed_issues(rows)[0]["issue_id"]
+    digest_ = auto.indexed_issues(rows)[0]["digest"]
+    world.state["rows"] = rows + [adjudication_row({issue_id: digest_})]
+    resolve(world)
+    out = asyncio.run(res.on_card_approved(world.db, TENANT, _card_summary(world, "revise")))
+    assert out["job_id"] and len(world.db.jobs) == 1
+    instruction = world.db.jobs[0]["instruction"]
+    assert "대표님이 고른 안" in instruction
+    assert "이미 해결된 지적 문구" not in instruction
+
+
+def test_card_feedback_is_limited_and_automatic_classification_ignores_minor():
+    findings = [res.remaining_findings([rrow([
+        issue("minor", problem=f"minor-{i}-" + "x" * 220, location=f"{i}절")
+        for i in range(20)])], include_minor=True)]
+    text = res._card_feedback("대표님이 고른 안", findings[0])
+    assert len(text) <= fix.FEEDBACK_LIMIT
+    assert "minor-0-" in text
+    rows = [rrow([issue("major", location="2절 A"), issue("minor", location="2절 B")])]
+    assert [f["severity"] for f in res.remaining_findings(rows)] == ["major"]
+    base = classify([rrow([issue("major", location="2절 A")])])
+    with_minor = classify(rows)
+    assert (base.path, base.reasons) == (with_minor.path, with_minor.reasons)
+
+
 def test_card_split_option_builds_split_instruction_and_keep_does_nothing(world):
     world.state["rows"] = [rrow([issue(problem="정책 결정 필요")])]
     resolve(world)

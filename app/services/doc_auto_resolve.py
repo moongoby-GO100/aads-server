@@ -124,12 +124,13 @@ def is_adjudication_row(row: Mapping) -> bool:
     return isinstance(data, dict) and isinstance(data.get('adjudication'), dict)
 
 
-def remaining_findings(reviews: Iterable[Mapping]) -> list[dict]:
-    """심판이 invalid 로 제외한 것을 뺀 blocker·major(심각도순). 각 항목에 issue_id 가 붙는다."""
+def remaining_findings(reviews: Iterable[Mapping], *, include_minor: bool = False) -> list[dict]:
+    """심판이 invalid 로 제외한 blocker·major(필요 시 minor 포함)를 심각도순으로 반환한다."""
     from app.services import doc_auto_approval as approval
     rows = list(reviews or [])
     excluded = approval.adjudication_excluded_ids(rows)
-    items = [i for i in approval.indexed_issues(rows) if i['severity'] in ('blocker', 'major')
+    severities = ('blocker', 'major', 'minor') if include_minor else ('blocker', 'major')
+    items = [i for i in approval.indexed_issues(rows) if i['severity'] in severities
              and i['issue_id'] not in excluded]
     items.sort(key=lambda i: (fix.SEVERITY_ORDER[i['severity']], _s(i.get('criterion')), _s(i.get('problem'))))
     return [{'issue_id': i['issue_id'], 'severity': i['severity'], 'criterion': _s(i.get('criterion')),
@@ -438,9 +439,19 @@ def build_revise_instruction(project: str, head: Mapping, revision: Mapping, fee
         f'{marker_line(key, revision.get("id"), "card")}\n')
 
 
-def _feedback_of(findings: list[dict], reasons: Iterable[str] = ()) -> str:
+def _feedback_of(findings: list[dict], reasons: Iterable[str] = (), *, limit: int = fix.FEEDBACK_LIMIT) -> str:
     return fix.build_feedback([{k: f[k] for k in ('severity', 'criterion', 'location', 'problem', 'fix')}
-                               for f in findings], reasons)
+                               for f in findings], reasons, limit=limit)
+
+
+def _card_feedback(choice: str, findings: list[dict]) -> str:
+    """카드 선택 문구와 판본 지적을 합쳐 FEEDBACK_LIMIT 안에 유지한다."""
+    choice = fix._clean(choice, fix.FEEDBACK_LIMIT // 2)
+    if not findings:
+        return choice[:fix.FEEDBACK_LIMIT]
+    # 선택 문구도 보존하되 나머지 예산은 severity 순으로 정렬된 지적에 준다.
+    findings_text = _feedback_of(findings, limit=fix.FEEDBACK_LIMIT - len(choice) - 1)
+    return (choice + '\n' + findings_text)[:fix.FEEDBACK_LIMIT]
 
 
 # ---------------------------------------------------------------- 카드
@@ -620,7 +631,12 @@ async def _submit_locked(conn: Any, tenant: str, project: str, head_id: Any, rev
                  revision_id=str(revision['id']))
             return {'path': 'none' if want == 'card' else 'ceo_card', 'reasons': [body_problem],
                     'job_id': None, 'idempotent': False}
-        text = feedback if feedback is not None else _feedback_of(findings, getattr(ctx['decision'], 'reasons', []))
+        if want == 'card':
+            card_findings = remaining_findings(ctx['rows'], include_minor=option in ('revise', 'split'))
+            text = _card_feedback(feedback or '', card_findings)
+        else:
+            text = feedback if feedback is not None else _feedback_of(
+                findings, getattr(ctx['decision'], 'reasons', []))
         if want == 'investigate':
             instruction = build_investigate_instruction(project, head, revision, text)
         elif want == 'split' or option == 'split':
