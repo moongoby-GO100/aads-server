@@ -1357,6 +1357,11 @@ async def lifespan(app: FastAPI):
         from app.services.stuck_work_patrol import run_stuck_work_patrol_cycle
         scheduler.add_job(run_stuck_work_patrol_cycle, "interval", minutes=15,
                           id="stuck_work_patrol", max_instances=1, coalesce=True)
+        from app.services.ohvis_system_push import run_ohvis_push_cycle, run_ohvis_push_digest
+        scheduler.add_job(run_ohvis_push_cycle, "interval", seconds=60,
+                          id="ohvis_system_push", max_instances=1, coalesce=True)
+        scheduler.add_job(run_ohvis_push_digest, CronTrigger(hour="9,18", minute=0, timezone="Asia/Seoul"),
+                          id="ohvis_system_push_digest", max_instances=1, coalesce=True, misfire_grace_time=3600)
         # 2분마다 규칙 평가
         scheduler.add_job(_run_alert_evaluation, "interval", minutes=2, id="alert_eval")
         # 30초마다 자율복구 사이클
