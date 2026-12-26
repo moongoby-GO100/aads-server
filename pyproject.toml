@@ -98,6 +98,7 @@ include = ["app*"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+markers = ["patrol_real: exercise patrol_guard turn provenance against the supplied test fixture"]
 
 [tool.ruff]
 line-length = 100

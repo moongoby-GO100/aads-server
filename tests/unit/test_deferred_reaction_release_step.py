@@ -61,7 +61,9 @@ async def _queued_message(monkeypatch, title: str, detail: str = "") -> str:
     from app.core import db_pool
 
     class _Conn:
-        async def fetchval(self, *_):
+        async def fetchval(self, sql, *_):
+            if "count(" in sql.lower():
+                return 0
             return "11111111-1111-4111-8111-111111111111"
 
     monkeypatch.setattr(db_pool, "get_pool", lambda: _Pool(_Conn()))

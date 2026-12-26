@@ -11,6 +11,8 @@ import pytest
 
 from app.services import patrol_guard
 
+pytestmark = pytest.mark.patrol_real
+
 TENANT = "00000000-0000-0000-0000-000000000001"
 CHANGE_SET = "00000000-0000-0000-0000-000000000020"
 TARGET = "00000000-0000-0000-0000-000000000010"

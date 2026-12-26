@@ -20,7 +20,7 @@ from app.services import stuck_work_patrol as patrol
 from app.services import tool_executor as tools
 from app.services.tool_registry import ToolRegistry
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.patrol_real]
 
 TENANT = UUID(int=1)
 SESSION = str(UUID(int=10))

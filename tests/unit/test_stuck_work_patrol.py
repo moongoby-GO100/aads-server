@@ -19,6 +19,8 @@ from app.services import patrol_guard
 from app.services import session_auto_approve_policy as policy
 from app.services import stuck_work_patrol as patrol
 
+pytestmark = pytest.mark.patrol_real
+
 NOW = datetime(2026, 12, 4, 3, tzinfo=UTC)
 TENANT = UUID(int=10)
 SESSION = str(UUID(int=20))
