@@ -394,6 +394,7 @@ class _LocalAgentPage:
         *,
         command_timeout_seconds: float = LOCAL_AGENT_COMMAND_TIMEOUT_SECONDS,
         queue_wait_timeout_seconds: float = LOCAL_AGENT_QUEUE_WAIT_SECONDS,
+        recover: bool = True,
     ) -> dict[str, Any]:
         from app.services.pc_agent_manager import pc_agent_manager
 
@@ -406,6 +407,9 @@ class _LocalAgentPage:
             merged = self._params(params)
             if "work_key" not in merged and hasattr(self._session, "work_key") and self._session.work_key:
                 merged["work_key"] = self._session.work_key
+            if not recover:
+                # 이 호출은 세션을 연 적이 없다. 매니저의 타임아웃 정리가 세션을 닫지 않게 한다.
+                merged["owned_work_key"] = "none:read-only-probe"
             if budget_remaining is not None:
                 if command_type == "browser_eval":
                     usable = budget_remaining - pc_agent_budget.BUDGET_RESERVE_SECONDS
@@ -546,7 +550,8 @@ class _LocalAgentPage:
                 error_detail["retry_safe"] = False
                 raise BrowserBridgeError(error_message, error_code=error_code, detail=error_detail)
             if (
-                not recovery_attempted
+                recover
+                and not recovery_attempted
                 and self._session.work_key
                 and error_code in LOCAL_AGENT_RECOVERABLE_ERROR_CODES
                 and error_code not in self._recovered_error_codes
@@ -650,7 +655,7 @@ class _LocalAgentPage:
         r")"
     )
 
-    async def evaluate(self, expression: str, arg: Any = None, **kwargs: Any) -> Any:
+    async def evaluate(self, expression: str, arg: Any = None, *, recover: bool = True, **kwargs: Any) -> Any:
         expr = expression.strip()
         command_timeout_seconds = self._playwright_timeout_seconds(
             kwargs.get("timeout"),
@@ -685,6 +690,7 @@ class _LocalAgentPage:
             browser_params,
             command_timeout_seconds=command_timeout_seconds,
             queue_wait_timeout_seconds=queue_wait_timeout_seconds,
+            recover=recover,
         )
         value = data.get("value")
         if isinstance(value, str):

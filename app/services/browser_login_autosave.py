@@ -48,6 +48,10 @@ def _env_float(name: str, default: float, lo: float, hi: float) -> float:
 _SETTLE_TIMEOUT_SECONDS = _env_float("AADS_VAULT_LOGIN_SETTLE_TIMEOUT_SECONDS", 9.0, 1.0, 30.0)
 _SETTLE_DELAY_SECONDS = _env_float("AADS_VAULT_LOGIN_SETTLE_POLL_SECONDS", 0.4, 0.1, 2.0)
 _PROBE_TIMEOUT_SECONDS = 2.0
+# PC 클릭 안전 판독 전용 상한. 입력/자동저장 판독의 2초 계약은 유지한다.
+_CLICK_PROBE_TIMEOUT_SECONDS = 15.0
+_CLICK_PROBE_MAX_SECONDS = 8.0
+_CLICK_DISPATCH_RESERVE_SECONDS = 8.0
 _SUBMIT_KEYS = {"enter", "return"}
 
 _PW_HINT = re.compile(
@@ -315,7 +319,11 @@ def page_origin(page: Any) -> str:
     return origin_of(str(getattr(page, "url", "") or ""))
 
 
-async def _probe_attrs(page: Any, selector: str) -> dict[str, Any]:
+async def _probe_attrs(page: Any, selector: str, *, nth: Optional[int] = None,
+                       strict: bool = True, for_click: bool = False) -> dict[str, Any]:
+    # Keep click-safety reads behind the existing probe seam so callers share one boundary.
+    if for_click and callable(getattr(page, "_run_browser_command", None)):
+        return await _probe_click_safety(page, selector, nth=nth, strict=strict)
     probe = getattr(page, "eval_on_selector", None)
     if not callable(probe) or callable(getattr(page, "_run_browser_command", None)):
         return {}
@@ -331,6 +339,90 @@ async def _probe_attrs(page: Any, selector: str) -> dict[str, Any]:
     except Exception:  # noqa: BLE001
         return {}
     return result if isinstance(result, dict) else {}
+
+
+_CLICK_SAFETY_PROBE_JS = r"""(function() {
+  var spec = __SPEC__;
+  function norm(s) { return String(s || '').replace(/\s+/g, ' ').trim(); }
+  function visible(el) {
+    var r = el.getBoundingClientRect(), cs = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none' && parseFloat(cs.opacity || '1') > 0;
+  }
+  function nameOf(el) {
+    var t = (el.tagName || '').toLowerCase(), ty = (el.getAttribute('type') || '').toLowerCase();
+    if (t === 'input' && (ty === 'button' || ty === 'submit' || ty === 'reset')) return norm(el.value);
+    return norm(el.getAttribute('aria-label') || el.innerText || el.textContent || el.getAttribute('title'));
+  }
+  var ACT = 'a[href],button,input:not([type=hidden]),select,textarea,summary,label,[role=button],[role=link],[role=menuitem],[role=tab],[role=checkbox],[role=radio],[role=switch],[role=option],[onclick],[tabindex]:not([tabindex="-1"])';
+  var matches = [];
+  try {
+    var tm = /^text\s*=\s*([\s\S]*)$/i.exec(spec.selector);
+    if (tm) {
+      var want = tm[1].trim(), exact = false, q = /^("|')([\s\S]*)\1$/.exec(want);
+      if (q) { exact = true; want = q[2]; }
+      want = norm(want);
+      var hits = Array.prototype.slice.call(document.querySelectorAll(ACT)).filter(function(el) {
+        var n = nameOf(el); return exact ? n === want : n.toLowerCase().indexOf(want.toLowerCase()) >= 0;
+      });
+      matches = hits.filter(function(c) { return !hits.some(function(o) { return o !== c && c.contains(o); }); });
+    } else matches = Array.prototype.slice.call(document.querySelectorAll(spec.selector));
+  } catch (_) { return {invalid: true}; }
+  var visibleMatches = matches.filter(visible);
+  if (spec.nth !== null) visibleMatches = spec.nth >= 0 && spec.nth < visibleMatches.length ? [visibleMatches[spec.nth]] : [];
+  else if (spec.strict && visibleMatches.length > 1) return {count: visibleMatches.length, ambiguous: true};
+  else if (visibleMatches.length > 1) visibleMatches = [visibleMatches[0]];
+  if (visibleMatches.length !== 1) return {count: visibleMatches.length};
+  var el = visibleMatches[0], target = el.closest && el.closest('button,input');
+  // The bridge may click an inner node, but its event bubbles to the enclosing submit control.
+  if (!target && (el.tagName || '').toLowerCase() === 'label' && el.control) target = el.control;
+  target = target || el;
+  var type = String(target.type || '').toLowerCase();
+  function formHasSubmitControl(form) {
+    var controls = form && form.elements ? Array.prototype.slice.call(form.elements) : [];
+    return controls.some(function(control) {
+      if (!visible(control)) return false;
+      var tag = String(control.tagName || '').toLowerCase();
+      var rawType = String(control.getAttribute('type') || '').toLowerCase();
+      return (tag === 'button' && (!rawType || rawType === 'submit')) ||
+        (tag === 'input' && (rawType === 'submit' || rawType === 'image'));
+    });
+  }
+  var password = Array.prototype.slice.call(document.querySelectorAll('input[type="password"]')).some(function(p) {
+    if (!visible(p)) return false;
+    if (target.form) return p.form === target.form;
+    if (!p.form) return true;
+    return !formHasSubmitControl(p.form);
+  });
+  return {count: 1, selected_id: String(el.id || '').slice(0, 40),
+    tag: String(target.tagName || '').toLowerCase(), type: type,
+    form: !!target.form, password: password};
+})()""";
+
+
+async def _probe_click_safety(page: Any, selector: str, *, nth: Optional[int] = None,
+                              strict: bool = True) -> dict[str, Any]:
+    """PC 클릭 전용 읽기 판독. 판독 실패는 read_failed 로 알리고 복구 명령을 보내지 않는다."""
+    if not callable(getattr(page, "evaluate", None)):
+        return {"read_failed": True}
+    try:
+        from app.browser_bridge import pc_agent_budget
+
+        remaining = pc_agent_budget.remaining_seconds()
+        if remaining is not None and remaining < _CLICK_PROBE_MAX_SECONDS + _CLICK_DISPATCH_RESERVE_SECONDS:
+            return {"read_failed": True}
+        spec = {"selector": str(selector), "nth": nth, "strict": strict}
+        expression = _CLICK_SAFETY_PROBE_JS.replace("__SPEC__", json.dumps(spec, ensure_ascii=False))
+        timeout = max(_CLICK_PROBE_TIMEOUT_SECONDS, _CLICK_PROBE_MAX_SECONDS + 2.0)
+        if remaining is not None:
+            timeout = min(timeout, remaining - _CLICK_DISPATCH_RESERVE_SECONDS)
+        command_timeout = min(_CLICK_PROBE_MAX_SECONDS, max(1.0, timeout - 1.0))
+        result = await asyncio.wait_for(
+            page.evaluate(expression, timeout=command_timeout * 1000, recover=False),
+            timeout=timeout,
+        )
+    except Exception:  # noqa: BLE001
+        return {"read_failed": True}
+    return result if isinstance(result, dict) and result else {"read_failed": True}
 
 
 async def on_fill(

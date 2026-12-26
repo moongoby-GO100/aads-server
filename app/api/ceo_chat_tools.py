@@ -5172,9 +5172,44 @@ async def tool_browser_click(
         page = await _current_page(ctx)
         from app.services import browser_login_autosave as _autosave
 
-        attrs = await _autosave._probe_attrs(page, selector)
-        looks_like_submit = not attrs or str(attrs.get("type", "")).lower() in {"submit", "image"} or any(
-            word in selector.lower() for word in ("submit", "login", "sign-in", "continue"))
+        selector_may_submit = any(
+            word in selector.lower() for word in ("submit", "login", "sign-in", "continue")
+        )
+        if _is_pc_agent_page(page):
+            # Ownership is checked before any DOM command, including read-only probes.
+            owner_error = _bridge_input_error(
+                page, tenant_id, browser_session_id or browser_work_key,
+                submission=False, browser_session_id=browser_session_id,
+            )
+            if owner_error:
+                return f"[ERROR] {owner_error}"
+            # All PC click reads use the same seam as existing callers and test doubles.
+            attrs = {} if selector_may_submit else await _autosave._probe_attrs(
+                page, selector, nth=nth_value, strict=strict_value, for_click=True,
+            )
+            if attrs.get("read_failed"):
+                return (
+                    f"[ERROR] 클릭 실패 (CLICK_PROBE_FAILED): {selector} 의 클릭 전 판독에 실패해 클릭하지 않았습니다 "
+                    "— browser_snapshot 으로 상태를 확인하세요"
+                )
+            tag = str(attrs.get("tag", "")).lower()
+            input_type = str(attrs.get("type", "")).lower()
+            # count 없는 판독은 type=button 이 명시된 경우에만 단일 일반 버튼으로 본다.
+            single = attrs.get("count") == 1 or (attrs.get("count") is None and input_type == "button")
+            submit_control = (
+                (tag == "button" and input_type not in {"button", "reset"})
+                or (tag == "input" and input_type in {"submit", "image"})
+            )
+            button_or_reset_control = tag in {"button", "input"} and input_type in {"button", "reset"}
+            looks_like_submit = (
+                not attrs or not single or attrs.get("invalid") or attrs.get("ambiguous")
+                or (submit_control and (attrs.get("form") is True or attrs.get("password") is True))
+                or (button_or_reset_control and attrs.get("password") is True)
+            )
+        else:
+            attrs = await _autosave._probe_attrs(page, selector)
+            looks_like_submit = not attrs or str(attrs.get("type", "")).lower() in {"submit", "image"}
+        looks_like_submit = looks_like_submit or selector_may_submit
         if looks_like_submit:
             error = await _submit_guard_error(page, browser_session_id, browser_work_key, tenant_id, browser_lane)
             if error:
