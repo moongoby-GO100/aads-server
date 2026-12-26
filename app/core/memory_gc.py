@@ -53,6 +53,15 @@ _HAIKU_MODEL = os.getenv("SLEEP_AGENT_MODEL", "claude-haiku-4-5-20251001")
 _MAX_INSIGHTS_PER_PROJECT = 3
 
 
+def _exception_detail(exc: Exception) -> str:
+    """Return a useful, non-empty diagnostic even for exceptions with no message."""
+    detail = str(exc).strip()
+    if detail:
+        return detail
+    detail = repr(exc).strip()
+    return detail or type(exc).__name__
+
+
 async def gc_observations(pool) -> dict:
     """ai_observations 가비지 컬렉션.
 
@@ -124,6 +133,7 @@ async def consolidate_memory_facts(pool) -> dict:
         {"boosted": int, "decayed": int, "merged": int, "snapshots": int}
     """
     result = {"boosted": 0, "decayed": 0, "merged": 0, "snapshots": 0}
+    stage = "tool_results_archive_ddl"
 
     # B3: ensure is_error column exists
     try:
@@ -135,9 +145,12 @@ async def consolidate_memory_facts(pool) -> dict:
         pass
 
     try:
+        stage = "connection_acquire"
         async with pool.acquire() as conn:
+          stage = "transaction_start"
           async with conn.transaction():
             # 1. 자주 참조된 사실 강화
+            stage = "referenced_fact_boost"
             boosted = await conn.execute(
                 """
                 UPDATE memory_facts
@@ -152,6 +165,7 @@ async def consolidate_memory_facts(pool) -> dict:
             result["boosted"] = int(boosted.split()[-1]) if boosted else 0
 
             # P5: referenced_count 비례 추가 강화 (자주 참조된 사실일수록 더 크게 강화)
+            stage = "referenced_count_boost"
             await conn.execute(
                 """
                 UPDATE memory_facts
@@ -174,6 +188,7 @@ async def consolidate_memory_facts(pool) -> dict:
             # 2. 미참조 사실 감쇠 (C3: 카테고리별 적응형 감쇠율)
             total_decayed = 0
             for cat, rate in DECAY_RATES.items():
+                stage = f"category_decay:{cat}"
                 cat_decayed = await conn.execute(
                     """
                     UPDATE memory_facts
@@ -193,6 +208,7 @@ async def consolidate_memory_facts(pool) -> dict:
                 total_decayed += int(cat_decayed.split()[-1]) if cat_decayed else 0
 
             # 미지정 카테고리에 기본 감쇠율 적용
+            stage = "default_category_decay"
             known_cats = list(DECAY_RATES.keys())
             default_decayed = await conn.execute(
                 """
@@ -214,6 +230,7 @@ async def consolidate_memory_facts(pool) -> dict:
             result["decayed"] = total_decayed
 
             # 3. 낮은 confidence 사실 삭제
+            stage = "low_confidence_delete"
             deleted = await conn.execute(
                 """
                 DELETE FROM memory_facts
@@ -227,9 +244,11 @@ async def consolidate_memory_facts(pool) -> dict:
                 logger.info("memory_facts_gc_deleted", count=_del_count)
 
             # 4. 중복 병합 (같은 카테고리 + 높은 임베딩 유사도)
+            stage = "duplicate_merge"
             result["merged"] = await _merge_duplicate_facts(conn)
 
             # 5. 프로젝트별 상태 스냅샷 (Haiku로 요약)
+            stage = "project_snapshots"
             result["snapshots"] = await _generate_project_snapshots(conn)
 
         # B3: Tool efficiency analysis
@@ -240,7 +259,12 @@ async def consolidate_memory_facts(pool) -> dict:
 
         logger.info("memory_consolidation_complete", **result)
     except Exception as e:
-        logger.error("memory_consolidation_error", error=str(e))
+        logger.error(
+            "memory_consolidation_error",
+            stage=stage,
+            error_type=type(e).__name__,
+            error=_exception_detail(e),
+        )
 
     return result
 
@@ -315,7 +339,12 @@ async def _merge_duplicate_facts(conn) -> int:
             logger.info("memory_facts_merged_pgvector", count=merged_count)
 
     except Exception as e:
-        logger.debug("merge_duplicate_facts_error", error=str(e))
+        logger.error(
+            "merge_duplicate_facts_error",
+            stage="duplicate_merge",
+            error_type=type(e).__name__,
+            error=_exception_detail(e),
+        )
 
     return merged_count
 
