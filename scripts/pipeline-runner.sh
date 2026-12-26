@@ -2844,6 +2844,9 @@ verify_only_decide_no_changes() {
 # 2026-09-30 실측: ILIKE '%DEPLOY_ONLY%' 본문 매칭이 일반 코드잡 runner-6a9a2950 을
 # 릴리스잡으로 오탐해 취소·해제 분기를 모두 우회, 큐가 2시간 40분 멈췄다.
 DEPLOY_ONLY_HEADER_SQL="array_to_string((string_to_array(p.instruction, chr(10)))[1:20], chr(10)) ~ '(^|\\n)[[:space:]]*DEPLOY_ONLY[[:space:]]*:[[:space:]]*true\\y'"
+# PostgreSQL ARE의 (?n)은 주석의 .* 이 다음 지시 줄까지 넘어가지 않게 한다.
+PUSH_ONLY_VALUE_END_SQL="[[:blank:]]*(\\(.*\\))?[[:blank:]]*\\r?$"
+PUSH_ONLY_HEADER_SQL="array_to_string((string_to_array(p.instruction, chr(10)))[1:20], chr(10)) ~ '(?n)^[[:blank:]]*(PUSH_ONLY[[:blank:]]*:[[:blank:]]*true|DEPLOY_POLICY[[:blank:]]*:[[:blank:]]*push_only)$PUSH_ONLY_VALUE_END_SQL'"
 
 # P1: DB 연결 실패 감지 및 텔레그램 알림
 _notify_db_failure() {
@@ -7316,7 +7319,8 @@ dispatch_claimed_job() {
 #
 # RUNNER_DEPLOY_DELEGATE_HOST (예: server-116)
 #   이 러너는 코딩·테스트·커밋까지만 하고 배포는 그 호스트의 러너가 한다.
-#   - 승인·반려 작업을 가져가지 않는다(배포 호스트 러너가 가져간다).
+#   - 기본은 승인·반려 작업을 배포 호스트에 맡긴다. RUNNER_DELEGATE_PUSH_ONLY_ENABLE_FILE 이
+#     있으면 파일 수정 시각 이후 승인된 자기 작업 중 push 전용 작업만 직접 처리한다.
 #   - DEPLOY_ONLY 릴리스 작업을 가져가지 않는다.
 #   - 승인 대기/승인 상태인 자기 작업의 커밋을 배포 호스트 저장소(refs/runner-handoff/<job>)로
 #     보낸다. 승인 대기 중 작업 폴더는 실행 호스트에만 둔다. 배포 러너가 승인된 작업을
@@ -7328,6 +7332,7 @@ dispatch_claimed_job() {
 #   이 서버의 CPU PSI some avg60 이 기준을 넘으면 이번 주기에는 새 작업을 받지 않는다.
 #   진행 중 작업과 배포·반려 처리에는 영향이 없다.
 RUNNER_DEPLOY_DELEGATE_HOST="${RUNNER_DEPLOY_DELEGATE_HOST:-}"
+RUNNER_DELEGATE_PUSH_ONLY_ENABLE_FILE="${RUNNER_DELEGATE_PUSH_ONLY_ENABLE_FILE:-/var/lib/aads-runner/delegate-push-only.enabled}"
 RUNNER_CAPACITY_SCOPE="${RUNNER_CAPACITY_SCOPE:-}"
 RUNNER_CLAIM_MAX_PSI="${RUNNER_CLAIM_MAX_PSI:-}"
 RUNNER_HANDOFF_STATE_DIR="${RUNNER_HANDOFF_STATE_DIR:-/var/lib/aads-runner/handoff}"
@@ -7568,14 +7573,30 @@ runner_sync_live_workdir() {
 }
 
 claim_approved_job() {
-    local filter="$1"
-    db_exec "UPDATE pipeline_jobs SET status='deploying', phase='deploying', updated_at=NOW()
-             WHERE job_id = (
-                SELECT job_id FROM pipeline_jobs
-                WHERE (status='approved' OR (status='queued'
+    local filter="$1" alias="" enabled_at
+    local eligible="(status='approved' OR (status='queued'
                     AND phase='deploy_handoff_wait'
                     AND logs @> '[{\"event\":\"deploy_handoff_wait\"}]'::jsonb
-                    AND updated_at < NOW() - INTERVAL '30 seconds')) $filter
+                    AND updated_at < NOW() - INTERVAL '30 seconds'))"
+    if [[ -n "${RUNNER_DEPLOY_DELEGATE_HOST:-}" ]]; then
+        [[ -f "${RUNNER_DELEGATE_PUSH_ONLY_ENABLE_FILE:-}" ]] || return 0
+        enabled_at=$(date -r "$RUNNER_DELEGATE_PUSH_ONLY_ENABLE_FILE" +%s.%N) || return 1
+        [[ "$enabled_at" =~ ^[0-9]+\.[0-9]{9}$ ]] || return 1
+        # updated_at 은 승인 뒤에도 바뀐다. 승인 시각이 없는 행은 인계 대상으로 남긴다.
+        alias=" p"
+        eligible="p.status='approved' AND p.project <> 'KIS'
+                    AND p.runner_host=$(sql_escape "$RUNNER_HOST_NAME")
+                    AND EXTRACT(EPOCH FROM p.approved_at) > $enabled_at
+                    AND ($PUSH_ONLY_HEADER_SQL) AND NOT ($DEPLOY_ONLY_HEADER_SQL)
+                    AND p.instruction !~* '(^|\\n)[[:blank:]]*(DEPLOY|BUILD|RESTART)(_ONLY|_REQUIRED)?[[:blank:]]*:[[:blank:]]*(true|yes|on|1)\\y'
+                    AND p.instruction !~* '(^|\\n)[[:blank:]]*(GO100_RELEASE_SCOPE|GO100_RELEASE_TRADING_UNITS)[[:blank:]]*:'
+                    AND p.instruction !~* '(?n)^[[:blank:]]*PUSH_ONLY[[:blank:]]*:(?![[:blank:]]*true$PUSH_ONLY_VALUE_END_SQL)'
+                    AND p.instruction !~* '(?n)^[[:blank:]]*(DEPLOY|RELEASE)_POLICY[[:blank:]]*:(?![[:blank:]]*push_only$PUSH_ONLY_VALUE_END_SQL)'"
+    fi
+    db_exec "UPDATE pipeline_jobs SET status='deploying', phase='deploying', updated_at=NOW()
+             WHERE job_id = (
+                SELECT job_id FROM pipeline_jobs${alias}
+                WHERE $eligible $filter
                 ORDER BY updated_at ASC LIMIT 1
                 FOR UPDATE SKIP LOCKED
              )
@@ -10802,8 +10823,16 @@ deploy_restore_missing_handoff() {
 
 deploy_job() {
     local job_id="$1" project="$2" session_id="$3"
+    local delegate_push_only="${4:-false}"
     local _job_instruction=""
     _job_instruction=$(get_job_instruction "$job_id")
+    if [[ "$delegate_push_only" == true ]]; then
+        # 위임 경로는 push 전에도 배포 금지 판정을 확인한다.
+        if [[ "$project" == KIS ]] || ! instruction_forbids_deploy "$_job_instruction"; then
+            _fail_job "$job_id" "$session_id" "deploy_directive_unverifiable" "위임 push 전용 지시서 검증 실패"
+            return 1
+        fi
+    fi
     local _go100_release_units="" _go100_release_scope=""
     if [[ "$project" == "GO100" ]]; then
         go100_validate_release_instruction "$job_id" "$session_id" "$_job_instruction" \
@@ -10818,7 +10847,12 @@ deploy_job() {
     if is_aads_dashboard_instruction "$project" "$_job_instruction"; then
         target_repo="aads-dashboard"
     fi
-    [[ -z "$workdir" || ! -d "$workdir" ]] && return 1
+    if [[ -z "$workdir" || ! -d "$workdir" ]]; then
+        if [[ "$delegate_push_only" == true ]]; then
+            _fail_job "$job_id" "$session_id" "deploy_git_missing" "위임 push 저장소 없음: $project"
+        fi
+        return 1
+    fi
 
     log "[deploy_job] start job_id=$job_id project=$project"
     log "▶ DEPLOY job=$job_id project=$project target=$target_repo workdir=$workdir"
@@ -10829,53 +10863,80 @@ deploy_job() {
         return 1
     fi
 
-    post_to_chat "$session_id" "🚀 [Pipeline Runner] 배포 시작: $job_id"
+    if [[ "$delegate_push_only" == true ]]; then
+        post_to_chat "$session_id" "🚀 [Pipeline Runner] 승인 SHA push 확인: $job_id"
+    else
+        post_to_chat "$session_id" "🚀 [Pipeline Runner] 배포 시작: $job_id"
+    fi
 
     local main_workdir="$workdir"
     local worktree_dir="/tmp/aads-wt-${job_id}"
 
-    local expected_sha current_sha
+    local expected_sha current_sha push_state=""
     expected_sha=$(db_exec "SELECT COALESCE(commit_hash,'') FROM pipeline_jobs WHERE job_id='${job_id}';" 2>/dev/null | tr -d '[:space:]') || expected_sha=""
-    if ! deploy_restore_missing_handoff "$job_id" "$session_id" "$main_workdir" "$worktree_dir" "$expected_sha"; then
-        _release_deploy_lock "$project" "$job_id"
-        promote_next_queued "$project"
-        return 1
-    fi
-    if [[ "$project" == "AADS" ]]; then
-        if ! deploy_isolated_git_preflight "$job_id" "$project" "$session_id" "$main_workdir" "$worktree_dir" "$expected_sha"; then
+    if [[ "$delegate_push_only" == true ]]; then
+        # 이미 반영된 SHA 는 작업 폴더가 사라졌어도 원격 main 기준으로 종결한다.
+        # 신규 push 에만 원본 worktree 를 요구하고 운영 폴더 동기화·복구는 생략한다.
+        current_sha="$expected_sha"
+        push_state=$(classify_push_state "$main_workdir" "$current_sha")
+        if [[ "$push_state" == fast_forward ]]; then
+            local common_dir
+            if ! verify_isolated_job_worktree "$job_id" "$worktree_dir" "$main_workdir" ||
+                ! common_dir=$(git -C "$main_workdir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) ||
+                [[ "$common_dir" != "$(git -C "$worktree_dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" ||
+                   "$current_sha" != "$(git -C "$worktree_dir" rev-parse HEAD 2>/dev/null)" ]]; then
+                _fail_job "$job_id" "$session_id" "deploy_worktree_not_isolated" "위임 push 저장소 또는 승인 SHA 불일치"
+                _release_deploy_lock "$project" "$job_id"
+                return 1
+            fi
+        elif [[ "$push_state" != already_present ]]; then
+            _fail_job "$job_id" "$session_id" "push_fail" "위임 push 사전판별 실패: $push_state"
+            _release_deploy_lock "$project" "$job_id"
+            return 1
+        fi
+    else
+        if ! deploy_restore_missing_handoff "$job_id" "$session_id" "$main_workdir" "$worktree_dir" "$expected_sha"; then
             _release_deploy_lock "$project" "$job_id"
             promote_next_queued "$project"
             return 1
         fi
-        expected_sha="${DEPLOY_ISOLATED_EFFECTIVE_SHA:-$expected_sha}"
-    elif ! deploy_git_preflight "$job_id" "$project" "$session_id" "$main_workdir"; then
-        _release_deploy_lock "$project" "$job_id"
-        promote_next_queued "$project"
-        return 1
-    fi
+        if [[ "$project" == "AADS" ]]; then
+            if ! deploy_isolated_git_preflight "$job_id" "$project" "$session_id" "$main_workdir" "$worktree_dir" "$expected_sha"; then
+                _release_deploy_lock "$project" "$job_id"
+                promote_next_queued "$project"
+                return 1
+            fi
+            expected_sha="${DEPLOY_ISOLATED_EFFECTIVE_SHA:-$expected_sha}"
+        elif ! deploy_git_preflight "$job_id" "$project" "$session_id" "$main_workdir"; then
+            _release_deploy_lock "$project" "$job_id"
+            promote_next_queued "$project"
+            return 1
+        fi
 
-    if [[ "$project" != "AADS" ]] && ! ensure_approved_job_worktree "$job_id" "$worktree_dir" "$main_workdir" "$expected_sha"; then
-        _fail_job "$job_id" "$session_id" "deploy_worktree_not_isolated" "BLOCK: 승인/배포 push 거부 — isolated runner worktree 복구/검증 실패 (${worktree_dir})"
-        _release_deploy_lock "$project" "$job_id"
-        return 1
-    fi
+        if [[ "$project" != "AADS" ]] && ! ensure_approved_job_worktree "$job_id" "$worktree_dir" "$main_workdir" "$expected_sha"; then
+            _fail_job "$job_id" "$session_id" "deploy_worktree_not_isolated" "BLOCK: 승인/배포 push 거부 — isolated runner worktree 복구/검증 실패 (${worktree_dir})"
+            _release_deploy_lock "$project" "$job_id"
+            return 1
+        fi
 
-    current_sha=$(git -C "$worktree_dir" rev-parse HEAD 2>/dev/null || true)
-    if [[ ! "$expected_sha" =~ ^[0-9a-f]{40}$ || "$current_sha" != "$expected_sha" ]]; then
-        _fail_job "$job_id" "$session_id" "deploy_commit_sha_mismatch" "BLOCK: 승인 commit SHA가 비어 있거나 runner worktree HEAD와 불일치 (expected=${expected_sha:-empty}, head=${current_sha:-empty})"
-        _release_deploy_lock "$project" "$job_id"
-        return 1
-    fi
+        current_sha=$(git -C "$worktree_dir" rev-parse HEAD 2>/dev/null || true)
+        if [[ ! "$expected_sha" =~ ^[0-9a-f]{40}$ || "$current_sha" != "$expected_sha" ]]; then
+            _fail_job "$job_id" "$session_id" "deploy_commit_sha_mismatch" "BLOCK: 승인 commit SHA가 비어 있거나 runner worktree HEAD와 불일치 (expected=${expected_sha:-empty}, head=${current_sha:-empty})"
+            _release_deploy_lock "$project" "$job_id"
+            return 1
+        fi
 
-    local _pre_sha _py_changed="false"
-    _pre_sha=$(git -C "$worktree_dir" rev-parse "${current_sha}^" 2>/dev/null || true)
-    git -C "$worktree_dir" diff-tree --no-commit-id --name-only -r "$current_sha" 2>/dev/null | grep -q '\.py$' && _py_changed="true"
+        local _pre_sha _py_changed="false"
+        _pre_sha=$(git -C "$worktree_dir" rev-parse "${current_sha}^" 2>/dev/null || true)
+        git -C "$worktree_dir" diff-tree --no-commit-id --name-only -r "$current_sha" 2>/dev/null | grep -q '\.py$' && _py_changed="true"
+
+        push_state=$(classify_push_state "$worktree_dir" "$current_sha")
+    fi
 
     local lock_file="/tmp/pipeline-deploy-${project}.lock" push_out push_err push_exit=0 push_diag="" push_lock_fd=""
-    local push_state="" push_recheck="" push_skipped="false" stale_detail=""
+    local push_recheck="" push_skipped="false" stale_detail=""
 
     # ── push 전 사전 판별 — non-fast-forward 를 불투명한 거부로 만들지 않는다 ──
-    push_state=$(classify_push_state "$worktree_dir" "$current_sha")
     log "  PUSH_PRECHECK job=$job_id sha=$current_sha state=$push_state"
 
     # 원격 조회 실패는 판별 불가이므로 AADS 릴리스에서 차단한다.
@@ -10888,7 +10949,11 @@ deploy_job() {
     if [[ "$push_state" == "already_present" ]]; then
         push_skipped="true"
         log "  PUSH_ALREADY_PRESENT job=$job_id sha=$current_sha — origin/main 에 이미 포함되어 push 생략"
-        record_git_diagnostics "$job_id" "push_already_present" "$worktree_dir" 0 "" "" >/dev/null
+        if [[ "$delegate_push_only" == true ]]; then
+            log "  DELEGATE_PUSH_ONLY job=$job_id sha=$current_sha already_in_main"
+        else
+            record_git_diagnostics "$job_id" "push_already_present" "$worktree_dir" 0 "" "" >/dev/null
+        fi
     elif [[ "$push_state" == "stale_base" ]]; then
         # 겹치는 파일이 없으면 최신 origin/main 위로 옮겨 붙인다. 겹치면 사람이 본다.
         local rebased_sha=""
@@ -11004,12 +11069,24 @@ deploy_job() {
     fi
 
     if [[ "$push_exit" -ne 0 ]]; then
-        local push_error_detail
+        local push_error_detail failure_sql
         push_error_detail="push_fail(state=${push_state}/recheck=${push_recheck:-none}): ${push_diag:0:1700}"
-        db_update "UPDATE pipeline_jobs SET status='error', phase='push_fail',
+        failure_sql="UPDATE pipeline_jobs SET status='error', phase='push_fail',
                    error_detail=$(sql_escape "$push_error_detail"),
                    review_feedback=COALESCE(review_feedback,'') || E'\n[자동] isolated worktree git push 실패 — 진단은 error_detail/logs 참조',
-                   completed_at=NOW(), updated_at=NOW() WHERE job_id='${job_id}';"
+                   completed_at=NOW(), updated_at=NOW() WHERE job_id='${job_id}'"
+        if [[ "$delegate_push_only" == true ]]; then
+            # push 중 취소되거나 승인 SHA 가 바뀐 작업의 상태를 덮지 않는다.
+            local failed_job
+            if ! failed_job=$(db_exec "$failure_sql AND status='deploying' AND commit_hash='${current_sha}'
+                    RETURNING job_id;" -v ON_ERROR_STOP=1) || [[ "$failed_job" != "$job_id" ]]; then
+                log "  DELEGATE_PUSH_ONLY_FAILURE_NOT_RECORDED job=$job_id sha=$current_sha"
+                _release_deploy_lock "$project" "$job_id"
+                return 1
+            fi
+        else
+            db_update "$failure_sql;"
+        fi
         record_runner_event "$job_id" "job_terminal" "error" "push_fail" "" "" "" "" "{\"error_detail\":\"push_fail\"}"
         post_to_chat "$session_id" "🔴 [Pipeline Runner] git push 실패 — 배포 중단: $job_id (${push_error_detail:0:500})"
         _release_deploy_lock "$project" "$job_id"
@@ -11019,11 +11096,11 @@ deploy_job() {
     fi
     log "  GIT_PUSH_OK job=$job_id sha=$current_sha worktree=$worktree_dir"
     local already_present_remote_sha=""
-    if [[ "$project" == "AADS" && "$push_state" == "already_present" ]]; then
+    if [[ "$delegate_push_only" != true && "$project" == "AADS" && "$push_state" == "already_present" ]]; then
         already_present_remote_sha=$(git -C "$worktree_dir" ls-remote origin refs/heads/main 2>/dev/null | awk 'NR==1 {print $1}') || already_present_remote_sha=""
     fi
     local _ap_diverged="false" _ap_decision="" _ap_live="no" _ap_instruction="" _ap_deploy_only_proceed="false" _ap_live_rc=0
-    if [[ "$project" == "AADS" && "$push_state" == "already_present" \
+    if [[ "$delegate_push_only" != true && "$project" == "AADS" && "$push_state" == "already_present" \
         && "$already_present_remote_sha" != "$expected_sha" \
         && "$already_present_remote_sha" =~ ^[0-9a-f]{40}$ ]]; then
         _ap_diverged="true"
@@ -11062,7 +11139,7 @@ deploy_job() {
         promote_next_queued "$project"
         return 0
     fi
-    if [[ "$project" == "AADS" ]]; then
+    if [[ "$delegate_push_only" != true && "$project" == "AADS" ]]; then
         local pushed_remote_sha
         pushed_remote_sha=$(git -C "$worktree_dir" ls-remote origin refs/heads/main 2>/dev/null | awk 'NR==1 {print $1}') || pushed_remote_sha=""
         if [[ "$_ap_deploy_only_proceed" == "true" && "$current_sha" == "$expected_sha" ]] \
@@ -11082,17 +11159,34 @@ deploy_job() {
     # 헬스체크에 실패해 11:09 에 P0 청산 안전장치를 자동 revert 시켰다.
     # 사람이 쓴 제약은 코드가 막지 않으면 지켜지지 않는다(R-ERRBOOK).
     local job_instruction="" _deploy_directive_state=""
-    if ! job_instruction=$(read_job_instruction_strict "$job_id"); then
+    if [[ "${delegate_push_only:-false}" == true ]]; then
+        job_instruction="$_job_instruction"
+    elif ! job_instruction=$(read_job_instruction_strict "$job_id"); then
         _fail_job "$job_id" "$session_id" "deploy_directive_unverifiable" "지시서 조회 실패/빈 값 — 배포 금지 제약을 확인할 수 없어 빌드·배포를 중단 (push 는 완료됨, 재승인 필요)"
         _release_deploy_lock "$project" "$job_id"
         promote_next_queued "$project"
         return 1
     fi
-    if instruction_forbids_deploy "$job_instruction"; then
+    if instruction_forbids_deploy "$job_instruction" || [[ "${delegate_push_only:-false}" == true ]]; then
         log "  DEPLOY_SKIPPED_BY_DIRECTIVE job=$job_id — 지시서가 배포를 금지함, push 까지만 수행"
-        db_update "UPDATE pipeline_jobs SET status='done', phase='push_only_by_directive',
+        local finish_sql="UPDATE pipeline_jobs SET status='done', phase='push_only_by_directive',
                    review_feedback=COALESCE(review_feedback,'') || E'\n[게이트] 지시서의 배포 금지 제약에 따라 push 까지만 수행하고 빌드·배포를 건너뜀',
-                   deployed_at=NULL, completed_at=NOW(), updated_at=NOW() WHERE job_id='${job_id}';"
+                   deployed_at=NULL, completed_at=NOW(), updated_at=NOW() WHERE job_id='${job_id}'"
+        if [[ "${delegate_push_only:-false}" == true ]]; then
+            local dependents
+            # 완료 UPDATE 와 같은 스냅샷에서 아직 queued 인 후속 작업만 읽는다.
+            if ! dependents=$(db_exec "$finish_sql AND status='deploying' AND commit_hash='${current_sha}'
+                    RETURNING COALESCE((SELECT string_agg(d.job_id, ',' ORDER BY d.job_id)
+                        FROM pipeline_jobs d WHERE d.status='queued' AND d.depends_on=pipeline_jobs.job_id), '-');" -v ON_ERROR_STOP=1) ||
+                [[ -z "$dependents" ]]; then
+                log "  DELEGATE_PUSH_ONLY_FINISH_FAILED job=$job_id sha=$current_sha"
+                _release_deploy_lock "$project" "$job_id"
+                return 1
+            fi
+            log "  DELEGATE_PUSH_ONLY_UNBLOCKS job=$job_id dependents=$dependents"
+        else
+            db_update "$finish_sql;"
+        fi
         record_runner_event "$job_id" "job_terminal" "done" "push_only_by_directive" "" "" "" "" "{\"reason\":\"deploy_forbidden_by_instruction\"}"
         runner_handover_record "$job_id" "done"
         post_to_chat "$session_id" "✅ [Pipeline Runner] 지시서 제약에 따라 push 까지만 수행했습니다 (빌드·배포 건너뜀): $job_id — 릴리스가 필요하면 별도 승인 후 진행하십시오."
@@ -12555,10 +12649,14 @@ main() {
         fi
 
         # 2) approved 작업 원자적 클레임 (C4)
-        local approved
+        local approved delegate_push_only=false
         if runner_is_deploy_delegate; then
             runner_deploy_handoff_sweep || true
             approved=""
+            if [[ -f "$RUNNER_DELEGATE_PUSH_ONLY_ENABLE_FILE" ]]; then
+                delegate_push_only=true
+                approved=$(claim_approved_job "$project_filter" 2>/dev/null) || true
+            fi
         else
             approved=$(claim_approved_job "$project_filter" 2>/dev/null) || true
         fi
@@ -12568,7 +12666,7 @@ main() {
             IFS=$'\x1e' read -r job_id project session_id <<< "$approved"
             if [[ -n "$job_id" && -n "$project" ]]; then
                 # 방안A: 백그라운드 병렬 실행
-                deploy_job "$job_id" "$project" "$session_id" &
+                deploy_job "$job_id" "$project" "$session_id" "$delegate_push_only" &
                 _bg_jobs[$!]="${job_id}|${session_id}"
                 log "  BG_DEPLOY: job=$job_id pid=$! (parallel)"
             fi
