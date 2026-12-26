@@ -121,6 +121,7 @@ def _run(worktrees, *, dry_run=False, db_ok=True, statuses=None, extra_env=None,
         "RUNNER_WT_ENV_FILE": str(tmp_path / "runner.env"),
         "RUNNER_WT_ARCHIVE_DIR": str(tmp_path / "archive"),
         "RUNNER_WT_LOCK_FILE": str(tmp_path / "reclaim.lock"),
+        "RECLAIM_V2_ENABLE_FILE": str(psql),
     }
     env.update(extra_env or {})
     result = subprocess.run(["/bin/bash", str(SCRIPT)], env=env, text=True, capture_output=True, timeout=30, check=False)
@@ -270,7 +271,7 @@ def test_summary_is_last_line_and_parseable(worktrees):
     result = _run(worktrees)
     assert re.fullmatch(
         r"\[reclaim-wt\] reclaimed=\d+ freed=\d+MB archived=\d+ skipped_active=\d+ skipped_recent=\d+ skipped_unknown=\d+ skipped_unknown_repo=\d+ skipped_archive_failed=\d+ reclaimed_over_cap=\d+ status_source=(?:db|file|none) skipped_cached=\d+"
-        r" pinned=\d+ skipped_pin_failed=\d+",
+        r" pinned=\d+ skipped_pin_failed=\d+ inspected=\d+ candidates=\d+",
         result.stdout.splitlines()[-1],
     )
 

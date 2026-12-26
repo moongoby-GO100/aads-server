@@ -82,6 +82,7 @@ def _env(repo, tmp_path, *, lock, job=None, glob=None, psql_body=None, **extra):
         'RUNNER_WT_ARCHIVE_DIR': str(tmp_path / 'archive'),
         'RUNNER_WT_RETRY_DIR': str(tmp_path / 'retry'),
         'RUNNER_WT_LOCK_FILE': str(lock),
+        'RECLAIM_V2_ENABLE_FILE': str(bin_dir / 'psql'),
         'RUNNER_WT_GLOB': glob or str(tmp_path / 'aads-wt-runner-*'),
         'RUNNER_WT_MAX_KEEP': '0',
         'RUNNER_WT_RETENTION_HOURS': '24',

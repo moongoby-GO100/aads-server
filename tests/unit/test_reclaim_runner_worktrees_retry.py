@@ -47,7 +47,7 @@ class Box:
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
         for name in ("python3", "git", "sed", "tail", "date", "find", "timeout", "du", "awk", "mktemp", "rm",
-                     "cat", "grep", "mv", "rmdir", "mkdir", "stat"):
+                     "cat", "grep", "mv", "rmdir", "mkdir", "stat", "flock"):
             (bin_dir / name).symlink_to(shutil.which(name))
         for name in ("lsof", "docker", "psql"):  # lsof: 점유 없음 / docker·psql: DB 조회 실패
             (bin_dir / name).write_text("#!/bin/sh\nexit 1\n")
@@ -55,6 +55,8 @@ class Box:
         self.bin = bin_dir
         self.env = os.environ | {
             "PATH": str(bin_dir), "RUNNER_WT_REPO": str(self.repo), "RUNNER_WT_RETRY_DIR": str(self.retry),
+            "RUNNER_WT_LOCK_FILE": str(tmp_path / "reclaim.lock"),
+            "RECLAIM_V2_ENABLE_FILE": str(bin_dir / "psql"),
             # 경로 전체가 환경변수에 들어가면 _path_busy 가 environ 일치로 보고 busy 로 본다 — 접두 glob 만 쓴다.
             "RUNNER_WT_GLOB": str(tmp_path / f"aads-wt-{self.job[:-3]}*"), "RUNNER_WT_ENV_FILE": str(tmp_path / "absent"),
             "RUNNER_WT_ARCHIVE_DIR": str(tmp_path / "archive"), "RUNNER_TEMP_PG_REAP": "0",

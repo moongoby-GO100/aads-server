@@ -20,6 +20,8 @@
 #   완료 시각을 모르면(완료 시각 없는 출처·빈 값·미래 값·즉시 실패 모드에서 RUNNER_WT_ONLY_COMPLETED_AT 미전달) 보존한다.
 #   즉시 done 은 신선한 상태 파일의 done + 완료 최소 60분 경과 후 clean-only 검사를 적용한다.
 #   전체 모드 done 은 DB done + phase done + 완료 3600초 경과 + origin/main 포함 + clean + 미사용을 모두 확인할 때만 회수한다.
+# 주기 회수는 RECLAIM_V2_ENABLE_FILE이 있을 때만 실행한다. 파일이 없으면 후보 판정만 한다.
+# RUNNER_WT_MAX_REMOVE_PER_SWEEP은 재시도와 수량 상한을 포함한 회차별 삭제 한도다(기본 20, 0=무제한).
 set -euo pipefail
 
 # Explicit timer budget overrides the environment; the runner still supplies 80s.
@@ -46,11 +48,12 @@ _verdict_cached() {
     key="$(_verdict_key "$1")" || return 1
     [[ "$key" =~ ^[a-f0-9]{64}$ ]] || return 1
     read -r stamp verdict 2>/dev/null < "$verdict_dir/$key" || return 1
-    [[ "$stamp" =~ ^[0-9]{1,11}$ && "$verdict" =~ ^(unclean|unknown_repo|archive_failed)$ ]] || return 1
+    [[ "$stamp" =~ ^[0-9]{1,11}$ && "$verdict" =~ ^(unclean|unknown_repo|archive_failed|ignored_noncache)$ ]] || return 1
     (( now >= 10#$stamp && now - 10#$stamp < verdict_ttl * 60 ))
 }
 _verdict_save() {
-    [[ "${DRY_RUN:-0}" != 1 && -z "$only_job" ]] || return 0
+    [[ "${DRY_RUN:-0}" != 1 && -z "$only_job" && "$judge_only" == 0 ]] || return 0
+    if _budget_exhausted; then return 0; fi
     local key tmp
     key="$(_verdict_key "$1")" || return 0
     [[ "$key" =~ ^[a-f0-9]{64}$ ]] || return 0
@@ -68,6 +71,17 @@ reclaimed=0 freed=0 archived=0 skipped_active=0 skipped_recent=0 skipped_unknown
 reclaimed_over_cap=0 preserved_unclean=0 preserved_marker=0
 pinned=0 skipped_pin_failed=0
 only_job="${RUNNER_WT_ONLY_JOB:-}"
+inspected=0 candidates=0 judge_only=0
+max_remove="${RUNNER_WT_MAX_REMOVE_PER_SWEEP:-20}"
+if [[ -z "$only_job" ]]; then
+    [[ -f "${RECLAIM_V2_ENABLE_FILE:-/var/lib/aads-runner/reclaim-v2.enabled}" ]] || judge_only=1
+    if [[ ! "$max_remove" =~ ^[0-9]{1,9}$ ]]; then
+        echo "[reclaim-wt] invalid RUNNER_WT_MAX_REMOVE_PER_SWEEP: $max_remove" >&2
+        exit 2
+    fi
+    max_remove=$((10#$max_remove))
+fi
+_sweep_cap_reached() { (( max_remove > 0 && reclaimed >= max_remove )); }
 only_status="${RUNNER_WT_ONLY_STATUS:-}"
 only_phase="${RUNNER_WT_ONLY_PHASE-__unset__}"
 only_detail="${RUNNER_WT_ONLY_ERROR_DETAIL:-}"
@@ -222,22 +236,22 @@ fi
 
 # 단일 실행 전체 시간 예산(RUNNER_WT_TOTAL_BUDGET, 초, 기본 270, 0=무제한). Git 호출(_wt_git)뿐 아니라
 # DB 조회·프로세스 검사(python/lsof/find/fuser 반복)·find/du·아카이브 반복·scratch 청소 모두 이 한 예산을 쓴다.
-#   _budget_cap <기본초>: 검사 하나의 TERM 시한을 min(기본초, 남은 예산 - 종료유예) 으로 _cap_secs 에 담는다.
+#   _budget_cap <기본초> [최소 잔여초]: TERM 시한을 min(기본초, 남은 예산 - 종료유예) 으로 _cap_secs 에 담는다.
 #     모든 외부 검사는 `timeout -k "$_kill_grace" "$_cap_secs"` 로 돈다 — TERM 을 무시하는 프로세스도 KILL 로 끝낸다.
 #     종료 유예(_kill_grace, 1초)는 같은 잔여 예산에 포함되므로 TERM 시한 + 유예가 전체 예산을 넘지 않는다.
-#     남은 예산이 종료유예 + 1초 미만이면 budget_expired=1 로 표시하고 실패(1)를 돌려준다 — 호출자는 그 검사를 하지 않고 후보를 보존한다.
+#     종료유예를 뺀 잔여 예산이 최소치(기본 1초) 미만이면 budget_expired=1 로 표시하고 실패(1)를 돌려준다.
 #     _cap_secs 는 성공(0) 시 항상 1 이상이다 — timeout 0(무제한)으로 떨어지지 않는다. 총 예산 0 만 기존대로 무제한이다.
 #   timeout 124(TERM 시한)만 제한 재시도한다. 137(KILL)·143(TERM 신호 종료)은 재시도 없이 즉시 실패(_wt_reason=killed)한다.
 #   어느 쪽이든 "검사 불완전" 이며 후보는 보존한다(삭제하지 않는다).
 #   만료되면 진행 중 후보와 남은 후보를 모두 보존하고 정상 종료(exit 0)한다. 검증 안 된 worktree 는 지우지 않는다.
 budget_expired=0 _cap_secs=0 _kill_grace=1 _no_db_warned=0
 _budget_cap() {
-    local want="$1" total="${RUNNER_WT_TOTAL_BUDGET:-270}" left
+    local want="$1" minimum="${2:-1}" total="${RUNNER_WT_TOTAL_BUDGET:-270}" left
     [[ "$total" =~ ^[0-9]+$ ]] || total=270
     _cap_secs="$want"
     (( total > 0 )) || return 0
     left=$(( total - SECONDS - _kill_grace ))
-    if (( left < 1 )); then
+    if (( left < minimum )); then
         budget_expired=1 _cap_secs=0
         return 1
     fi
@@ -435,36 +449,40 @@ _path_busy_rest() {
 #   RUNNER_WT_GIT_TIMEOUT 을 지정하면 RUNNER_WT_ARCHIVE_GIT_TIMEOUT 보다 항상 우선한다. nice/ionice 최저 우선순위. 시간 초과(124)만 1회 재시도.
 # 실패하면 _wt_rc / _wt_reason(timeout|git_error|budget) / _wt_err(첫 줄 200자) 를 남긴다.
 # 전체 시간 예산 RUNNER_WT_TOTAL_BUDGET(초, 기본 270 = 가장 짧은 호출자 cron 의 timeout 300 보다 작게):
-#   스크립트 시작 후 SECONDS + 제한 시간 + KILL 유예(1초)가 예산을 넘으면 git 을 호출하지 않고 reason=budget 으로 실패시켜
-#   그 폴더를 보존하고 다음 회차로 넘긴다. 0 이면 무제한.
+#   종료 유예를 뺀 잔여 예산이 조회 5초, 아카이브·고정·삭제 15초 미만이면 reason=budget 으로 보존한다.
+#   최소치는 설정된 제한 시간과 독립적이다. 줄인 제한 시간에서 발생한 124는 재시도하지 않는다. 총예산 0은 무제한이다.
 # 2026-11-30 contabo14: 5초 고정 + stderr 폐기라 고부하 시간 초과인지 git 오류인지 로그에 남지 않았다.
 _wt_rc=0 _wt_reason="" _wt_err=""
+wt_archive_min=15
 _wt_git_fail_desc() { printf 'rc=%s reason=%s%s' "$_wt_rc" "$_wt_reason" "${_wt_err:+ err=$_wt_err}"; }
 _wt_git() {
     local target="$1"; shift
-    local limit="${RUNNER_WT_GIT_TIMEOUT:-}" fallback=60 budget="${RUNNER_WT_TOTAL_BUDGET:-270}" grace=1 attempt out errf rc line
+    local limit="${RUNNER_WT_GIT_TIMEOUT:-}" fallback=60 grace="$_kill_grace" attempt out errf rc line
+    local minimum="${_WT_GIT_MIN:-5}"
+    if [[ " $* " == *" worktree remove "* || " $* " == *" update-ref "* ]]; then
+        minimum="$wt_archive_min"
+    fi
     if [[ "${_WT_GIT_ARCHIVE:-0}" == 1 ]]; then
+        minimum="$wt_archive_min"
         fallback="${RUNNER_WT_ARCHIVE_GIT_TIMEOUT:-90}"
         [[ "$fallback" =~ ^[0-9]+$ && "$fallback" -gt 0 ]] || fallback=90
     fi
     [[ "$limit" =~ ^[0-9]+$ && "$limit" -gt 0 ]] || limit="$fallback"
-    [[ "$budget" =~ ^[0-9]+$ ]] || budget=270
     local -a prefix=()
     command -v nice >/dev/null 2>&1 && prefix+=(nice -n 19)
     command -v ionice >/dev/null 2>&1 && prefix+=(ionice -c3)
     _wt_rc=0 _wt_reason="" _wt_err=""
     for attempt in 1 2; do
-        if (( budget > 0 && SECONDS + limit + grace > budget )); then
-            _wt_rc=124 _wt_reason=budget _wt_err="remaining time below git timeout=$limit + kill grace=$grace"
-            budget_expired=1
+        if ! _budget_cap "$limit" "$minimum"; then
+            _wt_rc=124 _wt_reason=budget _wt_err="remaining time below minimum=$minimum + kill grace=$grace"
             return 1
         fi
         errf="$(mktemp 2>/dev/null)" || errf=/dev/null
         out=""
         case "$target" in
-            -) timeout -k "$grace" "$limit" ${prefix[@]+"${prefix[@]}"} git "$@" >/dev/null 2>"$errf" && rc=0 || rc=$? ;;
-            \>*) timeout -k "$grace" "$limit" ${prefix[@]+"${prefix[@]}"} git "$@" >"${target:1}" 2>"$errf" && rc=0 || rc=$? ;;
-            *) out="$(timeout -k "$grace" "$limit" ${prefix[@]+"${prefix[@]}"} git "$@" 2>"$errf")" && rc=0 || rc=$?
+            -) timeout -k "$grace" "$_cap_secs" ${prefix[@]+"${prefix[@]}"} git "$@" >/dev/null 2>"$errf" && rc=0 || rc=$? ;;
+            \>*) timeout -k "$grace" "$_cap_secs" ${prefix[@]+"${prefix[@]}"} git "$@" >"${target:1}" 2>"$errf" && rc=0 || rc=$? ;;
+            *) out="$(timeout -k "$grace" "$_cap_secs" ${prefix[@]+"${prefix[@]}"} git "$@" 2>"$errf")" && rc=0 || rc=$?
                printf -v "$target" '%s' "$out" ;;
         esac
         line=""
@@ -483,9 +501,14 @@ _wt_git() {
         # 바로 실패한다(_wt_reason=killed) — 일반 실패 재시도 금지 기준. 후보는 보존된다.
         if (( rc == 124 )); then
             _wt_reason=timeout
+            if (( _cap_secs < limit )); then
+                budget_expired=1
+                return 1
+            fi
             continue
         fi
         if (( rc == 137 || rc == 143 )); then
+            if (( _cap_secs < limit )); then budget_expired=1; fi
             _wt_reason=killed
             return 1
         fi
@@ -554,6 +577,7 @@ _du_measure() {
 
 # Probe before creating patches/bundles. Every incomplete probe preserves work.
 _archive_preflight() {
+    local _WT_GIT_MIN="$wt_archive_min"
     local path="$1" needs_bundle="$2" merge_base="$3" probe commits=0 ok=1
     if (( needs_bundle )); then
         if [[ -z "$merge_base" ]]; then
@@ -631,6 +655,7 @@ SPACE
 # 기존 산출물 ref를 보존한다. 조회와 생성 사이에 다른 프로세스가 ref를
 # 만들어도 old SHA를 0으로 지정한 update-ref는 기존 값을 덮어쓰지 않는다.
 _pin_artifact() {
+    local _WT_GIT_MIN="$wt_archive_min"
     local common="$1" job="$2" sha="$3" ref="refs/runner-artifacts/$2" current
     if _wt_git current --git-dir="$common" rev-parse --verify --quiet "$ref"; then
         [[ "$current" == "$sha" ]] && return 0
@@ -657,7 +682,7 @@ _pin_failed() {
 
 _reclaim_path() {
     local path="$1" job_id="$2" common_real="$3" cap_pass="$4" clean_only="${5:-0}"
-    local dirty head_sha needs_bundle merge_base size archive_ok staging item ignored_noncache ignored_count full_idx full_kb budget_total remove_limit
+    local dirty head_sha needs_bundle merge_base size archive_ok staging item ignored_noncache ignored_count full_idx full_kb
     # Inspect tracked, untracked, and ignored changes before archiving.
     _wt_git dirty -C "$path" status --porcelain --ignored --untracked-files=all || {
         skipped_archive_failed=$((skipped_archive_failed + 1))
@@ -692,6 +717,7 @@ _reclaim_path() {
         if [[ -n "$ignored_noncache" ]]; then
             ignored_count="$(printf '%s\n' "$ignored_noncache" | grep -c .)"
             preserved_unclean=$((preserved_unclean + 1))
+            _verdict_save "$path" ignored_noncache
             echo "[reclaim-wt] preserved (ignored non-cache) path=$path count=$ignored_count"
             return 1
         fi
@@ -735,6 +761,8 @@ _reclaim_path() {
         echo "[reclaim-wt] preserved (time budget exhausted after size scan) path=$path" >&2
         return 1
     fi
+    candidates=$((candidates + 1))
+    if (( judge_only )) && [[ "${DRY_RUN:-0}" != 1 ]]; then return 1; fi
     if [[ "${DRY_RUN:-0}" == 1 ]]; then
         if (( needs_bundle )); then
             _pin_artifact "$common_real" "$job_id" "$head_sha" || { _pin_failed "$path"; return 1; }
@@ -799,16 +827,9 @@ _reclaim_path() {
         fi
         # 이동 단계는 중간에 멈추면 archive_dir 에 부분 산출물이 남아 다음 회차가 충돌한다 — 시작 전에
         # 아카이브 이동 + worktree remove 까지 끝낼 시간이 남았는지 한 번에 확인하고, 부족하면 이동하지 않는다.
-        if (( archive_ok )); then
-            _budget_cap 1 || archive_ok=0
-            budget_total="${RUNNER_WT_TOTAL_BUDGET:-270}"
-            [[ "$budget_total" =~ ^[0-9]+$ ]] || budget_total=270
-            remove_limit="${RUNNER_WT_GIT_TIMEOUT:-60}"
-            [[ "$remove_limit" =~ ^[0-9]+$ && "$remove_limit" -gt 0 ]] || remove_limit=60
-            if (( budget_total > 0 && SECONDS + remove_limit > budget_total )); then
-                archive_ok=0 budget_expired=1
-                echo "[reclaim-wt] archive aborted before move: time budget exhausted: $path" >&2
-            fi
+        if (( archive_ok )) && ! _budget_cap "$wt_archive_min" "$wt_archive_min"; then
+            archive_ok=0
+            echo "[reclaim-wt] archive aborted before move: reason=budget time budget exhausted: $path" >&2
         fi
         if (( archive_ok )); then
             for item in "$staging"/*; do
@@ -878,6 +899,11 @@ _validate_runner_worktree() {
     path_real="$(cd "$path" && pwd -P)" || { skipped_unknown_repo=$((skipped_unknown_repo + 1)); return 1; }
     [[ "$path_real" == /tmp/* ]] || return 1
     [[ "$path_real" != /root/aads/aads-server && "$path_real" != /root/aads/aads-dashboard && "$path_real" != "$repo_real" && "$path_real" != "$compose_real" && "$path_real" != "$deploy_real" ]] || { skipped_active=$((skipped_active + 1)); return 1; }
+    _budget_cap 5 5 || {
+        echo "[reclaim-wt] cannot inspect repo: $path rc=124 reason=budget" >&2
+        return 1
+    }
+    inspected=$((inspected + 1))
     _wt_git common_dir -C "$path" rev-parse --git-common-dir || {
         skipped_unknown_repo=$((skipped_unknown_repo + 1))
         echo "[reclaim-wt] cannot inspect repo (rev-parse --git-common-dir): $path $(_wt_git_fail_desc)" >&2
@@ -909,6 +935,7 @@ _long_terminal_eligible() {
 # 끊어진 gitdir 링크에서 공통 저장소를 찾는다. 등록 이름이 바뀐 경우
 # 폴더 이름으로 남은 HEAD를 먼저 읽고, 그 다음 DB의 커밋을 확인한다.
 _pin_orphan() {
+    local _WT_GIT_MIN="$wt_archive_min"
     local path="$1" target="$2" job="${1##*/aads-wt-}" common head_file head="" object sha
     common="${target%/worktrees/*}"
     if [[ "$common" == "$target" || ! -d "$common" ]]; then
@@ -977,10 +1004,12 @@ print(f'[reclaim-wt] orphan inventory total_files={count} total_bytes={total}')
 INVENTORY
 )" || return 1
     printf '%s\n' "$inventory"
+    candidates=$((candidates + 1))
+    if (( judge_only )); then return 1; fi
     _pin_orphan "$path" "$target" || { _pin_failed "$path"; return 1; }
     [[ "${DRY_RUN:-0}" != 1 ]] || return 1
     [[ ! -L "$path" && ! -e "$path/.preserve" ]] || return 1
-    _budget_cap 30 || return 1
+    _budget_cap 30 "$wt_archive_min" || return 1
     timeout -k "$_kill_grace" "$_cap_secs" rm -rf --one-file-system -- "$path" || return 1
     reclaimed=$((reclaimed + 1))
     orphan_common="${target%/worktrees/*}"
@@ -1325,9 +1354,12 @@ _retry_state_matches() {
 _process_retry_markers() {
     [[ -d "$retry_dir" ]] || return 0
     local mf mjob row m_status m_phase m_rework m_first m_att m_state _ok folder_stamp folder_age_hours
+    # 재시도별 즉시 회수 입력은 격리하고 회차별 삭제·검사 집계는 공유한다.
+    local only_job only_status only_phase only_completed only_detail only_is_rework allow_dirty_archive
+    local retry_running=1 retry_stopped next_state result done_reason lookup_status phase_source lookup_block
     for mf in "$retry_dir"/runner-*; do
         [[ -e "$mf" ]] || continue
-        if _budget_exhausted; then break; fi
+        if _budget_exhausted || _sweep_cap_reached; then break; fi
         mjob="${mf##*/}"
         [[ "$mjob" =~ ^runner-[0-9a-zA-Z_-]+$ ]] || continue
         retry_excluded["$mjob"]=1
@@ -1364,17 +1396,16 @@ _process_retry_markers() {
             echo "[reclaim-wt] retry job=${mjob} result=exhausted attempts=${m_att} max=${retry_max} (folder preserved; retention policy applies)"
             continue
         fi
-        (
-        only_job="$mjob" retry_running=1 retry_stopped=""
+        only_job="$mjob" retry_stopped=""
         if [[ ! -d "/tmp/aads-wt-${only_job}" ]]; then
             result=absent; done_reason=""; _busy_info=""
         elif ! _retry_state_matches; then
-            exit 0
+            continue
         else
             _compute_allow_dirty
             _immediate_reclaim
         fi
-        [[ -z "$retry_stopped" ]] || exit 0
+        [[ -z "$retry_stopped" ]] || continue
         case "$result" in
             removed|absent) _marker_op remove "$mjob" >/dev/null 2>&1 || true ;;
             dry_run_candidate) ;;
@@ -1383,7 +1414,6 @@ _process_retry_markers() {
                _marker_write "$mjob" "$m_status" "$m_phase" "$m_rework" "$m_first" "$((m_att + 1))" "$next_state" ;;
         esac
         echo "[reclaim-wt] retry job=${mjob} status=${m_status} result=${result} reason=${done_reason:-caller_status} attempts=$((m_att + 1)) busy_by=${_busy_info:--} phase=${only_phase}"
-        )
     done
 }
 
@@ -1430,7 +1460,7 @@ fi
 # 고아 임시 PG 스윕 (AADS-RUNNER-REAP-ORPHAN-TMP-PG-20261015, R-BG).
 # 로직은 pipeline-runner.sh 의 temp-pg-reap 블록 한 벌이다 — 같은 디렉터리의 러너에서 잘라 쓴다(배포 단위 동일).
 # environ 에 aads-wt-runner-<id> 가 있는데 /tmp/aads-wt-runner-<id> 가 이미 없고 클라이언트가 0 인 /tmp postmaster 만 정지한다.
-if [[ "${RUNNER_TEMP_PG_REAP:-1}" == 1 ]]; then
+if (( ! judge_only )) && [[ "${RUNNER_TEMP_PG_REAP:-1}" == 1 ]]; then
     temp_pg_self="${BASH_SOURCE[0]}"
     [[ "$temp_pg_self" == */* ]] || temp_pg_self="./$temp_pg_self"
     temp_pg_src="${RUNNER_TEMP_PG_SOURCE:-${temp_pg_self%/*}/pipeline-runner.sh}"
@@ -1448,14 +1478,62 @@ declare -a cap_paths=()
 declare -A cap_common=() cap_mtime=()
 
 now="$(date +%s)"
-_process_retry_markers
+if (( ! judge_only )); then _process_retry_markers; fi
 wt_glob="${RUNNER_WT_GLOB:-/tmp/aads-wt-runner-*}"
 # Expand only the supplied glob, without shell word splitting.
 mapfile -t wt_paths < <(compgen -G "$wt_glob" || true)
+# 완료 시각을 배열 인덱스로 쓰면 Bash가 오래된 순서로 펼친다. 같은 초에 끝난 작업은 모두 유지한다.
+declare -a by_completed=() ordered_paths=() unknown_paths=()
 for path in "${wt_paths[@]}"; do
-    # 예산이 만료되면 남은 후보는 손대지 않고 다음 회차로 넘긴다(정상 종료).
-    if _budget_exhausted; then break; fi
+    [[ "$path" == /tmp/* && "${path##*/}" =~ ^aads-wt-runner-[0-9a-zA-Z_-]+$ && -d "$path" && ! -L "$path" ]] || continue
+    job_id="${path##*/aads-wt-}"
+    [[ -z "${retry_excluded[$job_id]:-}" ]] || continue
+    if [[ "$path" == "$repo_real" || "$path" == "$compose_real" || "$path" == "$deploy_real" ]]; then
+        skipped_active=$((skipped_active + 1))
+        continue
+    fi
+    case "${job_status[$job_id]:-}" in
+        done)
+            if ! _clean_done_eligible "$job_id"; then
+                skipped_recent=$((skipped_recent + 1))
+                continue
+            fi ;;
+        error|cancelled|rejected|rejected_done|failed)
+            if ! _failed_retention_ok "$job_id"; then
+                skipped_recent=$((skipped_recent + 1))
+                echo "[reclaim-wt] preserved (completed within retention or unknown) path=$path"
+                continue
+            fi ;;
+        "") unknown_paths+=("$path"); continue ;;
+        *) skipped_active=$((skipped_active + 1)); continue ;;
+    esac
+    by_completed[10#${job_completed[$job_id]}]+="$path"$'\n'
+done
+for stamp in "${!by_completed[@]}"; do
+    while IFS= read -r path; do
+        [[ -z "$path" ]] || ordered_paths+=("$path")
+    done <<< "${by_completed[$stamp]}"
+done
+ordered_paths+=("${unknown_paths[@]}")
+for path in "${ordered_paths[@]}"; do
+    if _budget_exhausted || _sweep_cap_reached; then break; fi
     [[ -d "$path" ]] || continue
+    job_id="${path##*/aads-wt-}"
+    status="${job_status[$job_id]:-}"
+    if [[ -z "$status" ]]; then
+        # 상태 불명은 보존한다. 기존 요약의 최근/불명 구분에만 mtime을 쓴다.
+        if [[ "${RUNNER_WT_ALLOW_NO_DB:-0}" == 1 && "$_no_db_warned" != 1 ]]; then
+            _no_db_warned=1
+            echo "[reclaim-wt] warning: RUNNER_WT_ALLOW_NO_DB=1 ignored — unknown-status worktrees are always preserved" >&2
+        fi
+        _budget_cap 15 || break
+        if recent="$(timeout -k "$_kill_grace" "$_cap_secs" find "$path" -xdev -newermt "@$((now - retention * 3600))" -print -quit 2>/dev/null)" && [[ -n "$recent" ]]; then
+            skipped_recent=$((skipped_recent + 1))
+        else
+            skipped_unknown=$((skipped_unknown + 1))
+        fi
+        continue
+    fi
     if _verdict_cached "$path"; then
         skipped_cached=$((skipped_cached + 1)); continue
     fi
@@ -1469,20 +1547,14 @@ for path in "${wt_paths[@]}"; do
     }
     if (( budget_expired )); then break; fi
 
-    job_id="${path##*/aads-wt-}"
-    [[ -z "${retry_excluded[$job_id]:-}" ]] || continue
-    if [[ "${job_status[$job_id]:-}" == done ]]; then
-        if _clean_done_eligible "$job_id"; then
-            if _long_terminal_eligible "$path"; then
-                # Reuse archive guards including ignored non-cache protection.
-                allow_dirty_archive=1 long_archive=1
-                _reclaim_path "$path" "$job_id" "$common_real" 0 1 || true
-                allow_dirty_archive=0 long_archive=0
-            else
-                _reclaim_path "$path" "$job_id" "$common_real" 0 1 || true
-            fi
+    if [[ "$status" == done ]]; then
+        if _long_terminal_eligible "$path"; then
+            # Reuse archive guards including ignored non-cache protection.
+            allow_dirty_archive=1 long_archive=1
+            _reclaim_path "$path" "$job_id" "$common_real" 0 1 || true
+            allow_dirty_archive=0 long_archive=0
         else
-            skipped_recent=$((skipped_recent + 1))
+            _reclaim_path "$path" "$job_id" "$common_real" 0 1 || true
         fi
         continue
     fi
@@ -1534,33 +1606,6 @@ for path in "${wt_paths[@]}"; do
         continue
     fi
 
-    # runner creates /tmp/aads-wt-${job_id} (pipeline-runner.sh:2167).
-    job_id="${path##*/aads-wt-}"
-    status=""
-    if (( db_ready )); then status="${job_status[$job_id]:-}"; fi
-    case "$status" in
-        done|error|cancelled|rejected|rejected_done|failed)
-            # 출처와 무관하게 완료 시각 기준 최소 보존을 확인한다. 상태 파일 출처는 완료 시각이
-            # 없으면 _failed_retention_ok 가 1(보존)을 돌려준다 — 파일 mtime 은 근거가 아니다.
-            if ! _failed_retention_ok "$job_id"; then
-                skipped_recent=$((skipped_recent + 1))
-                echo "[reclaim-wt] preserved (completed within retention or unknown) path=$path"
-                continue
-            fi
-            ;;
-        "")
-            # 상태 불명(DB 조회 실패·행 없음)은 RUNNER_WT_ALLOW_NO_DB 와 무관하게 항상 보존한다.
-            # 파일 mtime 은 완료 시각이 아니므로 필수 검사 실패 보존(기준 ①)·실패 작업 86400초 보존(기준 ③)을 우회할 수 없다.
-            if [[ "${RUNNER_WT_ALLOW_NO_DB:-0}" == 1 && "$_no_db_warned" != 1 ]]; then
-                _no_db_warned=1
-                echo "[reclaim-wt] warning: RUNNER_WT_ALLOW_NO_DB=1 ignored — unknown-status worktrees are always preserved" >&2
-            fi
-            skipped_unknown=$((skipped_unknown + 1))
-            continue
-            ;;
-        *) skipped_active=$((skipped_active + 1)); continue ;;
-    esac
-
     case "$status" in
         error|cancelled|rejected_done)
             if _long_terminal_eligible "$path"; then
@@ -1606,7 +1651,7 @@ if (( max_keep > 0 )) && (( ${#cap_paths[@]} > max_keep )) && ! _budget_exhauste
         done
         kept=0
         for cp in "${sorted[@]}"; do
-            if _budget_exhausted; then break; fi
+            if _budget_exhausted || _sweep_cap_reached; then break; fi
             if _path_busy "$cp"; then continue; fi
             if (( budget_expired )); then break; fi
             if (( kept < max_keep )); then kept=$((kept + 1)); continue; fi
@@ -1617,7 +1662,7 @@ if (( max_keep > 0 )) && (( ${#cap_paths[@]} > max_keep )) && ! _budget_exhauste
     fi
 fi
 
-if [[ "${DRY_RUN:-0}" != 1 ]]; then
+if (( ! judge_only )) && [[ "${DRY_RUN:-0}" != 1 ]]; then
     if [[ -d "$archive_dir" ]] && _budget_cap 15; then
         timeout -k "$_kill_grace" "$_cap_secs" find "$archive_dir" -maxdepth 1 -type f -name '*.bundle' -mmin +"$((archive_max_age * 1440))" -delete 2>/dev/null || echo "[reclaim-wt] archive pruning failed" >&2
     fi
@@ -1625,11 +1670,12 @@ fi
 if _budget_exhausted; then
     echo "[reclaim-wt] time budget exhausted (RUNNER_WT_TOTAL_BUDGET=${RUNNER_WT_TOTAL_BUDGET:-270}s): in-progress and remaining candidates preserved for the next run"
 fi
-echo "[reclaim-wt] reclaimed=${reclaimed} freed=${freed}MB archived=${archived} skipped_active=${skipped_active} skipped_recent=${skipped_recent} skipped_unknown=${skipped_unknown} skipped_unknown_repo=${skipped_unknown_repo} skipped_archive_failed=${skipped_archive_failed} reclaimed_over_cap=${reclaimed_over_cap} status_source=${status_source} skipped_cached=${skipped_cached} pinned=${pinned} skipped_pin_failed=${skipped_pin_failed}"
+if (( judge_only )); then echo "[reclaim-wt] v2_disabled candidates=${candidates}"; fi
+echo "[reclaim-wt] reclaimed=${reclaimed} freed=${freed}MB archived=${archived} skipped_active=${skipped_active} skipped_recent=${skipped_recent} skipped_unknown=${skipped_unknown} skipped_unknown_repo=${skipped_unknown_repo} skipped_archive_failed=${skipped_archive_failed} reclaimed_over_cap=${reclaimed_over_cap} status_source=${status_source} skipped_cached=${skipped_cached} pinned=${pinned} skipped_pin_failed=${skipped_pin_failed} inspected=${inspected} candidates=${candidates}"
 
 # Opt-in scratch sweep is isolated from the registered-worktree result above.
 # Python handles byte-safe /proc reads; all filesystem scans have bounded runtimes.
-if [[ "${RUNNER_SCRATCH_RECLAIM:-0}" == 1 ]] && _budget_cap 240; then
+if (( ! judge_only )) && [[ "${RUNNER_SCRATCH_RECLAIM:-0}" == 1 ]] && _budget_cap 240; then
     if ! _RECLAIM_CAP_SECS="$_cap_secs" _RECLAIM_KILL_GRACE="$_kill_grace" timeout -k "$_kill_grace" "$_cap_secs" python3 - <<'PY'
 import fnmatch
 import os

@@ -67,7 +67,7 @@ def make(tmp_path):
 def _run(tmp_path, repo, ids, statuses, *, completed_age=90000, max_keep=None, probe="lsof", expect_rc=0, env_file=None):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
-    for name in ("python3", "git", "sed", "tail", "find", "timeout", "du", "awk", "mktemp", "rm", "cat", "grep", "mv", "rmdir", "mkdir"):
+    for name in ("python3", "git", "sed", "tail", "find", "timeout", "du", "awk", "mktemp", "rm", "cat", "grep", "mv", "rmdir", "mkdir", "flock"):
         if not (bin_dir / name).exists():
             (bin_dir / name).symlink_to(shutil.which(name))
     (bin_dir / "date").write_text(f'#!/bin/bash\n[[ "$*" == "+%s" ]] && {{ echo {FIXED_NOW}; exit 0; }}\nexec {shutil.which("date")} "$@"\n')
@@ -87,6 +87,11 @@ def _run(tmp_path, repo, ids, statuses, *, completed_age=90000, max_keep=None, p
     env = {k: v for k, v in os.environ.items() if k != "RUNNER_WT_MAX_KEEP"} | {
         "PATH": str(bin_dir),
         "RUNNER_WT_REPO": str(repo),
+        "RUNNER_WT_GLOB": f"/tmp/aads-wt-{ids[0][:-2]}*",
+        "RUNNER_WT_LOCK_FILE": str(tmp_path / "reclaim.lock"),
+        "RUNNER_WT_RETRY_DIR": str(tmp_path / "retry"),
+        "RUNNER_TEMP_PG_REAP": "0",
+        "RECLAIM_V2_ENABLE_FILE": str(bin_dir / "psql"),
         "RUNNER_WT_RETENTION_HOURS": "24",
         "RUNNER_WT_ENV_FILE": str(env_file or tmp_path / "runner.env"),
         "RUNNER_WT_ARCHIVE_DIR": str(tmp_path / "archive"),

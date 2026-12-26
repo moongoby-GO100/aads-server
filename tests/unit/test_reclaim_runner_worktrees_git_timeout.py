@@ -57,7 +57,7 @@ def _run(fixture, **extra_env):
     repo, path, job_id, tmp_path = fixture
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
-    for name in ("python3", "git", "sed", "tail", "find", "du", "awk", "mktemp", "rm", "cat", "grep", "mv", "rmdir", "mkdir", "cp", "ls", "tr", "wc", "head", "sort"):
+    for name in ("python3", "git", "sed", "tail", "find", "du", "awk", "mktemp", "rm", "cat", "grep", "mv", "rmdir", "mkdir", "cp", "ls", "tr", "wc", "head", "sort", "flock"):
         found = shutil.which(name)
         if found and not (bin_dir / name).exists():
             (bin_dir / name).symlink_to(found)
@@ -100,6 +100,8 @@ def _run(fixture, **extra_env):
         "RUNNER_WT_ENV_FILE": str(tmp_path / "runner.env"),
         "RUNNER_WT_ARCHIVE_DIR": str(tmp_path / "archive"),
         "RUNNER_WT_ONLY_JOB": job_id,
+        "RUNNER_WT_LOCK_FILE": str(tmp_path / "reclaim.lock"),
+        "RUNNER_WT_RETRY_DIR": str(tmp_path / "retry"),
         "RUNNER_WT_ONLY_STATUS": "error",
         "RUNNER_WT_ONLY_COMPLETED_AT": str(FIXED_NOW - 90000),
         "RUNNER_WT_ONLY_PHASE": "",
@@ -160,7 +162,8 @@ def test_no_hardcoded_90_timeout_remains():
 def wrapper_run(tmp_path, rc, **settings):
     """Exercise the real wrapper in isolation, with deterministic command failures."""
     source = SCRIPT.read_text()
-    wrapper = source[source.index('_wt_rc=0 _wt_reason='):source.index('# Archive local work, then remove')]
+    wrapper = source[source.index('budget_expired=0 _cap_secs=0'):source.index('_budget_exhausted() {')]
+    wrapper += source[source.index('_wt_rc=0 _wt_reason='):source.index('# Archive local work, then remove')]
     log = tmp_path / 'calls'
     fake = tmp_path / 'git'
     fake.write_text(f'#!/bin/sh\necho called >> "{log}"\necho "${{FAIL_MESSAGE:-git failed}}" >&2\n${{FAIL_DELAY:+sleep "$FAIL_DELAY"}}\nexit {rc}\n')
@@ -187,7 +190,7 @@ def test_budget_prevents_even_first_call(tmp_path):
 
 def test_budget_prevents_retry(tmp_path):
     result, calls = wrapper_run(tmp_path, 124, RUNNER_WT_GIT_TIMEOUT='1',
-                                RUNNER_WT_TOTAL_BUDGET='2', FAIL_DELAY='3')
+                                RUNNER_WT_TOTAL_BUDGET='6', FAIL_DELAY='3')
     assert len(calls) == 1
     assert 'reason=budget' in result.stdout
 
@@ -322,7 +325,7 @@ def _bin(tmp_path, repo, paths, *, stubs=None, probe="lsof", ignore_term=False):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     for name in ("python3", "git", "sed", "tail", "date", "find", "du", "awk", "mktemp", "rm", "cat",
-                 "grep", "mv", "rmdir", "mkdir", "sleep", "cp", "ls", "tr", "wc", "head", "sort"):
+                 "grep", "mv", "rmdir", "mkdir", "sleep", "cp", "ls", "tr", "wc", "head", "sort", "flock"):
         found = shutil.which(name)
         target = bin_dir / name
         if found and not target.exists():
@@ -375,6 +378,9 @@ def _glob_run(tmp_path, repo, prefix, bin_dir, *, script=None, **extra_env):
         "PATH": str(bin_dir),
         "RUNNER_WT_REPO": str(repo),
         "RUNNER_WT_GLOB": f"/tmp/aads-wt-runner-{prefix}-*",
+        "RECLAIM_V2_ENABLE_FILE": str(bin_dir / "psql"),
+        "RUNNER_WT_LOCK_FILE": str(tmp_path / "reclaim.lock"),
+        "RUNNER_WT_RETRY_DIR": str(tmp_path / "retry"),
         "RUNNER_WT_RETENTION_HOURS": "24",
         "RUNNER_TEMP_PG_REAP": "0",
         "DRY_RUN": "0",
@@ -452,16 +458,21 @@ def test_default_budget_boundary_stops_nongit_probe_with_injected_clock(tmp_path
 
 @pytest.mark.parametrize("slow", ["lsof", "fuser", "find", "du"])
 def test_small_explicit_budget_real_slow_command_preserves_and_stops(tmp_path, budget_env, slow):
-    """실제로 느린 명령(sleep 30) + 작은 명시 예산(4초): 예산 안에 정상 종료, 모든 후보 보존, 자식 종료."""
+    """조회 최소 5초와 종료 유예 1초를 확보한 뒤 느린 명령이 실제로 실행되는지 확인한다."""
     repo, prefix, paths = budget_env()
     bin_dir, pidfile = _bin(tmp_path, repo, paths, stubs=slow, probe="fuser" if slow in ("fuser", "find") else "lsof")
-    result, elapsed = _glob_run(tmp_path, repo, prefix, bin_dir, RUNNER_WT_TOTAL_BUDGET="4", RUNNER_WT_GIT_TIMEOUT="1")
+    # 느린 검사 직전의 잔여 시간을 고정해 CI의 Git 준비 시간과 분리한다.
+    entry = "_du_measure() {\n" if slow == "du" else "_path_busy() {\n"
+    script = _injected_script(tmp_path, at=entry, seconds=3)
+    result, elapsed = _glob_run(tmp_path, repo, prefix, bin_dir, script=script,
+                                RUNNER_WT_TOTAL_BUDGET="9", RUNNER_WT_GIT_TIMEOUT="1")
     assert result.returncode == 0, result.stderr
-    assert elapsed < 4 + 6, (elapsed, result.stdout, result.stderr)
+    assert elapsed < 9 + 6, (elapsed, result.stdout, result.stderr)
     for name in ("a", "b", "c"):
         assert paths[name][1].is_dir(), (name, result.stdout, result.stderr)
     assert "removed=" not in result.stdout, result.stdout
     assert "time budget exhausted" in result.stdout, result.stdout
+    assert pidfile.read_text().split(), f"{slow} probe was never called"
     assert not _alive(pidfile), "느린 자식이 종료되지 않았다"
 
 
@@ -481,13 +492,13 @@ def test_budget_expiry_during_archive_never_removes_unverified_worktree(tmp_path
     (bin_dir / "git").write_text(
         f'#!/bin/bash\ncase "$*" in *bundle*|*"diff "*|*ls-files*|*read-tree*|*" add "*) sleep 1.5 ;; esac\nexec "{real_git}" "$@"\n')
     (bin_dir / "git").chmod(0o755)
-    result, elapsed = _glob_run(tmp_path, repo, prefix, bin_dir, RUNNER_WT_TOTAL_BUDGET="6", RUNNER_WT_GIT_TIMEOUT="2")
+    result, elapsed = _glob_run(tmp_path, repo, prefix, bin_dir, RUNNER_WT_TOTAL_BUDGET="17", RUNNER_WT_GIT_TIMEOUT="2")
     assert result.returncode == 0, result.stderr
     assert path.is_dir() and (path / "dirty.txt").read_text() == "dirty\n", result.stdout
     archive = tmp_path / "archive"
     assert not archive.exists() or not [p for p in archive.iterdir()], list(archive.iterdir())
     assert "reason=budget" in result.stderr or "time budget" in result.stderr, (result.stdout, result.stderr)
-    assert elapsed < 6 + 6, elapsed
+    assert elapsed < 17 + 6, elapsed
 
 
 def test_budget_zero_means_unlimited_even_with_injected_clock(tmp_path, budget_env):
@@ -529,9 +540,14 @@ def test_term_ignoring_probe_is_killed_within_total_budget(tmp_path, budget_env,
     repo, prefix, paths = budget_env()
     bin_dir, pidfile = _bin(tmp_path, repo, paths, stubs=slow, probe="fuser" if slow in ("fuser", "find") else "lsof", ignore_term=True)
     pid_cleanup.append(pidfile)
-    result, elapsed = _glob_run(tmp_path, repo, prefix, bin_dir, RUNNER_WT_TOTAL_BUDGET="4", RUNNER_WT_GIT_TIMEOUT="1")
+    script = None
+    if slow in ("lsof", "fuser", "find", "du"):
+        entry = "_du_measure() {\n" if slow == "du" else "_path_busy() {\n"
+        script = _injected_script(tmp_path, at=entry, seconds=3)
+    result, elapsed = _glob_run(tmp_path, repo, prefix, bin_dir, script=script,
+                                RUNNER_WT_TOTAL_BUDGET="9", RUNNER_WT_GIT_TIMEOUT="1")
     assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
-    assert elapsed < 4 + 2.5, (slow, elapsed, result.stdout, result.stderr)
+    assert elapsed < 9 + 2.5, (slow, elapsed, result.stdout, result.stderr)
     for name in ("a", "b", "c"):
         assert paths[name][1].is_dir(), (name, result.stdout, result.stderr)
     assert "removed=" not in result.stdout and "reclaimed=0" in result.stdout, result.stdout

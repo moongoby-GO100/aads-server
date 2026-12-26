@@ -62,6 +62,7 @@ def sandbox(tmp_path):
         'RUNNER_TEMP_PG_REAP': '0', 'DRY_RUN': '1',
         'RUNNER_WT_RETRY_DIR': str(tmp_path / 'retry'),
         'RUNNER_WT_LOCK_FILE': str(tmp_path / 'reclaim.lock'),
+        'RECLAIM_V2_ENABLE_FILE': str(bin_dir / 'psql'),
     }
     return paths, status, env, bin_dir
 

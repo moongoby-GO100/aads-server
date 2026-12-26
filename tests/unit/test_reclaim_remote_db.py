@@ -111,6 +111,7 @@ def _run_reclaim(old_wt, *, docker_ok=False, psql_ok=True, env=None, status="don
         "RUNNER_WT_ENV_FILE": str(tmp_path / "runner.env"),
         "RUNNER_WT_ARCHIVE_DIR": str(tmp_path / "archive"),
         "RUNNER_WT_LOCK_FILE": str(tmp_path / "reclaim.lock"),
+        "RECLAIM_V2_ENABLE_FILE": str(bin_dir / "psql"),
     } | (env or {})
     return subprocess.run(["/bin/bash", str(RECLAIM)], env=run_env, text=True, capture_output=True,
                           timeout=30, check=False)
