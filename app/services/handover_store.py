@@ -255,6 +255,9 @@ async def upsert_handover_entry(
                 "metadata": metadata_obj,
             }
             if current_obj is not None and all(current_obj.get(key) == value for key, value in comparable.items()):
+                # An unchanged save never broadcasts again, but still reports the outcome.
+                if _policy_broadcast_requested(current_obj):
+                    current_obj["policy_broadcast"] = _policy_broadcast_unsent(current_obj)
                 return current_obj, False
 
             if current is None:
@@ -308,41 +311,62 @@ async def upsert_handover_entry(
                 change_summary, changed_by,
             )
     # Optional propagation runs only after the ledger transaction has committed.
-    # An unchanged save returned above and must never broadcast again.
-    policy_broadcast = serialized["metadata"].get("policy_broadcast")
-    if policy_broadcast is True or policy_broadcast == "true":
-        try:
-            await _broadcast_policy_todos(serialized, pool=pool)
-        except Exception:
-            logger.exception("policy_broadcast_failed entry_key=%s", stable_key)
+    if _policy_broadcast_requested(serialized):
+        serialized["policy_broadcast"] = await _propagate_policy(serialized, pool=pool)
     return serialized, True
 
 
 MIN_SESSION_ID_PREFIX = 8
 
 
-def _normalize_policy_targets(raw: Any) -> list[str] | None:
-    """Return the requested targets, or None when the policy is not targeted.
+def _policy_broadcast_requested(entry: dict[str, Any]) -> bool:
+    flag = entry["metadata"].get("policy_broadcast")
+    return flag is True or flag == "true"
 
-    None  -> `policy_targets` absent/empty: broadcast to every candidate session.
-    list  -> targeted broadcast. The list may be empty after cleaning (blank or
-             non-string items, or a malformed value); that matches no session, so
-             a typo can never silently widen the audience to every session.
-    """
-    if isinstance(raw, str):
-        raw = [raw] if raw.strip() else None
-    if not raw:
-        return None
-    if not isinstance(raw, (list, tuple)):
+
+def _normalize_policy_targets(raw: Any) -> list[str] | None:
+    """None only for exactly ["*"] (every candidate); [] means nobody was targeted."""
+    if isinstance(raw, (list, tuple)):
+        if list(raw) == ["*"]:
+            return None
+    elif isinstance(raw, str):
+        raw = [raw]
+    else:
         return []
     targets: list[str] = []
     for item in raw:
         if not isinstance(item, str):
             continue
         cleaned = item.strip().lower()
-        if cleaned and cleaned not in targets:
+        if cleaned and cleaned != "*" and cleaned not in targets:
             targets.append(cleaned)
     return targets
+
+
+def _policy_broadcast_unsent(entry: dict[str, Any]) -> dict[str, Any]:
+    """Result for a requested broadcast that is not sent (no targets or unchanged save)."""
+    if _normalize_policy_targets(entry["metadata"].get("policy_targets")) == []:
+        logger.warning("policy_broadcast_no_targets entry_key=%s", entry["entry_key"])
+        return {"created_sessions": 0, "skipped_reason": "no_targets"}
+    return {"created_sessions": 0}
+
+
+async def _propagate_policy(entry: dict[str, Any], *, pool: Any | None = None) -> dict[str, Any]:
+    if _normalize_policy_targets(entry["metadata"].get("policy_targets")) == []:
+        return _policy_broadcast_unsent(entry)
+    try:
+        created, attempted, failed = await _broadcast_policy_todos(entry, pool=pool)
+    except Exception:
+        logger.exception("policy_broadcast_failed entry_key=%s", entry["entry_key"])
+        return {"created_sessions": 0, "skipped_reason": "broadcast_failed"}
+    if failed:
+        logger.warning(
+            "policy_broadcast_session_failures entry_key=%s failed=%d attempted=%d",
+            entry["entry_key"], failed, attempted,
+        )
+        if failed > 0 and created == 0:
+            return {"created_sessions": 0, "skipped_reason": "broadcast_failed"}
+    return {"created_sessions": created}
 
 
 def _session_matches_policy_targets(session: Any, targets: list[str]) -> bool:
@@ -364,12 +388,16 @@ def _session_matches_policy_targets(session: Any, targets: list[str]) -> bool:
     return False
 
 
-async def _broadcast_policy_todos(entry: dict[str, Any], *, pool: Any | None = None) -> None:
+async def _broadcast_policy_todos(
+    entry: dict[str, Any], *, pool: Any | None = None,
+) -> tuple[int, int, int]:
     """Append one impact-check TODO per target peer session and ledger revision.
 
     Candidates are the sessions of the same project active in the last 14 days
-    (latest 50, sender excluded). Without `metadata.policy_targets` every
-    candidate gets the TODO; with it only candidates matching a target do.
+    (latest 50, sender excluded). Only candidates matching `metadata.policy_targets`
+    get the TODO, or every candidate when it is exactly ["*"].
+
+    Returns (sessions created, sessions attempted, sessions failed).
     """
     from app.services.chat_service import _workspace_project_key_from_context
     from app.services.chat_todo_service import create_todo_items
@@ -388,7 +416,7 @@ async def _broadcast_policy_todos(entry: dict[str, Any], *, pool: Any | None = N
             ) == entry["project_key"]
         ]
         if not workspace_ids:
-            return
+            return 0, 0, 0
         sessions = await conn.fetch(
             """
             SELECT id, title, role_key FROM chat_sessions
@@ -410,9 +438,11 @@ async def _broadcast_policy_todos(entry: dict[str, Any], *, pool: Any | None = N
                     "policy_broadcast_no_target_match entry_key=%s targets=%s",
                     entry["entry_key"], targets,
                 )
-                return
+                return 0, 0, 0
+        created = attempted = failed = 0
         for session in recipients:
             session_id = str(session["id"])
+            added = False
             try:
                 async with conn.transaction():
                     # Serialize check + insert across concurrent broadcasts.
@@ -448,11 +478,17 @@ async def _broadcast_policy_todos(entry: dict[str, Any], *, pool: Any | None = N
                             },
                             conn=conn,
                         )
+                        added = True
+                attempted += 1
+                created += added
             except Exception:
+                attempted += 1
+                failed += 1
                 logger.exception(
                     "policy_broadcast_session_failed entry_key=%s session_id=%s",
                     entry["entry_key"], session_id,
                 )
+    return created, attempted, failed
 
 
 async def list_handover_entries(

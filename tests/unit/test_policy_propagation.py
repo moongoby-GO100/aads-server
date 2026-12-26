@@ -254,7 +254,8 @@ def ledger(monkeypatch):
 
 def save_kwargs(conn):
     return dict(tenant_id=TENANT, project_key="GO100", entry_key="memory-policy", title="거래 경로 정책",
-                body="메모리 경로로 전환", metadata={"policy_broadcast": True}, source_session_id=SOURCE,
+                body="메모리 경로로 전환", metadata={"policy_broadcast": True, "policy_targets": ["*"]},
+                source_session_id=SOURCE,
                 pool=Pool(conn))
 
 
@@ -300,15 +301,168 @@ def todo_sessions(conn):
     return sorted(t["session_id"] for t in conn.todos)
 
 
-async def test_policy_without_targets_reaches_every_candidate(ledger):
+async def save_with_targets(conn, *targets, **overrides):
+    metadata = {"policy_broadcast": True}
+    if targets:
+        metadata["policy_targets"] = targets[0]
+    return await handover_store.upsert_handover_entry(**dict(save_kwargs(conn), metadata=metadata, **overrides))
+
+
+def warned(caplog, event):
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith(event + " ")]
+
+
+@pytest.mark.parametrize("targets", [
+    (), (None,), ([],), ("",), ("   ",), ("*",), (" * ",), (["*", "*"],), (["*", ""],), ([" * "],),
+])
+async def test_policy_without_targets_creates_nothing(ledger, caplog, targets):
+    conn, resolver, creator = ledger
+    add_target_sessions(conn)
+    with caplog.at_level("WARNING", logger=handover_store.logger.name):
+        entry, changed = await save_with_targets(conn, *targets)
+    assert changed and len(conn.events) == 1  # 핸드오버 저장 자체는 성공
+    assert entry["policy_broadcast"] == {"created_sessions": 0, "skipped_reason": "no_targets"}
+    assert conn.todos == [] and creator.await_count == 0
+    resolver.assert_not_called()
+    warnings = warned(caplog, "policy_broadcast_no_targets")
+    assert len(warnings) == 1 and "entry_key=memory-policy" in warnings[0]
+
+
+async def test_policy_target_string_asterisk_reaches_zero_sessions(ledger):
+    conn, _, _ = ledger
+    add_target_sessions(conn)
+    conn.sessions[1]["title"] = "별표 * 가 든 제목"
+    entry, _ = await save_with_targets(conn, "*")
+    assert conn.todos == [] and entry["policy_broadcast"]["created_sessions"] == 0
+
+
+@pytest.mark.parametrize("wildcard", [["*"], ("*",)])
+async def test_policy_target_exact_wildcard_reaches_every_candidate(ledger, wildcard):
     conn, _, _ = ledger
     ids = add_target_sessions(conn)
-    for empty in (None, [], "", "   "):
-        conn.todos.clear()
-        conn.entry = None
-        metadata = {"policy_broadcast": True} if empty is None else {"policy_broadcast": True, "policy_targets": empty}
-        await handover_store.upsert_handover_entry(**dict(save_kwargs(conn), metadata=metadata))
-        assert todo_sessions(conn) == sorted([PEER, *ids.values()]), empty
+    entry, _ = await save_with_targets(conn, wildcard)
+    assert todo_sessions(conn) == sorted([PEER, *ids.values()])
+    assert entry["policy_broadcast"] == {"created_sessions": 4}
+
+
+async def test_policy_target_mixed_wildcard_is_ignored(ledger):
+    conn, _, _ = ledger
+    ids = add_target_sessions(conn)
+    conn.sessions[1]["title"] = "별표 * 가 든 제목"
+    entry, _ = await save_with_targets(conn, ["*", ids["scalping"][:8]])
+    assert todo_sessions(conn) == [ids["scalping"]]
+    assert entry["policy_broadcast"] == {"created_sessions": 1}
+
+
+async def test_policy_target_plain_string_is_single_target(ledger):
+    conn, _, _ = ledger
+    ids = add_target_sessions(conn)
+    entry, _ = await save_with_targets(conn, "#119")
+    assert todo_sessions(conn) == [ids["scalping"]]
+    assert entry["policy_broadcast"] == {"created_sessions": 1}
+
+
+async def test_policy_broadcast_result_zero_when_todos_already_exist(ledger):
+    conn, _, creator = ledger
+    add_target_sessions(conn)
+    conn.todos += [dict(session_id=s["id"], metadata={"entry_key": "memory-policy", "revision": 1})
+                   for s in conn.sessions]
+    entry, changed = await save_with_targets(conn, ["*"])
+    assert changed and entry["policy_broadcast"] == {"created_sessions": 0}
+    creator.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("targets", "expected"), [
+    ((), {"created_sessions": 0, "skipped_reason": "no_targets"}),
+    (("*",), {"created_sessions": 0, "skipped_reason": "no_targets"}),
+    ((["*"],), {"created_sessions": 0}),
+    ((["#119"],), {"created_sessions": 0}),
+    ((["없는세션"],), {"created_sessions": 0}),
+])
+async def test_policy_unchanged_resave_reports_without_rebroadcast(ledger, targets, expected):
+    conn, resolver, creator = ledger
+    add_target_sessions(conn)
+    await save_with_targets(conn, *targets)
+    before = (len(conn.todos), creator.await_count, resolver.call_count)
+    entry, changed = await save_with_targets(conn, *targets)
+    assert not changed and entry["revision"] == 1 and len(conn.events) == 1
+    assert entry["policy_broadcast"] == expected
+    assert (len(conn.todos), creator.await_count, resolver.call_count) == before
+
+
+@pytest.mark.parametrize("targets", [["*"], ["#119", "실매매엔진"]])
+async def test_policy_all_sessions_failing_is_broadcast_failed(ledger, targets):
+    conn, _, creator = ledger
+    add_target_sessions(conn)
+    creator.side_effect = RuntimeError("todo store unavailable")
+    entry, changed = await save_with_targets(conn, targets)
+    assert changed and len(conn.events) == 1 and creator.await_count >= 2
+    assert entry["policy_broadcast"] == {"created_sessions": 0, "skipped_reason": "broadcast_failed"}
+
+
+async def test_policy_partial_failure_reports_success_count(ledger, caplog):
+    conn, _, creator = ledger
+    ids = add_target_sessions(conn)
+    success = creator.side_effect
+
+    async def fail_engine(**kwargs):
+        if kwargs["session_id"] == ids["engine"]:
+            raise RuntimeError("one session unavailable")
+        return await success(**kwargs)
+
+    creator.side_effect = fail_engine
+    with caplog.at_level("WARNING", logger=handover_store.logger.name):
+        entry, _ = await save_with_targets(conn, ["*"])
+    assert entry["policy_broadcast"] == {"created_sessions": 3}
+    assert "failed=1 attempted=4" in warned(caplog, "policy_broadcast_session_failures")[0]
+
+
+async def test_policy_duplicate_skip_plus_failure_reports_broadcast_failed(ledger):
+    conn, _, creator = ledger
+    ids = add_target_sessions(conn)
+    conn.todos.append({
+        "session_id": ids["scalping"],
+        "metadata": {"source": "policy_broadcast", "entry_key": "memory-policy", "revision": 1},
+    })
+    creator.side_effect = RuntimeError("todo store unavailable")
+
+    entry, _ = await save_with_targets(conn, [ids["scalping"], ids["engine"]])
+
+    assert entry["policy_broadcast"] == {"created_sessions": 0, "skipped_reason": "broadcast_failed"}
+    assert creator.await_count == 1
+
+
+async def test_policy_target_success_plus_failure_reports_created_count(ledger, caplog):
+    conn, _, creator = ledger
+    ids = add_target_sessions(conn)
+    success = creator.side_effect
+
+    async def fail_engine(**kwargs):
+        if kwargs["session_id"] == ids["engine"]:
+            raise RuntimeError("todo store unavailable")
+        return await success(**kwargs)
+
+    creator.side_effect = fail_engine
+    with caplog.at_level("WARNING", logger=handover_store.logger.name):
+        entry, _ = await save_with_targets(conn, [ids["scalping"], ids["engine"]])
+
+    assert entry["policy_broadcast"] == {"created_sessions": 1}
+    assert "failed=1 attempted=2" in warned(caplog, "policy_broadcast_session_failures")[0]
+
+
+async def test_policy_two_target_duplicates_report_zero_without_failure(ledger):
+    conn, _, creator = ledger
+    ids = add_target_sessions(conn)
+    conn.todos += [
+        {"session_id": session_id,
+         "metadata": {"source": "policy_broadcast", "entry_key": "memory-policy", "revision": 1}}
+        for session_id in (ids["scalping"], ids["engine"])
+    ]
+
+    entry, _ = await save_with_targets(conn, [ids["scalping"], ids["engine"]])
+
+    assert entry["policy_broadcast"] == {"created_sessions": 0}
+    creator.assert_not_awaited()
 
 
 async def test_policy_targets_title_substring_only(ledger):
@@ -343,6 +497,7 @@ async def test_policy_targets_no_match_creates_nothing_and_warns(ledger, caplog)
         entry, changed = await handover_store.upsert_handover_entry(
             **dict(save_kwargs(conn), metadata={"policy_broadcast": True, "policy_targets": ["없는세션"]}))
     assert changed and len(conn.events) == 1  # 핸드오버 저장 자체는 성공
+    assert entry["policy_broadcast"] == {"created_sessions": 0}
     assert conn.todos == [] and creator.await_count == 0
     warnings = [r.getMessage() for r in caplog.records if "policy_broadcast_no_target_match" in r.getMessage()]
     assert len(warnings) == 1
@@ -354,10 +509,10 @@ async def test_policy_targets_malformed_never_widens_to_all_sessions(ledger, cap
     conn, _, creator = ledger
     add_target_sessions(conn)
     with caplog.at_level("WARNING", logger=handover_store.logger.name):
-        await handover_store.upsert_handover_entry(
-            **dict(save_kwargs(conn), metadata={"policy_broadcast": True, "policy_targets": malformed}))
+        entry, _ = await save_with_targets(conn, malformed)
     assert conn.todos == [] and creator.await_count == 0
-    assert any("policy_broadcast_no_target_match" in r.getMessage() for r in caplog.records)
+    assert entry["policy_broadcast"] == {"created_sessions": 0, "skipped_reason": "no_targets"}
+    assert warned(caplog, "policy_broadcast_no_targets")
 
 
 async def test_policy_targets_exclude_source_session(ledger):
@@ -421,12 +576,18 @@ async def test_broadcast_errors_preserve_handover_and_other_sessions(ledger, fai
     entry, changed = await handover_store.upsert_handover_entry(**kwargs)
     assert changed and entry["revision"] == 1 and len(conn.events) == 1
     assert len(conn.todos) == (1 if failure == "one_session" else 0)
+    assert entry["policy_broadcast"] == (
+        {"created_sessions": 1} if failure == "one_session"
+        else {"created_sessions": 0, "skipped_reason": "broadcast_failed"})
 
 
 @pytest.mark.parametrize("value", [False, "false", None, 1])
 async def test_normal_handover_does_not_broadcast(ledger, value):
     conn, resolver, creator = ledger
-    await handover_store.upsert_handover_entry(**dict(save_kwargs(conn), metadata={"policy_broadcast": value}))
+    kwargs = dict(save_kwargs(conn), metadata={"policy_broadcast": value})
+    for _ in range(2):  # 신규 저장과 내용 동일 재저장 모두
+        entry, _changed = await handover_store.upsert_handover_entry(**kwargs)
+        assert "policy_broadcast" not in entry
     resolver.assert_not_called()
     creator.assert_not_awaited()
 
