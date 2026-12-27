@@ -336,10 +336,12 @@ class EvaluationRequest:
     trace_id: str | None = None
     span_id: str | None = None
     correlation_id: str | None = None
+    # Separates otherwise identical decisions in the append-only ledger (unique input hash).
+    input_context: Sequence[str] = ()
 
 
 def _decision_input(request: EvaluationRequest, computed_patch_hash: str) -> dict[str, Any]:
-    return {
+    payload = {
         "tenant_id": request.tenant_id, "project": request.project,
         "workspace_kind": request.workspace_kind,
         "principal_session_id": request.principal_session_id,
@@ -351,6 +353,9 @@ def _decision_input(request: EvaluationRequest, computed_patch_hash: str) -> dic
         "policy_version": request.policy_version, "grant_id": request.grant_id,
         "grant_version": request.grant_version,
     }
+    if request.input_context:
+        payload["input_context"] = list(request.input_context)
+    return payload
 
 
 async def evaluate_and_persist(
@@ -387,7 +392,8 @@ async def evaluate_and_persist(
     result = derive_result(boundary, eligibility, grant_matched=grant_matched)
     if (error_policy_ids or error_kinds or entity_resolution_status != "resolved") and result == ApplicationResult.AUTO:
         result = ApplicationResult.APPROVAL_REQUIRED
-    decided_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    now = datetime.now(UTC)
+    decided_at = now.isoformat().replace("+00:00", "Z")
     epochs = {name: int((mutable_epochs or {}).get(name, 0)) for name in (
         "kill_switch_epoch", "deny_policy_epoch", "assignment_epoch",
         "grant_revocation_epoch", "ancestor_revocation_epoch",
@@ -462,7 +468,7 @@ async def evaluate_and_persist(
         epochs["grant_revocation_epoch"], epochs["ancestor_revocation_epoch"],
         request.target_version, request.trace_id, request.span_id, request.correlation_id,
         SIGNATURE_ALGORITHM, signing_key.key_id, signing_key.version,
-        envelope["signature"], decided_at,
+        envelope["signature"], now,
     )
     return envelope
 

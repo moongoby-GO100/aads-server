@@ -13,15 +13,19 @@ def _canonical_hash(value: Mapping[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-async def _item_or_hidden_audit(
-    conn: Any, *, tenant_id: str, item_id: str, actor: ActorScope, action: str
-) -> Any:
-    item = await conn.fetchrow(
+async def load_item(conn: Any, *, tenant_id: str, item_id: str) -> Any:
+    return await conn.fetchrow(
         """SELECT id::text,tenant_id::text,project,goal_id::text,milestone_id::text,
                   parent_id::text,type,status,version,acceptance_criteria,assignment_id::text
              FROM work_items WHERE id=$1::uuid AND tenant_id=$2::uuid""",
         item_id, tenant_id,
     )
+
+
+async def _item_or_hidden_audit(
+    conn: Any, *, tenant_id: str, item_id: str, actor: ActorScope, action: str
+) -> Any:
+    item = await load_item(conn, tenant_id=tenant_id, item_id=item_id)
     if item:
         return item
     # The second lookup is deliberately used only to produce a tenant-local audit.
@@ -94,10 +98,38 @@ async def compute_preconditions(
     assignment = await _local_assignment(
         conn, tenant_id=tenant_id, project=project, actor=actor, assignment_id=assignment_id,
     )
+    await lock_snapshot(conn, tenant_id=tenant_id, item_id=item_id)
+    snapshot, snapshot_hash = await compute_snapshot(
+        conn, tenant_id=tenant_id, item_id=item_id, item=item,
+        expected_parent_version=expected_parent_version,
+    )
+    version = await save_snapshot(
+        conn, tenant_id=tenant_id, item_id=item_id, item=item, snapshot=snapshot,
+        snapshot_hash=snapshot_hash, assignment_id=assignment["id"], computed_by=actor.session_id,
+        persist=persist,
+    )
+    return {
+        "preconditions": snapshot, "precondition_snapshot_hash": snapshot_hash,
+        "snapshot_version": version, "target_version": int(item["version"]),
+        "target_type": str(item["type"]), "tenant_id": tenant_id, "project": project,
+        "assignment_id": assignment["id"],
+        "principal_session_id": assignment["session_id"],
+    }
+
+
+async def lock_snapshot(conn: Any, *, tenant_id: str, item_id: str) -> None:
     await conn.execute(
         "SELECT pg_advisory_xact_lock(hashtextextended($1, 13))",
         f"{tenant_id}:{item_id}:preconditions",
     )
+
+
+async def compute_snapshot(
+    conn: Any, *, tenant_id: str, item_id: str, item: Any,
+    expected_parent_version: int | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Snapshot of the primary rows. Performs no authorization: callers must have done it."""
+    project = str(item["project"])
     parent = None
     if item["parent_id"]:
         parent = await conn.fetchrow(
@@ -191,7 +223,14 @@ async def compute_preconditions(
         "blocker_count": int(blockers["blockers"] or 0),
         "dependency_blocker_count": int(blockers["dependencies"] or 0),
     }
-    snapshot_hash = _canonical_hash(snapshot)
+    return snapshot, _canonical_hash(snapshot)
+
+
+async def save_snapshot(
+    conn: Any, *, tenant_id: str, item_id: str, item: Any, snapshot: Mapping[str, Any],
+    snapshot_hash: str, assignment_id: str, computed_by: str, persist: bool = True,
+) -> int:
+    project = str(item["project"])
     version = await conn.fetchval(
         """SELECT COALESCE(max(snapshot_version),0)+1 FROM goal_precondition_snapshots
             WHERE tenant_id=$1::uuid AND work_item_id=$2::uuid""",
@@ -212,16 +251,10 @@ async def compute_preconditions(
                      assignment_id,snapshot,snapshot_hash,evidence_snapshot_hash,computed_by)
                     VALUES($1::uuid,$2,$3::uuid,$4::uuid,$5,$6,$7::uuid,$8::jsonb,$9,$10,$11::uuid)""",
                 tenant_id, project, item["goal_id"], item_id, version, item["version"],
-                assignment["id"], json.dumps(snapshot), snapshot_hash,
-                evidence_hash, actor.session_id,
+                assignment_id, json.dumps(snapshot), snapshot_hash,
+                snapshot["evidence_snapshot_hash"], computed_by,
             )
-    return {
-        "preconditions": snapshot, "precondition_snapshot_hash": snapshot_hash,
-        "snapshot_version": int(version), "target_version": int(item["version"]),
-        "target_type": str(item["type"]), "tenant_id": tenant_id, "project": project,
-        "assignment_id": assignment["id"],
-        "principal_session_id": assignment["session_id"],
-    }
+    return int(version)
 
 
 async def create_policy_input(

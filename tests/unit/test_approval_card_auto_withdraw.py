@@ -529,6 +529,8 @@ def test_execution_rejects_approved_change_set_with_stale_base_version():
             return True
 
         async def execute(self, sql, *args):
+            if sql == "SELECT set_config('lock_timeout','5s',true)" and not args:
+                return
             assert "state='superseded'" in sql
             assert args == (CHANGE,)
 

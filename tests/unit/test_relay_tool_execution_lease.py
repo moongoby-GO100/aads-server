@@ -91,8 +91,10 @@ class FakeConn:
         raise AssertionError(f"unexpected fetchval: {sql}")
 
     async def execute(self, sql, *args):
+        if sql == "SELECT set_config('lock_timeout','5s',true)":
+            return "OK"
         self.writes.append(sql)
-        return "OK"
+        raise AssertionError(f"unexpected execute: {sql}")
 
 
 class FakePool:

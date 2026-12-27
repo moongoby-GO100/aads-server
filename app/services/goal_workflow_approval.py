@@ -5,6 +5,7 @@ selection and consumption deliberately happen in one locked statement path.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -23,12 +24,24 @@ from app.core.goal_work_hierarchy_policy import (
     workflow_approval_enabled,
 )
 from app.services.goal_policy_foundation import (
+    CANONICALIZATION_VERSION,
+    HASH_ALGORITHM,
     ApplicationResult,
+    EvaluationRequest,
     SigningKey,
+    evaluate_and_persist,
     validate_patch,
+    verify_envelope_signature,
     verify_immediately_before_execution,
 )
+from app.services.goal_policy_foundation import canonical_hash as policy_canonical_hash
 from app.services.goal_policy_foundation import patch_hash as canonical_patch_hash
+from app.services.goal_policy_preconditions import (
+    compute_snapshot,
+    load_item,
+    lock_snapshot,
+    save_snapshot,
+)
 from app.services.goal_progress import goal_progress_ratio
 from app.services.goal_work_hierarchy import ActorScope, _row_dict
 
@@ -277,6 +290,357 @@ def is_ceo_approval_actor(actor: ActorScope) -> bool:
     return actor.workspace_kind == "ceo_integrated" and actor.role_key.strip().lower() == "ceo"
 
 
+_ROUTE_APPROVAL_REASON = "route_approval"
+# Signed reason codes carrying what the ledger has no column for.
+_EVIDENCE_REASON = "approval_evidence:"
+_KILL_HISTORY_REASON = "kill_switch_history:"
+# 55P03 lock_not_available, 40P01 deadlock_detected.
+_LOCK_FAILURE_SQLSTATES = {"55P03", "40P01"}
+_SIGNING_KEY_MESSAGES = {
+    "policy_signing_key_missing": "판정 서명 키가 설정되지 않았습니다 (GOAL_POLICY_DECISION_SIGNING_SECRET)",
+    "policy_signing_key_too_short": "판정 서명 키가 32바이트 미만입니다 (GOAL_POLICY_DECISION_SIGNING_SECRET)",
+}
+
+
+def _decision_signing_secret() -> tuple[bytes, str | None]:
+    secret = os.getenv("GOAL_POLICY_DECISION_SIGNING_SECRET", "").encode()
+    if not secret:
+        return secret, "policy_signing_key_missing"
+    if len(secret) < 32:
+        return secret, "policy_signing_key_too_short"
+    return secret, None
+
+
+async def _approval_evidence(
+    conn: Any, *, tenant_id: str, row: Mapping[str, Any],
+) -> str | None:
+    """Evidence hash of a change set whose every route is approved, else None."""
+    items = await conn.fetch(
+        """SELECT r.id::text AS route_id,r.required_role,r.state,
+                  d.actor_session_id::text AS actor_session_id
+             FROM work_item_change_set_approval_routes r
+             LEFT JOIN work_item_change_set_approval_decisions d
+               ON d.tenant_id=r.tenant_id AND d.route_id=r.id AND d.decision='approved'
+            WHERE r.tenant_id=$1::uuid AND r.change_set_id=$2::uuid
+            ORDER BY r.id,d.actor_session_id""",
+        tenant_id, row["id"],
+    )
+    if not items or any(i["state"] != "approved" or not i["actor_session_id"] for i in items):
+        return None
+    if row["risk_tier"] == "A3" and "ceo" not in {i["required_role"] for i in items}:
+        return None
+    return policy_canonical_hash({
+        "change_set_id": str(row["id"]), "target_version": int(row["base_version"]),
+        "approvals": [[i["route_id"], i["required_role"], i["actor_session_id"]] for i in items],
+    })
+
+
+async def _active_policy(conn: Any, *, tenant_id: str, project: str) -> Any:
+    return await conn.fetchrow(
+        """SELECT id::text AS id,(extract(epoch FROM created_at)*1000000)::bigint AS epoch
+             FROM goal_approval_policy_versions
+            WHERE tenant_id=$1::uuid AND (project IS NULL OR project=$2)
+              AND mode IN ('canary','enabled')
+              AND (effective_at IS NULL OR effective_at <= transaction_timestamp())
+            ORDER BY effective_at DESC NULLS LAST,created_at DESC LIMIT 1""",
+        tenant_id, project,
+    )
+
+
+async def _route_approval_policy_id(conn: Any, *, tenant_id: str, session_id: str) -> str:
+    """audit_only anchor for the ledger FK when no policy is active; never enables AUTO."""
+    policy_hash = policy_canonical_hash({"kind": "route_approval_bridge", "tenant_id": tenant_id})
+    await conn.execute(
+        """INSERT INTO goal_approval_policy_versions
+             (tenant_id,project,policy,policy_hash,created_by,mode)
+           VALUES($1::uuid,'ROUTE_APPROVAL_POLICY',$2::jsonb,$3,$4::uuid,'audit_only')
+           ON CONFLICT (tenant_id,policy_hash) DO NOTHING""",
+        tenant_id, json.dumps({"kind": "route_approval_bridge"}), policy_hash, session_id,
+    )
+    return await conn.fetchval(
+        """SELECT id::text FROM goal_approval_policy_versions
+            WHERE tenant_id=$1::uuid AND policy_hash=$2""",
+        tenant_id, policy_hash,
+    )
+
+
+async def _execution_fences(
+    conn: Any, *, tenant_id: str, project: str, goal_id: str,
+) -> tuple[Any, dict[str, int]]:
+    # Deactivated rows stay in: an on/off cycle must not look like "never switched". Epochs
+    # rise per scope, so max() alone misses a toggle below another scope's maximum.
+    kill = await conn.fetchrow(
+        """SELECT COALESCE(max(epoch),0) AS epoch,COALESCE(bool_or(active),FALSE) AS active,
+                  count(*) AS history
+             FROM goal_kill_switches
+            WHERE tenant_id=$1::uuid AND project=$2 AND (goal_id IS NULL OR goal_id=$3::uuid)""",
+        tenant_id, project, goal_id,
+    )
+    policy = await _active_policy(conn, tenant_id=tenant_id, project=project)
+    return policy, {
+        "kill_switch_epoch": int(kill["epoch"]), "kill_switch_active": bool(kill["active"]),
+        "kill_switch_history": int(kill["history"]),
+        "deny_policy_epoch": int(policy["epoch"]) if policy else 0,
+    }
+
+
+async def _principal_assignment(
+    conn: Any, *, tenant_id: str, project: str, session_id: str, assignment_id: str | None = None,
+) -> Any:
+    return await conn.fetchrow(
+        """SELECT id::text AS id,assignment_epoch FROM project_role_assignments
+            WHERE tenant_id=$1::uuid AND project=$2 AND session_id=$3::uuid AND active
+              AND ($4::uuid IS NULL OR id=$4::uuid)
+            ORDER BY id LIMIT 1""",
+        tenant_id, project, session_id, assignment_id,
+    )
+
+
+async def _bind_tenant(conn: Any, tenant_id: str) -> None:
+    """The snapshot, ledger and fence tables are RLS-scoped; unscoped reads would hide rows."""
+    await conn.execute("SELECT set_config('app.current_tenant_id',$1,true)", tenant_id)
+
+
+def _route_context(reason_codes: Sequence[str] | None) -> list[str]:
+    """The evidence hash names the change set, so identical patches get distinct input hashes."""
+    return [code for code in reason_codes or [] if code.startswith(_EVIDENCE_REASON)]
+
+
+async def _candidate_decision(
+    conn: Any, *, tenant_id: str, row: Mapping[str, Any],
+    evidence_marker: str | None, snapshot_hash: str | None,
+) -> Any:
+    return await conn.fetchrow(
+        """SELECT d.* FROM goal_policy_decisions d
+            WHERE d.tenant_id=$1::uuid AND d.project=$2 AND d.target_id=$3::uuid
+              AND d.target_version=$4 AND d.patch_hash=$5
+              AND d.principal_session_id=$6::uuid
+              AND d.effective_application_result IN ('AUTO','APPROVAL_REQUIRED')
+            ORDER BY ($7=ANY(d.reason_codes)) DESC NULLS LAST,
+                     (d.precondition_snapshot_hash=$8) DESC NULLS LAST, d.decided_at DESC LIMIT 1""",
+        tenant_id, row["project"], row["target_id"], row["base_version"], row["patch_hash"],
+        row["requested_by"], evidence_marker, snapshot_hash,
+    )
+
+
+def _envelope_from_row(decision: Any) -> dict[str, Any]:
+    envelope = _row_dict(decision)
+    for name in (
+        "id", "tenant_id", "principal_session_id", "assignment_id", "target_id",
+        "policy_version", "matched_grant_id",
+    ):
+        if envelope.get(name) is not None:
+            envelope[name] = str(envelope[name])
+    envelope["decision_id"] = envelope.pop("id")
+    # Signed but not persisted; only grant-less decisions (None) can verify.
+    envelope.setdefault("remaining_uses", None)
+    decided_at = envelope.get("decided_at")
+    if hasattr(decided_at, "isoformat"):
+        envelope["decided_at"] = decided_at.isoformat().replace("+00:00", "Z")
+    elif str(decided_at).endswith("+00:00"):
+        envelope["decided_at"] = str(decided_at)[:-6] + "Z"
+    return envelope
+
+
+def _expected_decision_input(
+    tenant_id: str, row: Mapping[str, Any], envelope: Mapping[str, Any],
+) -> dict[str, Any]:
+    expected = {
+        "tenant_id": tenant_id, "project": row["project"],
+        "workspace_kind": envelope["workspace_kind"],
+        "principal_session_id": envelope["principal_session_id"],
+        "assignment_id": envelope["assignment_id"], "target_type": row["target_type"],
+        "target_id": str(row["target_id"]), "action": row["action"],
+        "base_version": row["base_version"], "patch_hash": row["patch_hash"],
+        "environment": row["environment"],
+        "risk_factors": list(row.get("risk_factors") or []),
+        "precondition_snapshot_hash": envelope["precondition_snapshot_hash"],
+        "policy_version": str(envelope["policy_version"]),
+        "grant_id": str(envelope["matched_grant_id"]) if envelope.get("matched_grant_id") else None,
+        "grant_version": envelope.get("grant_version"),
+    }
+    context = _route_context(envelope.get("reason_codes"))
+    if context:
+        expected["input_context"] = context
+    return expected
+
+
+def _decision_key(envelope: Mapping[str, Any], secret: bytes) -> SigningKey:
+    return SigningKey(str(envelope["signature_key_id"]), int(envelope["signature_key_version"]), secret)
+
+
+async def _current_snapshot_hash(conn: Any, *, tenant_id: str, item_id: str) -> str | None:
+    """Recompute from the primary rows; a stored snapshot row is never trusted."""
+    item = await load_item(conn, tenant_id=tenant_id, item_id=item_id)
+    if not item:
+        return None
+    try:
+        # No advisory lock: execution already holds the row locks (_lock_execution_inputs).
+        _, snapshot_hash = await compute_snapshot(conn, tenant_id=tenant_id, item_id=item_id, item=item)
+    except HTTPException:
+        return None
+    return snapshot_hash
+
+
+async def _issue_route_approval_decision(
+    conn: Any, *, tenant_id: str, row: Mapping[str, Any], actor: ActorScope,
+) -> None:
+    """Append the signed ledger row the executor requires; never undoes the approval."""
+    if row.get("target_type") not in {"epic", "story", "task"}:
+        return
+    log = structlog.get_logger(__name__)
+    change_set_id = str(row["id"])
+    secret, problem = _decision_signing_secret()
+    if problem:
+        log.warning("changeset_policy_decision_not_issued", change_set_id=change_set_id, reason=problem)
+        return
+    try:
+        signing_key = SigningKey(
+            os.getenv("GOAL_POLICY_DECISION_SIGNING_KEY_ID") or "live-trading-gate",
+            int(os.getenv("GOAL_POLICY_DECISION_SIGNING_KEY_VERSION") or 1), secret,
+        )
+    except ValueError:
+        log.warning("changeset_policy_decision_not_issued", change_set_id=change_set_id,
+                    reason="policy_signing_key_version_invalid")
+        return
+    try:
+        async with conn.transaction():  # savepoint
+            await _append_route_decision(
+                conn, tenant_id=tenant_id, row=row, actor=actor, signing_key=signing_key,
+            )
+    except Exception:
+        log.warning("changeset_policy_decision_not_issued", change_set_id=change_set_id,
+                    reason="issue_failed", exc_info=True)
+
+
+async def _append_route_decision(
+    conn: Any, *, tenant_id: str, row: Mapping[str, Any], actor: ActorScope,
+    signing_key: SigningKey,
+) -> None:
+    change_set_id, project = str(row["id"]), str(row["project"])
+    await _bind_tenant(conn, tenant_id)
+    evidence_hash = await _approval_evidence(conn, tenant_id=tenant_id, row=row)
+    if not evidence_hash:
+        return
+    item_id = str(row["target_id"])
+    item = await load_item(conn, tenant_id=tenant_id, item_id=item_id)
+    if not item or int(item["version"]) != int(row["base_version"]):
+        return
+    requester = str(row["requested_by"])
+    assignment = await _principal_assignment(conn, tenant_id=tenant_id, project=project, session_id=requester)
+    if not assignment:
+        structlog.get_logger(__name__).warning(
+            "changeset_policy_decision_not_issued", change_set_id=change_set_id,
+            reason="requester_assignment_missing",
+        )
+        await append_event(
+            conn, tenant_id=tenant_id, project=project, aggregate_type="change_set",
+            aggregate_id=change_set_id, event_type="change_set_decision_not_issued", actor=actor,
+            payload={"reason": "requester_assignment_missing"},
+            correlation_id=str(uuid4()),
+        )
+        return
+
+    await lock_snapshot(conn, tenant_id=tenant_id, item_id=item_id)
+    snapshot, snapshot_hash = await compute_snapshot(conn, tenant_id=tenant_id, item_id=item_id, item=item)
+    await save_snapshot(
+        conn, tenant_id=tenant_id, item_id=item_id, item=item, snapshot=snapshot,
+        snapshot_hash=snapshot_hash, assignment_id=assignment["id"], computed_by=actor.session_id,
+    )
+    policy, fences = await _execution_fences(
+        conn, tenant_id=tenant_id, project=project, goal_id=item["goal_id"],
+    )
+    policy_version = policy["id"] if policy else await _route_approval_policy_id(
+        conn, tenant_id=tenant_id, session_id=actor.session_id,
+    )
+    reasons = [
+        _ROUTE_APPROVAL_REASON, _EVIDENCE_REASON + evidence_hash,
+        f"{_KILL_HISTORY_REASON}{fences['kill_switch_history']}",
+    ]
+    patch = row["patch"] if not isinstance(row["patch"], str) else json.loads(row["patch"])
+    envelope = await evaluate_and_persist(
+        conn,
+        EvaluationRequest(
+            tenant_id=str(row["tenant_id"]), project=project,
+            workspace_kind="project",
+            principal_session_id=requester, assignment_id=assignment["id"],
+            target_type=row["target_type"], target_id=item_id, action=row["action"],
+            base_version=int(row["base_version"]), patch=patch, environment=row["environment"],
+            risk_factors=list(row.get("risk_factors") or []), policy_version=policy_version,
+            precondition_snapshot_hash=snapshot_hash, target_version=int(row["base_version"]),
+            risk_tier=row["risk_tier"],
+            approval_route="CEO_APPROVAL" if row["risk_tier"] == "A3" else "PROJECT_APPROVAL",
+            automation_eligibility="MANDATORY_HUMAN",
+            input_context=tuple(_route_context(reasons)),
+        ),
+        signing_key=signing_key, original_engine_result="ALLOW",
+        reason_codes=reasons,
+        mutable_epochs={
+            "kill_switch_epoch": fences["kill_switch_epoch"],
+            "deny_policy_epoch": fences["deny_policy_epoch"],
+            "assignment_epoch": int(assignment["assignment_epoch"]),
+        },
+    )
+    await append_event(
+        conn, tenant_id=tenant_id, project=project, aggregate_type="change_set",
+        aggregate_id=change_set_id, event_type="change_set_decision_issued", actor=actor,
+        payload={"decision_id": envelope["decision_id"], "patch_hash": row["patch_hash"]},
+        correlation_id=str(uuid4()),
+    )
+
+
+async def _verify_route_approval_decision(
+    conn: Any, envelope: Mapping[str, Any], *, signing_key: SigningKey,
+    expected_input: Mapping[str, Any], row: Mapping[str, Any], evidence_hash: str | None,
+    snapshot_hash: str | None, goal_id: str,
+) -> str | None:
+    """Failure code, or None. AUTO-only gates do not apply to a route-approved change set."""
+    if envelope.get("canonicalization_version") != CANONICALIZATION_VERSION:
+        return "unsupported_canonicalization_version"
+    if envelope.get("hash_algorithm") != HASH_ALGORITHM or not verify_envelope_signature(envelope, signing_key):
+        return "invalid_decision_signature"
+    if (envelope.get("effective_application_result") != ApplicationResult.APPROVAL_REQUIRED
+            or envelope.get("automation_eligibility") != "MANDATORY_HUMAN"):
+        return "decision_not_approval"
+    if envelope.get("original_engine_result") != "ALLOW" or envelope.get("boundary_decision") != "ALLOW":
+        return "engine_denied"
+    if policy_canonical_hash(expected_input) != envelope.get("decision_input_hash"):
+        return "decision_input_mismatch"
+    if any(envelope.get(name) != expected_input.get(name) for name in (
+        "tenant_id", "project", "principal_session_id", "assignment_id",
+        "target_type", "target_id", "action", "base_version", "environment",
+    )) or envelope.get("risk_tier") != row["risk_tier"] or envelope.get("patch_hash") != row["patch_hash"] \
+            or envelope.get("target_version") != row["base_version"]:
+        return "decision_identity_mismatch"
+    if not evidence_hash:
+        return "approval_evidence_invalid"
+    reasons = envelope.get("reason_codes") or []
+    if _EVIDENCE_REASON + evidence_hash not in reasons:
+        return "stale_approval_evidence"
+    if not snapshot_hash or envelope.get("precondition_snapshot_hash") != snapshot_hash:
+        return "stale_precondition_snapshot_hash"
+    tenant_id, project = expected_input["tenant_id"], expected_input["project"]
+    if not envelope.get("assignment_id"):
+        return "stale_assignment"
+    assignment = await _principal_assignment(
+        conn, tenant_id=tenant_id, project=project,
+        session_id=envelope["principal_session_id"], assignment_id=envelope["assignment_id"],
+    )
+    if not assignment:
+        return "stale_assignment"
+    if int(assignment["assignment_epoch"]) != envelope.get("assignment_epoch"):
+        return "stale_assignment_epoch"
+    _, fences = await _execution_fences(conn, tenant_id=tenant_id, project=project, goal_id=goal_id)
+    if fences["kill_switch_active"]:
+        return "kill_switch_active"
+    if (fences["kill_switch_epoch"] != envelope.get("kill_switch_epoch")
+            or f"{_KILL_HISTORY_REASON}{fences['kill_switch_history']}" not in reasons):
+        return "stale_kill_switch_epoch"
+    if fences["deny_policy_epoch"] != envelope.get("deny_policy_epoch"):
+        return "stale_deny_policy_epoch"
+    return None
+
+
 async def decide_change_set(
     conn: Any, *, tenant_id: str, change_set_id: str, actor: ActorScope,
     approve: bool, reason: str, bulk: bool = False,
@@ -432,6 +796,8 @@ async def decide_change_set(
         payload={"reason": reason, "route": required_role, "aggregate_state": aggregate_state},
         correlation_id=str(uuid4()),
     )
+    if aggregate_state == "approved":
+        await _issue_route_approval_decision(conn, tenant_id=tenant_id, row=updated, actor=actor)
     return _row_dict(updated)
 
 
@@ -586,6 +952,73 @@ async def _apply_internal_patch(
         raise _error(409, "target_version_changed")
 
 
+async def _lock_execution_inputs(conn: Any, *, tenant_id: str, row: Mapping[str, Any]) -> None:
+    """Lock every row the revalidation reads, in one fixed order, until commit.
+
+    The caller has set the transaction's lock_timeout and then locked the change set and the target
+    work item FOR UPDATE. The latter blocks FK inserts of evidence, dependencies and review
+    requirements; FOR UPDATE on requirements blocks review decisions.
+    """
+    target_id = str(row["target_id"])
+    if row["target_parent_id"]:
+        await conn.fetch(
+            "SELECT id FROM work_items WHERE id=$1::uuid AND tenant_id=$2::uuid ORDER BY id FOR SHARE",
+            row["target_parent_id"], tenant_id,
+        )
+    else:
+        await conn.fetch(
+            "SELECT id FROM milestones WHERE id=$1::uuid AND tenant_id=$2::uuid ORDER BY id FOR SHARE",
+            row["target_milestone_id"], tenant_id,
+        )
+    await conn.fetch(
+        """SELECT id FROM work_item_dependencies
+            WHERE tenant_id=$1::uuid AND work_item_id=$2::uuid ORDER BY id FOR SHARE""",
+        tenant_id, target_id,
+    )
+    await conn.fetch(
+        """SELECT id FROM work_items
+            WHERE tenant_id=$1::uuid AND id IN (
+                  SELECT depends_on_id FROM work_item_dependencies
+                   WHERE tenant_id=$1::uuid AND work_item_id=$2::uuid)
+            ORDER BY id FOR SHARE""",
+        tenant_id, target_id,
+    )
+    await conn.fetch(
+        """SELECT id FROM work_item_evidence
+            WHERE tenant_id=$1::uuid AND work_item_id=$2::uuid ORDER BY id FOR SHARE""",
+        tenant_id, target_id,
+    )
+    await conn.fetch(
+        """SELECT id FROM work_item_review_requirements
+            WHERE tenant_id=$1::uuid AND work_item_id=$2::uuid ORDER BY id FOR UPDATE""",
+        tenant_id, target_id,
+    )
+    # The requester assignment named by this change set's signed decision.
+    await conn.fetch(
+        """SELECT id FROM project_role_assignments
+            WHERE tenant_id=$1::uuid AND id IN (
+                  SELECT assignment_id FROM goal_policy_decisions
+                   WHERE tenant_id=$1::uuid AND project=$2 AND target_id=$3::uuid
+                     AND target_version=$4 AND patch_hash=$5 AND principal_session_id=$6::uuid)
+            ORDER BY id FOR SHARE""",
+        tenant_id, row["project"], target_id, row["base_version"], row["patch_hash"], row["requested_by"],
+    )
+
+
+def _report_lock_failures(func: Any) -> Any:
+    @functools.wraps(func)
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return await func(*args, **kwargs)
+        except Exception as exc:
+            if getattr(exc, "sqlstate", None) not in _LOCK_FAILURE_SQLSTATES:
+                raise
+            # The database aborted the caller's transaction, so nothing is applied.
+            raise _error(409, "execution_lock_unavailable") from exc
+    return wrapper
+
+
+@_report_lock_failures
 async def execute_change_set(
     conn: Any, *, tenant_id: str, change_set_id: str, execution_key: str,
     owner_instance: str, owner_epoch: int, actor: ActorScope,
@@ -594,10 +1027,13 @@ async def execute_change_set(
     """Validate immutable approval and enqueue one execution outbox event.
 
     execution_id 가 있으면 lease 검사를 그 실행 행(chat_turn_executions.id)에 묶는다.
+    킬 스위치는 패치 직전에 한 번 읽는다. 그 뒤에 켜진 정지는 이 실행 다음 순서다.
     """
     _require_enabled()
+    await conn.execute("SELECT set_config('lock_timeout','5s',true)")
     row = await conn.fetchrow(
-        """SELECT c.*,w.version AS current_target_version,w.project AS target_project,w.goal_id AS target_goal_id
+        """SELECT c.*,w.version AS current_target_version,w.project AS target_project,w.goal_id AS target_goal_id,
+                  w.parent_id::text AS target_parent_id,w.milestone_id::text AS target_milestone_id
            FROM work_item_change_sets c JOIN work_items w ON w.id=c.target_id
             AND w.tenant_id=c.tenant_id
            WHERE c.id=$1::uuid AND c.tenant_id=$2::uuid FOR UPDATE OF c,w""",
@@ -636,54 +1072,20 @@ async def execute_change_set(
             payload={"stored_patch_hash": row["patch_hash"]}, correlation_id=str(uuid4()),
         )
         raise _error(409, "patch_hash_mismatch")
-    decision = await conn.fetchrow(
-        """SELECT d.* FROM goal_policy_decisions d
-            WHERE d.tenant_id=$1::uuid AND d.project=$2 AND d.target_id=$3::uuid
-              AND d.target_version=$4 AND d.patch_hash=$5
-              AND d.principal_session_id=$6::uuid
-              AND d.effective_application_result IN ('AUTO','APPROVAL_REQUIRED')
-            ORDER BY d.decided_at DESC LIMIT 1""",
-        tenant_id, row["project"], row["target_id"], row["base_version"], row["patch_hash"],
-        row["requested_by"],
+    secret, key_problem = _decision_signing_secret()
+    if key_problem:
+        raise _error(503, key_problem, _SIGNING_KEY_MESSAGES[key_problem])
+    await _bind_tenant(conn, tenant_id)
+    await _lock_execution_inputs(conn, tenant_id=tenant_id, row=row)
+    evidence_hash = await _approval_evidence(conn, tenant_id=tenant_id, row=row)
+    snapshot_hash = await _current_snapshot_hash(conn, tenant_id=tenant_id, item_id=str(row["target_id"]))
+    decision = await _candidate_decision(
+        conn, tenant_id=tenant_id, row=row,
+        evidence_marker=_EVIDENCE_REASON + evidence_hash if evidence_hash else None,
+        snapshot_hash=snapshot_hash,
     )
-    secret = os.getenv("GOAL_POLICY_DECISION_SIGNING_SECRET", "").encode()
-    if not decision or len(secret) < 32:
+    if not decision:
         raise _error(409, "policy_decision_unverifiable")
-    envelope = _row_dict(decision)
-    for name in (
-        "id", "tenant_id", "principal_session_id", "assignment_id", "target_id",
-        "policy_version", "matched_grant_id",
-    ):
-        if envelope.get(name) is not None:
-            envelope[name] = str(envelope[name])
-    envelope["decision_id"] = envelope.pop("id")
-    decided_at = envelope.get("decided_at")
-    if hasattr(decided_at, "isoformat"):
-        envelope["decided_at"] = decided_at.isoformat().replace("+00:00", "Z")
-    elif str(decided_at).endswith("+00:00"):
-        envelope["decided_at"] = str(decided_at)[:-6] + "Z"
-    expected_input = {
-        "tenant_id": tenant_id, "project": row["project"],
-        "workspace_kind": envelope["workspace_kind"],
-        "principal_session_id": envelope["principal_session_id"],
-        "assignment_id": envelope["assignment_id"], "target_type": row["target_type"],
-        "target_id": str(row["target_id"]), "action": row["action"],
-        "base_version": row["base_version"], "patch_hash": row["patch_hash"],
-        "environment": row["environment"],
-        "risk_factors": list(row.get("risk_factors") or []),
-        "precondition_snapshot_hash": envelope["precondition_snapshot_hash"],
-        "policy_version": str(envelope["policy_version"]),
-        "grant_id": str(envelope["matched_grant_id"]) if envelope.get("matched_grant_id") else None,
-        "grant_version": envelope.get("grant_version"),
-    }
-    verified, failure = await verify_immediately_before_execution(
-        conn, envelope,
-        signing_key=SigningKey(str(envelope["signature_key_id"]), int(envelope["signature_key_version"]), secret),
-        expected_input=expected_input,
-        accepted_results=(ApplicationResult.AUTO, ApplicationResult.APPROVAL_REQUIRED),
-    )
-    if not verified:
-        raise _error(409, failure or "policy_revalidation_failed")
     reservation = await conn.fetchrow(
         """SELECT g.status,g.project,g.goal_id::text,
                   clock_timestamp() BETWEEN g.valid_from AND g.expires_at AS valid_now
@@ -699,6 +1101,22 @@ async def execute_change_set(
                         or str(reservation["project"]).upper() != str(row["target_project"]).upper()
                         or str(reservation["goal_id"]) != str(row["target_goal_id"])):
         raise _error(409, "grant_revalidation_failed")
+    envelope = _envelope_from_row(decision)
+    expected_input = _expected_decision_input(tenant_id, row, envelope)
+    signing_key = _decision_key(envelope, secret)
+    if _ROUTE_APPROVAL_REASON in (envelope.get("reason_codes") or []):
+        failure = await _verify_route_approval_decision(
+            conn, envelope, signing_key=signing_key, expected_input=expected_input, row=row,
+            evidence_hash=evidence_hash, snapshot_hash=snapshot_hash, goal_id=str(row["target_goal_id"]),
+        )
+        verified = failure is None
+    else:
+        verified, failure = await verify_immediately_before_execution(
+            conn, envelope, signing_key=signing_key, expected_input=expected_input,
+            accepted_results=(ApplicationResult.AUTO, ApplicationResult.APPROVAL_REQUIRED),
+        )
+    if not verified:
+        raise _error(409, failure or "policy_revalidation_failed")
     correlation_id = str(uuid4())
     await _apply_internal_patch(conn, tenant_id=tenant_id, row=row, patch=patch)
     await conn.execute(

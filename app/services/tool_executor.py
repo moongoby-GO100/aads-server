@@ -5919,6 +5919,18 @@ class ToolExecutor:
         from app.services.goal_workflow_approval import execute_change_set
 
         messages = {
+            "policy_decision_unverifiable": "서명된 정책 판정 행이 없어 실행할 수 없습니다. 변경안을 새로 만들어 승인받아야 합니다",
+            "policy_signing_key_missing": "판정 서명 키가 설정되지 않았습니다 (GOAL_POLICY_DECISION_SIGNING_SECRET)",
+            "policy_signing_key_too_short": "판정 서명 키가 32바이트 미만입니다 (GOAL_POLICY_DECISION_SIGNING_SECRET)",
+            "invalid_decision_signature": "정책 판정의 서명 검증에 실패했습니다",
+            "stale_approval_evidence": "승인 기록이 판정 발급 때와 다릅니다. 변경안을 새로 만들어 승인받아야 합니다",
+            "stale_precondition_snapshot_hash": "승인 뒤 상위 업무·의존성·증거·검토 상태가 바뀌었습니다. 변경안을 새로 만들어 승인받아야 합니다",
+            "stale_assignment": "요청자의 배정이 해제되었습니다. 배정 확인 후 변경안을 새로 만들어 승인받아야 합니다",
+            "stale_assignment_epoch": "요청자의 배정이 승인 뒤 바뀌었습니다. 변경안을 새로 만들어 승인받아야 합니다",
+            "kill_switch_active": "킬 스위치가 켜져 있어 실행할 수 없습니다",
+            "execution_lock_unavailable": "다른 작업이 관련 행을 잠그고 있어 실행하지 못했습니다 (변경 없음). 잠시 뒤 다시 실행하세요",
+            "stale_kill_switch_epoch": "승인 뒤 킬 스위치가 조작되었습니다. 변경안을 새로 만들어 승인받아야 합니다",
+            "stale_deny_policy_epoch": "승인 뒤 승인 정책이 바뀌었습니다. 변경안을 새로 만들어 승인받아야 합니다",
             "execute_session_required": "실행 세션을 확인할 수 없어 처리할 수 없다",
             "change_set_id_required": "change_set_id 가 필요하다",
             "invalid_change_set_id": "change_set_id 형식이 올바르지 않다 (UUID 여야 한다)",
@@ -5933,7 +5945,11 @@ class ToolExecutor:
         }
 
         def _fail(code: str, **extra: Any) -> Dict[str, Any]:
-            return {"error": code, "message": messages.get(code, code), **extra}
+            fallback = (
+                "승인 뒤 조건이 바뀌었습니다. 변경안을 새로 만들어 승인받아야 합니다"
+                if code.startswith("stale_") else code
+            )
+            return {"error": code, "message": messages.get(code, fallback), **extra}
 
         change_set_id = str(inp.get("change_set_id") or "").strip()
         # 세션은 contextvar 로 바인딩된 것만 인정한다 (work_item_review 와 같은 규칙).
