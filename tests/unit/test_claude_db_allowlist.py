@@ -362,7 +362,7 @@ def _full_row(model, executable):
     }
 
 
-async def _run_sync(conn, monkeypatch, rows, current, initial_table=None):
+async def _run_sync(conn, monkeypatch, rows, current, initial_table=None, runs=()):
     table = {k: dict(v) for k, v in initial_table.items()} if initial_table is not None else None
 
     async def fetch(sql, *a):
@@ -414,7 +414,9 @@ async def _run_sync(conn, monkeypatch, rows, current, initial_table=None):
 
     conn.execute = AsyncMock(side_effect=execute_side_effect)
     monkeypatch.setattr(registry, "build_registry_snapshots", lambda k: ([], []))
-    monkeypatch.setattr(registry, "discover_provider_model_rows", AsyncMock(return_value=([], [])))
+    monkeypatch.setattr(
+        registry, "discover_provider_model_rows", AsyncMock(return_value=([], [dict(r) for r in runs])),
+    )
     monkeypatch.setattr(registry, "_merge_model_rows", lambda *a, **k: rows)
     monkeypatch.setattr(registry, "apply_activation_probes", AsyncMock(return_value={}))
     monkeypatch.setattr(registry.cli_model_autoreg, "apply_verified_codex", lambda *a, **k: None)
@@ -537,6 +539,37 @@ async def test_sync_guard_lookup_failure_spares_all_anthropic_from_retirement(sy
     assert final_db[("anthropic", "claude-non-exec")].get("retired") is not True
     assert final_db[("anthropic", "claude-exec")].get("retired") is not True
     assert final_db[("openai", "gpt-old")].get("retired") is True
+
+
+_AUTO_DISCOVERY_GUARD = (
+    "AND NOT ($6::boolean AND provider = 'anthropic' "
+    "AND discovery_source IN ('anthropic_api', 'anthropic_oauth_api', 'anthropic_docs'))"
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runs", [
+    [{"provider": "anthropic", "status": "skipped", "error": "missing_key"}],
+    [{"provider": "anthropic", "status": "failed", "error": "ReadTimeout"}],
+    [],
+    [{"provider": "codex", "status": "ok"}],
+])
+async def test_sync_without_anthropic_discovery_spares_auto_discovered_rows(sync_env, monkeypatch, runs):
+    # 수동 행이 살아 있어 zero 가드는 꺼지는 상황 — $6 만이 claude-opus-5-6 을 지킨다.
+    rows = [_full_row("claude-opus-5-5", True)]
+    _, retire = await _run_sync(sync_env, monkeypatch, rows, ["claude-opus-5-5", "claude-opus-5-6"], runs=runs)
+    assert retire[0][4] is False
+    assert retire[0][6] is True
+    assert _AUTO_DISCOVERY_GUARD in " ".join(retire[0][0].split())
+
+
+@pytest.mark.asyncio
+async def test_sync_with_anthropic_discovery_retires_unlisted_rows_normally(sync_env, monkeypatch):
+    rows = [_full_row("claude-opus-5-5", True)]
+    _, retire = await _run_sync(
+        sync_env, monkeypatch, rows, ["claude-opus-5-5"], runs=[{"provider": "anthropic", "status": "ok"}],
+    )
+    assert retire[0][6] is False
 
 
 def _sh(tmp_path, snapshot_file, db_body, model, preseed=None):

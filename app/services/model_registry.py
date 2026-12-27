@@ -4022,6 +4022,10 @@ async def _sync_model_registry_locked(*, triggered_by: str = "system", reason: s
     preserve_agy_cli_rows = not any(
         run.get("provider") == "antigravity" and run.get("status") == "ok" for run in discovery_runs
     )
+    # anthropic 목록을 못 받은 회차(키 rate_limited 등)는 "목록에 없음"이 은퇴 근거가 아니다. 템플릿 UPSERT 는 유지한다.
+    preserve_anthropic_discovery_rows = not any(
+        run.get("provider") == "anthropic" and run.get("status") == "ok" for run in discovery_runs
+    )
     review_required_providers = sorted(
         {
             row["provider"]
@@ -4199,12 +4203,15 @@ async def _sync_model_registry_locked(*, triggered_by: str = "system", reason: s
                       AND NOT ($2::boolean AND provider = 'codex')
                       AND NOT ($5::boolean AND provider = 'antigravity')
                       AND NOT ($4::boolean AND provider = 'anthropic' AND ($3::boolean OR is_executable = TRUE))
+                      AND NOT ($6::boolean AND provider = 'anthropic'
+                               AND discovery_source IN ('anthropic_api', 'anthropic_oauth_api', 'anthropic_docs'))
                     """,
                     sync_token,
                     preserve_codex_cli_rows,
                     lookup_failed,
                     guard_anthropic,
                     preserve_agy_cli_rows,
+                    preserve_anthropic_discovery_rows,
                 )
 
                 await append_key_audit_log(

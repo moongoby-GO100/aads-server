@@ -733,6 +733,12 @@ def test_call_stream_slot1_off_relay_failure_never_reaches_sdk(monkeypatch):
         calls.append(("sdk", None))
         yield {"type": "delta", "content": "must not run"}
 
+    # 동급 폴백이 실제 Codex Relay·LiteLLM 을 부르면 relay 없는 서버에서 30회 재시도로 시간 초과한다.
+    async def failing_fallback(*a, **k):
+        yield {"type": "error", "content": "fallback stub"}
+
+    monkeypatch.setattr(model_selector, "_stream_codex_relay", failing_fallback)
+    monkeypatch.setattr(model_selector, "_stream_litellm", failing_fallback)
     monkeypatch.setattr(model_selector, "_get_db_key", no_db_key)
     monkeypatch.setattr(model_selector, "get_available_model_ids", available_models)
     monkeypatch.setattr(model_selector, "_get_registered_model_row", no_registry_row)
