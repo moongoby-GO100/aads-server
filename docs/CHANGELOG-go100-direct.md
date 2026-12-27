@@ -2182,7 +2182,7 @@ async de
 - finalize: pending
 
 ## [2026-05-16 08:02:41 KST] [GO100] backend/app/services/go100/scheduled_order_executor.py
-- Chat-Direct 수정: run_remote_command: psql "postgresql://kis_admin:KisAuto2026Secure@localhost:5432/kisautotrade" -t -
+- Chat-Direct 수정: run_remote_command: psql "postgresql://kis_admin:<redacted:KIS_DB_PASSWORD>@localhost:5432/kisautotrade" -t -
 - finalize: pending
 
 ## [2026-05-16 08:02:47 KST] [GO100] backend/app/routers/go100/ai_router.py
@@ -22314,7 +22314,7 @@ def
 - finalize: pending
 
 ## [2026-08-20 07:27:46 KST] [GO100] backend/scripts/go100_probe119_sizing_20260820.py
-- Chat-Direct 수정: run_remote_command: PGPASSWORD=KisAuto2026Secure psql -h localhost -U kis_admin -d kisautotrade -t -
+- Chat-Direct 수정: run_remote_command: PGPASSWORD=<redacted:KIS_DB_PASSWORD> psql -h localhost -U kis_admin -d kisautotrade -t -
 - finalize: pending
 
 ## [2026-08-20 07:28:20 KST] [GO100] backend/scripts/go100_probe119_sizing_20260820.py

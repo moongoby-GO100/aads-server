@@ -1,9 +1,9 @@
 # 2026-04-21 인증 401 자동처리 + Postgres ENV 정리 보고
 
 ## 배경
-어제 DB 비밀번호 `aads_dev_local` → `aads2026secure` 변경 작업 후 잔존 이슈 두 가지:
+어제 DB 비밀번호 `<redacted:AADS_DB_PASSWORD_OLD>` → `<redacted:AADS_DB_PASSWORD>` 변경 작업 후 잔존 이슈 두 가지:
 1. 프론트에서 401 발생 시 채팅창이 먹통처럼 보이는 문제
-2. aads-postgres 컨테이너 env(`POSTGRES_PASSWORD=aads_dev_local`)가 실제 DB 해시(`aads2026secure`)와 불일치
+2. aads-postgres 컨테이너 env(`POSTGRES_PASSWORD=<redacted:AADS_DB_PASSWORD_OLD>`)가 실제 DB 해시(`<redacted:AADS_DB_PASSWORD>`)와 불일치
 
 ## 조치 1 — 프론트엔드 401 자동 처리
 **대시보드 커밋**: `a52e27a` (main)
@@ -22,7 +22,7 @@
 - `_COST_MAP`에 `claude-opus-46` 추가 ($5/$25)
 - `_OVERRIDE_TO_ALIAS`: `claude-opus-4-6` → `claude-opus-46` (기존엔 4.7로 업그레이드되던 버그)
 
-### DB 폴백 문자열 통일 (`aads_dev_local` → `aads2026secure`)
+### DB 폴백 문자열 통일 (`<redacted:AADS_DB_PASSWORD_OLD>` → `<redacted:AADS_DB_PASSWORD>`)
 - `app/api/{briefing,debate_logs,lessons,ops,strategy}.py`
 - `app/services/{chat_tools,cross_validator,health_checker}.py`
 - `app/main.py`, `conversations_standalone.py`, `scripts/migrate_handover.py`
@@ -31,7 +31,7 @@
 - `GEMINI_API_KEY_2` 환경변수 추가 (2계정 로드밸런싱)
 
 ## 조치 3 — Postgres 컨테이너 재생성 (PGDATA 볼륨 유지)
-- compose env가 이미 `aads2026secure`로 정렬되어 있어 컨테이너만 재생성
+- compose env가 이미 `<redacted:AADS_DB_PASSWORD>`로 정렬되어 있어 컨테이너만 재생성
 - 볼륨 유지 → PGDATA 보존, `POSTGRES_PASSWORD`는 초기화 시에만 사용되므로 안전
 - 재생성 후 health-check / 로그인 API / 채팅 API 200 OK 검증 완료
 
