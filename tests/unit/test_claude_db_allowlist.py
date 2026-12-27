@@ -572,6 +572,30 @@ async def test_sync_with_anthropic_discovery_retires_unlisted_rows_normally(sync
     assert retire[0][6] is False
 
 
+@pytest.mark.asyncio
+async def test_sync_docs_fallback_only_spares_oauth_discovered_rows(sync_env, monkeypatch):
+    # 공식 문서 폴백만 성공: 문서에 없는 OAuth 발견 모델(claude-oauth-only-1)은 실 API 목록이 아니므로 은퇴 금지.
+    rows = [_full_row("claude-opus-5-5", True)]
+    _, retire = await _run_sync(
+        sync_env, monkeypatch, rows, ["claude-opus-5-5", "claude-oauth-only-1"],
+        runs=[{"provider": "anthropic", "status": "ok", "discovery_source": "anthropic_docs"}],
+    )
+    assert retire[0][6] is True
+    assert _AUTO_DISCOVERY_GUARD in " ".join(retire[0][0].split())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["anthropic_oauth_api", "anthropic_api"])
+async def test_sync_real_api_discovery_allows_unlisted_retirement(sync_env, monkeypatch, source):
+    # 실 API 목록 조회가 성공한 회차는 목록에 없는 자동발견 행을 정상 은퇴시킨다.
+    rows = [_full_row("claude-opus-5-5", True)]
+    _, retire = await _run_sync(
+        sync_env, monkeypatch, rows, ["claude-opus-5-5", "claude-oauth-only-1"],
+        runs=[{"provider": "anthropic", "status": "ok", "discovery_source": source}],
+    )
+    assert retire[0][6] is False
+
+
 def _sh(tmp_path, snapshot_file, db_body, model, preseed=None):
     """Run the REAL shell functions with db_exec redefined; returns (rc_refresh, authorize_rc, out, file)."""
     import subprocess

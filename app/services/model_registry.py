@@ -4023,8 +4023,12 @@ async def _sync_model_registry_locked(*, triggered_by: str = "system", reason: s
         run.get("provider") == "antigravity" and run.get("status") == "ok" for run in discovery_runs
     )
     # anthropic 목록을 못 받은 회차(키 rate_limited 등)는 "목록에 없음"이 은퇴 근거가 아니다. 템플릿 UPSERT 는 유지한다.
+    # 공식 문서 폴백(anthropic_docs) 단독 성공은 실 API 목록 조회가 아니므로 은퇴 근거로 치지 않는다(문서 미등재 신규·OAuth 전용 모델 보호).
     preserve_anthropic_discovery_rows = not any(
-        run.get("provider") == "anthropic" and run.get("status") == "ok" for run in discovery_runs
+        run.get("provider") == "anthropic"
+        and run.get("status") == "ok"
+        and run.get("discovery_source") != "anthropic_docs"
+        for run in discovery_runs
     )
     review_required_providers = sorted(
         {
