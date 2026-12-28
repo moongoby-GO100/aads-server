@@ -51,14 +51,17 @@ class World:
         self.active_jobs: list[dict] = []
         self.inserts: list[tuple] = []
 
-    def add_goal(self, goal_id, *, project="AADS", status="active", tenant=TENANT):
+    def add_goal(self, goal_id, *, project="AADS", status="active", tenant=TENANT,
+                 paused_at=None, paused_reason=None):
         self.goals[goal_id] = {
             "id": goal_id, "tenant_id": tenant, "project": project, "status": status,
+            "paused_at": paused_at, "paused_reason": paused_reason,
         }
 
-    def add_milestone(self, ms_id, goal_id, *, status="in_progress", project="AADS", seq=1):
+    def add_milestone(self, ms_id, goal_id, *, status="in_progress", project="AADS", seq=1,
+                      tenant=TENANT):
         self.milestones[ms_id] = {
-            "goal_id": goal_id, "status": status, "project": project, "seq": seq,
+            "goal_id": goal_id, "status": status, "project": project, "seq": seq, "tenant_id": tenant,
         }
 
     # pool / conn
@@ -80,11 +83,18 @@ class World:
     async def fetchrow(self, query, *args):
         if "FROM goals WHERE id" in query:
             return self.goals.get(args[0])
-        if "FROM milestones WHERE id" in query:
+        if "FROM milestones m JOIN goals g" in query:
             if self.fail_milestones:
                 raise RuntimeError("milestones lookup down")
             ms = self.milestones.get(args[0])
-            return {"milestone_id": args[0], "goal_id": ms["goal_id"]} if ms else None
+            goal = self.goals.get(ms["goal_id"]) if ms else None
+            if not ms or ms["tenant_id"] != args[1] or not goal or goal["tenant_id"] != ms["tenant_id"]:
+                return None
+            return {
+                "milestone_id": args[0], "goal_id": ms["goal_id"],
+                "paused_at": goal["paused_at"], "paused_reason": goal["paused_reason"],
+                "goal_status": goal["status"],
+            }
         if "sequence_order" in query:
             ms = self.milestones.get(args[0])
             if not ms or ms["goal_id"] != args[1]:
@@ -147,6 +157,36 @@ def world(monkeypatch):
     w = World()
     monkeypatch.setattr(db_pool, "get_pool", lambda: w)
     return w
+
+
+def test_milestone_join_respects_tenant_and_exposes_goal_fields(world):
+    from app.services.goal_submit_gate import _fetch_milestone
+
+    other_tenant = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    world.add_goal(GOAL_A, status="active", paused_at=NOW, paused_reason="hold")
+    world.add_milestone(MS_A, GOAL_A)
+    row = asyncio.run(_fetch_milestone(MS_A, TENANT))
+    assert row == {
+        "milestone_id": MS_A, "goal_id": GOAL_A, "paused_at": NOW,
+        "paused_reason": "hold", "goal_status": "active",
+    }
+    assert asyncio.run(_fetch_milestone(MS_A, other_tenant)) is None
+    world.goals[GOAL_A]["tenant_id"] = other_tenant
+    assert asyncio.run(_fetch_milestone(MS_A, TENANT)) is None
+
+
+def test_paused_goal_is_rejected_through_milestone_join(world):
+    from app.services.goal_submit_gate import evaluate_submit_goal_pair
+
+    world.add_goal(GOAL_A, paused_at=NOW, paused_reason="hold")
+    world.add_milestone(MS_A, GOAL_A)
+    verdict = asyncio.run(evaluate_submit_goal_pair(
+        instruction="작업", goal_id=GOAL_A, milestone_id=MS_A,
+        tenant_id=TENANT, session_id=SESSION, project="AADS",
+    ))
+    assert not verdict.allowed
+    assert verdict.code == "goal_paused"
+    assert "hold" in verdict.message
 
 
 def _autolink(**kwargs):
