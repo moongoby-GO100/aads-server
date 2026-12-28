@@ -82,6 +82,10 @@ if [ -f "$ENV_FILE" ]; then
 else
     echo "WARNING: .env.aads 파일 없음 — $ENV_FILE" >&2
 fi
+if [ -z "${AADS_MONITOR_KEY:-}" ]; then
+    echo "오류: AADS_MONITOR_KEY 환경변수를 설정하세요." >&2
+    return 1 2>/dev/null || exit 1
+fi
 ENVEOF
     chmod +x "$QA_ENV"
     echo "  qa_env.sh 생성됨"
@@ -93,7 +97,7 @@ if [ ! -f "$ENV_FILE" ]; then
     echo "  cat > ${ENV_FILE} << EOF"
     echo "  GOOGLE_API_KEY=<ShortFlow 기존 Gemini 키>"
     echo "  AADS_API_URL=https://aads.newtalk.kr/api/v1"
-    echo "  AADS_MONITOR_KEY=mon_2e950b076dff3c2503dd0991e82674ffa248b8229c04e476e9ee98ffbce79bca"
+    echo '  AADS_MONITOR_KEY=${AADS_MONITOR_KEY}'
     echo "  EOF"
 fi
 

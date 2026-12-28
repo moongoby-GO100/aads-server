@@ -17,6 +17,11 @@ else
     echo "  cat > ${ENV_FILE} << EOF" >&2
     echo "  GOOGLE_API_KEY=<your_key>" >&2
     echo "  AADS_API_URL=https://aads.newtalk.kr/api/v1" >&2
-    echo "  AADS_MONITOR_KEY=mon_2e950b076dff3c2503dd0991e82674ffa248b8229c04e476e9ee98ffbce79bca" >&2
+    echo '  AADS_MONITOR_KEY=${AADS_MONITOR_KEY}' >&2
     echo "  EOF" >&2
+fi
+
+if [ -z "${AADS_MONITOR_KEY:-}" ]; then
+    echo "오류: AADS_MONITOR_KEY 환경변수를 설정하세요." >&2
+    return 1 2>/dev/null || exit 1
 fi
