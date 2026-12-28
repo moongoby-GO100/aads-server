@@ -31,9 +31,9 @@ MANUAL_LABELS = [
 MANUAL_KEYS = [key for key, _ in MANUAL_LABELS]
 
 
-def grant(db, **options):
+def grant(db, *, hours=1, max_count=20, **options):
     return run(policy.put_policy(
-        db, TENANT, SESSION, 'ceo', enabled=True, hours=1, max_count=20,
+        db, TENANT, SESSION, 'ceo', enabled=True, hours=hours, max_count=max_count,
         excluded_categories=[], **options,
     ))
 
@@ -147,9 +147,10 @@ def test_legacy_categories_use_only_legacy_policy(monkeypatch, category, fields)
 def test_allow_any_preserves_execution_checks_and_keeps_legacy_gate_cards_pending(fields):
     db = DB()
     card = db.card(**fields)
-    grant(db, allow_all=True, allow_any=True, allowed_always_manual=MANUAL_KEYS)
-    assert run(policy.apply_policy(db, card, TENANT, SESSION)) is None
-    assert db.state(card)['decision'] == 'pending'
+    for limits in ({}, {'hours': None, 'max_count': None}):
+        grant(db, allow_all=True, allow_any=True, allowed_always_manual=MANUAL_KEYS, **limits)
+        assert run(policy.apply_policy(db, card, TENANT, SESSION)) is None
+        assert db.state(card)['decision'] == 'pending'
 
 
 def test_allow_any_ignores_notify_cards():
@@ -216,15 +217,141 @@ def test_toolless_destructive_markers_require_manual_card(title, reason):
     assert metadata['policy_class_reason'] == reason
 
 
-@pytest.mark.parametrize('option', [{'allow_any': True}, {'allowed_always_manual': ['credentials']}])
-@pytest.mark.parametrize('missing', ['hours', 'max_count'])
-def test_extended_permissions_require_both_limits(monkeypatch, option, missing):
+NULL_LIMITS = [
+    {'hours': None, 'max_count': 20},
+    {'hours': 1, 'max_count': None},
+    {'hours': None, 'max_count': None},
+]
+EXTENDED_OPTIONS = [
+    {'allow_any': True},
+    *({'allowed_always_manual': [key]} for key in MANUAL_KEYS),
+    {'allow_all': True, 'allow_any': True, 'allowed_always_manual': MANUAL_KEYS},
+]
+MANUAL_CARDS = {
+    'critical_risk': {'risk': 'critical'},
+    'live_trading_order': {'action': 'kis_order', 'gate': 'live_trading', 'risk': 'high'},
+    'destructive_delete': next_step(policy_class_reason='destructive_delete'),
+    'credentials': next_step(policy_class_reason='credentials'),
+    'approval_gate_change': next_step(policy_manual_kinds=['approval_gate_change']),
+}
+
+
+@pytest.mark.parametrize('option', EXTENDED_OPTIONS)
+@pytest.mark.parametrize('limits', NULL_LIMITS)
+def test_unlimited_extended_put_get_apply_and_revoke(monkeypatch, option, limits):
     db = DB()
     client = api_client(monkeypatch, db, HUMAN)
-    response = client.put(URL, json={**option, missing: None})
-    assert response.status_code == 422
-    assert '시간과 승인 횟수 상한' in response.json()['detail']
+    response = client.put(URL, json={**option, **limits})
+    assert response.status_code == 200, response.text
+    manual = option.get('allowed_always_manual', [])
+    allow_any, allow_all = option.get('allow_any', False), option.get('allow_all', False)
+    for result in (response.json(), client.get(URL).json()):
+        assert result['enabled'] and result['supports_unlimited_extended']
+        assert result['unlimited_time'] is (limits['hours'] is None)
+        assert result['unlimited'] is (limits['max_count'] is None)
+        assert result['max_count'] == limits['max_count']
+        assert result['allow_any'] is allow_any and result['allow_all'] is allow_all
+        assert result['allowed_always_manual'] == manual
+        assert result['allowed_categories'] == (list(policy.SELECTABLE_CATEGORIES) if allow_all else [])
+
+    policy_id = response.json()['id']
+    expected = {kind: kind in manual for kind in MANUAL_KEYS}
+    cards = {kind: db.card(**MANUAL_CARDS[kind]) for kind in MANUAL_KEYS}
+    cards['any'] = db.card(**next_step())
+    cards['db_write'] = db.card(**next_step(policy_tool_raw='db_safe_write', policy_class_reason='db_write'))
+    expected.update(any=allow_any, db_write=allow_all)
+    for kind, card in cards.items():
+        row = run(policy.apply_policy(db, card, TENANT, SESSION))
+        assert (row is not None) is expected[kind], kind
+        if row is None:
+            assert db.state(card)['decision'] == 'pending'
+            continue
+        assert row['decided_by'] == 'policy:' + policy_id
+        review = json.loads(row['approval_scope'])['policy_review']
+        assert review['policy_id'] == policy_id
+        assert review.get('allowances') == (None if kind == 'db_write' else [kind])
+    assert db.grant_state(policy_id)['used_count'] == sum(expected.values())
+
+    revoked = client.delete(URL).json()
+    assert not revoked['enabled'] and revoked['disabled_reason'] == 'manual'
+    assert len(revoked['recent_auto_approvals']) == sum(expected.values())
+    late = db.card(**MANUAL_CARDS[manual[0]] if manual else next_step())
+    assert run(policy.apply_policy(db, late, TENANT, SESSION)) is None
+    assert db.state(late)['decision'] == 'pending'
+    stored = db.grant_state(policy_id)
+    assert stored['created_by'] == 'ceo' and stored['used_count'] == sum(expected.values())
+
+
+@pytest.mark.parametrize('limits', NULL_LIMITS)
+def test_unlimited_extended_renew_keeps_the_same_choices(monkeypatch, limits):
+    db = DB()
+    client = api_client(monkeypatch, db, HUMAN)
+    first = client.put(URL, json={'allow_any': True, 'allowed_always_manual': ['credentials'], **limits}).json()
+    assert client.request('POST', URL + '/renew').json()['result'] == 'already_enabled'
+    client.delete(URL)
+
+    response = client.request('POST', URL + '/renew')
+    assert response.status_code == 200, response.text
+    assert response.json()['result'] == 'renewed'
+    renewed = response.json()['policy']
+    assert renewed['id'] != first['id'] and renewed['enabled']
+    assert renewed['unlimited_time'] is (limits['hours'] is None)
+    assert renewed['max_count'] == limits['max_count']
+    assert renewed['allow_any'] and not renewed['allow_all']
+    assert renewed['allowed_always_manual'] == ['credentials']
+    assert renewed['allowed_categories'] == []
+
+
+def test_unlimited_extended_count_has_no_hundred_card_cap():
+    db = DB()
+    active = grant(db, hours=None, max_count=None, allow_any=True)
+    for _ in range(101):
+        assert run(policy.apply_policy(db, db.card(**next_step()), TENANT, SESSION))['decision'] == 'approved'
+    run(policy.disable_spent(db, TENANT, SESSION))
+    assert db.grant_state(active['id'])['enabled']
+    assert db.grant_state(active['id'])['used_count'] == 101
+
+
+@pytest.mark.parametrize('limits,spend,reason', [
+    ({'hours': None, 'max_count': 20}, 'used_count=20', 'count_exhausted'),
+    ({'hours': 1, 'max_count': None}, 'expires_at=0', 'expired'),
+])
+def test_extended_finite_side_still_stops(limits, spend, reason):
+    db = DB()
+    active = grant(db, allow_any=True, allowed_always_manual=['critical_risk'], **limits)
+    db.db.execute(f'UPDATE session_auto_approve_policies SET {spend} WHERE id=?', (active['id'],))
+    for fields in (next_step(), {'risk': 'critical'}):
+        card = db.card(**fields)
+        assert run(policy.apply_policy(db, card, TENANT, SESSION)) is None
+        assert db.state(card)['decision'] == 'pending'
+    assert db.grant_state(active['id'])['disabled_reason'] == reason
+
+
+@pytest.mark.parametrize('invalid', [
+    {'hours': 0}, {'hours': 25}, {'max_count': 0}, {'max_count': 1000},
+    {'allowed_always_manual': ['everything']},
+])
+def test_unlimited_extended_still_rejects_invalid_input(monkeypatch, invalid):
+    db = DB()
+    client = api_client(monkeypatch, db, HUMAN)
+    payload = {'allow_any': True, 'hours': None, 'max_count': None, **invalid}
+    assert client.put(URL, json=payload).status_code == 422
     assert db.db.execute('SELECT count(*) FROM session_auto_approve_policies').fetchone()[0] == 0
+
+
+@pytest.mark.parametrize('user', [
+    {'auth_type': 'agent', 'user_id': 'agent:1', 'is_admin': True},
+    {'auth_type': 'human_session', 'user_id': 'member', 'is_admin': False},
+])
+def test_unlimited_extended_rejects_non_owner(monkeypatch, user):
+    db = DB()
+    card = db.card(risk='critical')
+    client = api_client(monkeypatch, db, user)
+    payload = {'allow_any': True, 'allowed_always_manual': MANUAL_KEYS, 'hours': None, 'max_count': None}
+    assert client.put(URL, json=payload).status_code == 403
+    assert client.request('POST', URL + '/renew').status_code == 403
+    assert db.db.execute('SELECT count(*) FROM session_auto_approve_policies').fetchone()[0] == 0
+    assert db.state(card)['decision'] == 'pending'
 
 
 def test_get_put_contract_and_legacy_request(monkeypatch):

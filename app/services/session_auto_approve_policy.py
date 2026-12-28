@@ -848,6 +848,7 @@ async def read_policy(conn, tenant_id, session_id):
         allowed_categories=allowed,
         allow_all=len(allowed) == len(SELECTABLE_CATEGORIES),
         supports_allow_any=True,
+        supports_unlimited_extended=True,
         allow_any=_ALLOW_ANY_MARKER in exclusions,
         always_manual_categories=[{"key": key, "label": label} for key, label in _ALWAYS_MANUAL_CATEGORIES.items()],
         allowed_always_manual=[key for key in _ALWAYS_MANUAL_CATEGORIES if _MANUAL_MARKER_PREFIX + key in exclusions],
@@ -859,13 +860,6 @@ async def read_policy(conn, tenant_id, session_id):
 async def put_policy(conn, tenant_id, session_id, user_id, *, enabled, hours, max_count,
                      excluded_categories, allowed_opt_in=(), allow_all=False,
                      allow_any=False, allowed_always_manual=()):
-    if (allow_any or allowed_always_manual) and (hours is None or max_count is None):
-        from fastapi import HTTPException
-
-        raise HTTPException(
-            status_code=422,
-            detail="전부 자동승인 또는 수동 승인 항목 허용 시 시간과 승인 횟수 상한을 모두 지정해야 합니다.",
-        )
     # The unique session row serializes renewal against count reservations.
     selectable = set(SELECTABLE_CATEGORIES)
     exclusions = set(excluded_categories)
