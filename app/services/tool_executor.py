@@ -294,7 +294,7 @@ def _missing_tenant_id_result(tool_name: str) -> Dict[str, str]:
 _GLOBAL_TASK_SCOPES = frozenset({"all", "global"})
 
 LITELLM_BASE_URL = os.getenv("LITELLM_BASE_URL", "http://aads-litellm:4000")
-LITELLM_API_KEY = os.getenv("LITELLM_MASTER_KEY", "sk-litellm")
+LITELLM_API_KEY = os.getenv("LITELLM_MASTER_KEY", "")
 _AADS_API_BASE = os.getenv("AADS_API_BASE", "http://localhost:8080")
 
 _MAX_RESULT_CHARS = 25000  # ~8000 토큰 (지시서 기준 25,000 허용)
@@ -3604,6 +3604,8 @@ class ToolExecutor:
 
     async def _cost_report(self, inp: Dict[str, Any]) -> Any:
         days = inp.get("days", 7)
+        if not LITELLM_API_KEY.strip():
+            return {"error": "LITELLM_MASTER_KEY is not configured"}
         try:
             async with httpx.AsyncClient(timeout=8.0) as c:
                 r = await c.get(
@@ -3725,6 +3727,9 @@ class ToolExecutor:
     async def _rewrite_query(self, query: str) -> str:
         """검색 쿼리 리라이팅 — Haiku로 구어체→검색 키워드 변환."""
         if not os.getenv("QUERY_REWRITE_ENABLED", "true").lower() == "true":
+            return query
+        if not LITELLM_API_KEY.strip():
+            logger.debug("query_rewrite_skipped: LITELLM_MASTER_KEY is not configured")
             return query
         # 짧은 쿼리나 이미 키워드형이면 스킵
         if len(query.strip()) < 10 or " " not in query.strip():

@@ -569,7 +569,7 @@ async def _call_openai(model: str, system_prompt: str, messages: List[Dict]) -> 
 async def _call_litellm_openai(model: str, system_prompt: str, messages: List[Dict]) -> Tuple[str, int, int]:
     """LiteLLM 프록시 경유 OpenAI 호환 호출 (Groq/DeepSeek/OpenRouter/Qwen/Kimi/MiniMax)."""
     litellm_base = (_os.getenv("LITELLM_BASE_URL") or "").strip() or "http://aads-litellm:4000"
-    litellm_key = _os.getenv("LITELLM_MASTER_KEY", "sk-litellm")
+    litellm_key = _os.getenv("LITELLM_MASTER_KEY", "")
     all_messages = [{"role": "system", "content": system_prompt}]
     for m in messages:
         content = m.get("content", "")
@@ -580,6 +580,8 @@ async def _call_litellm_openai(model: str, system_prompt: str, messages: List[Di
             ) or str(content)
         all_messages.append({"role": m["role"], "content": content})
     try:
+        if not litellm_key.strip():
+            raise RuntimeError("LITELLM_MASTER_KEY is not configured")
         async with httpx.AsyncClient(timeout=120.0) as client:
             resp = await client.post(
                 f"{litellm_base}/chat/completions",

@@ -70,7 +70,7 @@ _PROJECT_RUNTIME_HINTS = {
 }
 
 # LiteLLM 경유: 베이스 URL 단일화( _anthropic base_url == httpx URL ). 빈 env 문자열 방지.
-_LITELLM_API_KEY = os.getenv("LITELLM_MASTER_KEY", "sk-litellm")
+_LITELLM_API_KEY = os.getenv("LITELLM_MASTER_KEY", "")
 _LITELLM_BASE_RESOLVED = (os.getenv("LITELLM_BASE_URL") or "").strip() or "http://aads-litellm:4000"
 _LITELLM_URL = _LITELLM_BASE_RESOLVED
 LITELLM_BASE_URL = _LITELLM_BASE_RESOLVED
@@ -90,9 +90,16 @@ class _StripAuthTransport(httpx.AsyncBaseTransport):
         request.headers = httpx.Headers(raw)
         return await self._inner.handle_async_request(request)
 
+def _is_litellm_anthropic_client(client: Any) -> bool:
+    """현재 Anthropic 클라이언트가 LiteLLM 프록시 경유 클라이언트인지 판별."""
+    if getattr(client, "_is_litellm_proxy", False):
+        return True
+    inner = getattr(client, "_client", None)
+    return isinstance(getattr(inner, "_transport", None), _StripAuthTransport)
+
 def _get_anthropic_client() -> AsyncAnthropic:
     """LiteLLM 경유 Anthropic 클라이언트 반환."""
-    return AsyncAnthropic(
+    client = AsyncAnthropic(
         api_key=_LITELLM_API_KEY,
         base_url=_LITELLM_URL,
         http_client=httpx.AsyncClient(
@@ -101,6 +108,8 @@ def _get_anthropic_client() -> AsyncAnthropic:
         ),
         max_retries=5,
     )
+    client._is_litellm_proxy = True
+    return client
 
 def _quota_class_http_error(status: int, exc: BaseException) -> bool:
     """402/429/403 또는 본문·메시지에 limit(한도) 포함 시 OAuth 교대 대상."""
@@ -3372,6 +3381,9 @@ async def _stream_litellm_anthropic(
     # Authorization: Bearer 로 보내야 한다. 여기서 무조건 x-api-key 를 쓰던 탓에
     # 구독 토큰을 등록한 사용자는 401 을 10회 재시도한 끝에 실패했다.
     # 2026-09-14 실측: 동일 토큰 Bearer 200 / x-api-key 401.
+    if not (_user_anthropic_key or LITELLM_API_KEY).strip():
+        yield {"type": "error", "content": "LITELLM_MASTER_KEY is not configured"}
+        return
     _headers = {
         "anthropic-version": "2023-06-01",
         "content-type": "application/json",
@@ -3655,6 +3667,9 @@ async def _stream_litellm_openai(
     await _mr.ensure_loaded()  # 루프 비차단 선적재(동기 role_* 조회 전)
     route_base_url = (base_url or LITELLM_BASE_URL).rstrip("/")
     route_api_key = api_key or LITELLM_API_KEY
+    if not route_api_key.strip():
+        yield {"type": "error", "content": "LITELLM_MASTER_KEY is not configured"}
+        return
     route_display_model = display_model or model
     route_cost_model = cost_model or route_display_model
 
@@ -6853,6 +6868,11 @@ async def _stream_anthropic(
         _retry_attempt = 0
         _last_error = None
         final_msg = None
+
+        if _is_litellm_anthropic_client(_anthropic) and not (getattr(_anthropic, "api_key", None) or "").strip():
+            logger.error("anthropic_stream_aborted: LITELLM_MASTER_KEY is not configured")
+            yield {"type": "error", "content": "LITELLM_MASTER_KEY is not configured"}
+            return
 
         while _retry_attempt <= _MAX_RETRIES:
             try:

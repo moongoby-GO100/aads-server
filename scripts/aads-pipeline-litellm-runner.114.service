@@ -24,7 +24,7 @@ Environment=MAX_RETRIES=2
 Environment=MAX_CONCURRENT_GLOBAL=10
 Environment=MAX_CONCURRENT_PER_PROJECT=4
 Environment=LITELLM_BASE_URL=http://5.104.86.116:4000
-Environment=LITELLM_MASTER_KEY=sk-litellm
+# LITELLM_MASTER_KEY 는 위 EnvironmentFile(/root/.config/aads-runner.env)에서 주입한다 (R-KEY)
 Environment=HOME=/root
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 LimitNOFILE=65535

@@ -28,7 +28,7 @@ fi"""
 new_block = """# Claude Code → LiteLLM 프록시 라우팅 (2026-04-02 수정)
 # OAuth 토큰(sk-ant-oat01-)은 api.anthropic.com REST API에서 401 반환 → LiteLLM 경유로 전환
 # LiteLLM이 내부적으로 OAuth/API Key 슬롯 관리 및 계정 전환 처리
-export ANTHROPIC_API_KEY="sk-litellm"  # not ANTHROPIC_AUTH_TOKEN — LiteLLM proxy dummy, not a real key
+export ANTHROPIC_API_KEY="$(grep -m1 ^LITELLM_MASTER_KEY= /root/aads/aads-server/.env 2>/dev/null | cut -d= -f2- | tr -d '[:space:]')"  # not ANTHROPIC_AUTH_TOKEN — LiteLLM proxy dummy, not a real key
 export ANTHROPIC_BASE_URL="http://localhost:4000"
 unset CLAUDE_CODE_OAUTH_TOKEN"""
 

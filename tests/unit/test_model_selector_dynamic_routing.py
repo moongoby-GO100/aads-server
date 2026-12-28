@@ -245,6 +245,7 @@ async def test_sol_proxy_alias_builds_valid_http_body(monkeypatch, tools, effort
     transport = httpx.MockTransport(respond)
     monkeypatch.setattr(model_selector.httpx, "AsyncClient", lambda **kwargs: real_client(transport=transport, **kwargs))
     monkeypatch.setattr(model_selector, "_list_registered_models", registered)
+    monkeypatch.setattr(model_selector, "LITELLM_API_KEY", "test-fake-litellm-key")
     events = [event async for event in model_selector.call_stream(
         IntentResult(intent="code_modify", model="openai:gpt-6-sol", use_tools=bool(tools), tool_group=""),
         "system", [{"role": "user", "content": "hello"}], tools=tools, model_override="openai:gpt-6-sol",

@@ -19,7 +19,7 @@ import httpx
 logger = logging.getLogger(__name__)
 
 LITELLM_BASE_URL = os.getenv("LITELLM_BASE_URL", "http://aads-litellm:4000")
-LITELLM_API_KEY = os.getenv("LITELLM_MASTER_KEY", "sk-litellm")
+LITELLM_API_KEY = os.getenv("LITELLM_MASTER_KEY", "")
 BRAVE_API_KEY = os.getenv("BRAVE_API_KEY", "")
 _BRAVE_SEARCH_URL = "https://api.search.brave.com/res/v1/web/search"
 
@@ -232,6 +232,8 @@ class DeepCrawlService:
     async def _llm_call(self, model: str, prompt: str, max_tokens: int = 1000) -> str:
         """LiteLLM 경유 LLM 호출."""
         try:
+            if not LITELLM_API_KEY.strip():
+                raise RuntimeError("LITELLM_MASTER_KEY is not configured")
             async with httpx.AsyncClient(timeout=45.0) as client:
                 resp = await client.post(
                     f"{LITELLM_BASE_URL}/chat/completions",

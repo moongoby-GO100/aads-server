@@ -82,7 +82,9 @@ async def call_anthropic(content, max_tokens=4000):
     try:
         import openai
         base_url = os.environ.get("LITELLM_BASE_URL", "").rstrip("/") + "/v1"
-        api_key = os.environ.get("LITELLM_MASTER_KEY", "sk-litellm")
+        api_key = os.environ.get("LITELLM_MASTER_KEY", "")
+        if not api_key.strip():
+            raise RuntimeError("LITELLM_MASTER_KEY is not configured")
         oai_client = openai.AsyncOpenAI(base_url=base_url, api_key=api_key)
         # rebuild content for OpenAI-style image_url
         oai_content = []

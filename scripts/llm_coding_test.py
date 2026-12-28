@@ -6,7 +6,7 @@ import json, time, os
 import urllib.request
 
 LITELLM_URL = os.environ.get("LITELLM_BASE_URL", "http://aads-litellm:4000") + "/v1/chat/completions"
-LITELLM_KEY = os.environ.get("LITELLM_MASTER_KEY", "sk-litellm")
+LITELLM_KEY = os.environ.get("LITELLM_MASTER_KEY", "")
 MODELS = ["gemini-2.5-pro", "minimax-m2.7"]
 
 PROBLEMS = [
@@ -109,6 +109,8 @@ async def check_circuit(server: str) -> bool:
 
 
 def call_model(model, prompt, timeout=90):
+    if not LITELLM_KEY.strip():
+        raise RuntimeError("LITELLM_MASTER_KEY is not configured")
     payload = json.dumps({
         "model": model,
         "messages": [

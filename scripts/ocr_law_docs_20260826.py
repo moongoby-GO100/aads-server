@@ -18,7 +18,7 @@ if os.path.exists(src):
     print("saeobja jpg", os.path.getsize(biz_jpg))
 
 URL = "http://aads-litellm:4000/v1/chat/completions"
-KEY = os.getenv("LITELLM_MASTER_KEY", "sk-litellm")
+KEY = os.getenv("LITELLM_MASTER_KEY", "")
 MODEL = "gemini-2.5-pro"
 
 PROMPT = (
@@ -29,6 +29,8 @@ PROMPT = (
 
 
 def ocr(path):
+    if not KEY.strip():
+        raise RuntimeError("LITELLM_MASTER_KEY is not configured")
     with open(path, "rb") as f:
         b64 = base64.b64encode(f.read()).decode()
     payload = {
