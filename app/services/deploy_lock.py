@@ -436,7 +436,7 @@ async def get_project_active_work(project: str) -> dict:
     import asyncpg
     db_url = os.getenv(
         "DATABASE_URL",
-        "postgresql://aads:aads2026secure@aads-postgres:5432/aads",
+        "",
     )
     result = {
         "project": project,
@@ -445,6 +445,8 @@ async def get_project_active_work(project: str) -> dict:
         "lock_status": {},
     }
     try:
+        if not db_url:
+            raise RuntimeError("DATABASE_URL 환경변수가 설정되지 않았습니다")
         conn = await asyncpg.connect(db_url)
         try:
             rows = await conn.fetch(

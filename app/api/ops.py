@@ -568,14 +568,17 @@ async def get_active_work(project: str):
 
 DATABASE_URL = os.getenv(
     "DATABASE_URL",
-    "postgresql://aads:aads2026secure@aads-postgres:5432/aads"
+    ""
 )
 
 KST = timezone(timedelta(hours=9))
 
 
 async def _get_conn():
-    return await asyncpg.connect(DATABASE_URL, timeout=10)
+    url = DATABASE_URL or os.getenv("DATABASE_URL", "")
+    if not url:
+        raise RuntimeError("DATABASE_URL 환경변수가 설정되지 않았습니다")
+    return await asyncpg.connect(url, timeout=10)
 
 
 @router.get("/ops/session-overview")
@@ -2173,7 +2176,10 @@ async def auto_recover(request: Request):
     try:
         from app.services.cross_validator import CrossValidator
         import asyncpg as _asyncpg
-        pool = await _asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=3)
+        url = DATABASE_URL or os.getenv("DATABASE_URL", "")
+        if not url:
+            raise RuntimeError("DATABASE_URL 환경변수가 설정되지 않았습니다")
+        pool = await _asyncpg.create_pool(url, min_size=1, max_size=3)
         try:
             validator = CrossValidator(pool)
             results = await validator.run_all_checks()

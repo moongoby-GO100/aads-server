@@ -21,9 +21,9 @@ if os.path.exists(_env_file):
                 if k.strip() not in os.environ:
                     os.environ[k.strip()] = v.strip()
 
-DATABASE_URL = os.getenv(
-    "DATABASE_URL",
-    "postgresql://aads:aads2026secure@127.0.0.1:5433/aads"
+_pg_pw = os.getenv("POSTGRES_PASSWORD", "")
+DATABASE_URL = os.getenv("DATABASE_URL") or (
+    f"postgresql://aads:{_pg_pw}@127.0.0.1:5433/aads" if _pg_pw else ""
 )
 # Normalize: container hostname → host IP
 DATABASE_URL = DATABASE_URL.replace(
@@ -36,7 +36,10 @@ app = FastAPI(title="AADS Conversations", version="1.0.0")
 
 
 async def _get_conn():
-    return await asyncpg.connect(DATABASE_URL)
+    url = DATABASE_URL or os.getenv("DATABASE_URL", "")
+    if not url:
+        raise RuntimeError("DATABASE_URL 또는 POSTGRES_PASSWORD 환경변수가 설정되지 않았습니다")
+    return await asyncpg.connect(url)
 
 
 @app.get("/api/v1/conversations")

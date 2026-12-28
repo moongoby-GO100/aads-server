@@ -31,13 +31,15 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 OUT = REPO / "docs" / "generated" / "NOW.md"
 PG_CONTAINER = "aads-postgres"
-PG_PASSWORD = "aads2026secure"
+# 비밀번호는 컨테이너 자신의 POSTGRES_PASSWORD 를 쓴다 — 소스·호스트 프로세스 인자에 두지 않는다.
+PSQL_IN_CONTAINER = ("sh", "-c", 'PGPASSWORD="$POSTGRES_PASSWORD" exec psql "$@"', "psql")
 
 
-def run(argv: list[str], *, timeout: int = 30, stdin: str | None = None) -> str | None:
+def run(argv: list[str], *, timeout: int = 30, stdin: str | None = None,
+        env: dict[str, str] | None = None) -> str | None:
     """실패하면 None. 호출자가 '확인 불가'로 적는다."""
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, input=stdin)
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, input=stdin, env=env)
         return p.stdout if p.returncode == 0 else None
     except Exception:
         return None
@@ -47,12 +49,16 @@ def psql(sql: str) -> str | None:
     env = dict(os.environ)
     host = env.get("PGHOST", "")
     if host:
+        if not env.get("PGPASSWORD"):
+            pw = env.get("POSTGRES_PASSWORD") or env.get("AADS_DB_PASSWORD", "")
+            if pw:
+                env["PGPASSWORD"] = pw
         argv = ["psql", "-h", host, "-p", env.get("PGPORT", "5432"),
                 "-U", env.get("PGUSER", "aads"), "-d", env.get("PGDATABASE", "aads")]
     else:
-        argv = ["docker", "exec", "-i", "-e", f"PGPASSWORD={PG_PASSWORD}", PG_CONTAINER,
-                "psql", "-U", "aads", "-d", "aads"]
-    return run(argv + ["-At", "-F", "\x1f", "-f", "-"], timeout=60, stdin=sql)
+        argv = ["docker", "exec", "-i", PG_CONTAINER, *PSQL_IN_CONTAINER,
+                "-U", "aads", "-d", "aads"]
+    return run(argv + ["-At", "-F", "\x1f", "-f", "-"], timeout=60, stdin=sql, env=env)
 
 
 def unknown(what: str) -> list[str]:

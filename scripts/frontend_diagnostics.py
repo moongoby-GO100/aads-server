@@ -42,7 +42,8 @@ SITES_FILE = Path(os.getenv(
     "/root/aads/aads-server/config/frontend_diagnostics_sites.json",
 ))
 PG_CONTAINER = os.getenv("AADS_PG_CONTAINER", "aads-postgres")
-PG_PASSWORD = os.getenv("AADS_PG_PASSWORD", "aads2026secure")
+PG_PASSWORD = os.getenv("AADS_PG_PASSWORD", "")
+PSQL_IN_CONTAINER = ("sh", "-c", 'PGPASSWORD="${PGPASSWORD:-$POSTGRES_PASSWORD}" exec psql "$@"', "psql")
 
 # 아래 셋은 선택한 사이트에 따라 main() 에서 채워진다.
 BASE_URL = os.getenv("AADS_FRONTEND_BASE_URL", "https://aads.newtalk.kr")
@@ -215,9 +216,16 @@ COLLECT_SCRIPT = """
 
 
 def psql(sql: str) -> str:
+    effective_pw = PG_PASSWORD or os.environ.get("PGPASSWORD", "")
+    cmd = ["docker", "exec", "-i"]
+    env = dict(os.environ)
+    if effective_pw:
+        cmd.extend(["-e", "PGPASSWORD"])
+        env["PGPASSWORD"] = effective_pw
+    cmd.extend([PG_CONTAINER, *PSQL_IN_CONTAINER, "-U", "aads", "-d", "aads", "-At", "-f", "-"])
     proc = subprocess.run(
-        ["docker", "exec", "-i", "-e", f"PGPASSWORD={PG_PASSWORD}", PG_CONTAINER,
-         "psql", "-U", "aads", "-d", "aads", "-At", "-f", "-"],
+        cmd,
+        env=env,
         input=sql, text=True, capture_output=True, timeout=120,
     )
     if proc.returncode != 0:

@@ -4,7 +4,9 @@ import asyncpg
 import os
 
 async def main():
-    db_url = os.getenv("DATABASE_URL", "postgresql://aads:aads2026secure@aads-postgres:5432/aads")
+    db_url = os.environ.get("DATABASE_URL", "")
+    if not db_url:
+        raise RuntimeError("DATABASE_URL 환경변수가 설정되지 않았습니다")
     c = await asyncpg.connect(db_url)
     models = [
         ("antigravity", "Antigravity (Gemini 3.5 Flash)", "antigravity", True, "coding", "GEMINI_API_KEY"),

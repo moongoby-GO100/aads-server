@@ -7,7 +7,9 @@ import os
 
 async def main():
     import asyncpg
-    db_url = os.environ.get('DATABASE_URL', 'postgresql://aads:aads2026secure@postgres:5432/aads')
+    db_url = os.environ.get('DATABASE_URL', '')
+    if not db_url:
+        raise RuntimeError('DATABASE_URL 환경변수가 설정되지 않았습니다')
     conn = await asyncpg.connect(dsn=db_url, ssl=False)
     row = await conn.fetchrow(
         "SELECT attachments FROM chat_messages WHERE id = $1",

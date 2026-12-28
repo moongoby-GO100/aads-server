@@ -30,7 +30,23 @@ TENANT_ID = os.getenv("AADS_IMPORT_TENANT_ID", "2d701a8c-9596-4757-8588-faa4f783
 PG_CONTAINER = os.getenv("AADS_PG_CONTAINER", "aads-postgres")
 PG_USER = os.getenv("AADS_PG_USER", "aads")
 PG_DB = os.getenv("AADS_PG_DB", "aads")
-PG_PASSWORD = os.getenv("AADS_PG_PASSWORD", "aads2026secure")
+PG_PASSWORD = os.getenv("AADS_PG_PASSWORD", "")
+PSQL_IN_CONTAINER = ("sh", "-c", 'PGPASSWORD="${PGPASSWORD:-$POSTGRES_PASSWORD}" exec psql "$@"', "psql")
+
+
+def _db_password_for_redaction() -> str:
+    value = PG_PASSWORD or os.getenv("POSTGRES_PASSWORD", "")
+    if value:
+        return value
+    try:
+        for line in (Path(__file__).resolve().parents[1] / ".env").read_text(encoding="utf-8").splitlines():
+            key, _, val = line.strip().partition("=")
+            if key == "POSTGRES_PASSWORD":
+                return val.strip().strip("\"'")
+    except OSError:
+        pass
+    return ""
+
 
 # 본문에 실려서는 안 되는 값들. 값 자체를 지우고 무엇이었는지만 남긴다.
 REDACTIONS: list[tuple[re.Pattern[str], str]] = [
@@ -38,6 +54,7 @@ REDACTIONS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"sk-ant-api\d{2}-[A-Za-z0-9_\-]{20,}"), "[REDACTED:anthropic-api]"),
     (re.compile(r"sk-[A-Za-z0-9]{32,}"), "[REDACTED:api-key]"),
     (re.compile(r"(PGPASSWORD=)\S+"), r"\1[REDACTED]"),
+    (re.compile(r"(://[^:/@\s]*:)[^@/\s]+(@)"), r"\1[REDACTED]\2"),
     (re.compile(r"(X-Claude-Relay-Secret:\s*)\S+"), r"\1[REDACTED]"),
     (re.compile(r"(?i)(password[\"'\s:=]+)([^\s\"',;)]{6,})"), r"\1[REDACTED]"),
     (re.compile(r"\b(ghp_|gho_|github_pat_)[A-Za-z0-9_]{20,}"), "[REDACTED:github]"),
@@ -51,7 +68,7 @@ REDACTIONS: list[tuple[re.Pattern[str], str]] = [
      "[REDACTED:private-key]"),
 ]
 # 알려진 평문 비밀번호는 정규식으로 못 잡는 자리에도 나오므로 문자열로 한 번 더 훑는다.
-LITERAL_SECRETS = [s for s in (PG_PASSWORD, os.getenv("AADS_EXTRA_SECRET", "")) if len(s) >= 6]
+LITERAL_SECRETS = [s for s in (_db_password_for_redaction(), os.getenv("AADS_EXTRA_SECRET", "")) if len(s) >= 6]
 
 
 def redact(text: str) -> str:
@@ -186,9 +203,14 @@ def parse_transcript(path: Path) -> list[dict]:
 
 
 def psql(sql: str, *, capture: bool = True) -> str:
-    cmd = ["docker", "exec", "-i", "-e", f"PGPASSWORD={PG_PASSWORD}",
-           PG_CONTAINER, "psql", "-U", PG_USER, "-d", PG_DB, "-At", "-f", "-"]
-    proc = subprocess.run(cmd, input=sql, text=True, capture_output=capture, timeout=180)
+    effective_pw = PG_PASSWORD or os.environ.get("PGPASSWORD", "")
+    cmd = ["docker", "exec", "-i"]
+    env = dict(os.environ)
+    if effective_pw:
+        cmd.extend(["-e", "PGPASSWORD"])
+        env["PGPASSWORD"] = effective_pw
+    cmd.extend([PG_CONTAINER, *PSQL_IN_CONTAINER, "-U", PG_USER, "-d", PG_DB, "-At", "-f", "-"])
+    proc = subprocess.run(cmd, input=sql, text=True, capture_output=capture, timeout=180, env=env)
     if proc.returncode != 0:
         raise RuntimeError((proc.stderr or "")[:400])
     return (proc.stdout or "").strip()

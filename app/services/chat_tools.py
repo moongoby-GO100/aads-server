@@ -38,7 +38,14 @@ KST = timezone(timedelta(hours=9))
 DIRECTIVE_BASE = "/root/.genspark/directives"
 
 # ─── 환경 변수 ─────────────────────────────────────────────────────────────────
-_DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://aads:aads2026secure@aads-postgres:5432/aads")
+_DATABASE_URL = os.getenv("DATABASE_URL", "")
+
+
+def _require_db_url() -> str:
+    url = _DATABASE_URL or os.getenv("DATABASE_URL", "")
+    if not url:
+        raise RuntimeError("DATABASE_URL 환경변수가 설정되지 않았습니다")
+    return url.replace("postgresql://", "postgres://")
 _BRAVE_API_KEY = os.getenv("BRAVE_API_KEY", "")
 _GITHUB_PAT = os.getenv("GITHUB_PAT", os.getenv("GITHUB_TOKEN", ""))
 
@@ -197,7 +204,7 @@ async def dashboard_query(message: str, workspace_id: str) -> Dict[str, Any]:
     # DB에서 최근 완료 작업 조회
     recent_done = []
     try:
-        db_url = _DATABASE_URL.replace("postgresql://", "postgres://")
+        db_url = _require_db_url()
         conn = await asyncpg.connect(db_url, timeout=5)
         try:
             rows = await conn.fetch(
@@ -387,7 +394,7 @@ async def query_database(message: str, workspace_id: str) -> Dict[str, Any]:
         return {"error": "허용되지 않는 SQL 명령어"}
 
     try:
-        db_url = _DATABASE_URL.replace("postgresql://", "postgres://")
+        db_url = _require_db_url()
         conn = await asyncpg.connect(db_url, timeout=5)
         try:
             rows = await conn.fetch(sql)
@@ -494,7 +501,7 @@ async def generate_directive(message: str, workspace_id: str) -> Dict[str, Any]:
     # 워크스페이스 이름 조회
     project_prefix = "AADS"  # 기본값
     try:
-        db_url = _DATABASE_URL.replace("postgresql://", "postgres://")
+        db_url = _require_db_url()
         conn = await asyncpg.connect(db_url, timeout=5)
         try:
             row = None
@@ -564,7 +571,7 @@ async def list_workspaces_sessions(message: str, workspace_id: str) -> Dict[str,
     DB 직접 쿼리.
     """
     try:
-        db_url = _DATABASE_URL.replace("postgresql://", "postgres://")
+        db_url = _require_db_url()
         conn = await asyncpg.connect(db_url, timeout=5)
         try:
             ws_rows = await conn.fetch(

@@ -82,7 +82,8 @@ def _load_env_file() -> None:
 _load_env_file()
 
 PG_CONTAINER = "aads-postgres"
-PG_PASSWORD = "aads2026secure"
+# 비밀번호는 컨테이너 자신의 POSTGRES_PASSWORD 를 쓴다 — 소스·호스트 프로세스 인자에 두지 않는다.
+PSQL_IN_CONTAINER = ("sh", "-c", 'PGPASSWORD="$POSTGRES_PASSWORD" exec psql "$@"', "psql")
 
 OLLAMA_URL = os.getenv("LOCAL_OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 EMBED_MODEL = os.getenv("CHAT_EMBED_MODEL", "nomic-embed-text")
@@ -107,14 +108,17 @@ def _psql_argv() -> tuple[list[str], dict]:
     env = dict(os.environ)
     host = env.get("PGHOST", "")
     if host:
+        if not env.get("PGPASSWORD"):
+            pw = env.get("POSTGRES_PASSWORD") or env.get("AADS_DB_PASSWORD", "")
+            if pw:
+                env["PGPASSWORD"] = pw
         return ([
             "psql", "-h", host, "-p", env.get("PGPORT", "5432"),
             "-U", env.get("PGUSER", "aads"), "-d", env.get("PGDATABASE", "aads"),
         ], env)
-    env["PGPASSWORD"] = PG_PASSWORD
     return ([
-        "docker", "exec", "-i", "-e", f"PGPASSWORD={PG_PASSWORD}", PG_CONTAINER,
-        "psql", "-U", "aads", "-d", "aads",
+        "docker", "exec", "-i", PG_CONTAINER, *PSQL_IN_CONTAINER,
+        "-U", "aads", "-d", "aads",
     ], env)
 
 

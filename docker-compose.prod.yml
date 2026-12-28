@@ -13,7 +13,7 @@ services:
       - "5433:5432"
     environment:
       - POSTGRES_USER=aads
-      - POSTGRES_PASSWORD=aads2026secure
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
       - POSTGRES_DB=aads
       - TZ=Asia/Seoul
     command: >
@@ -105,7 +105,7 @@ services:
       - GO100_HIST_DB_USER=${GO100_HIST_DB_USER:-}
       - GO100_HIST_DB_PASSWORD=${GO100_HIST_DB_PASSWORD:-}
       - LOG_LEVEL=INFO
-      - DATABASE_URL=postgresql://aads:aads2026secure@aads-postgres:5432/aads
+      - DATABASE_URL=postgresql://aads:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@aads-postgres:5432/aads
       - OBYS_DATABASE_URL=${OBYS_DATABASE_URL:-}
       - ACCT_REPO_PATH=${ACCT_REPO_PATH:-}
       - TZ=Asia/Seoul
@@ -228,7 +228,7 @@ services:
       - GO100_HIST_DB_USER=${GO100_HIST_DB_USER:-}
       - GO100_HIST_DB_PASSWORD=${GO100_HIST_DB_PASSWORD:-}
       - LOG_LEVEL=INFO
-      - DATABASE_URL=postgresql://aads:aads2026secure@aads-postgres:5432/aads
+      - DATABASE_URL=postgresql://aads:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@aads-postgres:5432/aads
       - TZ=Asia/Seoul
       - GEMINI_API_KEY=${GEMINI_API_KEY}
       - BRAVE_API_KEY=${BRAVE_API_KEY}
@@ -342,7 +342,7 @@ services:
       - ENVIRONMENT=production
       - LOG_LEVEL=INFO
       - AADS_SERVICE_ROLE=yeoljeong-finance
-      - DATABASE_URL=${YEOLJEONG_FINANCE_DATABASE_URL:-postgresql://aads:aads2026secure@aads-postgres:5432/aads}
+      - DATABASE_URL=${YEOLJEONG_FINANCE_DATABASE_URL:-postgresql://aads:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@aads-postgres:5432/aads}
       - YEOLJEONG_FINANCE_DATABASE_URL=${YEOLJEONG_FINANCE_DATABASE_URL:-}
       - OBYS_DATABASE_URL=${OBYS_DATABASE_URL:-}
       - YEOLJEONG_FINANCE_DATA_DIR=/app/yeoljeong-data
@@ -394,7 +394,7 @@ services:
       - ENVIRONMENT=production
       - LOG_LEVEL=INFO
       - AADS_SERVICE_ROLE=yeoljeong-finance-worker
-      - DATABASE_URL=${YEOLJEONG_FINANCE_DATABASE_URL:-postgresql://aads:aads2026secure@aads-postgres:5432/aads}
+      - DATABASE_URL=${YEOLJEONG_FINANCE_DATABASE_URL:-postgresql://aads:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@aads-postgres:5432/aads}
       - YEOLJEONG_FINANCE_DATABASE_URL=${YEOLJEONG_FINANCE_DATABASE_URL:-}
       - OBYS_DATABASE_URL=${OBYS_DATABASE_URL:-}
       - YEOLJEONG_FINANCE_DATA_DIR=/app/yeoljeong-data

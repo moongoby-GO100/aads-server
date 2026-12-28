@@ -5,14 +5,16 @@ import asyncpg
 import os
 
 async def main():
-    urls = [
-        os.environ.get("DATABASE_URL"),
-        "postgresql://aads:aads2026secure@localhost:5433/aads",
-        "postgresql://aads:aads2026secure@aads-postgres:5432/aads",
-    ]
+    password = os.environ.get("POSTGRES_PASSWORD", "")
+    urls = [os.environ.get("DATABASE_URL")]
+    if password:
+        urls += [f"postgresql://aads:{password}@{host}/aads" for host in ("localhost:5433", "aads-postgres:5432")]
+    candidate_urls = [u for u in urls if u]
+    if not candidate_urls:
+        raise RuntimeError("DATABASE_URL 또는 POSTGRES_PASSWORD 환경변수가 설정되지 않았습니다")
     last_error = None
     conn = None
-    for url in [u for u in urls if u]:
+    for url in candidate_urls:
         try:
             conn = await asyncpg.connect(url)
             break

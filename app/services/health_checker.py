@@ -20,8 +20,15 @@ logger = structlog.get_logger()
 KST = timezone(timedelta(hours=9))
 DATABASE_URL = os.getenv(
     "DATABASE_URL",
-    "postgresql://aads:aads2026secure@aads-postgres:5432/aads"
+    ""
 )
+
+
+def _require_db_url() -> str:
+    url = DATABASE_URL or os.getenv("DATABASE_URL", "")
+    if not url:
+        raise RuntimeError("DATABASE_URL 환경변수가 설정되지 않았습니다")
+    return url
 
 DIRECTIVE_BASE = "/root/.genspark/directives"
 GITHUB_PAT = os.getenv("GITHUB_PAT", "")
@@ -208,7 +215,7 @@ async def _check_db() -> Dict[str, Any]:
     import time
     start = time.time()
     try:
-        conn = await asyncpg.connect(DATABASE_URL, timeout=5)
+        conn = await asyncpg.connect(_require_db_url(), timeout=5)
         await conn.fetchval("SELECT 1")
         await conn.close()
         return {"ok": True, "latency_ms": int((time.time() - start) * 1000)}
@@ -645,7 +652,7 @@ async def check_consistency(auto_fix: bool = False) -> Dict[str, Any]:
     fixes_applied = []
 
     try:
-        conn = await asyncpg.connect(DATABASE_URL, timeout=5)
+        conn = await asyncpg.connect(_require_db_url(), timeout=5)
         try:
             # 1) STATUS.md ↔ DB
             db_last = await conn.fetchrow(
@@ -808,7 +815,7 @@ async def full_health_check() -> Dict[str, Any]:
     # 기존 DB 기반 health-check
     existing_health = {}
     try:
-        conn = await asyncpg.connect(DATABASE_URL, timeout=5)
+        conn = await asyncpg.connect(_require_db_url(), timeout=5)
         try:
             stalled_running = await conn.fetchval(
                 "SELECT COUNT(*) FROM directive_lifecycle "
@@ -884,7 +891,7 @@ async def full_health_check() -> Dict[str, Any]:
 async def quick_health() -> Dict[str, Any]:
     """SSE 스트리밍용 경량 헬스체크."""
     try:
-        conn = await asyncpg.connect(DATABASE_URL, timeout=3)
+        conn = await asyncpg.connect(_require_db_url(), timeout=3)
         try:
             stalled = await conn.fetchval(
                 "SELECT COUNT(*) FROM directive_lifecycle "
@@ -924,7 +931,7 @@ async def quick_health() -> Dict[str, Any]:
 async def directive_changes_since(last_check: datetime) -> List[Dict]:
     """마지막 체크 이후 변경된 directive lifecycle."""
     try:
-        conn = await asyncpg.connect(DATABASE_URL, timeout=3)
+        conn = await asyncpg.connect(_require_db_url(), timeout=3)
         try:
             rows = await conn.fetch(
                 """SELECT task_id, status, title, project,
