@@ -284,8 +284,11 @@ def test_require_card_목표_정책이_덮어도_카드를_만든다(monkeypatch
 
 def test_기본값은_기존처럼_grant가_덮으면_auto(monkeypatch):
     nsp, calls = _setup_propose(monkeypatch, grant="grant-abcdef123")
-    out = asyncio.run(nsp.propose("sess", [_STEP], tenant_id="t"))
+    # _STEP 제목은 '결정' 으로 끝나 정책 f2e126a9 ② 의 카드 대상이다. 기본값 시험은 중립 제목으로 본다.
+    out = asyncio.run(nsp.propose("sess", [{**_STEP, "title": "정본 문서 정리"}], tenant_id="t"))
     assert len(out["auto"]) == 1 and not out["cards"]
+    out = asyncio.run(nsp.propose("sess", [_STEP], tenant_id="t"))
+    assert [card["reason"] for card in out["cards"]] == ["high_risk_or_decision"] and not out["auto"]
     assert calls["grant"] == 0
 
 
@@ -304,7 +307,9 @@ import pytest  # noqa: E402
     ({"title": "정리", "detail": "", "tool": "db_safe_write"}, True),
     ({"title": "정리", "detail": "DELETE FROM goals", "tool": ""}, True),
     ({"title": "점검", "detail": "", "tool": "", "risk": "medium"}, False),
-    ({"title": "점검", "detail": "", "tool": "", "risk": "high"}, False),
+    # 정책 f2e126a9 ① — 고위험은 읽기 전용 도구일 때만 자동으로 남는다.
+    ({"title": "점검", "detail": "", "tool": "", "risk": "high"}, True),
+    ({"title": "점검", "detail": "", "tool": "query_database", "risk": "high"}, False),
 ])
 def test_상태변경_제안은_grant가_덮어도_카드(monkeypatch, step, expected):
     nsp, calls = _setup_propose(monkeypatch, grant="grant-abcdef123", goal="goal-abcdef123")

@@ -104,14 +104,20 @@ def test_retry_normalization_preserves_long_instruction():
 
 
 def test_same_trading_tool_and_target_remain_covered(monkeypatch):
+    """실거래 도구·대상은 기존 grant 가 있어도 승인 카드 보호 범위에 남는다(remain covered).
+
+    c1a024c7(2026-11-30, 다음 단계 자동 실행 차단 R4)이 실거래 표지(account)를
+    grant 조회 전에 카드로 보내도록 바꿨다. 그 전 기대값은 grant 로 자동 실행이었다.
+    """
     import app.services
     chat = types.SimpleNamespace(enqueue_next_step_reaction=None)
     monkeypatch.setitem(sys.modules, 'app.services.chat_service', chat)
     monkeypatch.setattr(app.services, 'chat_service', chat, raising=False)
-    nsp, _ = _setup_propose(monkeypatch, grant='grant-7a0e0918')
+    nsp, calls = _setup_propose(monkeypatch, grant='grant-7a0e0918')
     out = asyncio.run(nsp.propose('sess', [{'title': '예약 실행',
         'detail': 'GO100 account A', 'tool': 'execute_trade', 'risk': 'high'}], tenant_id='t'))
-    assert out['auto'][0]['tool'] == 'execute_trade' and not out['cards']
+    assert len(out['cards']) == 1 and not out['auto']
+    assert calls == {'grant': 0, 'goal': 0}
 
 
 @pytest.mark.parametrize('detail', ['rm /var/log/old', 'git worktree remove /tmp/old', 'journald 설정'])

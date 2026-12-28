@@ -32,15 +32,27 @@ from app.services import next_step_proposals as nsp
     ('예상 비용 $12 리서치', '', 'low', '', 'ceo'),
     ('AADS API bluegreen 릴리스 — origin/main 76bdf6765 운영 반영', '', 'high', '', 'release'),
     ('aads-server 재시작', '', 'low', '', 'release'),
+    # 정책 f2e126a9 ① — high 는 카드, 같은 문구의 medium 은 자동(문구 판정 유지).
     ('XS 러너(push까지): apply_migration.sh lock_timeout 보강', 'pipeline_runner_submit', 'high',
+     'DEPLOY_POLICY: push_only. 운영 반영은 다음 bluegreen 에서 한다. 배포·재시작 금지. 운영 DB 쓰기 금지.', 'ceo'),
+    ('XS 러너(push까지): apply_migration.sh lock_timeout 보강', 'pipeline_runner_submit', 'medium',
      'DEPLOY_POLICY: push_only. 운영 반영은 다음 bluegreen 에서 한다. 배포·재시작 금지. 운영 DB 쓰기 금지.', 'auto'),
-    ('runner-e5493bd9 반려 반영 재제출 R4', 'pipeline_runner_submit', 'high', '', 'auto'),
+    # 정책 f2e126a9 ① — high 는 카드, 같은 문구의 medium 은 자동(문구 판정 유지).
+    ('runner-e5493bd9 반려 반영 재제출 R4', 'pipeline_runner_submit', 'high', '', 'ceo'),
+    ('runner-e5493bd9 반려 반영 재제출 R4', 'pipeline_runner_submit', 'medium', '', 'auto'),
     ('COO 세션에 변경안 검토 요청', 'ask_session', 'low', '', 'auto'),
+    # 정책 f2e126a9 ① — high 는 카드, 같은 문구의 medium 은 자동(문구 판정 유지).
     ('done 러너 작업 폴더 git worktree remove /tmp/aads-wt-runner-b390662e /tmp/aads-wt-runner-07a94004 정리',
-     'run_remote_command', 'high', '', 'auto'),
+     'run_remote_command', 'high', '', 'ceo'),
+    ('done 러너 작업 폴더 git worktree remove /tmp/aads-wt-runner-b390662e /tmp/aads-wt-runner-07a94004 정리',
+     'run_remote_command', 'medium', '', 'auto'),
     ('작업 폴더 git worktree remove /root/aads/aads-server', 'run_remote_command', 'low', '', 'ceo'),
-    ('M18 마일스톤 담당 역할 정정', 'work_item_change_set_create', 'high', '', 'auto'),
-    ('예상 비용 $5', '', 'high', '', 'auto'),
+    # 정책 f2e126a9 ① — high 는 카드, 같은 문구의 medium 은 자동(문구 판정 유지).
+    ('M18 마일스톤 담당 역할 정정', 'work_item_change_set_create', 'high', '', 'ceo'),
+    ('M18 마일스톤 담당 역할 정정', 'work_item_change_set_create', 'medium', '', 'auto'),
+    # 정책 f2e126a9 ① — high 는 카드, 같은 문구의 medium 은 자동(문구 판정 유지).
+    ('예상 비용 $5', '', 'high', '', 'ceo'),
+    ('예상 비용 $5', '', 'medium', '', 'auto'),
     ('실매매 수정 금지', '', 'low', '', 'ceo'),
     ('승인 게이트 변경 금지', '', 'low', '', 'ceo'),
     ('비밀번호 입력 금지', '', 'low', '', 'ceo'),
@@ -291,7 +303,8 @@ def test_release_reuses_sha(monkeypatch, approved, pending, cards, autos):
 ])
 def test_auto_notify_or_card(monkeypatch, count, require_card, cards, autos, marker):
     conn = setup(monkeypatch, count=count)
-    out = propose(dict(title='러너 수정', tool='pipeline_runner_submit', risk='high'), require_card=require_card)
+    # 하루 상한 판정 시험이다. high 는 정책 f2e126a9 ①로 상한과 무관하게 카드라서 medium 을 쓴다.
+    out = propose(dict(title='러너 수정', tool='pipeline_runner_submit', risk='medium'), require_card=require_card)
     assert len(out['cards']) == cards
     assert len(out['auto']) == autos
     assert len(conn.inserts) == 1
@@ -307,12 +320,15 @@ def test_ceo_ignores_goal_policy(monkeypatch):
     assert len(conn.inserts) == 1
 
 
-@pytest.mark.parametrize('risk', ['medium', 'high'])
-def test_noncritical_risk_is_auto_on_reinjection(risk):
+# 정책 f2e126a9 ① — high 는 읽기 전용 도구일 때만 재주입에서도 자동이다.
+@pytest.mark.parametrize('risk,tool,expected', [
+    ('medium', '', None), ('high', 'query_database', None), ('high', '', 'high_risk_or_decision'),
+])
+def test_noncritical_risk_is_auto_on_reinjection(risk, tool, expected):
     import json
     message = '[다음단계 1] 점검\n\n이 항목을 실제로 실행하세요.\n'
-    message += nsp.NEXT_STEP_METADATA_PREFIX + json.dumps(dict(risk=risk, tool=''))
-    assert nsp.reinjected_message_reason(message) is None
+    message += nsp.NEXT_STEP_METADATA_PREFIX + json.dumps(dict(risk=risk, tool=tool))
+    assert nsp.reinjected_message_reason(message) == expected
     assert nsp.always_card_reason_text('점검', risk=risk) is None
 
 
@@ -386,3 +402,179 @@ def test_duplicate_queries_use_job_id(monkeypatch, detail, lookup):
                                    'remove stale cache', 'rm stale-cache'])
 def test_destructive_delete_reason(title):
     assert nsp.approval_class(dict(title=title)) == ('ceo', 'destructive_delete')
+
+
+# ─── 정책 f2e126a9: 고위험·결정 안건은 카드, 자동 분류는 승인이 아님 ───
+
+APPROVED_OPENING = '[시스템] 사전 승인 범위에 포함된 다음 단계입니다. 지금 수행하세요.\n\n'
+AUTO_NOTICE = '대표님 승인이 아님(자동 분류)'
+
+
+@pytest.mark.parametrize('risk,tool,expected', [
+    ('high', '', ('ceo', 'high_risk_or_decision')),
+    ('HIGH ', '', ('ceo', 'high_risk_or_decision')),
+    ('severe', '', ('ceo', 'high_risk_or_decision')),
+    ('high', 'pipeline_runner_submit', ('ceo', 'high_risk_or_decision')),
+    ('high', 'query_database', ('auto', 'auto_class')),
+    ('high', ' Read_Remote_File ', ('auto', 'auto_class')),
+    ('medium', '', ('auto', 'auto_class')),
+])
+def test_high_risk_needs_card_unless_read_only(risk, tool, expected):
+    assert nsp.approval_class(dict(title='점검', tool=tool, risk=risk)) == expected
+
+
+@pytest.mark.parametrize('title', [
+    '저장소 공개 범위 대표님 결정 요청', 'CEO 승인 요청 정리', '30일 경계 기준 확정',
+    '[다음단계 2] W3 기한 결정.\n본문',
+])
+def test_decision_title_needs_card(title):
+    assert nsp.approval_class(dict(title=title)) == ('ceo', 'high_risk_or_decision')
+    # 읽기 전용 도구를 적어도 결정 안건은 자동으로 실행하지 않는다.
+    assert nsp.approval_class(dict(title=title, tool='query_database')) == ('ceo', 'high_risk_or_decision')
+
+
+@pytest.mark.parametrize('title,detail', [
+    ('문서 정리 (별도 승인)', ''),
+    ('대표님 승인 불필요 항목 정리', ''),
+    ('대표님 승인 없이 가능한 점검', ''),
+    ('확정 수치 재집계', ''),
+    ('문서 정리', '대표님 결정'),
+    ('[다음단계 1] 문서 정리\n대표님 결정 요청 문구를 모은다\n기준 확정', ''),
+])
+def test_non_decision_title_stays_auto(title, detail):
+    assert nsp.approval_class(dict(title=title, detail=detail)) == ('auto', 'auto_class')
+
+
+@pytest.mark.parametrize('title,risk,expected', [
+    ('aads-server 재시작', 'high', ('release', 'deploy_restart')),
+    ('배포 기준 대표님 결정', 'high', ('release', 'deploy_restart')),
+    ('일반 문장', 'critical', ('ceo', 'risk=critical')),
+])
+def test_existing_categories_win_over_auto_block(title, risk, expected):
+    assert nsp.approval_class(dict(title=title, risk=risk)) == expected
+
+
+def test_structured_runner_stays_approve_when_high():
+    step = dict(title='러너 수정', tool='pipeline_runner_submit', risk='high', tool_input={})
+    assert nsp.approval_class(step) == ('approve', 'tool=pipeline_runner_submit')
+
+
+def test_reaction_prompt_opening_tells_auto_from_approved():
+    summary = '[다음단계 1] 점검'
+    message = nsp._next_step_reaction_prompt(summary, '', 'low', auto_classified=True)
+    assert message.startswith('[시스템] 자동 분류된 다음 단계입니다. ' + AUTO_NOTICE)
+    assert '사전 승인 범위' not in message
+    assert nsp.reinjected_message_reason(message) is None
+    assert nsp._next_step_reaction_prompt(summary, '', 'low').startswith(APPROVED_OPENING)
+    carded = nsp._next_step_reaction_prompt(summary, '', 'low', card_id='card-1', auto_classified=True)
+    assert carded.split('\n', 1)[1].startswith(APPROVED_OPENING)
+    assert AUTO_NOTICE not in carded
+
+
+@pytest.mark.parametrize('title,approved,reason,auto_notice', [
+    ('점검', None, 'auto_class', True),
+    ('bluegreen origin/main 76bdf6765', 'approved-id', 'release_already_approved', False),
+])
+def test_queued_message_marks_only_auto_classified(monkeypatch, title, approved, reason, auto_notice):
+    from app.services import chat_service
+
+    setup(monkeypatch, approved=approved)
+    out = propose(dict(title=title))
+    assert [item['reason'] for item in out['auto']] == [reason]
+    message = chat_service.enqueue_next_step_reaction.await_args.args[1]
+    assert (AUTO_NOTICE in message) is auto_notice
+    assert message.startswith(APPROVED_OPENING) is not auto_notice
+
+
+@pytest.mark.parametrize('step,reason', [
+    (dict(title='점검', risk='high'), 'high_risk_or_decision'),
+    (dict(title='30일 경계 기준 확정', risk='medium'), 'high_risk_or_decision'),
+])
+def test_policy_approved_card_is_not_returned_to_card(monkeypatch, step, reason):
+    """allow-any 로 승인된 카드가 재주입 검사에서 다시 카드가 되는 고리를 막는다."""
+    from app.core import db_pool
+    from app.services import chat_service, session_auto_approve_policy as policy
+    from tests.unit.test_session_auto_approve_policy import DB, SESSION, TENANT
+
+    db = DB()
+    asyncio.run(policy.put_policy(db, TENANT, SESSION, 'ceo', enabled=True, hours=1, max_count=20,
+                                  excluded_categories=[], allow_any=True))
+    stored = {}
+
+    async def insert_card(sql, *args):
+        # 가짜 DB 는 카드 INSERT 의 jsonb 결합을 옮기지 못한다. 실제 인자로 같은 행을 만든다.
+        if 'INSERT INTO agent_permission_requests' in sql:
+            stored['scope'] = json.loads(args[8])
+            stored['id'] = db.card(action=args[2], gate=args[6], risk=args[4], scope=stored['scope'])
+            return stored['id']
+        return None
+
+    setup(monkeypatch)
+    monkeypatch.setattr(db, 'fetchval', insert_card)
+    monkeypatch.setattr(db_pool, 'get_pool', lambda: _Pool(db))
+    out = asyncio.run(nsp.propose(SESSION, [step], tenant_id=TENANT))
+    assert out['cards'] == []
+    assert out['auto'][0]['approval_request_id'] == stored['id']
+    assert stored['scope']['policy_class_reason'] == reason
+
+    message = chat_service.enqueue_next_step_reaction.await_args.args[1]
+    assert message.startswith(f'{policy.REACTION_MARKER}{stored["id"]} any\n{APPROVED_OPENING}')
+    assert nsp.reinjected_message_reason(message) == reason
+    assert asyncio.run(policy.reaction_reason(db, SESSION, message, next_step_reason=reason)) is None
+    # 승인할 때와 다른 사유가 나오면 그대로 카드로 돌린다.
+    assert asyncio.run(policy.reaction_reason(
+        db, SESSION, message, next_step_reason='credentials')) == 'credentials'
+
+
+@pytest.mark.parametrize('step, reason', [
+    (dict(title='30일 경계 기준 확정', risk='medium'), 'high_risk_or_decision'),
+    (dict(title='저장소 공개 범위 대표님 결정 요청', risk='low'), 'high_risk_or_decision'),
+    (dict(title='점검', risk='high'), 'high_risk_or_decision'),
+])
+def test_retroactive_reinjection_with_card_risk_keeps_reason(step, reason):
+    """소급 자동승인(enqueue_retroactive_approval)은 원래 위험도 대신 카드의 risk_level 을 재주입한다.
+
+    _normalize 가 ceo 범주 카드의 위험도를 high 로 올리므로, 재주입 사유가 저장된
+    policy_class_reason 과 달라지면 승인된 카드가 다시 카드로 돌아간다(runner-3bfb2575 리뷰 지적).
+    """
+    norm = nsp._normalize(step, 0)
+    assert norm['risk'] == 'high'
+    assert nsp.approval_class(step)[1] == reason
+    prompt = nsp._next_step_reaction_prompt(
+        f"[다음단계 1] {norm['title']}", norm['tool'], norm['risk'],
+        card_id='00000000-0000-0000-0000-000000000001')
+    assert nsp.reinjected_message_reason(prompt) == reason
+
+
+@pytest.mark.parametrize('risk', ['low', 'medium', 'high'])
+@pytest.mark.parametrize('tool', ['', 'query_database', 'pipeline_runner_submit'])
+@pytest.mark.parametrize('title', [
+    '30일 경계 기준 확정', '검토 ' * 70 + '기준 확정', '가' * 198 + '확정', '가' * 199 + '확정', '가' * 200 + '확정',
+    '대표님 결정 요청 ' + '가' * 300, '가' * 196 + '대표님 결정 요청', '기준 확정\n둘째 줄',
+])
+def test_retroactive_approval_never_returns_to_card(title, tool, risk):
+    """제목이 잘리고 위험도가 올라가도 소급 승인된 카드는 재주입 검사를 통과한다(runner-989f7f4b 지적)."""
+    from app.services import session_auto_approve_policy as policy
+    from tests.unit.test_session_auto_approve_policy import DB, SESSION, TENANT
+
+    norm = nsp._normalize(dict(title=title, tool=tool, risk=risk), 0)
+    assert (norm['approval_class'], norm['reason']) == ('ceo', 'high_risk_or_decision')
+    db = DB()
+    scope = nsp._card_policy_metadata(norm)
+    card = db.card(action='next_step', gate='next_step', risk=norm['risk'], scope=scope)
+    db.db.execute('UPDATE agent_permission_requests SET action_summary=? WHERE id=?',
+                  (nsp._summary_of(norm, ''), card))
+    asyncio.run(policy.put_policy(db, TENANT, SESSION, 'ceo', enabled=True, hours=1, max_count=20,
+                                  excluded_categories=[], allow_any=True))
+    if db.state(card)['decision'] != 'approved':
+        assert asyncio.run(policy.apply_policy(db, card, TENANT, SESSION))['decision'] == 'approved'
+    queued = []
+
+    class QueueConn:
+        async def fetchval(self, _sql, *args):
+            queued.append(args[2])
+            return 'queue-1'
+
+    asyncio.run(nsp.enqueue_retroactive_approval(QueueConn(), db.state(card), TENANT, SESSION))
+    reason = nsp.reinjected_message_reason(queued[0])
+    assert asyncio.run(policy.reaction_reason(db, SESSION, queued[0], next_step_reason=reason)) is None

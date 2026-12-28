@@ -31,9 +31,20 @@ STILL_APPROVE = [
     "awk '{print > c}' c=app/services/next_step_proposals.py /tmp/x",
 ]
 
-TRADING_UNCHANGED = [
+# 7c264d99(2026-12-07)가 읽기 전용 판정을 실매매 경로에도 적용했다. 두 명령은 실매매 파일을 읽기만 한다.
+TRADING_READ_ONLY = [
     "git show origin/main:backend/app/services/go100/live_trading.py | awk 'n>28{exit}'",
     "cat backend/app/services/go100/live_trading.py; rm -f /tmp/x",
+]
+
+# 실매매 경로를 바꾸거나 대상을 확정할 수 없는 명령은 계속 카드가 필요하다.
+TRADING_UNCHANGED = [
+    "sed -i 's/a/b/' backend/app/services/go100/live_trading.py",
+    "cat /tmp/x > backend/app/services/go100/live_trading.py",
+    "rm -f backend/app/services/go100/live_trading.py",
+    "cat backend/app/services/go100/live_trading.py; rm -f /tmp/$X",
+    "cat backend/app/services/go100/live_trading.py; rm -f /root/x",
+    "awk '{print > \"backend/app/services/go100/live_trading.py\"}' /tmp/x",
 ]
 
 PLAIN_READS = [
@@ -79,6 +90,11 @@ def test_observed_read_only_commands_pass(cmd):
 @pytest.mark.parametrize('cmd', STILL_APPROVE)
 def test_writes_to_approval_path_still_need_card(cmd):
     assert _tier(cmd) == guard.TIER_APPROVE
+
+
+@pytest.mark.parametrize('cmd', TRADING_READ_ONLY)
+def test_live_trading_read_only_commands_pass(cmd):
+    assert _tier(cmd, 'GO100') == guard.TIER_PASS
 
 
 @pytest.mark.parametrize('cmd', TRADING_UNCHANGED)

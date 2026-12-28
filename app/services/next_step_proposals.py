@@ -255,7 +255,7 @@ def _destructive_marker_reason(text: str) -> Optional[str]:
     return None
 
 
-def approval_class(step: Dict[str, Any]) -> tuple[str, str]:
+def _base_approval_class(step: Dict[str, Any]) -> tuple[str, str]:
     """Classify the full proposal before display truncation or policy lookup."""
     raw = unicodedata.normalize("NFKC", "\n".join(
         str(step.get(k) or "") for k in ("title", "detail"))).lower()
@@ -350,6 +350,44 @@ def approval_class(step: Dict[str, Any]) -> tuple[str, str]:
     if structured_opt_in:
         return "approve", f"tool={tool}"
     return "auto", "auto_class"
+
+
+# 승인 정책 f2e126a9 ② — 결정·승인을 요청하는 제목. 승인이 필요 없다는 표현은 제외한다.
+_DECISION_REQUEST_TITLE = re.compile(
+    r"(?:대표님|ceo)(?:의|께)?\s*(?:결정|승인)(?!\s*(?:이|은)?\s*(?:불필요|필요\s*없|없이))"
+)
+_DECISION_TITLE_ENDING = re.compile(r"(?:확정|결정)[\s.。!)\]]*$")
+_STEP_TITLE_PREFIX = re.compile(r"^\[다음단계\s*\d+\]\s*")
+
+
+# ①·② 는 사유를 하나로 쓴다. 카드는 위험도를 high 로 올리고 제목을 200자로 자르므로, 사유가 둘이면
+# 승인 뒤 재주입 검사에서 다른 쪽 사유가 나와 승인된 항목이 다시 카드로 돌아간다(runner-3bfb2575·989f7f4b).
+_AUTO_BLOCK_REASON = "high_risk_or_decision"
+
+
+def _auto_block_reason(step: Dict[str, Any]) -> Optional[str]:
+    """auto 로 분류된 제안을 승인 카드로 돌려야 하면 이유를, 아니면 None(정책 f2e126a9 ①·②)."""
+    risk = str(step.get("risk") or "low").strip().lower()
+    tool = str(step.get("tool") or "").strip().lower()
+    # 재주입 검사는 본문 전체를 title 로 넘긴다. 본문 문구에 걸리지 않게 첫 줄만 본다.
+    first_line = str(step.get("title") or "").strip().split("\n", 1)[0]
+    title = _STEP_TITLE_PREFIX.sub("", unicodedata.normalize("NFKC", first_line).lower())
+    if _DECISION_REQUEST_TITLE.search(title) or _DECISION_TITLE_ENDING.search(title):
+        return _AUTO_BLOCK_REASON
+    # 알 수 없는 위험도는 _normalize 와 같이 high 로 본다.
+    if risk not in ("low", "medium") and tool not in READ_ACTIONS:
+        return _AUTO_BLOCK_REASON
+    return None
+
+
+def approval_class(step: Dict[str, Any]) -> tuple[str, str]:
+    """기존 범주는 그대로 두고, auto 인 항목만 고위험·결정 안건 검사를 더한다."""
+    category, reason = _base_approval_class(step)
+    if category == "auto":
+        block_reason = _auto_block_reason(step)
+        if block_reason:
+            return "ceo", block_reason
+    return category, reason
 
 
 def _requires_explicit_card(step: Dict[str, str]) -> bool:
@@ -894,9 +932,17 @@ _NO_REACTION_INPUT = object()
 
 
 def _next_step_reaction_prompt(summary, tool, risk, *, card_id=None, approved_input=_NO_REACTION_INPUT,
-                               classified_input=_NO_REACTION_INPUT, goal_work=False, policy_allowances=""):
+                               classified_input=_NO_REACTION_INPUT, goal_work=False, policy_allowances="",
+                               auto_classified=False):
+    # 승인 기록이 없는 항목을 승인받은 것으로 보고하지 않게 한다(정책 f2e126a9 ③).
+    opening = (
+        "[시스템] 자동 분류된 다음 단계입니다. 대표님 승인이 아님(자동 분류) — "
+        "대표님이 승인했다고 보고하지 마세요. 지금 수행하세요."
+        if auto_classified and not card_id
+        else "[시스템] 사전 승인 범위에 포함된 다음 단계입니다. 지금 수행하세요."
+    )
     prompt = (
-        "[시스템] 사전 승인 범위에 포함된 다음 단계입니다. 지금 수행하세요.\n\n"
+        f"{opening}\n\n"
         f"{summary}\n\n"
         "이 항목을 실제로 실행하고 결과를 보고하세요. 적힌 범위만 하고, "
         "이미 끝낸 항목은 다시 하지 마세요.\n"
@@ -1183,6 +1229,8 @@ async def propose(
                 classified_input=tool_input if classified else _NO_REACTION_INPUT,
                 goal_work=goal_work,
                 policy_allowances=policy_allowances,
+                # 같은 SHA 릴리스 승인은 승인 기록이 있으므로 자동 분류가 아니다.
+                auto_classified=not card_id and item["reason"] != "release_already_approved",
             )
             try:
                 from app.services.chat_service import enqueue_next_step_reaction
