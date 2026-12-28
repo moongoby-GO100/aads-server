@@ -93,3 +93,85 @@ def test_oversize_table_keeps_latest_rows_within_cap():
     assert '| 순위 |' in result
     assert '| P1 | 항목 49 ' in result
     assert len(result.split('\n\n[CEO]')[0][5:]) <= 2200
+
+
+def load_image_formatter():
+    from typing import Union
+    tree = ast.parse(Path('app/services/model_selector.py').read_text())
+    node = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+                and n.name == '_format_messages_for_llm')
+    namespace = dict(List=List, Dict=Dict, Any=Any, Union=Union,
+                     _format_messages_as_text=FORMAT,
+                     _CLI_RESUME_CONTINUITY_WINDOW=20)
+    exec(compile(ast.Module(body=[node], type_ignores=[]), '<image-history>', 'exec'), namespace)
+    return namespace[node.name]
+
+
+def approval_message(count):
+    return ('[시스템] 대표님이 다음 단계 제안 묶음을 결정했습니다.\n'
+            '승인되어 실행할 항목:\n' + '\n'.join(
+                f'{i}. [다음단계 항목 {i}]\n' + str(i) * 2000
+                for i in range(1, count + 1)))
+
+
+@pytest.mark.parametrize('count', [2, 5])
+@pytest.mark.parametrize('resume', [False, True])
+@pytest.mark.parametrize('trailing_assistant', [False, True])
+def test_latest_approval_is_verbatim(count, resume, trailing_assistant):
+    content = approval_message(count)
+    messages = [{'role': 'user', 'content': '이전'},
+                {'role': 'assistant', 'content': '이전 답변'},
+                {'role': 'user', 'content': content}]
+    if trailing_assistant:
+        messages.append({'role': 'assistant', 'content': '후속 답변'})
+    assert content in FORMAT(messages, has_resume=resume)
+
+
+@pytest.mark.parametrize('resume', [False, True])
+def test_latest_oversize_preserves_headings_and_cap(monkeypatch, resume):
+    monkeypatch.setenv('AADS_CLI_LATEST_USER_MAX_CHARS', '4000')
+    content = approval_message(5)
+    result = FORMAT([{'role': 'assistant', 'content': '이전 답변'},
+                     {'role': 'user', 'content': content}], has_resume=resume)
+    latest = result.split('\n\n[CEO]\n', 1)[1]
+    assert len(latest) <= 4000
+    assert '축소' in latest
+    assert latest.startswith(content[:100])
+    assert latest.endswith(content[-100:])
+    for line in content.splitlines():
+        if line.startswith(('[시스템] 대표님이', '승인되어 실행할 항목:')) or re.match(r'^\d+\. \[다음단계', line):
+            assert line in latest
+
+
+@pytest.mark.parametrize('resume', [False, True])
+def test_large_single_user_prompt_is_unlimited(monkeypatch, resume):
+    monkeypatch.setenv('AADS_CLI_LATEST_USER_MAX_CHARS', '4000')
+    content = 'diff 시작\n' + '변경 내용\n' * 40000 + 'diff 끝'
+    assert len(content) >= 200000
+    assert FORMAT([{'role': 'user', 'content': content}], has_resume=resume) == content
+
+
+@pytest.mark.parametrize('value', ['invalid', '0', '-1'])
+def test_invalid_latest_cap_uses_default(monkeypatch, value):
+    monkeypatch.setenv('AADS_CLI_LATEST_USER_MAX_CHARS', value)
+    content = approval_message(5)
+    result = FORMAT([{'role': 'user', 'content': '이전'},
+                     {'role': 'user', 'content': content}])
+    assert content in result
+
+
+@pytest.mark.parametrize('resume', [False, True])
+@pytest.mark.parametrize('with_assistant', [False, True])
+def test_image_history_compacts_old_user_and_preserves_latest(resume, with_assistant):
+    old = 'a' * 2200 + 'b' * 2200
+    latest = approval_message(2)
+    image = {'type': 'image', 'source': {'type': 'base64', 'data': 'image'}}
+    messages = [{'role': 'user', 'content': old}]
+    if with_assistant:
+        messages.append({'role': 'assistant', 'content': '응답'})
+    messages.append({'role': 'user', 'content': [{'type': 'text', 'text': latest}, image]})
+    blocks = load_image_formatter()(messages, has_resume=resume)
+    assert old not in blocks[0]['text']
+    assert '...[지시 축소]...' in blocks[0]['text']
+    assert blocks[-2]['text'] == latest
+    assert blocks[-1] == image

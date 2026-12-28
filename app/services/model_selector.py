@@ -6049,7 +6049,9 @@ async def _run_agent_sdk_with_key(
     }
 
 
-def _format_messages_as_text(messages: List[Dict[str, Any]], has_resume: bool = False) -> str:
+def _format_messages_as_text(
+    messages: List[Dict[str, Any]], has_resume: bool = False, *, preserve_latest_user: bool = True
+) -> str:
     """메시지 배열 → 텍스트 변환.
 
     has_resume=True: CLI resume이 있더라도 최근 대화 압축본을 함께 전달한다.
@@ -6163,9 +6165,37 @@ def _format_messages_as_text(messages: List[Dict[str, Any]], has_resume: bool = 
             return content[:head] + marker + preserved + content[-tail:]
         return content[:head] + "\n...[%s 축소]..." % label + content[-tail:]
 
+    def _compact_latest(content: str) -> str:
+        import os
+
+        try:
+            limit = int(os.getenv("AADS_CLI_LATEST_USER_MAX_CHARS", "40000"))
+            if limit <= 0:
+                raise ValueError
+        except ValueError:
+            limit = 40000
+        if len(content) <= limit:
+            return content
+        headings = [line for line in content.splitlines() if (
+            _re_mod.match(r"^\s*\d+\.\s*\[다음단계", line)
+            or line.strip() == "승인되어 실행할 항목:"
+            or line.startswith("[시스템] 대표님이")
+        )]
+        marker = "\n...[최신 지시 축소 — 제목 보존]...\n"
+        preserved = "\n".join(headings)
+        if preserved:
+            preserved += "\n"
+        # Mandatory headings take precedence if they alone exceed the configured cap.
+        budget = max(0, limit - len(marker) - len(preserved))
+        head = (budget * 4) // 5
+        tail = budget - head
+        return content[:head] + marker + preserved + (content[-tail:] if tail else "")
+
     def _render_history(history: List[Dict[str, Any]]) -> str:
         parts = []
-        for msg in history:
+        latest_user = next((i for i in range(len(history) - 1, -1, -1)
+                            if history[i].get("role", "user") == "user"), None) if preserve_latest_user else None
+        for i, msg in enumerate(history):
             role = msg.get("role", "user")
             if role == "system":
                 continue
@@ -6173,7 +6203,8 @@ def _format_messages_as_text(messages: List[Dict[str, Any]], has_resume: bool = 
             if not content.strip():
                 continue
             role_label = "CEO" if role == "user" else "AI"
-            parts.append("[%s]\n%s" % (role_label, _compact(role, content)))
+            rendered = _compact_latest(content) if i == latest_user else _compact(role, content)
+            parts.append("[%s]\n%s" % (role_label, rendered))
         return "\n\n".join(parts)
 
     # 서비스 릴레이 호출(AI 코드리뷰·지시서 초안 등)은 메시지가 user 1건뿐이고
@@ -6182,7 +6213,7 @@ def _format_messages_as_text(messages: List[Dict[str, Any]], has_resume: bool = 
     # diff 를 보지 못한 채 "diff가 축소되어 전체 변경사항을 확인할 수 없음" 사유로
     # REQUEST_CHANGES 를 냈고, 같은 패치가 4회 연속 0.52~0.54 로 반려됐다.
     # 대화 이력 압축은 유지하되, 단일 프롬프트는 원문 그대로 넘긴다.
-    if len(messages) == 1 and messages[0].get("role") == "user":
+    if preserve_latest_user and len(messages) == 1 and messages[0].get("role") == "user":
         single_prompt = _extract_text(messages[0].get("content", ""))
         if single_prompt.strip():
             return single_prompt
@@ -6270,7 +6301,7 @@ def _format_messages_for_llm(
             if len(history_msgs) > _CLI_RESUME_CONTINUITY_WINDOW
             else history_msgs
         )
-        history_text = _format_messages_as_text(recent_history, has_resume=False)
+        history_text = _format_messages_as_text(recent_history, has_resume=False, preserve_latest_user=False)
         if history_text.strip():
             blocks.append({
                 "type": "text",
@@ -6289,7 +6320,7 @@ def _format_messages_for_llm(
     # 이전 대화를 텍스트로 축약 (최신 user 제외)
     history_msgs = [m for m in messages if m is not latest_user_msg]
     if history_msgs:
-        history_text = _format_messages_as_text(history_msgs, has_resume=False)
+        history_text = _format_messages_as_text(history_msgs, has_resume=False, preserve_latest_user=False)
         if history_text.strip():
             blocks.append({"type": "text", "text": history_text + "\n\n[CEO]"})
 
