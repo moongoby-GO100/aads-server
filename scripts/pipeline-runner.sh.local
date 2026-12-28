@@ -3781,6 +3781,99 @@ resolve_job_base_sha() {
 }
 # ─── SHARED-BLOCK END: job_diff_contract ──────────────────────────────
 
+# ─── DIFF_BODY:withhold ───────────────────────────────────────────────
+# 비밀값 제거 작업의 diff 는 삭제 줄에 실제 값이 있다. 지시서 머리말(앞 20줄)에 표시한 작업만
+# 채팅·DB·패치 파일에 본문 대신 파일 통계와 해시를 남긴다. AI 검수 입력은 원본 그대로다.
+instruction_withholds_diff_body() {
+    local head_lines=""
+    head_lines=$(head -n 20 <<< "${1:-}")
+    grep -qiE '^DIFF_BODY:[[:space:]]*withhold[[:space:]]*$' <<< "$head_lines"
+}
+
+# rc 0=표시됨 / 1=표시 없음 / 2=지시서 확인 불가(호출부는 본문을 쓰지 않는다)
+job_withholds_diff_body() {
+    local instruction=""
+    instruction=$(read_job_instruction_strict "$1") || return 2
+    instruction_withholds_diff_body "$instruction" || return 1
+    return 0
+}
+
+# stdout: 파일별 `diff --git` 헤더와 줄 수, 마지막에 원본 sha256·바이트 수.
+# 헤더와 러너 표지 줄의 경로만 옮긴다 — 본문·@@·함수명 문맥은 어느 것도 복사하지 않는다.
+withhold_diff_body() {
+    local text="${1:-}" sha="" bytes=""
+    sha=$(printf '%s' "$text" | sha256sum | awk '{print $1}')
+    bytes=$(printf '%s' "$text" | wc -c | tr -d '[:space:]')
+    printf '%s\n' "$text" | LC_ALL=C awk '
+        function note(header, label) {
+            if (!(header in seen)) { seen[header] = 1; order[++n] = header; name[header] = label }
+        }
+        function synth(path) { return "diff --git a/" path " b/" path }
+        /^diff --git / {
+            cur = $0; hunk = 0
+            label = $0; sub(/^diff --git a\//, "", label); sub(/ b\/.*/, "", label)
+            note(cur, label); next
+        }
+        /^# \[stat-only\] / {
+            cur = ""; hunk = 0
+            path = $0; sub(/^# \[stat-only\] /, "", path)
+            gone = 0
+            if (match(path, / \| -[0-9]+ \(pure deletion.*$/)) {
+                gone = substr(path, RSTART + 4) + 0
+                path = substr(path, 1, RSTART - 1)
+            }
+            stat_path[++ns] = path; stat_del[ns] = gone; next
+        }
+        /^# \[TRUNCATED\] / {
+            cur = ""; hunk = 0
+            list = $0; sub(/^.*생략된 파일: /, "", list)
+            count = split(list, parts, ",")
+            for (i = 1; i <= count; i++) {
+                path = parts[i]
+                sub(/^ */, "", path); sub(/ *\(외 [0-9]*개 생략\)$/, "", path); sub(/\(일부만 포함\)$/, "", path)
+                if (path != "") trunc_path[++nt] = path
+            }
+            next
+        }
+        /^# / { cur = ""; hunk = 0; next }
+        cur == "" { next }
+        /^@@/ { hunk = 1; next }
+        hunk && /^\+/ { added[cur]++; next }
+        hunk && /^-/ { removed[cur]++ }
+        END {
+            for (i = 1; i <= ns; i++) {
+                h = synth(stat_path[i]); note(h, stat_path[i]); removed[h] += stat_del[i]
+            }
+            for (i = 1; i <= nt; i++) {
+                h = synth(trunc_path[i])
+                if (!(h in seen)) { note(h, trunc_path[i]); unknown[h] = 1 }
+            }
+            for (i = 1; i <= n; i++) {
+                h = order[i]
+                print h
+                if (h in unknown) print "# [withheld] " name[h] " | +? -?"
+                else print "# [withheld] " name[h] " | +" (added[h] + 0) " -" (removed[h] + 0)
+            }
+        }'
+    printf '# [withheld] sha256=%s bytes=%s\n' "$sha" "$bytes"
+}
+
+# 검수 요청 행(code_review_requests.diff)의 원본 본문을 요약으로 바꾼다. 종료 상태 행만 건드리고
+# payload_sha256 은 그대로 둔다. queued/running 행은 서버가 아직 읽으므로 남기고 기록한다.
+sanitize_withheld_review_requests() {
+    local job_id="$1" summary="$2" pending=""
+    [[ "$job_id" =~ ^[a-zA-Z0-9_-]+$ ]] || return 0
+    db_update "UPDATE code_review_requests SET diff=$(sql_escape "$summary"), updated_at=NOW()
+               WHERE job_id='${job_id}' AND status IN ('completed','failed')
+                 AND diff !~ '(?n)^# \[withheld\] sha256=';"
+    pending=$(db_exec "SELECT count(*) FROM code_review_requests WHERE job_id='${job_id}' AND status IN ('queued','running');" 2>/dev/null) || pending="unknown"
+    pending="${pending//[[:space:]]/}"
+    if [[ "$pending" != "0" ]]; then
+        log "  WITHHELD_REVIEW_ROWS_PENDING job=$job_id count=${pending:-unknown} — queued/running 행의 diff 원본이 남아 있음"
+    fi
+    return 0
+}
+
 # review_hold 로 보낼 리뷰 flag_category 의 유일한 정의 — 모든 분기(ai_review 본 경로·rebase 후 재리뷰)가 이 함수를 쓴다.
 # 인프라 장애 4종 + REVIEW_DIFF_TRUNCATED(diff 절단만이 사유인 반려 — 재검수해도 같으므로 원 세션이 판정).
 # 스위퍼의 INFRA_CATEGORIES 에는 REVIEW_DIFF_TRUNCATED 를 넣지 않는다(자동 재검수 대상 제외).
@@ -9183,7 +9276,14 @@ $(printf '%s\n' "$_dirty_status" | head -20)
     if [[ -n "$review_diff_prefix" ]]; then
         log "  REVIEW_DIFF_TRUNCATED_NOTICE job=$job_id — 리뷰 입력에 절단 고지 + DIFFSTAT 동봉"
     fi
-    _persist_full_diff_if_truncated "$job_id" "$worktree_dir" "$pre_exec_sha" "$_current_head" "$git_diff"
+    # DIFF_BODY:withhold — 저장·게시용 값만 요약으로 바꾼다. 리뷰 입력은 git_diff 원본을 쓴다.
+    local diff_body_withheld="false" stored_git_diff="$git_diff"
+    if instruction_withholds_diff_body "$instruction"; then
+        diff_body_withheld="true"
+        stored_git_diff=$(withhold_diff_body "$git_diff")
+        log "  DIFF_BODY_WITHHELD job=$job_id — diff 본문 대신 파일 통계·해시를 저장"
+    fi
+    _persist_full_diff_if_truncated "$job_id" "$worktree_dir" "$pre_exec_sha" "$_current_head" "$git_diff" "$diff_body_withheld"
 
     # 리뷰 판정과 산출물 보존을 분리한다. 리뷰가 실패하거나 인프라 장애로
     # review_hold 에 머물러도 이 SHA 로 결과를 복구할 수 있어야 한다.
@@ -9344,6 +9444,7 @@ $(printf '%s\n' "$_dirty_status" | head -20)
                 record_runner_event "$job_id" "ai_review_transport_fail" "running" "ai_review" "$job_model" "" "$job_size" "" "{\"attempt\":${review_attempt},\"max_attempts\":${review_max_attempts},\"http\":\"${review_http_code:-000}\"}"
                 if [[ "$(get_job_status "$job_id")" != "running" ]]; then
                     log "  AI_REVIEW_ABORTED_TERMINAL job=$job_id attempt=${review_attempt}"
+                    [[ "$diff_body_withheld" != "true" ]] || sanitize_withheld_review_requests "$job_id" "$stored_git_diff"
                     _release_work_lock "$project" "$job_id" "$parallel_group"
                     return 1
                 fi
@@ -9356,6 +9457,7 @@ $(printf '%s\n' "$_dirty_status" | head -20)
                 while (( SECONDS < review_poll_deadline )); do
                     if [[ "$(get_job_status "$job_id")" != "running" ]]; then
                         log "  AI_REVIEW_ABORTED_TERMINAL job=$job_id request_id=${review_request_id}"
+                        [[ "$diff_body_withheld" != "true" ]] || sanitize_withheld_review_requests "$job_id" "$stored_git_diff"
                         _release_work_lock "$project" "$job_id" "$parallel_group"
                         return 1
                     fi
@@ -9375,6 +9477,8 @@ $(printf '%s\n' "$_dirty_status" | head -20)
                     sleep "$AADS_REVIEW_POLL_INTERVAL"
                 done
             fi
+            # 결과를 받았든 포기·시간 초과든, 여기부터 러너는 이 요청의 원본이 더 필요 없다.
+            [[ "$diff_body_withheld" != "true" ]] || sanitize_withheld_review_requests "$job_id" "$stored_git_diff"
 
             if [[ "$review_http_code" == "200" && "$review_request_status" == "completed" && -n "$review_response" ]]; then
                 review_verdict=$(echo "$review_response" | jq -r '.verdict // "APPROVE"')
@@ -9452,7 +9556,7 @@ $(printf '%s\n' "$_dirty_status" | head -20)
         db_update "UPDATE pipeline_jobs SET status='${review_hold_status}', phase='${review_hold_phase}',
                    error_detail=$(sql_escape "$review_error_detail"),
                    result_output=$(sql_escape "$output"),
-                   git_diff=$(sql_escape "$git_diff"),
+                   git_diff=$(sql_escape "$stored_git_diff"),
                    review_needs_retry=$([[ "$review_needs_retry" == "true" ]] && echo TRUE || echo FALSE),
                    review_feedback=COALESCE(review_feedback,'') || E'\n[AI Reviewer] ' || $(sql_escape "$_ai_reviewer_note"),
                    completed_at=NOW(), updated_at=NOW() WHERE job_id='${job_id}';"
@@ -9508,7 +9612,7 @@ $(printf '%s\n' "$_dirty_status" | head -20)
     db_update "UPDATE pipeline_jobs SET phase='awaiting_approval',
                status='awaiting_approval',
                result_output=$(sql_escape "$output"),
-               git_diff=$(sql_escape "$git_diff"),
+               git_diff=$(sql_escape "$stored_git_diff"),
                error_detail=NULL,
                runner_pid=NULL,
                approval_requested_at=NOW(),
@@ -9536,7 +9640,7 @@ $(printf '%s\n' "$_dirty_status" | head -20)
     record_runner_event "$job_id" "approval_requested" "awaiting_approval" "awaiting_approval" "$job_model" "" "$job_size" "" "{\"commit_hash\":\"${approval_commit_sha}\",\"review_verdict\":\"${review_verdict}\"}"
     runner_handover_record "$job_id" "awaiting_approval"
 
-    local diff_summary="${git_diff:0:3000}"
+    local diff_summary="${stored_git_diff:0:3000}"
     local approval_diff_stat=""
     approval_diff_stat=$(git -C "$worktree_dir" show --stat --oneline --no-renames "$approval_commit_sha" 2>/dev/null | head -40 || true)
     local approval_deleted_symbols=""
@@ -9547,6 +9651,7 @@ $(printf '%s\n' "$_dirty_status" | head -20)
     if [[ -z "$approval_deleted_symbols" ]]; then
         approval_deleted_symbols="없음"
     fi
+    [[ "$diff_body_withheld" != "true" ]] || approval_deleted_symbols="비공개(DIFF_BODY:withhold)"
     local review_badge=""
     if [[ "$review_verdict" == "APPROVE" && "$review_needs_retry" == "true" ]]; then
         # 서버가 인프라 장애를 fail-open APPROVE로 반환한 경우 — '통과'로 표기하면 CEO 오판 유발
@@ -9923,18 +10028,33 @@ _preserve_worktree_patch() {
     runner_artifact_pin "$job_id" "$worktree_dir" "$base_sha" || true
     mkdir -p /root/aads/runner-artifacts
     local patch_file="/root/aads/runner-artifacts/${job_id}.patch"
+    local withhold_rc=0
+    job_withholds_diff_body "$job_id" || withhold_rc=$?
+    [[ "$withhold_rc" != "2" ]] || log "  WITHHELD_INSTRUCTION_UNREADABLE job=$job_id — 패치에 diff 본문을 쓰지 않음"
     (
         cd "$worktree_dir" || exit 0
         { git add -A -- . && { git reset -q -- .runner_full_diff.patch || true; }; } >/dev/null 2>&1
-        git diff HEAD > "$patch_file" 2>/dev/null
-        if [[ ! -s "$patch_file" ]]; then
-            # reject_job 등에서 이미 전부 커밋된 경우 working-tree diff는 비어도
-            # base 대비 committed diff는 남아 있을 수 있다 — 빈 파일을 남기지 않는다.
-            local base_ref
-            base_ref=$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null || true)
-            if [[ -n "$base_ref" && "$base_ref" != "$(git rev-parse HEAD 2>/dev/null)" ]]; then
-                git diff "${base_ref}..HEAD" > "$patch_file" 2>/dev/null
+        if [[ "$withhold_rc" == "1" ]]; then
+            git diff HEAD > "$patch_file" 2>/dev/null
+            if [[ ! -s "$patch_file" ]]; then
+                # reject_job 등에서 이미 전부 커밋된 경우 working-tree diff는 비어도
+                # base 대비 committed diff는 남아 있을 수 있다 — 빈 파일을 남기지 않는다.
+                local base_ref
+                base_ref=$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null || true)
+                if [[ -n "$base_ref" && "$base_ref" != "$(git rev-parse HEAD 2>/dev/null)" ]]; then
+                    git diff "${base_ref}..HEAD" > "$patch_file" 2>/dev/null
+                fi
             fi
+        else
+            # 본문이 파일에 닿지 않도록 변수로 받아 요약만 쓴다.
+            local body="" base_ref=""
+            body=$(git diff HEAD 2>/dev/null) || true
+            if [[ -z "$body" ]]; then
+                base_ref=$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null || true)
+                [[ -z "$base_ref" ]] || body=$(git diff "${base_ref}..HEAD" 2>/dev/null) || true
+            fi
+            : > "$patch_file"
+            [[ -z "$body" ]] || withhold_diff_body "$body" > "$patch_file"
         fi
     )
     log "  ARTIFACT_PRESERVED job=$job_id path=$patch_file"
@@ -9946,7 +10066,7 @@ _preserve_worktree_patch() {
 # 저장된 값보다 길면) 전량을 파일로 남긴다 — 워크트리(보존 기간 동안)와
 # 로그 디렉터리(워크트리 회수 후에도 남음) 두 곳.
 _persist_full_diff_if_truncated() {
-    local job_id="$1" worktree_dir="$2" base_sha="$3" head_sha="$4" stored_diff="${5:-}"
+    local job_id="$1" worktree_dir="$2" base_sha="$3" head_sha="$4" stored_diff="${5:-}" withhold="${6:-false}"
     [[ -d "$worktree_dir" ]] || return 0
 
     local full_diff=""
@@ -9969,9 +10089,11 @@ ${_uncommitted}"
     mkdir -p "$log_dir" 2>/dev/null || true
     [[ -w "$log_dir" ]] || { log_dir="${ARTIFACT_DIR}/runner-diff"; mkdir -p "$log_dir" 2>/dev/null || true; }
     local log_patch="${log_dir}/${job_id}.patch"
+    local full_bytes=${#full_diff}
+    [[ "$withhold" != "true" ]] || full_diff=$(withhold_diff_body "$full_diff")
     # 명령 치환이 끝 개행을 지웠으므로 되붙인다 — 없으면 git apply 가 'corrupt patch' 로 거부한다.
     printf '%s\n' "$full_diff" > "$log_patch" 2>/dev/null || true
-    log "  FULL_DIFF_TRUNCATED job=$job_id db_bytes=${#stored_diff} full_bytes=${#full_diff} patch=${log_patch}"
+    log "  FULL_DIFF_TRUNCATED job=$job_id db_bytes=${#stored_diff} full_bytes=${full_bytes} patch=${log_patch}"
 }
 
 # H3: 임시파일 정리
@@ -10012,6 +10134,14 @@ review_rebased_aads_sha() {
     fi
     stored_diff="${diff:0:48000}"
     instruction=$(get_job_instruction "$job_id")
+    local diff_body_withheld="false"
+    if [[ ! "$instruction" =~ [^[:space:]] ]]; then
+        log "  WITHHELD_INSTRUCTION_UNREADABLE job=$job_id — rebase diff 본문을 저장하지 않음"
+        diff_body_withheld="true"
+    elif instruction_withholds_diff_body "$instruction"; then
+        diff_body_withheld="true"
+    fi
+    [[ "$diff_body_withheld" != "true" ]] || stored_diff=$(withhold_diff_body "$diff")
     changed_files=$(printf '%s' "$diff" | grep '^diff --git' | sed 's/diff --git a\///' | sed 's/ b\/.*//' | tr '\n' ',' | sed 's/,$//')
     request_id=$(cat /proc/sys/kernel/random/uuid)
     db_update "UPDATE pipeline_jobs SET git_diff=$(sql_escape "$stored_diff"),
@@ -10061,6 +10191,7 @@ review_rebased_aads_sha() {
         deadline=$((SECONDS + AADS_REVIEW_ASYNC_WAIT_SEC))
         while (( SECONDS < deadline )); do
             if [[ "$(get_job_status "$job_id")" != "running" ]]; then
+                [[ "$diff_body_withheld" != "true" ]] || sanitize_withheld_review_requests "$job_id" "$stored_diff"
                 return 1
             fi
             response=$(curl -4 -s --http1.1 -w "\n%{http_code}" \
@@ -10075,6 +10206,7 @@ review_rebased_aads_sha() {
             sleep "$AADS_REVIEW_POLL_INTERVAL"
         done
     fi
+    [[ "$diff_body_withheld" != "true" ]] || sanitize_withheld_review_requests "$job_id" "$stored_diff"
     if [[ "$http_code" != "200" || "$request_status" != "completed" ]]; then
         db_update "UPDATE pipeline_jobs SET status='review_hold', phase='review_hold',
                    error_detail='review_infra_failed: rebased SHA review unavailable',

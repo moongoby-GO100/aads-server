@@ -79,10 +79,15 @@ def test_review_request_uses_prefixed_diff_but_stores_raw_git_diff():
     start = script.index('local review_diff="$git_diff"')
     end = script.index("while [[ $review_attempt -lt $review_max_attempts ]]", start)
     region = script[start:end]
-    assert region.count('--arg diff "$review_diff"') == 2
+    # jq -n 호출 3곳 모두 앞머리가 붙은 review_diff 를 쓴다:
+    # (1) 초기 review_body 생성, (2) durable async request_id 포함 본문 생성,
+    # (3) 2854eca5 에서 추가된 revert_of_verified 병합 실패 시 대체 경로.
+    assert region.count('--arg diff "$review_diff"') == 3
     assert '--arg diff "$git_diff"' not in region
     # DB 저장값·스위퍼 비교 기준은 앞머리 없는 원본 그대로여야 한다.
-    assert 'git_diff=$(sql_escape "$git_diff")' in script
+    # DIFF_BODY:withhold 표시 작업만 stored_git_diff 가 요약이다. 표시 없으면 원본 그대로.
+    assert 'stored_git_diff="$git_diff"' in script
+    assert 'git_diff=$(sql_escape "$stored_git_diff")' in script
     assert "review_diff_prefix" not in script[script.index(SHARED_BLOCK_BEGIN):script.index(SHARED_BLOCK_END)]
 
 

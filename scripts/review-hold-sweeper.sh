@@ -477,6 +477,7 @@ WHERE status='review_hold'
   AND (review_flag_category IN (${INFRA_CATEGORIES}) OR review_needs_retry IS TRUE)
   AND COALESCE(review_flag_category,'') <> 'REVIEW_DIFF_TRUNCATED'
   AND COALESCE(git_diff,'') <> ''
+  AND COALESCE(git_diff,'') !~ '(?n)^# \[withheld\] sha256='
   AND COALESCE(review_retry_count,0) < ${SWEEP_MAX_RETRY}
   AND (COALESCE(error_detail,'') <> 'review_origin_adjudication_pending'
        OR updated_at < NOW() - (${ORIGIN_ADJUDICATION_TIMEOUT_MIN}::text || ' minutes')::interval)
@@ -817,6 +818,16 @@ else
         enqueue_origin_adjudication "$handoff_job" "$handoff_project" || true
     done <<< "$handoff_rows"
 fi
+
+# DIFF_BODY:withhold 작업은 요약만 남아 있다 — 그것으로 재검수하면 거짓 승인이 난다.
+# select_sql 에서 빼고(배치 자리도 차지하지 않는다) 여기서 기록만 남긴다.
+withheld_rows=$(db_query "SELECT job_id FROM pipeline_jobs
+ WHERE status='review_hold' AND COALESCE(git_diff,'') ~ '(?n)^# \[withheld\] sha256='
+ ORDER BY updated_at ASC LIMIT ${SWEEP_BATCH};" 2>/dev/null) || withheld_rows=""
+while IFS= read -r withheld_job; do
+    [[ "$withheld_job" =~ ^runner-[0-9a-f]{6,32}$ ]] || continue
+    log "  WITHHELD_REREVIEW_SKIP ${withheld_job} — diff 본문 비저장 작업은 재검수하지 않음"
+done <<< "$withheld_rows"
 
 if ! rows=$(db_query "$select_sql"); then
     log "review_hold 대상 조회 실패 — 대상 없음으로 오인하지 않고 중단합니다"

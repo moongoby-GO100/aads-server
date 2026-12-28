@@ -25,7 +25,9 @@ SCRIPT = (ROOT / "scripts/pipeline-runner.sh").read_text(encoding="utf-8")
 
 
 def _function(name):
-    start = SCRIPT.index(f"{name}() {{")
+    match = re.search(rf"(?m)^{re.escape(name)}\(\) \{{", SCRIPT)
+    assert match is not None, f"function {name} not found"
+    start = match.start()
     return SCRIPT[start:SCRIPT.index("\n}\n", start) + 3]
 
 
@@ -166,18 +168,32 @@ def test_rebased_worktree_survives_review_and_approval_wait():
     # 회수기는 종료 상태만 회수하며 그 밖의 상태(승인 대기·배포 중·review_hold)는 보존한다.
     assert "reclaim_runner_worktrees.sh" in old_cleanup
     reclaimer = (ROOT / "scripts/reclaim_runner_worktrees.sh").read_text(encoding="utf-8")
-    status_case = reclaimer.split('case "$status" in', 1)[1].split("\n    esac", 1)[0]
-    terminal_arm = re.match(r"\s*([^\n)]+)\)(.*?)\n\s*;;", status_case, re.S)
-    assert terminal_arm is not None
-    assert set(terminal_arm[1].strip().split("|")) == {
-        "done", "error", "cancelled", "rejected", "rejected_done", "failed",
+    # 485d8862 이후 상태 분기 게이트는 완료 시각 정렬 패스의 `case "${job_status[$job_id]:-}" in` 이 맡는다.
+    status_case = reclaimer.split('case "${job_status[$job_id]:-}" in', 1)[1].split("\n    esac", 1)[0]
+    arms = {
+        m.group(1).strip(): m.group(2)
+        for m in re.finditer(r"^\s*([^\n)]+)\)(.*?);;", status_case, re.M | re.S)
     }
-    # All terminal states still pass the completion-time retention gate.
-    assert 'if ! _failed_retention_ok "$job_id"; then' in terminal_arm[2]
-    assert "continue" in terminal_arm[2]
-    assert '*) skipped_active=$((skipped_active + 1)); continue ;;' in status_case
-    after_status = reclaimer.split('case "$status" in', 1)[1].split("\n    esac", 1)[1]
-    assert after_status.lstrip().startswith('_reclaim_path "$path" "$job_id"')
+    assert "done" in arms
+    failed_arm_key = next(
+        (k for k in arms if set(k.split("|")) == {"error", "cancelled", "rejected", "rejected_done", "failed"}),
+        None,
+    )
+    assert failed_arm_key is not None
+    # 종료 상태 6종만 회수 후보(by_completed)에 진입하며, 상태 불명("")과 그 밖의 활성 상태(*)는 제외된다.
+    assert set(arms.keys()) == {"done", failed_arm_key, '""', "*"}
+    # done 은 완료 시각·clean-only 적격 검사(_clean_done_eligible), 실패 계열 5종은 최소 보존 기간(_failed_retention_ok)을 통과해야 한다.
+    assert 'if ! _clean_done_eligible "$job_id"; then' in arms["done"]
+    assert "continue" in arms["done"]
+    done_helper = reclaimer[reclaimer.index("_clean_done_eligible() {"):reclaimer.index("\n}\n", reclaimer.index("_clean_done_eligible() {")) + 3]
+    assert "now - 10#$stamp >= 3600" in done_helper
+    assert 'if ! _failed_retention_ok "$job_id"; then' in arms[failed_arm_key]
+    assert "continue" in arms[failed_arm_key]
+    assert 'unknown_paths+=("$path"); continue' in arms['""']
+    assert "skipped_active=$((skipped_active + 1)); continue" in arms["*"]
+    after_status = reclaimer.split('case "${job_status[$job_id]:-}" in', 1)[1].split("\n    esac", 1)[1]
+    assert 'if [[ -z "$status" ]]; then' in after_status
+    assert '_reclaim_path "$path" "$job_id"' in after_status
 
 
 # 러너는 호스트에서 돌고 호스트에는 jq 가 있다(/usr/bin/jq). 그러나 이 테스트를

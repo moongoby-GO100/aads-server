@@ -197,6 +197,8 @@ def _tenant_id(context: TenantContext) -> str:
 _VALID_PROJECTS = set(PROJECT_MAP) | {"ACCT"}
 _UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 _JOB_ID_RE = re.compile(r'^runner-[0-9a-zA-Z_-]+$')
+# 러너가 DIFF_BODY:withhold 작업에 남긴 요약 표지(줄 머리). diff 본문 줄은 +/-/공백으로 시작해 걸리지 않는다.
+_WITHHELD_DIFF_RE = re.compile(r'^# \[withheld\] sha256=', re.MULTILINE)
 _ACTIVE_PIPELINE_STATUSES = (
     "queued",
     "claimed",
@@ -4744,6 +4746,11 @@ async def retry_review(
         git_diff = row["git_diff"] or ""
         if not git_diff.strip():
             raise HTTPException(status_code=409, detail="재검수 차단: 저장된 git diff가 없습니다")
+        if _WITHHELD_DIFF_RE.search(git_diff):
+            raise HTTPException(
+                status_code=409,
+                detail="재검수 차단: DIFF_BODY:withhold 작업이라 diff 본문이 저장되지 않았습니다",
+            )
 
         # Existing storage has no RESULT-to-diff/attempt digest binding. A commit
         # mentioned in RESULT alone cannot establish that binding after rebase.
