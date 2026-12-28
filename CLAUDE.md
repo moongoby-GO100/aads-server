@@ -32,6 +32,7 @@ FastAPI 0.115, PostgreSQL 15, LangGraph 1.0.10, Docker Compose, Python 3.11, Nex
 ## API 키 보안 절대 규칙 (R-KEY)
 - **절대 API 키를 소스코드/docker-compose/yaml에 하드코딩하지 않는다**
 - 모든 시크릿은 `.env` 파일에만 저장하고, docker-compose에서는 `${VAR:-}` 참조
+- 예외: 허용 목록에 있는 서버 비밀값은 관리자 화면에서 생성해 암호화 저장소(`server_runtime_secrets`)에 둘 수 있다. 하드코딩 금지와 AI 세션의 시크릿 경로 쓰기 차단은 그대로다.
 - `.env`는 `.gitignore`에 포함되어 있으므로 git에 커밋되지 않음
 - 커밋/푸시 전 pre-commit hook이 API 키 패턴을 자동 감지하여 차단
 - 위반 시: Google 등 제공사가 키를 leaked 처리하여 영구 비활성화됨
