@@ -8589,7 +8589,6 @@ ${resume_brief}${safe_instruction}"
             local llm_model_name="${current_model#litellm:}"
             runner_kind="litellm_runner"
             log "  LITELLM_RUNNER job=$job_id model=$llm_model_name"
-            retry_execution_charge_or_abort "$job_id" "$session_id" "$project" "$parallel_group" "$instruction" "$current_model" || return 1
             local litellm_remote_script="" litellm_container=false
             if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'aads-server'; then
                 litellm_container=true
@@ -8597,6 +8596,16 @@ ${resume_brief}${safe_instruction}"
             else
                 litellm_remote_script="/root/scripts/litellm_runner.py"
             fi
+            if [[ "$litellm_container" != true && -z "${LITELLM_MASTER_KEY:-}" ]]; then
+                log "  LITELLM_KEY_MISSING_SKIP job=$job_id model=$current_model"
+                record_runner_event "$job_id" "model_attempt_skipped" "running" "claude_code_work" "$current_model" "$effective_model" "$job_size" "" '{"reason":"litellm_master_key_not_configured"}'
+                : > "$output_file"
+                printf '%s\n' 'LITELLM_MASTER_KEY is not configured' > "$err_file"
+                exit_code=1
+                attempt=$((attempt + 1))
+                continue
+            fi
+            retry_execution_charge_or_abort "$job_id" "$session_id" "$project" "$parallel_group" "$instruction" "$current_model" || return 1
             runner_prepare_effort "$job_id" "$current_model" "litellm" "${effort_previous_model:-}" "$litellm_remote_script"
             effort_previous_model="$current_model"
             # instruction을 temp file로 전달 (arg에 멀티라인/대용량 문자열 깨짐 방지)
@@ -8620,7 +8629,7 @@ ${resume_brief}${safe_instruction}"
             else
                 printf '%s' "$safe_instruction" > "$instr_file"
                 export LITELLM_BASE_URL="${LITELLM_BASE_URL:-http://5.104.86.116:4000}"
-                export LITELLM_MASTER_KEY="${LITELLM_MASTER_KEY:-sk-litellm}"
+                export LITELLM_MASTER_KEY="${LITELLM_MASTER_KEY:-}"
                 local litellm_python="/root/aads-litellm-runner-venv/bin/python"
                 [[ -x "$litellm_python" ]] || litellm_python="python3"
                 env "${RUNNER_WORKER_GIT_ENV[@]}" ${_worker_nice_cmd[@]+"${_worker_nice_cmd[@]}"} timeout "$MAX_RUNTIME" "$litellm_python" "$litellm_remote_script" \
