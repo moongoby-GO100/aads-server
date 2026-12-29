@@ -1100,7 +1100,7 @@ class DefaultObservationProvider:
                     key = ANTIGRAVITY_BINDING_KEY
                 else:
                     key = f"slot{name}"
-                if kind == "codex" and key in bindings:
+                if kind in {"codex", "antigravity"} and key in bindings:
                     bindings[key] = {"bound": False, "reason": "duplicate_binding"}
                 else:
                     bindings[key] = b
@@ -1134,24 +1134,19 @@ class DefaultObservationProvider:
         from app.api.llm_keys import (
             ANTIGRAVITY_BINDING_KEY,
             _agy_usage_binding,
-            _antigravity_identity,
         )
         from app.core.db_pool import get_pool
 
         bindings = await self._fetch_bindings()
         quota_binding = await _agy_usage_binding()
-        if quota_binding is not None:
-            if bindings is None:
-                bindings = {}
-            bindings[ANTIGRAVITY_BINDING_KEY] = quota_binding
-
-        binding = bindings.get(ANTIGRAVITY_BINDING_KEY) if bindings is not None else None
-        identity = _antigravity_identity()
-        if identity is not None and (
-            not (binding or {}).get("account")
-            or (binding or {}).get("account_source") != "agy_credential_metadata"
-        ):
-            binding = {**(binding or {}), **identity, "account_verified": False}
+        live = (bindings or {}).get(ANTIGRAVITY_BINDING_KEY)
+        if (not live or live.get("target") != ANTIGRAVITY_BINDING_KEY
+                or live.get("bound") is not True or live.get("needs_login") is not False
+                or not quota_binding or quota_binding.get("account_verified") is not True
+                or not live.get("account")
+                or live["account"].casefold() != str(quota_binding.get("account") or "").casefold()):
+            return []
+        binding = quota_binding
 
         is_active = True
         manual_disabled = False
@@ -2158,7 +2153,10 @@ class SubscriptionQuotaManager:
         model_id: str,
         priority: str,
         now: datetime,
+        allowed_accounts: frozenset[str] | None = None,
     ) -> tuple[str | None, str | None, list[_CandidateEvaluation], list[_CandidateEvaluation]]:
+        if allowed_accounts is not None:
+            observations = [obs for obs in observations if obs.account_ref in allowed_accounts]
         # Merge observed group models (relevant for AGY) to detect group conflicts.
         merged_group_models: dict[str, list[str]] = {}
         for obs in observations:
@@ -2187,6 +2185,7 @@ class SubscriptionQuotaManager:
         request_id: str,
         priority: str = "normal",
         dry_run: bool = False,
+        allowed_accounts: frozenset[str] | None = None,
     ) -> dict[str, Any]:
         if provider not in SUBSCRIPTION_PROVIDERS:
             return _result(allowed=False, reason="unsupported_provider")
@@ -2203,7 +2202,7 @@ class SubscriptionQuotaManager:
         now = self._clock()
         observations, refreshed = await self._get_observations(provider, now=now, force_refresh=False)
         group, group_err, eligible, rejected = self._evaluate_candidates(
-            observations, provider=provider, model_id=model_id, priority=priority, now=now
+            observations, provider=provider, model_id=model_id, priority=priority, now=now, allowed_accounts=allowed_accounts
         )
 
         # If cache yielded no eligible account (missing/stale/mismatch/exhausted/etc.),
@@ -2212,7 +2211,7 @@ class SubscriptionQuotaManager:
             now = self._clock()
             observations, _ = await self._get_observations(provider, now=now, force_refresh=True)
             group, group_err, eligible, rejected = self._evaluate_candidates(
-                observations, provider=provider, model_id=model_id, priority=priority, now=now
+                observations, provider=provider, model_id=model_id, priority=priority, now=now, allowed_accounts=allowed_accounts
             )
 
         if group_err is not None or group is None:
@@ -2410,6 +2409,7 @@ async def reserve_subscription(
     request_id: str,
     priority: str = "normal",
     dry_run: bool = False,
+    allowed_accounts: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Common contract: evaluate account quota and atomically reserve capacity."""
     return await get_default_manager().reserve_subscription(
@@ -2418,6 +2418,7 @@ async def reserve_subscription(
         request_id=request_id,
         priority=priority,
         dry_run=dry_run,
+        allowed_accounts=allowed_accounts,
     )
 
 

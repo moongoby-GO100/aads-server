@@ -1,0 +1,357 @@
+"""One switching boundary for authenticated patrol turns. Never replay visible work."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import uuid
+from contextlib import aclosing
+
+from app.services import model_registry, model_roles, oauth_usage_tracker, slot_projects
+from app.services import model_selector as ms
+from app.services import subscription_quota as quota
+
+_log = logging.getLogger(__name__)
+_BACKENDS = {"anthropic": "claude_cli_relay", "codex": "codex_cli", "antigravity": "antigravity_cli"}
+_PERMANENT = {"model_not_found", "unsupported_model", "alias_missing", "model_unavailable"}
+_LIMITS = {"quota_exhausted", "provider_rate_limited", "threshold_exceeded", "exhausted"}
+
+
+def _failure(reasons, *, stopped=False):
+    codes = [r["code"] for r in reasons]
+    permanent = next((code for code in codes if code in ("model_not_found", "unsupported_model")), None)
+    code = codes[-1] if stopped else permanent or codes[-1]
+    if stopped:
+        action, message = (
+            "check_result",
+            "순찰 응답이 중단됐습니다. 중복 실행을 막기 위해 멈췄습니다. 처리 기록을 먼저 확인해 주십시오.",
+        )
+    elif code in _PERMANENT:
+        action, message = (
+            "check_model",
+            "사용 가능한 순찰 모델이 없습니다. 모델 등록·계정 지원 여부와 별칭을 확인해 주십시오.",
+        )
+    elif code in {"incomplete_codex_limit", "observation_missing", "observation_expired"}:
+        action, message = (
+            "refresh_usage",
+            "구독 한도 관측이 누락되었거나 만료됐습니다. 주간·5시간 사용량을 갱신한 후 다시 시도해 주십시오.",
+        )
+    elif code in _LIMITS:
+        action, message = (
+            "wait_for_reset",
+            "구독 한도에 걸렸고 사용 가능한 다른 후보가 없습니다. 한도 갱신 후 다시 시도해 주십시오.",
+        )
+    elif code in {"account_unavailable", "needs_login", "location_unsupported", "account_mismatch"}:
+        action, message = (
+            "check_account",
+            "순찰 계정을 사용할 수 없습니다. 로그인·지역 제한과 프로젝트 배정을 확인해 주십시오.",
+        )
+    else:
+        action, message = (
+            "retry_later",
+            "순찰 모델의 가용 여부를 확인하지 못했습니다. 한도 관측과 연결 상태를 확인한 뒤 다시 시도해 주십시오.",
+        )
+    return {
+        "type": "error",
+        "terminal": True,
+        "stream_status": "interrupted",
+        "reason": code,
+        "error_code": code,
+        "content": message,
+        "candidate_reasons": reasons,
+        "recovery_action": action,
+        "recoverable": action in {"wait_for_reset", "retry_later"},
+    }
+
+
+def _error_code(event):
+    code = ms._classify_codex_permanent_model_error(event)
+    if code:
+        return code
+    text = str(event.get("error_code") or "") + " " + str(event.get("content") or "")
+    text = text.lower()
+    if any(
+        s in text
+        for s in (
+            "weekly limit",
+            "usage limit",
+            "5-hour limit",
+            "rate limit",
+            "quota",
+            "rate_limit",
+            "429",
+            "한도 소진",
+        )
+    ):
+        return "quota_exhausted"
+    if "location is not supported" in text or "location_not_supported" in text:
+        return "location_unsupported"
+    if event.get("before_send") or any(k in text for k in ("401", "403", "login", "inactive", "비활성화")):
+        return "account_unavailable"
+    return "relay_error"
+
+
+def _rank(row):
+    name = row["model_id"]
+    version = tuple([-int(n) for n in re.findall(r"\d+", name)[:3]] + [0] * 3)[:3]
+    return (
+        not name.endswith("-medium") if row["provider"] == "antigravity" else False,
+        version,
+        row.get("output_cost") or 0,
+    )
+
+
+def _candidates(rows, model, provider, pinned, tools):
+    """Keep explicit choices exact. Auto tries one verified model per pool before alternatives."""
+    pools = {key: [] for key in _BACKENDS}
+    first = []
+    peers = model_roles.role_map_list("claude_samegrade_fallback").get(model, [])
+    for row in rows:
+        name, kind = row.get("model_id"), row.get("provider")
+        if (
+            not name
+            or not row.get("is_active")
+            or not row.get("is_executable")
+            or row.get("verification_status") != "verified"
+            or row.get("retired_at")
+            or (tools and not row.get("supports_tools"))
+        ):
+            continue
+        exact = name == model and (not provider or provider == kind)
+        if pinned and not exact:
+            continue
+        meta = ms._coerce_metadata(row.get("metadata"))
+        backend = meta.get("execution_backend")
+        target = row.get("execution_model_id") or meta.get("execution_model_id") or name
+        if backend == "litellm_proxy":
+            # Never expand a subscription into a metered route on Auto.
+            if pinned and exact and provider == kind:
+                first.append(("litellm", target))
+            continue
+        if kind == "codex" and not name.startswith("gpt-"):
+            continue
+        if kind not in pools or backend != _BACKENDS[kind] or target != name:
+            continue
+        group, err = quota.resolve_model_group(kind, name)
+        if err or not group or (kind == "antigravity" and not name.startswith("gemini-")):
+            continue
+        if exact:
+            first.append((kind, name))
+        pools[kind].append(row)
+    if pinned:
+        return first if len(first) == 1 else []
+    ordered = []
+    for kind, pool in pools.items():
+        for index, row in enumerate(sorted(pool, key=_rank)):
+            name = row["model_id"]
+            ordered.append((index, name not in peers, kind, name))
+    return list(dict.fromkeys(first + [(kind, name) for _, _, kind, name in sorted(ordered)]))
+
+
+async def _catalog(kind):
+    key = "patrol_catalog:" + kind
+    cached = model_registry._cache_get(key)
+    if cached is not None:
+        return cached
+    if kind == "antigravity":
+        rows, _ = await model_registry._fetch_antigravity_models()
+    else:
+        rows, _ = await model_registry._fetch_codex_models_from_relay()
+    ids = {row["model_id"] for row in rows}
+    if ids:
+        model_registry._cache_set(key, ids)
+    return ids
+
+
+class _SlotsExhausted(Exception):
+    pass
+
+
+async def _accounts(provider, project):
+    if provider == "codex":
+        return {"codex:" + name for name in await ms._codex_account_order_for_project(project) or ()}
+    if provider == "anthropic":
+        if not ms._CLAUDE_CLI_ENABLED:
+            return set()
+        records = await ms._get_claude_slot_records(project=project)
+        blocked = await oauth_usage_tracker.get_exhausted_slots()
+        slots = await slot_projects.order_slots_for_project(list(records), project)
+        available = {
+            "anthropic:slot" + slot
+            for slot in slots
+            if slot in records
+            and slot not in blocked
+            and ms._is_slot_available(slot)
+            and not ms._is_db_slot_rate_limited(records[slot])
+        }
+        if not available and any(slot in blocked for slot in slots):
+            raise _SlotsExhausted
+        return available
+    if provider == "antigravity":
+        from app.api.llm_keys import ANTIGRAVITY_BINDING_KEY
+
+        return {ANTIGRAVITY_BINDING_KEY}
+    return {"litellm"}
+
+
+def _dispatch(provider, model, ref, prompt, messages, tools, session):
+    kwargs = {"tools": tools, "session_id": session}
+    args = (model, prompt, messages)
+    if provider == "anthropic":
+        return ms._stream_cli_relay_once(*args, oauth_slot=ref.removeprefix("anthropic:slot"), **kwargs)
+    if provider == "codex":
+        return ms._stream_codex_relay_once(*args, reserved_account=ref.removeprefix("codex:"), **kwargs)
+    if provider == "antigravity":
+        from app.core.agy_effort import AGY_EFFORT_LEVELS
+
+        level = model.rsplit("-", 1)[-1]
+        return ms._stream_antigravity_relay_once(
+            *args, effort=level if level in AGY_EFFORT_LEVELS else None, **kwargs
+        )
+    return ms._stream_litellm_openai(*args, **kwargs)
+
+
+async def stream_patrol(model, provider, prompt, messages, tools, session, *, pinned, contract=None):
+    reasons = []
+    try:
+        project = await ms._session_project_key(session)
+        rows = await ms._list_registered_models(active_only=True)
+        candidates = _candidates(rows, model, provider, pinned, tools)
+    except Exception as exc:  # noqa: BLE001 - isolate provider failures, log only the exception class
+        _log.warning("patrol_registry_unavailable error=%s", type(exc).__name__)
+        yield _failure([{"code": "registry_unavailable"}])
+        return
+    if not project or not candidates:
+        yield _failure([{"code": "model_unavailable" if project else "account_unavailable"}])
+        return
+
+    prompt += ms._build_active_project_context(project)
+    accounts = {}
+    catalogs = {}
+    previous = model
+    turn = ms._relay_turn_execution_id() or uuid.uuid4().hex
+    for kind, name in candidates:
+
+        def record(code, kind=kind, name=name):
+            reasons.append({"provider": kind, "model": name, "code": code})
+
+        try:
+            if kind in accounts and not accounts[kind]:
+                continue
+            if kind in {"antigravity", "codex"}:
+                if kind not in catalogs:
+                    catalogs[kind] = await _catalog(kind)
+                if name not in catalogs[kind]:
+                    if kind not in accounts:
+                        record("model_unavailable" if catalogs[kind] else "registry_unavailable")
+                    continue
+            if kind not in accounts:
+                accounts[kind] = await _accounts(kind, project)
+                if not accounts[kind]:
+                    record("account_unavailable")
+            if kind == "litellm":
+                aliases, status = await model_registry._fetch_litellm_models()
+                if status.get("status") != "ok" or name not in {row["model_id"] for row in aliases}:
+                    record("alias_missing")
+                    continue
+        except _SlotsExhausted:
+            accounts[kind] = set()
+            record("quota_exhausted")
+            continue
+        except Exception as exc:  # noqa: BLE001 - isolate provider failures, log only the exception class
+            _log.warning("patrol_account_lookup_failed provider=%s error=%s", kind, type(exc).__name__)
+            accounts[kind] = set()
+            catalogs[kind] = set()
+            record("observation_unavailable")
+            continue
+        # Each provider has exactly one allowed quota group here (AGY Gemini only).
+        # A quota failure removes that account for every subsequent model in the pool.
+        pool = accounts[kind]
+        while pool:
+            reservation = None
+            activity = stopped = False
+            outcome = "cancelled"
+            code = "relay_error"
+            success = None
+            ref = None
+            try:
+                if kind == "litellm":
+                    ref = "litellm"
+                else:
+                    result = await quota.reserve_subscription(
+                        provider=kind,
+                        model_id=name,
+                        request_id=f"patrol:{turn}:{kind}:{name}:{len(pool)}",
+                        allowed_accounts=frozenset(pool),
+                    )
+                    if not result["allowed"]:
+                        record(result["reason"])
+                        pool.clear()
+                        break
+                    reservation = result["reservation_id"]
+                    ref = result["account_ref"]
+                    if (
+                        not reservation
+                        or ref not in pool
+                        or result["group"] != quota.resolve_model_group(kind, name)[0]
+                    ):
+                        record("account_mismatch")
+                        break
+                if contract and name != previous:
+                    contract.note_switch(
+                        previous,
+                        name,
+                        reason=reasons[-1]["code"] if reasons else "verified",
+                        kind="patrol_fallback",
+                    )
+                previous = name
+                yield {"type": "model_info", "model": name}
+                system = prompt + f"\n<aads_model_identity>{kind}:{name}</aads_model_identity>"
+                async with aclosing(_dispatch(kind, name, ref, system, messages, tools, session)) as stream:
+                    outcome = "uncertain"
+                    async for event in stream:
+                        etype = event.get("type")
+                        activity |= bool(
+                            etype in {"tool_use", "tool_result", "tool_call"}
+                            or event.get("tool_call")
+                            or (etype == "delta" and event.get("content"))
+                        )
+                        if etype == "done":
+                            success, outcome = event, "consumed"
+                            break
+                        if etype in {"error", "interrupted"} or event.get("terminal"):
+                            code = _error_code(event)
+                            stopped = bool(event.get("terminal") or etype == "interrupted")
+                            if event.get("before_send") and not activity:
+                                outcome = "cancelled"
+                            break
+                        yield event
+            except Exception as exc:  # noqa: BLE001 - isolate provider failures, log only the exception class
+                _log.warning("patrol_route_failed provider=%s error=%s", kind, type(exc).__name__)
+                code = "observation_unavailable" if not reservation else "relay_error"
+            finally:
+                if reservation:
+                    try:
+                        await asyncio.shield(
+                            quota.finish_subscription(reservation_id=reservation, outcome=outcome)
+                        )
+                    except Exception as exc:  # noqa: BLE001 - do not replay a request on settlement failure
+                        _log.error(
+                            "patrol_quota_settlement_failed provider=%s error=%s", kind, type(exc).__name__
+                        )
+                        stopped = True
+            if success is not None:
+                yield success
+                return
+            record(code)
+            if activity or stopped:
+                yield _failure(reasons, stopped=True)
+                return
+            if code in {"quota_exhausted", "account_unavailable", "location_unsupported"} and ref in pool:
+                pool.remove(ref)
+                continue
+            if code not in _PERMANENT:
+                pool.clear()
+            break
+    yield _failure(reasons or [{"code": "model_unavailable"}])

@@ -1538,10 +1538,6 @@ async def _drop_unregistered_codex_retry_candidates(chain: List[str], base_model
 
 
 _PINNED_MODEL_ATTEMPTS = 3  # 최초 호출 + 기존 같은 모델 재시도 2회
-_ANTIGRAVITY_PEERS = {
-    "claude-opus-5-5-high": ("S", "premium"),
-    "claude-sonnet-5-5-high": ("A", "standard"),
-}
 
 
 async def _pinned_same_tier_fallback_models(base: str) -> List[str]:
@@ -1552,11 +1548,17 @@ async def _pinned_same_tier_fallback_models(base: str) -> List[str]:
         _split_provider_qualified_model,
     )
 
+    high_peers = {
+        name: ("S", "premium") if "opus" in name else ("A", "standard")
+        for name in _mr.role_map("antigravity_cli_model_labels")
+        if name.endswith("-high") and ("opus" in name or "sonnet" in name)
+    }
+
     def model_tier(row: Dict[str, Any]) -> tuple[Optional[str], Optional[str]]:
         tier = row.get("tier")
         group = row.get("fallback_group")
         if row.get("provider") == "antigravity":
-            mapped_tier, mapped_group = _ANTIGRAVITY_PEERS.get(row.get("model_id"), (None, None))
+            mapped_tier, mapped_group = high_peers.get(row.get("model_id"), (None, None))
             return tier or mapped_tier, group or mapped_group
         return tier, group
 
@@ -1583,7 +1585,7 @@ async def _pinned_same_tier_fallback_models(base: str) -> List[str]:
             continue
         if any(blocked in model_id.lower() for blocked in ("gemini", "deepseek")):
             continue
-        if provider == "antigravity" and model_id not in _ANTIGRAVITY_PEERS:
+        if provider == "antigravity" and model_id not in high_peers:
             continue
         if (
             row.get("is_active") is not True
@@ -13769,7 +13771,8 @@ async def _consume_internal_reaction_stream(
         session_id, content, "auto_reaction", already_queued=already_queued,
     ):
         raise _AutoReactionDeferred(session_id)
-    model_override = await _resolve_auto_reaction_model_override(session_id)
+    model_override = (None if _patrol_guard.parse_notice(content)
+                      else await _resolve_auto_reaction_model_override(session_id))
     if await _defer_automatic_input_for_protected_turn(
         session_id, content, "auto_reaction", already_queued=already_queued,
     ):
@@ -16294,6 +16297,13 @@ async def send_message_stream(
                 intent_result.model = _db_default_model
                 intent_result.use_gemini_direct = False
 
+        # A system patrol inherits a preference. Only an explicit turn override pins a model.
+        if _patrol_guard.active() and model_override is None:
+            preferred = await _resolve_auto_reaction_model_override(session_id)
+            if not _tmc.is_auto_selection(preferred):
+                _db_default_model = intent_result.model = await _tmc.normalize_selected_model(preferred)
+                intent_result.use_gemini_direct = False
+
         _turn_contract = _tmc.build_turn_contract(
             model_override=model_override,
             intent_override=intent_override,
@@ -17178,6 +17188,8 @@ async def send_message_stream(
         _missing_done_fallback_models = await _turn_retry_fallback_models(_turn_contract)
         _user_pinned = _turn_contract.user_pinned
         _stream_attempt_count = _PINNED_MODEL_ATTEMPTS + len(_missing_done_fallback_models) if _user_pinned else 3
+        if _patrol_guard.active():
+            _stream_attempt_count = 1
         if _user_pinned and _turn_state is not None and _turn_state.get("execution_id") == _execution_id_str:
             _turn_state["_model_attempt_watchdog"] = True
         # 재시도가 모델을 바꾸면 화면(배너)·DB(fallback_chain) 양쪽에 남긴다.
@@ -17446,6 +17458,8 @@ async def send_message_stream(
                             _stream_attempt < 2 and not _is_auth_err and not _provider_terminal
                         )
 
+                        if _patrol_guard.active():
+                            _can_retry = False
                         if _can_retry:
                             # ── 재시도 가능: 에러 유형별 백오프 ──
                             if any(k in _err_lower for k in ("529", "overloaded", "overload")):
@@ -17494,6 +17508,10 @@ async def send_message_stream(
                                 terminal=True, stream_status='interrupted', reason=_terminal_reason,
                                 error_type=event.get('error_type') or _terminal_reason,
                             )
+                        if _patrol_guard.active() and event.get("candidate_reasons") is not None:
+                            for key in ("error_code", "candidate_reasons", "recoverable", "recovery_action"):
+                                _terminal_err_event[key] = event[key]
+                            _failure_notice = "\n\n" + _err_content
                         if etype == 'interrupted':
                             _interrupted_event = {**event, "content": _err_content + _failure_notice} if _failure_notice else event
                             yield f"data: {json.dumps(_interrupted_event)}\n\n"
@@ -17567,7 +17585,8 @@ async def send_message_stream(
                             _attempt_model_override or intent_result.model,
                             len(full_response),
                         )
-                        if _stream_attempt + 1 < _stream_attempt_count:
+                        if (_stream_attempt + 1 < _stream_attempt_count
+                                and not (_patrol_guard.active() and (full_response or tools_called))):
                             if full_response:
                                 _preserved_message = await _save_interrupted_partial_message(
                                     session_id,
@@ -17630,6 +17649,8 @@ async def send_message_stream(
                         retry_same_model=True,
                     ) if _user_pinned else _stream_attempt < 2
                 )
+                if _patrol_guard.active():
+                    _can_retry = False
                 if isinstance(_stream_exc, StreamStallError) and not _can_retry:
                     # 마지막 시도까지 멈췄다. 예외로 던지면 사용자 화면에는 아무것도 남지 않는다.
                     _stall_reason = f"stream_stall_timeout:{_stream_exc.label}:{int(_stream_exc.waited)}s"

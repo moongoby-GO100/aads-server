@@ -173,3 +173,41 @@ async def test_codex_eof_preserves_unfinished_text_and_maps_gpt_6_2_sol(monkeypa
     assert result["type"] == "result"
     assert result["result"] == "partial answer"
     assert result["turn_completed"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["model_not_found", "unsupported_model", "usage_limit_reached"])
+async def test_reserved_cli_failure_emits_only_safe_code(monkeypatch, code):
+    writer, _ = setup_relay(monkeypatch)
+    monkeypatch.setenv("CODEX_HOME", "/unrelated")
+    spawn = AsyncMock(return_value=FakeProcess())
+    monkeypatch.setattr(relay.asyncio, "create_subprocess_exec", spawn)
+
+    async def lines(*args, **kwargs):
+        yield json.dumps({"type": "turn.failed", "error": {"code": code, "message": "private"}}).encode()
+
+    monkeypatch.setattr(relay, "_iter_ndjson_lines", lines)
+    request = AsyncMock()
+    request.json.return_value = {"messages_text": "test", "strict_account": True, "account_order": ["only"]}
+    await relay.handle_codex_stream(request)
+    assert spawn.call_args.kwargs["env"]["CODEX_HOME"] == "/tmp/.codex"
+    expected = "quota_exhausted" if code == "usage_limit_reached" else code
+    assert json.loads(writer.call_args.args[1]) == {"type": "error", "error_code": expected, "content": expected}
+
+
+def test_reserved_home_rejects_missing_account_and_link_failure(monkeypatch, tmp_path):
+    monkeypatch.setattr(relay, "_CODEX_HOME_ROOT", tmp_path / "homes")
+    monkeypatch.setattr(relay, "_codex_accounts", lambda: [])
+    with pytest.raises(relay._ReservedAccountUnavailable):
+        relay._build_codex_home("test", account_order=["only"], strict_account=True)
+    account = tmp_path / "only" / "fixture"
+    account.parent.mkdir()
+    account.touch()
+    monkeypatch.setattr(relay, "_codex_accounts", lambda: [(1, "only", account)])
+
+    def fail_link(*args):
+        raise OSError
+
+    monkeypatch.setattr(relay.Path, "symlink_to", fail_link)
+    with pytest.raises(relay._ReservedAccountUnavailable):
+        relay._build_codex_home("test", account_order=["only"], strict_account=True)

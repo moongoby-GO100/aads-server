@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from app.services import patrol_guard
 
 SOURCE = Path(__file__).resolve().parents[2] / 'app/services/chat_service.py'
 SID, OLD, NEW = (uuid.uuid4() for _ in range(3))
@@ -100,6 +101,7 @@ class DB:
 def harness():
     db = DB()
     ns = dict(uuid=uuid, json=json, re=re, logger=logging.getLogger(__name__), get_pool=lambda: db,
+              _patrol_guard=patrol_guard,
               _EXECUTION_OWNER_INSTANCE='test-owner', _EXECUTION_LEASE_SECONDS=60,
               _extract_runner_job_id=lambda _: None, _streaming_state={str(SID): dict(execution_id=str(OLD), content='원래 응답')},
               _heartbeat_asyncio=asyncio, _generation_contexts={}, _generation_tasks={}, _generation_heartbeat=AsyncMock(),

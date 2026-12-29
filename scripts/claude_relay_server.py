@@ -1677,9 +1677,19 @@ def _pick_codex_account(session_id, codex_dir, account_order=None):
     return auth_path, ("rebound" if pinned else "new")
 
 
-def _build_codex_home(session_id, mcp_cfg=None, account_order=None, sandbox_mode=None):
+class _ReservedAccountUnavailable(RuntimeError):
+    """Do not substitute a default account for a subscription reservation."""
+
+
+def _build_codex_home(session_id, mcp_cfg=None, account_order=None, sandbox_mode=None, *, strict_account=False):
     _CODEX_HOME_ROOT.mkdir(parents=True, exist_ok=True)
     safe_session = re.sub(r"[^A-Za-z0-9_.-]+", "_", session_id or "default")
+    if strict_account:
+        if (not isinstance(account_order, list) or len(account_order) != 1
+                or not isinstance(account_order[0], str) or not account_order[0].strip()):
+            raise _ReservedAccountUnavailable()
+        # A concurrent normal chat must not rebind a reserved patrol's HOME.
+        safe_session = "patrol-" + hashlib.sha256(json.dumps([session_id, account_order]).encode()).hexdigest()
     home = _CODEX_HOME_ROOT / safe_session
     codex_dir = home / ".codex"
     codex_dir.mkdir(parents=True, exist_ok=True)
@@ -1694,6 +1704,9 @@ def _build_codex_home(session_id, mcp_cfg=None, account_order=None, sandbox_mode
     account_auth, how = _pick_codex_account(
         session_id, codex_dir, account_order=account_order,
     )
+    if strict_account and (account_auth is None or not account_auth.is_file()
+                           or account_auth.parent.name != account_order[0]):
+        raise _ReservedAccountUnavailable()
     default_auth = account_auth or Path("/root/.codex/auth.json")
     if account_auth is None:
         # 계정 홈이 하나도 없으면 옛 경로로 돌아간다. 계정 관리가 덜 끝난
@@ -1708,8 +1721,12 @@ def _build_codex_home(session_id, mcp_cfg=None, account_order=None, sandbox_mode
             logger.info("codex_account_bound session=%s account=%s how=%s",
                         session_id, default_auth.parent.name, how)
         except Exception as exc:
+            if strict_account:
+                raise _ReservedAccountUnavailable() from exc
             logger.warning("Codex auth.json symlink 실패 session=%s err=%s", session_id, exc)
     else:
+        if strict_account:
+            raise _ReservedAccountUnavailable()
         logger.error("codex 자격증명 파일이 없다 path=%s session=%s", default_auth, session_id)
 
     mcp_cfg = mcp_cfg if mcp_cfg is not None else _load_mcp_template(session_id)
@@ -2582,6 +2599,22 @@ def _materialize_codex_image_attachments(image_attachments, session_id):
     return image_paths
 
 
+def _codex_failure_code(event):
+    """Extract only actionable codes. CLI messages can contain prompts and paths."""
+    error = event.get("error")
+    detail = error if isinstance(error, dict) else {}
+    code = str(event.get("error_code") or event.get("code") or detail.get("code") or "").lower()
+    text = str(detail.get("message") or error or event.get("message") or "").lower()
+    for name in ("model_not_found", "unsupported_model"):
+        if code == name or name in text:
+            return name
+    if "not supported with a chatgpt account" in text or "unsupported model" in text:
+        return "unsupported_model"
+    if code in {"usage_limit_reached", "rate_limit_exceeded", "insufficient_quota"} or "usage limit" in text:
+        return "quota_exhausted"
+    return None
+
+
 async def handle_codex_stream(request):
     """Codex CLI subprocess -> NDJSON pseudo-streaming. ChatGPT Plus OAuth."""
     try:
@@ -2700,10 +2733,18 @@ async def handle_codex_stream(request):
                 )
                 return response
             servers["aads-tools"] = _inject_execution_into_cfg(servers["aads-tools"], body.get("execution_id"))
-            codex_home = _build_codex_home(
-                session_id, mcp_cfg=mcp_template, account_order=account_order,
-                sandbox_mode=codex_sandbox_mode,
-            )
+            strict_account = body.get("strict_account") is True
+            try:
+                codex_home = _build_codex_home(
+                    session_id, mcp_cfg=mcp_template, account_order=account_order,
+                    sandbox_mode=codex_sandbox_mode, strict_account=strict_account,
+                )
+            except _ReservedAccountUnavailable:
+                await _stream_write(response, json.dumps({
+                    "type": "error", "error_code": "account_unavailable", "before_send": True,
+                }).encode() + b"\n")
+                await _stream_write_eof(response)
+                return response
             _codex_cwd = _resolve_codex_cwd(codex_project)
             codex_image_paths = _materialize_codex_image_attachments(image_attachments, session_id)
             cmd = list(codex_meta.get("argv", []) or []) + [
@@ -2747,6 +2788,8 @@ async def handle_codex_stream(request):
             else:
                 proc_env.pop("AADS_RESPONSE_MODE", None)
             proc_env["HOME"] = codex_home
+            if strict_account:
+                proc_env["CODEX_HOME"] = str(Path(codex_home) / ".codex")
             proc_env.setdefault("TMPDIR", "/tmp")
             # AADS-191B-8B: OS 레벨 timeout 안전망 (Claude와 동일)
             if _OS_TIMEOUT_ENABLED and os.path.isfile(_OS_TIMEOUT_BIN):
@@ -2763,6 +2806,7 @@ async def handle_codex_stream(request):
             full_text = ""
             input_tokens = output_tokens = 0
             turn_completed = False
+            failure_code = None
             shell_starts = {} if codex_shell_exec_audit is not None else None
             await _write_effort_ack(response, codex_effort)
             try:
@@ -2775,6 +2819,9 @@ async def handle_codex_stream(request):
                     except json.JSONDecodeError:
                         continue
                     evt_type = event.get("type", "")
+                    if evt_type in {"error", "turn.failed"}:
+                        failure_code = _codex_failure_code(event) or failure_code
+                        continue
                     tool_evt = _parse_codex_tool_event(event, session_id=session_id, shell_starts=shell_starts)
                     if tool_evt:
                         await _stream_write(response, json.dumps(tool_evt).encode() + b"\n")
@@ -2827,11 +2874,14 @@ async def handle_codex_stream(request):
                         usage = event.get("usage", {})
                         input_tokens += usage.get("input_tokens", 0)
                         output_tokens += usage.get("output_tokens", 0)
-                await _stream_write(response, json.dumps({
+                result = {
                     "type": "result", "result": full_text,
                     "input_tokens": input_tokens, "output_tokens": output_tokens, "model": model,
                     "turn_completed": turn_completed,
-                }).encode() + b"\n")
+                }
+                if strict_account and failure_code and not turn_completed:
+                    result = {"type": "error", "error_code": failure_code, "content": failure_code}
+                await _stream_write(response, json.dumps(result).encode() + b"\n")
             except ConnectionResetError:
                 logger.info("Codex relay client disconnected: session=%s", (session_id or "default")[:8])
             except asyncio.TimeoutError:
@@ -3774,7 +3824,7 @@ async def handle_health(request):
               "stderr_read_timeout_sec": _STDERR_READ_TIMEOUT_SEC,
               "max_lease_sec": _MAX_LEASE_SEC,
               "os_timeout_enabled": _OS_TIMEOUT_ENABLED,
-              "plan_mode_supported": True}
+              "plan_mode_supported": True, "codex_strict_account": True}
     if _DIRECT_OAUTH_ENABLED:
         selected_auth = _pick_auth()
         token1, token2, _current, _label1, _label2 = _read_oauth_tokens()

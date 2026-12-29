@@ -2559,3 +2559,15 @@ async def test_codex_duplicate_db_windows_are_all_checked(isolated_llm_keys_auth
     result = await mgr.reserve_subscription(provider="codex", model_id="gpt-5.3-codex", request_id=change)
     assert result["allowed"] is False
     assert result["reason"] == "window_conflict"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store_kind", ["memory", "redis"])
+async def test_project_account_filter_applies_to_reservation_and_reuse(store_kind):
+    *_, manager = _make_two_slot_anthropic_manager(store_kind)
+    args = dict(provider="anthropic", model_id="claude-sonnet-4-6", request_id="project-turn")
+    result = await manager.reserve_subscription(**args, allowed_accounts=frozenset({"anthropic:slot2"}))
+    assert result["allowed"] and result["account_ref"] == "anthropic:slot2"
+    for allowed in (frozenset(), frozenset({"anthropic:slot1"})):
+        retry = await manager.reserve_subscription(**args, allowed_accounts=allowed)
+        assert not retry["allowed"]
