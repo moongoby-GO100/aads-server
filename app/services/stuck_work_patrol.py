@@ -45,6 +45,9 @@ class _Notice:
     evidence: list[tuple[str, str]]
     idempotency_key: str
     projects: set[str]
+    milestone_ids: tuple[str, ...] = ()
+    source_session_id: str | None = None
+    report_only: bool = False
 
 
 # requested_by 는 next_step 의 세션 키다. 다른 종류의 카드는 메시지나 브라우저
@@ -402,6 +405,30 @@ SELECT p.tenant_id, p.session_id::text AS session_id
  WHERE NOT p.enabled
 """
 
+_MILESTONE_OWNER = """
+SELECT s.id::text AS session_id
+  FROM milestones m
+  JOIN goals g ON g.id = m.goal_id AND g.tenant_id = m.tenant_id AND g.project = m.project
+  JOIN chat_sessions s ON s.id = COALESCE(m.owner_session_id, g.owner_session_id)
+       AND s.tenant_id = m.tenant_id
+  JOIN chat_workspaces w ON w.id = s.workspace_id AND w.tenant_id = s.tenant_id
+       AND w.project_key = m.project
+ WHERE m.id = $1::uuid AND m.tenant_id = $2::uuid AND m.project = 'AADS'
+   AND g.paused_at IS NULL AND g.status IN ('active', 'blocked')
+   AND m.status IN ('in_progress', 'blocked')
+   AND COALESCE(NULLIF(CASE WHEN m.owner_session_id IS NOT NULL THEN m.owner_role_key
+                            ELSE g.owner_role_key END, ''), '') <> ''
+   AND (m.owner_session_id IS NOT NULL OR NULLIF(m.owner_role_key, '') IS NULL
+        OR m.owner_role_key = g.owner_role_key)
+   AND s.role_key = CASE WHEN m.owner_session_id IS NOT NULL THEN m.owner_role_key
+                         ELSE g.owner_role_key END
+   AND EXISTS (SELECT 1 FROM project_role_assignments a
+                WHERE a.tenant_id = m.tenant_id AND a.project = m.project AND a.active
+                  AND a.session_id = s.id
+                  AND a.role_key = CASE WHEN m.owner_session_id IS NOT NULL THEN m.owner_role_key
+                                        ELSE g.owner_role_key END)
+"""
+
 
 def _priority(row):
     return todo_priority(
@@ -686,7 +713,52 @@ async def _prepare(conn, rows, now, *, limit, nudge_sessions):
     if not enabled:
         return [], len(skipped_disabled)
 
-    keys = [_message_keys(row) for row, _ in enabled]
+    # AADS 마일스톤은 원래 수신자가 실행 모드인 경우에만 검증된 소유자에게 넘긴다.
+    # 확인 실패는 원래 수신자의 보고 전용 알림으로 축소한다.
+    routing = {}
+    candidates = [(row, sid) for row, sid in enabled if row["kind"] == "milestone" and row["project"] == "AADS"]
+    if candidates:
+        try:
+            async with conn.transaction(), asyncio.timeout(_QUERY_SECONDS):
+                owners = {}
+                for row, sid in candidates:
+                    try:
+                        milestone_id = UUID(row["item_id"])
+                    except (ValueError, TypeError, AttributeError):
+                        continue
+                    owner = await conn.fetchrow(_MILESTONE_OWNER, milestone_id, row["tenant_id"])
+                    if owner:
+                        owners[(row["tenant_id"], row["item_id"])] = owner["session_id"]
+                pairs = {(row["tenant_id"], UUID(sid)) for row, sid in candidates
+                         if (row["tenant_id"], row["item_id"]) in owners}
+                pairs |= {(tenant, UUID(sid)) for (tenant, _), sid in owners.items()}
+                if not pairs:
+                    raise LookupError("no valid milestone owner")
+                policies = await session_auto_approve_policy.read_active_policies(conn, list(pairs))
+                tenants, sessions = zip(*pairs)
+                off = {(r["tenant_id"], r["session_id"]) for r in
+                       await conn.fetch(_DISABLED_RECIPIENTS, tenants, sessions)}
+                for row, sid in candidates:
+                    owner = owners.get((row["tenant_id"], row["item_id"]))
+                    source_categories = set(policies.get((row["tenant_id"], UUID(sid))) or ())
+                    owner_categories = set(policies.get((row["tenant_id"], UUID(owner))) or ()) if owner else set()
+                    if (row["session_id"] == sid and owner and owner not in excluded
+                            and (row["tenant_id"], owner) not in off and owner_categories
+                            and owner_categories <= source_categories):
+                        routing[(row["tenant_id"], row["item_id"])] = (owner, sid)
+        except LookupError:
+            routing.clear()
+        except Exception as exc:
+            routing.clear()
+            logger.warning("stuck_work_patrol_owner_lookup_failed", error=str(exc) or type(exc).__name__)
+
+    routed = []
+    for row, sid in enabled:
+        is_milestone = row["kind"] == "milestone" and row["project"] == "AADS"
+        route = routing.get((row["tenant_id"], row["item_id"])) if is_milestone else None
+        routed.append((row, route[0] if route else sid, route[1] if route else None, is_milestone and not route))
+
+    keys = [_message_keys(row) for row, _, _, _ in routed]
     history = {(record["tenant_id"], record["item_key"]): record for record in await conn.fetch(
         _HISTORY, [item_key for item_key, _ in keys], now,
     )}
@@ -694,7 +766,8 @@ async def _prepare(conn, rows, now, *, limit, nudge_sessions):
     bundles = {}
     selected = set()
     deadline = asyncio.get_running_loop().time() + _OUTCOME_SECONDS
-    for (row, session_id), item_keys in zip(enabled, keys):
+    bundle_scopes = {}
+    for (row, session_id, source, report_only), item_keys in zip(routed, keys):
         history_key = (row["tenant_id"], item_keys[0])
         if history_key in selected:
             continue
@@ -727,10 +800,16 @@ async def _prepare(conn, rows, now, *, limit, nudge_sessions):
         key = _available_key(item_keys, previous, now)
         if key is None:
             continue
+        scope = (row["tenant_id"], row["project"], source, bool(report_only))
+        if session_id in bundle_scopes and bundle_scopes[session_id] != scope:
+            previous_scope = bundle_scopes[session_id]
+            if source or report_only or previous_scope[2] or previous_scope[3]:
+                continue
         if session_id not in bundles:
             if len(bundles) >= limit:
                 continue
             bundles[session_id] = []
+            bundle_scopes[session_id] = scope
         bundles[session_id].append((row, item_keys, key))
         selected.add(history_key)
 
@@ -740,8 +819,11 @@ async def _prepare(conn, rows, now, *, limit, nudge_sessions):
         if shown:
             first_row, _, first_key = items[0]
             projects = {row["project"] for row, _, _ in items[:shown] if row.get("project")}
+            _, _, source, report_only = bundle_scopes[sid]
             notices.append(_Notice(sid, first_row["tenant_id"], message,
-                                   [keys for _, keys, _ in items[:shown]], first_key, projects))
+                                   [keys for _, keys, _ in items[:shown]], first_key, projects,
+                                   tuple(row["item_id"] for row, _, _ in items[:shown]) if source else (),
+                                   source, report_only))
     return notices, len(skipped_disabled)
 
 
@@ -774,24 +856,68 @@ async def _report_human_decisions(conn, items, now):
         await conn.execute(_UPDATE_DAILY_REPORT, current["id"], body)
 
 
+async def _recheck_handoff(notice, allowed_categories):
+    # 트랜잭션 종료 후 발송 직전에 배정·설정·정책을 다시 읽는다.
+    # 조회 실패나 소유권 변경은 인계 자체를 취소한다.
+    try:
+        if not allowed_categories:
+            return
+        async with asyncio.timeout(_QUERY_SECONDS):
+            if not await get_flag(_FLAG, default=False):
+                return
+            async with get_pool().acquire() as conn, conn.transaction():
+                current = await conn.fetch(_MILESTONES, datetime.now(UTC))
+                in_scope = {(row["tenant_id"], row["project"], row["item_id"], row["session_id"]) for row in current}
+                for milestone_id in notice.milestone_ids:
+                    if (notice.tenant_id, "AADS", milestone_id, notice.source_session_id) not in in_scope:
+                        return
+                    owner = await conn.fetchrow(_MILESTONE_OWNER, UUID(milestone_id), notice.tenant_id)
+                    if not owner or owner["session_id"] != notice.session_id:
+                        return
+                pairs = {(notice.tenant_id, UUID(notice.session_id)),
+                         (notice.tenant_id, UUID(notice.source_session_id))}
+                tenants, sessions = zip(*pairs)
+                if await conn.fetch(_DISABLED_RECIPIENTS, tenants, sessions):
+                    return
+                policies = await session_auto_approve_policy.read_active_policies(conn, list(pairs))
+                source_categories = policies.get((notice.tenant_id, UUID(notice.source_session_id))) or ()
+                owner_categories = policies.get((notice.tenant_id, UUID(notice.session_id))) or ()
+                if (not set(owner_categories) <= set(source_categories)
+                        or not set(owner_categories) <= set(allowed_categories)):
+                    return
+                allowed_categories = [category for category in allowed_categories
+                                      if category in source_categories and category in owner_categories]
+                if not allowed_categories:
+                    return
+    except Exception as exc:
+        logger.warning("stuck_work_patrol_owner_recheck_failed", error=str(exc) or type(exc).__name__)
+        return
+    return allowed_categories
+
+
 async def _send(notice, *, allowed_categories):
-    instructions = _REPORT_INSTRUCTIONS
-    if allowed_categories is not None:
-        labels = ", ".join(session_auto_approve_policy.SELECTABLE_CATEGORIES[category][0]
-                           for category in allowed_categories)
-        instructions = _ACT_INSTRUCTIONS.format(labels=labels or "없음")
-    # 스탠바이 핸드오프와 진행 중인 지시 보호 경로는 큐에 원문만 보존한다.
-    header, body = notice.message.split("\n\n", 1)
-    scope = patrol_guard.scope_line(notice.projects, act=bool(allowed_categories))
-    content = f"{header}\n{scope}\n\n{body}\n{instructions}\n" + "\n".join(
-        _history_marker(*keys) for keys in notice.evidence
-    )
     session_id = notice.session_id
 
     async def consume():
         async with todo_nudge._send_semaphore():
             from app.services import chat_service as cs
 
+            categories = None if notice.report_only else allowed_categories
+            if notice.source_session_id:
+                categories = await _recheck_handoff(notice, categories)
+                if not categories:
+                    return
+            instructions = _REPORT_INSTRUCTIONS
+            if categories is not None:
+                labels = ", ".join(session_auto_approve_policy.SELECTABLE_CATEGORIES[category][0]
+                                   for category in categories)
+                instructions = _ACT_INSTRUCTIONS.format(labels=labels or "없음")
+            # 스탠바이 핸드오프와 진행 중인 지시 보호 경로는 큐에 원문만 보존한다.
+            header, body = notice.message.split("\n\n", 1)
+            scope = patrol_guard.scope_line(notice.projects, act=bool(categories))
+            content = f"{header}\n{scope}\n\n{body}\n{instructions}\n" + "\n".join(
+                _history_marker(*keys) for keys in notice.evidence
+            )
             if await cs.handoff_internal_turn_if_standby(session_id, content, source=_FLAG):
                 return
             async for _chunk in cs.send_message_stream(
@@ -849,7 +975,7 @@ async def run_stuck_work_patrol_cycle() -> int:
         act_mode = 0
         for notice in notices:
             session_id = notice.session_id
-            allowed_categories = active_policies.get((notice.tenant_id, UUID(session_id)))
+            allowed_categories = None if notice.report_only else active_policies.get((notice.tenant_id, UUID(session_id)))
             if allowed_categories is not None:
                 act_mode += 1
             task = asyncio.create_task(_send(notice, allowed_categories=allowed_categories))

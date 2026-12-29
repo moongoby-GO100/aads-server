@@ -50,6 +50,8 @@ async def record_exhaustion_request(
     """소진 분기의 기존 트랜잭션 안에서 부른다. 발송은 하지 않고, 실패해도 바깥을 깨지 않는다."""
     if milestone_status == "completed":
         return "skipped_completed"
+    if milestone_status == "cancelled":
+        return "skipped_cancelled"
     try:
         async with conn.transaction():  # savepoint — 실패가 바깥 트랜잭션을 aborted 로 만들지 않는다
             if not await _table_exists(conn):

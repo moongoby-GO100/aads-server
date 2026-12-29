@@ -2369,6 +2369,54 @@ def _runner_display_status(
             "approval_available": status == "awaiting_approval"}
 
 
+def _runner_failure_guidance(status, phase, error_detail, auth_state, verdict, output, display):
+    """Return fixed guidance using the same evidence for live and archived jobs."""
+    status = (status or "").strip().lower()
+    phase = (phase or "").strip().lower()
+    prefix = (error_detail or "").split(":", 1)[0].strip().lower()
+    shown = display.get("display_status", "")
+    if shown == "blocked_dependency" and status in {"error", "cancelled"}:
+        category = "blocked_dependency"
+    elif status != "error" or (auth_state or "").strip() or shown.startswith("auth_") or shown == "awaiting_user_auth":
+        return {}
+    else:
+        # An explicit phase (including unknown phases) wins over conflicting prose.
+        signal = phase if phase not in {"", "error"} else prefix
+        if signal == "review_hold":
+            category = "review_infrastructure"
+        elif signal == "review_failed":
+            category = "review_changes_requested"
+        elif signal in {"tool_timeout", "build_fail", "test_collection_failed", "self_verify_failed"}:
+            if signal in {"test_collection_failed", "self_verify_failed"}:
+                evidence = ((error_detail or "") + "\n" + (output or "")).lower()
+                collection = any(x in evidence for x in ("error collecting", "modulenotfounderror", "importerror while importing"))
+                if not collection or "assertionerror" in evidence or "assert " in evidence:
+                    return {}
+            category = "environment"
+        elif (phase in {"", "error"} and prefix not in _DISPLAY_STATUS_LABELS
+              and not prefix.startswith(("auth_", "cancelled", "worktree_", "invalid_"))
+              and prefix not in {"assertionerror", "infrastructure_unavailable", "review_infra_failed"}
+              and (verdict or "").strip().upper() == "REQUEST_CHANGES"):
+            category = "review_changes_requested"
+        else:
+            return {}
+    hints = {
+        "review_infrastructure": "검수 인프라를 확인하고 재검수를 기다려 주세요.",
+        "review_changes_requested": "검수 지적별로 수정하고 관련 회귀 시험을 확인해 주세요.",
+        "environment": "실행 환경과 도구를 점검한 뒤 동일한 시험으로 재검증해 주세요.",
+        "blocked_dependency": "선행 작업의 성공을 확인한 뒤 연결을 확인해 주세요.",
+    }
+    hint = hints[category]
+    if category == "review_infrastructure" and shown == "review_hold":
+        hint = display.get("action_hint", hint)
+    return {"failure_category": category, "action_hint": hint}
+
+
+def _runner_failure_view(status, phase, detail, auth_state, verdict=None, output=None):
+    display = _runner_display_status(status, phase, detail, auth_state)
+    return {**display, **_runner_failure_guidance(status, phase, detail, auth_state, verdict, output, display)}
+
+
 async def _runner_health_probe(conn, row) -> dict | None:
     status = _record_get(row, "status") or ""
     if status not in ("running", "claimed"):
@@ -3154,8 +3202,8 @@ def _archived_job_item(data: dict, *, detail: bool) -> dict:
             f"용량 때문에 {', '.join(_ARCHIVE_OMITTED_FIELDS)} 는 보관하지 않는다 — "
             "diff 는 커밋에서 복원하라."
         ),
-        **_runner_display_status(status, phase, error_detail,
-                                 data.get("auth_recovery_state")),
+        **_runner_failure_view(status, phase, error_detail,
+                               data.get("auth_recovery_state"), data.get("review_verdict")),
     }
     if detail:
         item.update({
@@ -3283,6 +3331,12 @@ async def list_jobs(
                    started_at, depends_on, chat_session_id, model, worker_model,
                    actual_model, size, runner_pid, runner_host,
                    logs,
+                   CASE WHEN lower(trim(coalesce(status, ''))) = 'error'
+                     AND (lower(trim(coalesce(phase, ''))) IN ('self_verify_failed', 'test_collection_failed')
+                       OR (lower(trim(coalesce(phase, ''))) IN ('', 'error')
+                         AND lower(trim(split_part(coalesce(error_detail, ''), ':', 1))) IN ('self_verify_failed', 'test_collection_failed')))
+                     THEN result_output ELSE NULL END AS failure_output,
+                   to_jsonb(pipeline_jobs)->>'review_verdict' AS review_verdict,
                    to_jsonb(pipeline_jobs)->>'reasoning_effort_requested' AS reasoning_effort_requested,
                    to_jsonb(pipeline_jobs)->>'reasoning_effort_source' AS reasoning_effort_source,
                    to_jsonb(pipeline_jobs)->'reasoning_effort_applied' AS reasoning_effort_applied,
@@ -3320,11 +3374,12 @@ async def list_jobs(
                 "size": _record_get(r, "size") or "M",
                 "auth_recovery_state": _record_get(r, "auth_recovery_state") or "",
                 "auth_recovery_metadata": _record_get(r, "auth_recovery_metadata") or {},
-                **_runner_display_status(
+                **_runner_failure_view(
                     r["status"],
                     r["phase"],
                     _record_get(r, "error_detail"),
                     _record_get(r, "auth_recovery_state"),
+                    _record_get(r, "review_verdict"), _record_get(r, "failure_output"),
                 ),
             }
             health_probe = await _runner_health_probe(conn, r)
@@ -3870,11 +3925,12 @@ async def get_job(
         "size": _record_get(row, "size") or "M",
         "auth_recovery_state": _record_get(row, "auth_recovery_state") or "",
         "auth_recovery_metadata": _record_get(row, "auth_recovery_metadata") or {},
-        **_runner_display_status(
+        **_runner_failure_view(
             row["status"],
             row["phase"],
             _record_get(row, "error_detail"),
             _record_get(row, "auth_recovery_state"),
+            _record_get(row, "review_verdict"), _record_get(row, "result_output"),
         ),
         "started_at": row["started_at"].isoformat() if _record_get(row, "started_at") else None,
         "created_at": row["created_at"].isoformat() if row["created_at"] else None,

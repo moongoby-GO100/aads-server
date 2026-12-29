@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from datetime import UTC, datetime, timedelta
 
@@ -16,7 +17,6 @@ from app.services.goal_dispatch import (
     _SEND_TIMEOUT,
     _send_semaphore,
 )
-from app.services.runner_todo_sync import ACTIVE
 
 logger = structlog.get_logger(__name__)
 _send_tasks: set[asyncio.Task] = set()
@@ -70,36 +70,89 @@ async def resolve_settings() -> tuple[bool, set[str] | None]:
     return enabled, sessions
 
 
-async def fetch_candidates(conn, *, now, sessions) -> list[dict]:
+# 일반 TODO의 재알림만 선택한다. 승인·러너·공지는 각 원장 처리기가 담당한다.
+# 선택과 인수 사이에 선행 상태나 실행 세션이 달라질 수 있어 같은 조건으로 다시 확인한다.
+def _dependencies_ready(alias: str) -> str:
+    # 공유 자원에서 대기 중인 후속 업무가 자신의 선행 업무까지 막으면 교착된다.
+    parent = ("WHEN other.metadata->'depends_on_todo_ids' ? t.id::text THEN true"
+              if alias == "other" else "")
+    return f"""CASE
+        WHEN NOT ({alias}.metadata ? 'depends_on_todo_ids') THEN true
+        WHEN jsonb_typeof({alias}.metadata->'depends_on_todo_ids') <> 'array' THEN false
+        {parent}
+        ELSE NOT EXISTS (
+            SELECT 1 FROM jsonb_array_elements_text({alias}.metadata->'depends_on_todo_ids') dep(id)
+            WHERE NOT EXISTS (
+                SELECT 1 FROM chat_todo_items parent
+                WHERE parent.session_id = {alias}.session_id AND parent.id::text = dep.id
+                  AND parent.status = 'completed'
+            )
+        )
+    END"""
+
+
+_READY = f"""
+    t.status = 'pending'
+    AND t.source IN ('chat', 'user_turn', 'assistant_tool')
+    AND t.metadata->>'priority' IN ('P0','P1')
+    AND t.metadata->>'nudge_exhausted_at' IS NULL
+    AND NOT (t.metadata ?| ARRAY['runner_job_id','card_id','approval_id','approval_runner_id'])
+    AND COALESCE(t.metadata->'runner_ids','[]'::jsonb) = '[]'::jsonb
+    AND NULLIF(t.metadata->>'blocked_reason','') IS NULL
+    AND COALESCE(t.metadata->>'approval_required','false') = 'false'
+    AND COALESCE(t.metadata->>'stale_promote_blocked','false') = 'false'
+    AND COALESCE((t.metadata->>'nudge_count')::int, 0) < $1
+    AND (t.metadata->>'nudge_last_at' IS NULL OR (t.metadata->>'nudge_last_at')::timestamptz < $2)
+    AND NOT EXISTS (SELECT 1 FROM chat_messages m
+                    WHERE m.session_id = t.session_id AND m.created_at > $3)
+    AND NOT EXISTS (SELECT 1 FROM chat_turn_executions e
+                    WHERE e.session_id = t.session_id AND e.status IN ('running','retrying'))
+    AND {_dependencies_ready("t")}
+    AND CASE
+        WHEN NOT (t.metadata ? 'resource_keys') THEN true
+        WHEN jsonb_typeof(t.metadata->'resource_keys') <> 'array' THEN false
+        ELSE NOT EXISTS (
+            SELECT 1 FROM chat_todo_items other
+            WHERE other.session_id = t.session_id AND other.id <> t.id
+              AND other.status IN ('pending','in_progress')
+              AND (other.status = 'in_progress'
+                   OR other.source NOT IN ('chat','user_turn','assistant_tool')
+                   OR NULLIF(other.metadata->>'blocked_reason','') IS NOT NULL
+                   OR other.metadata->>'approval_required' = 'true'
+                   OR COALESCE(other.metadata->'runner_ids','[]'::jsonb) <> '[]'::jsonb
+                   OR COALESCE(other.metadata->>'stale_promote_blocked','false') <> 'false'
+                   OR NOT ({_dependencies_ready("other")})
+                   OR other.metadata ?| ARRAY['runner_job_id','card_id','approval_id','approval_runner_id'])
+              AND other.metadata->'resource_keys' ?| ARRAY(
+                  SELECT jsonb_array_elements_text(t.metadata->'resource_keys'))
+        )
+    END
+"""
+
+
+def _limits(now):
     idle_min = int(os.getenv("TODO_NUDGE_IDLE_MIN", "120"))
-    params = [
-        _MAX_DISPATCH,
-        now - timedelta(minutes=_RETRY_AFTER_MIN),
-        list(ACTIVE),
-        now - timedelta(minutes=idle_min),
-    ]
+    return [_MAX_DISPATCH, now - timedelta(minutes=_RETRY_AFTER_MIN), now - timedelta(minutes=idle_min)]
+
+
+async def fetch_candidates(conn, *, now, sessions) -> list[dict]:
+    params = _limits(now)
     session_filter = ""
     if sessions is not None:
-        session_filter = "AND t.session_id = ANY($5::uuid[])"
+        session_filter = "AND t.session_id = ANY($4::uuid[])"
         params.append(sorted(sessions))
+    # 전체 상한을 적용하기 전에 세션당 최우선 한 건만 남긴다.
     rows = await conn.fetch(
         f"""
-        SELECT t.id, t.session_id, t.title, t.status, t.source, t.metadata, t.created_at
-          FROM chat_todo_items t
-         WHERE t.status IN ('pending','in_progress')
-           AND t.metadata->>'priority' IN ('P0','P1')
-           AND t.metadata->>'nudge_exhausted_at' IS NULL
-           AND COALESCE((t.metadata->>'nudge_count')::int, 0) < $1
-           AND (t.metadata->>'nudge_last_at' IS NULL
-                OR (t.metadata->>'nudge_last_at')::timestamptz < $2)
-           AND NOT (t.source = 'runner_job' AND t.metadata->>'runner_status' = ANY($3::text[]))
-           AND NOT EXISTS (SELECT 1 FROM chat_messages m
-                           WHERE m.session_id = t.session_id AND m.created_at > $4)
-           AND NOT EXISTS (SELECT 1 FROM chat_turn_executions e
-                           WHERE e.session_id = t.session_id AND e.status IN ('running','retrying'))
-           {session_filter}
-         ORDER BY t.created_at
-         LIMIT 500
+        SELECT * FROM (
+            SELECT DISTINCT ON (t.session_id)
+                   t.id, t.session_id, t.title, t.status, t.source, t.metadata, t.created_at
+              FROM chat_todo_items t
+             WHERE {_READY} {session_filter}
+             ORDER BY t.session_id, t.metadata->>'priority', t.created_at, t.id
+        ) candidates
+        ORDER BY metadata->>'priority', created_at, id
+        LIMIT 500
         """,
         *params,
     )
@@ -108,7 +161,7 @@ async def fetch_candidates(conn, *, now, sessions) -> list[dict]:
 
 def choose_targets(rows, *, limit) -> list[dict]:
     def urgency(row):
-        return priority_rank(row), row["created_at"]
+        return priority_rank(row), row["created_at"], str(row["id"])
 
     targets = {}
     for row in rows:
@@ -154,17 +207,20 @@ async def mark_exhausted(conn, *, now) -> list[dict]:
     return [dict(row) for row in rows]
 
 
-async def claim(conn, row, *, now) -> int:
+async def claim(conn, row, *, now) -> int | None:
+    metadata = row["metadata"]
     return await conn.fetchval(
-        """
-        UPDATE chat_todo_items
-           SET metadata = metadata || jsonb_build_object(
-               'nudge_count', COALESCE((metadata->>'nudge_count')::int, 0) + 1,
-               'nudge_last_at', $2::text)
-         WHERE id = $1
-        RETURNING (metadata->>'nudge_count')::int
+        f"""
+        UPDATE chat_todo_items t
+           SET metadata = t.metadata || jsonb_build_object(
+               'nudge_count', COALESCE((t.metadata->>'nudge_count')::int, 0) + 1,
+               'nudge_last_at', $4::text)
+         WHERE t.id = $5 AND t.session_id = $6 AND t.title = $7 AND t.source = $8
+           AND t.metadata = $9::jsonb AND {_READY}
+        RETURNING (t.metadata->>'nudge_count')::int
         """,
-        row["id"], now.isoformat(),
+        *_limits(now), now.isoformat(), row["id"], row["session_id"], row["title"], row["source"],
+        metadata if isinstance(metadata, str) else json.dumps(metadata, ensure_ascii=False),
     )
 
 
@@ -213,6 +269,8 @@ async def run_todo_nudge_cycle() -> dict:
         rows = await fetch_candidates(conn, now=now, sessions=sessions)
         for row in choose_targets(rows, limit=_MAX_PER_CYCLE):
             attempt = await claim(conn, row, now=now)
+            if attempt is None:
+                continue
             messages.append((str(row["session_id"]), build_nudge_message(
                 row, attempt=attempt, max_attempts=_MAX_DISPATCH, idle_min=idle_min,
             )))

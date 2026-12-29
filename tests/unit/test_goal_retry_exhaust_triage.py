@@ -373,6 +373,226 @@ def test_completed_milestone_is_not_recorded():
     assert conn.rows == {}
 
 
+def test_cancelled_milestone_is_not_recorded():
+    conn = _RecordConn()
+    conn.milestone_status = "cancelled"
+    assert _ensure(conn)["triage_request"] == "skipped_cancelled"
+    assert conn.rows == {}
+    assert conn.dispatch_note is None
+
+
+def test_simultaneous_exhaustion_records_one_lead_request_without_propose_or_exception(monkeypatch):
+    from app.services import next_step_proposals
+
+    _forbid_delivery(monkeypatch)
+    monkeypatch.setattr(gfr, "_MILESTONE_FAILURE_MAX", 4)
+    propose_calls = []
+
+    async def forbidden_propose(**kwargs):
+        propose_calls.append(kwargs)
+        raise AssertionError("동시 소진 시 propose 를 호출하면 안 된다")
+
+    monkeypatch.setattr(next_step_proposals, "propose", forbidden_propose)
+    conn = _RecordConn()
+    conn.job_instructions = {
+        "job-retry-2": "RETRY_OF_LINK: job-root\n원 지시서",
+        "job-root": "원 지시서",
+    }
+    conn.executions = {"job-root": 2}
+    conn.recent_failures = [(f"fail-{i}", datetime.now(UTC)) for i in range(4)]
+
+    first = asyncio.run(gfr.ensure_retry_candidate(
+        conn, milestone_id=MILESTONE_ID, goal_id=GOAL_ID,
+        failed_task_id="job-retry-2", reason="linked_task_failed",
+    ))
+    assert first["created"] is False
+    assert first["why"] == "milestone_failure_limit"
+    assert first["failures"] == 4
+    assert first["milestone_failure_limit"] == 4
+    assert first["milestone_failure_exhausted"] is True
+    assert first["lineage"] == "job-root"
+    assert first["executions"] == 2
+    assert first["lineage_retry_limit"] == 2
+    assert first["lineage_retry_exhausted"] is True
+    assert first["exhaustion_reasons"] == ["milestone_failure_limit", "retry_exhausted"]
+    assert first["triage_request"] == "recorded"
+    assert len(conn.rows) == 1
+    assert (GOAL_ID, MILESTONE_ID, "job-root") in conn.rows
+    assert conn.evidence == {}
+    assert propose_calls == []
+    assert not any("goal_retry_cap_exceptions" in q for q, _ in conn.calls)
+
+    # 반복 호출은 같은 판단 요청을 추가하지 않는다.
+    note_after_first = conn.dispatch_note
+    second = asyncio.run(gfr.ensure_retry_candidate(
+        conn, milestone_id=MILESTONE_ID, goal_id=GOAL_ID,
+        failed_task_id="job-retry-2", reason="linked_task_failed",
+    ))
+    assert second["created"] is False
+    assert second["why"] == "milestone_failure_limit"
+    assert second["triage_request"] == "exists"
+    assert second["exhaustion_reasons"] == ["milestone_failure_limit", "retry_exhausted"]
+    assert len(conn.rows) == 1
+    assert conn.dispatch_note == note_after_first
+    assert conn.evidence == {}
+    assert propose_calls == []
+
+
+@pytest.mark.parametrize("status,expected", [
+    ("completed", "skipped_completed"),
+    ("cancelled", "skipped_cancelled"),
+])
+def test_simultaneous_exhaustion_skips_closed_milestones(monkeypatch, status, expected):
+    _forbid_delivery(monkeypatch)
+    monkeypatch.setattr(gfr, "_MILESTONE_FAILURE_MAX", 4)
+    conn = _RecordConn()
+    conn.milestone_status = status
+    conn.executions = {"job-x": 2}
+    conn.recent_failures = [(f"fail-{i}", datetime.now(UTC)) for i in range(4)]
+
+    result = _ensure(conn)
+    assert result["created"] is False
+    assert result["why"] == "milestone_failure_limit"
+    assert result["exhaustion_reasons"] == ["milestone_failure_limit", "retry_exhausted"]
+    assert result["triage_request"] == expected
+    assert conn.rows == {}
+    assert conn.dispatch_note is None
+
+
+def test_simultaneous_controls_milestone_only_and_unexhausted(monkeypatch):
+    from app.services import next_step_proposals
+
+    _forbid_delivery(monkeypatch)
+    monkeypatch.setattr(gfr, "_MILESTONE_FAILURE_MAX", 4)
+    propose_calls = []
+
+    async def propose(**kwargs):
+        propose_calls.append(kwargs)
+        return {"cards": [{"id": "card-ok"}]}
+
+    monkeypatch.setattr(next_step_proposals, "propose", propose)
+
+    # 단계 실패 한도만 소진, 계보는 미소진(1/2) -> 판단 요청 0건, propose 0건
+    conn_ms_only = _RecordConn()
+    conn_ms_only.executions = {"job-x": 1}
+    conn_ms_only.recent_failures = [(f"fail-{i}", datetime.now(UTC)) for i in range(4)]
+    ms_only = _ensure(conn_ms_only)
+    assert ms_only["created"] is False
+    assert ms_only["why"] == "milestone_failure_limit"
+    assert ms_only["milestone_failure_exhausted"] is True
+    assert ms_only["lineage_retry_exhausted"] is False
+    assert ms_only["exhaustion_reasons"] == ["milestone_failure_limit"]
+    assert "triage_request" not in ms_only
+    assert conn_ms_only.rows == {}
+    assert propose_calls == []
+
+    # 계보·단계 모두 미소진 -> 후보 정상 생성, 판단 요청 0건
+    conn_open = _RecordConn()
+    conn_open.executions = {"job-x": 1}
+    conn_open.recent_failures = [(f"fail-{i}", datetime.now(UTC)) for i in range(2)]
+    opened = _ensure(conn_open)
+    assert opened["created"] is True
+    assert conn_open.rows == {}
+    assert len(propose_calls) == 1
+
+    # 계보만 소진, 단계는 미소진 -> retry_exhausted + 판단 요청 1건
+    conn_lineage_only = _RecordConn()
+    conn_lineage_only.executions = {"job-x": 2}
+    conn_lineage_only.recent_failures = [(f"fail-{i}", datetime.now(UTC)) for i in range(2)]
+    lin_only = _ensure(conn_lineage_only)
+    assert lin_only["created"] is False
+    assert lin_only["why"] == "retry_exhausted"
+    assert lin_only["milestone_failure_exhausted"] is False
+    assert lin_only["lineage_retry_exhausted"] is True
+    assert lin_only["exhaustion_reasons"] == ["retry_exhausted"]
+    assert lin_only["triage_request"] == "recorded"
+    assert len(conn_lineage_only.rows) == 1
+
+
+def test_simultaneous_exhaustion_isolates_tenants(monkeypatch):
+    _forbid_delivery(monkeypatch)
+    monkeypatch.setattr(gfr, "_MILESTONE_FAILURE_MAX", 4)
+    tenant_a = "00000000-0000-0000-0000-00000000000a"
+    tenant_b = "00000000-0000-0000-0000-00000000000b"
+    goal_b = "2997c471-ba2e-4f0d-a1e3-9df0dd6d1240"
+    ms_b = "c50ad968-124a-4b3d-82cd-3783c899889a"
+
+    class MultiTenantConn(_RecordConn):
+        def __init__(self):
+            super().__init__()
+            self.ms_rows = {
+                (MILESTONE_ID, GOAL_ID): {
+                    "title": "A", "evidence": {}, "milestone_owner": LEAD_SESSION,
+                    "goal_owner": None, "owner_role_key": None,
+                    "tenant_id": tenant_a, "dispatch_note": None, "milestone_status": "blocked",
+                },
+                (ms_b, goal_b): {
+                    "title": "B", "evidence": {}, "milestone_owner": LEAD_SESSION,
+                    "goal_owner": None, "owner_role_key": None,
+                    "tenant_id": tenant_b, "dispatch_note": None, "milestone_status": "blocked",
+                },
+            }
+            self.failures_by_tenant = {
+                (tenant_a, MILESTONE_ID): 4,
+                (tenant_b, ms_b): 1,
+            }
+            self.exec_by_tenant = {
+                (tenant_a, MILESTONE_ID, "job-shared"): 2,
+                (tenant_b, ms_b, "job-shared"): 2,
+            }
+
+        async def fetchrow(self, q, *a):
+            if "m.title, m.evidence" in q:
+                assert "m.tenant_id = g.tenant_id" in q
+                return self.ms_rows.get((a[0], a[1]))
+            if "SELECT instruction FROM pipeline_jobs" in q:
+                assert "tenant_id = $2::uuid" in q
+                return {"instruction": "원 작업"}
+            return await super().fetchrow(q, *a)
+
+        async def fetchval(self, q, *a):
+            if "count(DISTINCT l.task_id)" in q:
+                assert "l.tenant_id = $2::uuid" in q and "p.tenant_id = l.tenant_id" in q
+                return self.failures_by_tenant.get((a[1], a[0]), 0)
+            if "FROM goal_retry_executions" in q:
+                assert "tenant_id = $1::uuid" in q
+                return self.exec_by_tenant.get((a[0], a[1], a[2]), 0)
+            return await super().fetchval(q, *a)
+
+        async def execute(self, q, *a):
+            if "UPDATE milestones SET dispatch_note" in q:
+                assert "tenant_id = $3::uuid" in q
+                for (mid, _gid), row in self.ms_rows.items():
+                    if mid == a[0] and row["tenant_id"] == a[2]:
+                        row["dispatch_note"] = a[1]
+                return "UPDATE 1"
+            return await super().execute(q, *a)
+
+    conn = MultiTenantConn()
+    res_a = asyncio.run(gfr.ensure_retry_candidate(
+        conn, milestone_id=MILESTONE_ID, goal_id=GOAL_ID,
+        failed_task_id="job-shared", reason="linked_task_failed",
+    ))
+    assert res_a["why"] == "milestone_failure_limit"
+    assert res_a["triage_request"] == "recorded"
+    assert res_a["exhaustion_reasons"] == ["milestone_failure_limit", "retry_exhausted"]
+    assert conn.ms_rows[(ms_b, goal_b)]["dispatch_note"] is None
+
+    # 타 tenant(B)는 A의 실패 건수·판단 요청에 영향을 받지 않는다.
+    res_b = asyncio.run(gfr.ensure_retry_candidate(
+        conn, milestone_id=ms_b, goal_id=goal_b,
+        failed_task_id="job-shared", reason="linked_task_failed",
+    ))
+    assert res_b["why"] == "retry_exhausted"
+    assert res_b["milestone_failure_exhausted"] is False
+    assert res_b["lineage_retry_exhausted"] is True
+    assert res_b["triage_request"] == "recorded"
+    assert set(conn.rows.keys()) == {
+        (tenant_a, MILESTONE_ID, "job-shared"),
+        (tenant_b, ms_b, "job-shared"),
+    }
+
+
 @pytest.mark.parametrize("kwargs,expected", [
     ({"table": False}, "skipped_no_table"),
     ({"fail_insert": True}, "error"),

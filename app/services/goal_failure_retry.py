@@ -505,6 +505,57 @@ async def ensure_retry_candidate(
                     review_note = (f"자동 재작업 중단 — 최근 24시간 실패 작업 "
                                    f"{failures}/{_MILESTONE_FAILURE_MAX}건, 사람 확인 필요")
             if stop_reason:
+                if stop_reason == "milestone_failure_limit":
+                    lineage = await lineage_root(conn, tenant_id, failed_task_id)
+                    used = await count_lineage_executions(conn, tenant_id, milestone_id, lineage)
+                    lineage_exhausted = used >= _MAX_RETRY
+                    exhaustion_reasons = ["milestone_failure_limit"]
+                    triage = None
+                    if lineage_exhausted:
+                        exhaustion_reasons.append("retry_exhausted")
+                        review_note = (
+                            f"자동 재작업 중단 — 최근 24시간 실패 작업 "
+                            f"{failures}/{_MILESTONE_FAILURE_MAX}건 · "
+                            f"재작업 실제 실행 {used}/{_MAX_RETRY} 소진, 사람 확인 필요"
+                        )
+                        triage = await record_exhaustion_request(
+                            conn, tenant_id=tenant_id, goal_id=goal_id,
+                            milestone_id=milestone_id, lineage=lineage,
+                            milestone_status=row.get("milestone_status"),
+                            executions=used,
+                        )
+                    if review_note not in note and row.get("milestone_status") not in ("completed", "cancelled"):
+                        await conn.execute(
+                            "UPDATE milestones SET dispatch_note = $2, updated_at = NOW() "
+                            "WHERE id = $1::uuid AND tenant_id = $3::uuid",
+                            milestone_id, f"{note}\n{review_note}".strip(), tenant_id,
+                        )
+                    if lineage_exhausted:
+                        await _retry_event(
+                            conn, tenant_id, failed_task_id, "skipped",
+                            {
+                                "reason": "milestone_failure_limit",
+                                "failures": failures,
+                                "lineage": lineage,
+                                "executions": used,
+                                "exhaustion_reasons": exhaustion_reasons,
+                            },
+                        )
+                    result = {
+                        "created": False,
+                        "why": stop_reason,
+                        "failures": failures,
+                        "milestone_failure_limit": _MILESTONE_FAILURE_MAX,
+                        "milestone_failure_exhausted": True,
+                        "lineage": lineage,
+                        "executions": used,
+                        "lineage_retry_limit": _MAX_RETRY,
+                        "lineage_retry_exhausted": lineage_exhausted,
+                        "exhaustion_reasons": exhaustion_reasons,
+                    }
+                    if triage is not None:
+                        result["triage_request"] = triage
+                    return result
                 if review_note not in note:
                     await conn.execute(
                         "UPDATE milestones SET dispatch_note = $2, updated_at = NOW() "
@@ -543,7 +594,7 @@ async def ensure_retry_candidate(
             lineage = await lineage_root(conn, tenant_id, failed_task_id)
             used = await count_lineage_executions(conn, tenant_id, milestone_id, lineage)
             if used >= _MAX_RETRY:
-                if row.get("milestone_status") != "completed":
+                if row.get("milestone_status") not in ("completed", "cancelled"):
                     await conn.execute(
                         "UPDATE milestones SET dispatch_note = $2, updated_at = NOW() "
                         "WHERE id = $1::uuid AND tenant_id = $3::uuid "
@@ -557,8 +608,19 @@ async def ensure_retry_candidate(
                     lineage=lineage, milestone_status=row.get("milestone_status"), executions=used)
                 await _retry_event(conn, tenant_id, failed_task_id, "skipped",
                                    {"reason": "retry_exhausted", "executions": used})
-                return {"created": False, "why": "retry_exhausted",
-                        "executions": used, "lineage": lineage, "triage_request": triage}
+                return {
+                    "created": False,
+                    "why": "retry_exhausted",
+                    "executions": used,
+                    "lineage": lineage,
+                    "triage_request": triage,
+                    "failures": failures,
+                    "milestone_failure_limit": _MILESTONE_FAILURE_MAX,
+                    "milestone_failure_exhausted": False,
+                    "lineage_retry_limit": _MAX_RETRY,
+                    "lineage_retry_exhausted": True,
+                    "exhaustion_reasons": ["retry_exhausted"],
+                }
             failed = [item for item in matching if item.get("failed")]
             last_failed = max((datetime.fromisoformat(item["failed_at"])
                                for item in failed if item.get("failed_at")),

@@ -80,6 +80,7 @@ class Connection:
         self.policy_error = None
         self.policy_batches = []
         self.owner_session = SESSION
+        self.milestone_owners = {}
         self.acquired = False
         self.transaction_depth = 0
         self.locks = {patrol._FLAG: True, "todo_nudge": True}
@@ -108,6 +109,11 @@ class Connection:
 
     async def fetchrow(self, sql, *args):
         self.sql.append(sql)
+        if sql == patrol._MILESTONE_OWNER:
+            owner = self.milestone_owners.get(str(args[0]))
+            if isinstance(owner, Exception):
+                raise owner
+            return {"session_id": owner} if owner and args[1] == TENANT else None
         if sql == patrol._APPROVED_CARD_TODO:
             category, title = args
             return self.approved_todos.get((str(category), title))
@@ -146,7 +152,7 @@ class Connection:
         if sql == patrol._DISABLED_RECIPIENTS:
             keys = set(zip(*params, strict=True))
             self.settings_batches.append(keys)
-            assert self.transaction_depth == 2
+            assert self.transaction_depth in (1, 2)
             if self.settings_error:
                 raise self.settings_error
             return [{"tenant_id": tenant, "session_id": str(sid)}
@@ -154,7 +160,7 @@ class Connection:
         if sql == policy._RECIPIENT_POLICIES:
             keys = set(zip(*params, strict=True))
             self.policy_batches.append(keys)
-            assert self.transaction_depth == 2
+            assert self.transaction_depth in (1, 2)
             if self.policy_error:
                 raise self.policy_error
             return [{"tenant_id": tenant, "session_id": sid, **grant}
@@ -574,6 +580,182 @@ async def test_milestone_delivery_prefers_goal_owner_and_falls_back_to_project_o
     message = notices[0].message
     assert "[멈춘 일] AADS · 멈춘 마일스톤 · 목표 / 세부 작업 · 1500분 경과" in message.splitlines()
     assert message.endswith(f"직전 판단(ms:{milestone['item_id']}:state)과 막힌 이유, 다음 조치를 보고하세요.")
+
+
+@pytest.mark.asyncio
+async def test_aads_milestone_execution_is_delivered_to_valid_owner(conn, delivery):
+    owner = str(UUID(int=22))
+    milestone = item("milestone", item_id=str(UUID(int=42)))
+    conn.rows[patrol._MILESTONES] = [milestone]
+    conn.policies[TENANT, UUID(SESSION)] = policy_grant()
+    conn.policies[TENANT, UUID(owner)] = policy_grant()
+    conn.milestone_owners = {milestone["item_id"]: owner}
+
+    assert await patrol.run_stuck_work_patrol_cycle() == 1
+    await asyncio.gather(*patrol._send_tasks.values())
+    sent, = conn.messages
+    assert sent["session_id"] == owner
+    assert patrol_guard.parse_notice(sent["content"]).act
+
+
+@pytest.mark.asyncio
+async def test_milestone_standby_handoff_keeps_validated_owner(conn, delivery):
+    owner = str(UUID(int=22))
+    row = item("milestone", item_id=str(UUID(int=42)))
+    conn.rows[patrol._MILESTONES] = [row]
+    conn.milestone_owners[row["item_id"]] = owner
+    conn.policies[TENANT, UUID(SESSION)] = policy_grant()
+    conn.policies[TENANT, UUID(owner)] = policy_grant()
+    delivery.return_value = True
+    assert await patrol.run_stuck_work_patrol_cycle() == 1
+    await asyncio.gather(*patrol._send_tasks.values())
+    assert conn.messages == []
+    args = delivery.await_args
+    assert args.args[0] == owner
+    assert patrol_guard.parse_notice(args.args[1]).act
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["missing_owner", "source_report", "owner_report", "source_off", "owner_off",
+                                  "lookup_failure", "fallback_recipient"])
+async def test_milestone_invalid_handoff_never_executes(conn, delivery, case):
+    owner = str(UUID(int=22))
+    row = item("milestone", item_id=str(UUID(int=42)))
+    if case == "fallback_recipient":
+        row["session_id"] = None
+    conn.rows[patrol._MILESTONES] = [row]
+    conn.milestone_owners[row["item_id"]] = owner
+    conn.policies[TENANT, UUID(SESSION)] = policy_grant()
+    conn.policies[TENANT, UUID(owner)] = policy_grant()
+    if case == "missing_owner":
+        conn.milestone_owners.clear()
+    elif case == "lookup_failure":
+        conn.milestone_owners[row["item_id"]] = RuntimeError("unavailable")
+    elif case == "source_report":
+        conn.policies.clear()
+        conn.policies[TENANT, UUID(owner)] = policy_grant()
+    elif case == "owner_report":
+        conn.policies.pop((TENANT, UUID(owner)))
+    elif case == "source_off":
+        conn.settings[TENANT, UUID(SESSION)] = False
+    elif case == "owner_off":
+        conn.settings[TENANT, UUID(owner)] = False
+
+    await patrol.run_stuck_work_patrol_cycle()
+    await asyncio.gather(*patrol._send_tasks.values())
+    assert all(message["session_id"] == SESSION and not patrol_guard.parse_notice(message["content"]).act
+               for message in conn.messages)
+    assert bool(conn.messages) is (case != "source_off")
+
+
+@pytest.mark.asyncio
+async def test_milestone_owner_policy_cannot_expand_source_scope(conn, delivery):
+    owner = str(UUID(int=22))
+    row = item("milestone", item_id=str(UUID(int=42)))
+    conn.rows[patrol._MILESTONES] = [row]
+    conn.milestone_owners[row["item_id"]] = owner
+    conn.policies[TENANT, UUID(SESSION)] = policy_grant(
+        excluded_categories=[*policy.DEFAULT_EXCLUSIONS, policy.OPT_IN_V2_MARKER, "doc_draft"])
+    conn.policies[TENANT, UUID(owner)] = policy_grant()
+    assert await patrol.run_stuck_work_patrol_cycle() == 1
+    await asyncio.gather(*patrol._send_tasks.values())
+    sent, = conn.messages
+    assert sent["session_id"] == SESSION
+    assert not patrol_guard.parse_notice(sent["content"]).act
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["goal_owner", "owner", "assignment_lookup", "flag", "owner_setting", "source_policy",
+                                    "policy_lookup", "scope"])
+async def test_milestone_handoff_is_rechecked_immediately_before_send(conn, monkeypatch, delivery, change):
+    owner = str(UUID(int=22))
+    row = item("milestone", item_id=str(UUID(int=42)))
+    conn.rows[patrol._MILESTONES] = [row]
+    conn.milestone_owners[row["item_id"]] = owner
+    conn.policies[TENANT, UUID(SESSION)] = policy_grant()
+    conn.policies[TENANT, UUID(owner)] = policy_grant()
+    original_send = patrol._send
+
+    async def changed_send(notice, *, allowed_categories):
+        if change == "goal_owner":
+            conn.rows[patrol._MILESTONES] = [dict(row, session_id=str(UUID(int=23)))]
+        elif change == "owner":
+            conn.milestone_owners[row["item_id"]] = str(UUID(int=23))
+        elif change == "assignment_lookup":
+            conn.milestone_owners[row["item_id"]] = RuntimeError("unavailable")
+        elif change == "flag":
+            patrol.get_flag.return_value = False
+        elif change == "owner_setting":
+            conn.settings[TENANT, UUID(owner)] = False
+        elif change == "source_policy":
+            conn.policies.pop((TENANT, UUID(SESSION)))
+        elif change == "policy_lookup":
+            conn.policy_error = RuntimeError("unavailable")
+        elif change == "scope":
+            conn.rows[patrol._MILESTONES] = []
+        await original_send(notice, allowed_categories=allowed_categories)
+
+    monkeypatch.setattr(patrol, "_send", changed_send)
+    assert await patrol.run_stuck_work_patrol_cycle() == 1
+    await asyncio.gather(*patrol._send_tasks.values())
+    assert conn.messages == []
+
+
+def test_milestone_owner_query_enforces_scoped_active_assignment():
+    query = patrol._MILESTONE_OWNER.replace("::text", "").replace("::uuid", "")
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript("""
+            CREATE TABLE milestones (id, goal_id, tenant_id, project, status, owner_session_id, owner_role_key);
+            CREATE TABLE goals (id, tenant_id, project, paused_at, status, owner_session_id, owner_role_key);
+            CREATE TABLE chat_sessions (id, tenant_id, workspace_id, role_key);
+            CREATE TABLE chat_workspaces (id, tenant_id, project_key);
+            CREATE TABLE project_role_assignments (tenant_id, project, active, session_id, role_key);
+            INSERT INTO goals VALUES ('g', 't', 'AADS', NULL, 'active', 'goal', 'lead');
+            INSERT INTO milestones VALUES ('m', 'g', 't', 'AADS', 'blocked', 'owner', 'worker');
+            INSERT INTO chat_sessions VALUES ('owner', 't', 'w', 'worker'), ('goal', 't', 'w', 'lead');
+            INSERT INTO chat_workspaces VALUES ('w', 't', 'AADS');
+            INSERT INTO project_role_assignments VALUES ('t', 'AADS', 1, 'owner', 'worker'),
+                                                       ('t', 'AADS', 1, 'goal', 'lead');
+        """)
+        def selected():
+            return db.execute(query, {"1": "m", "2": "t"}).fetchone()
+
+        assert selected() == ("owner",)
+        for statement, undo in [
+            ("UPDATE project_role_assignments SET active=0 WHERE session_id='owner'", "UPDATE project_role_assignments SET active=1"),
+            ("UPDATE chat_workspaces SET project_key='OTHER'", "UPDATE chat_workspaces SET project_key='AADS'"),
+            ("UPDATE chat_sessions SET tenant_id='other' WHERE id='owner'", "UPDATE chat_sessions SET tenant_id='t'"),
+            ("UPDATE goals SET paused_at='now'", "UPDATE goals SET paused_at=NULL"),
+            ("UPDATE milestones SET owner_role_key='other'", "UPDATE milestones SET owner_role_key='worker'"),
+            ("UPDATE project_role_assignments SET project='OTHER' WHERE session_id='owner'", "UPDATE project_role_assignments SET project='AADS'"),
+        ]:
+            db.execute(statement)
+            assert selected() is None
+            db.execute(undo)
+        db.execute("UPDATE milestones SET owner_session_id=NULL, owner_role_key=NULL")
+        assert selected() == ("goal",)
+        db.execute("UPDATE milestones SET owner_session_id='missing', owner_role_key='worker'")
+        assert selected() is None
+
+
+@pytest.mark.asyncio
+async def test_milestone_handoff_does_not_merge_other_scope_and_deduplicates(conn, delivery):
+    owner = str(UUID(int=22))
+    row = item("milestone", item_id=str(UUID(int=42)), priority="P0")
+    other = item("deploy", item_id="other", session_id=owner, project="OTHER", status="blocked")
+    conn.rows[patrol._MILESTONES] = [row, dict(row)]
+    conn.rows[patrol._DEPLOYS] = [other]
+    conn.milestone_owners[row["item_id"]] = owner
+    conn.policies[TENANT, UUID(SESSION)] = policy_grant()
+    conn.policies[TENANT, UUID(owner)] = policy_grant()
+    assert await patrol.run_stuck_work_patrol_cycle() == 1
+    await asyncio.gather(*patrol._send_tasks.values())
+    sent, = conn.messages
+    assert patrol_guard.parse_notice(sent["content"]).projects == {"AADS"}
+    assert sent["content"].count("순찰 키 ") == 1
+    conn.record_history([patrol._message_keys(row)], at=datetime.now(UTC))
+    conn.rows[patrol._DEPLOYS] = []
+    assert await patrol.run_stuck_work_patrol_cycle() == 0
 
 
 @pytest.mark.asyncio

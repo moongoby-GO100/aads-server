@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import sqlite3
 import sys
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -14,7 +15,6 @@ from uuid import UUID
 import pytest
 
 from app.services import todo_nudge as nudge
-from app.services.runner_todo_sync import ACTIVE
 
 NOW = datetime(2026, 12, 3, 6, tzinfo=UTC)
 # 픽스처가 _flag_row 를 가짜로 바꾸기 전에 진짜 함수를 잡아 둔다.
@@ -127,25 +127,34 @@ async def test_fetch_candidates_uses_one_query_with_required_gates(monkeypatch, 
     sql, *args = conn.fetch.call_args.args
     normalized = " ".join(sql.split())
     for gate in (
-        "t.status IN ('pending','in_progress')",
+        "t.status = 'pending'",
+        "t.source IN ('chat', 'user_turn', 'assistant_tool')",
+        "NULLIF(t.metadata->>'blocked_reason','') IS NULL",
+        "COALESCE(t.metadata->>'approval_required','false') = 'false'",
+        "parent.session_id = t.session_id AND parent.id::text = dep.id",
+        "parent.status = 'completed'",
+        "other.session_id = t.session_id AND other.id <> t.id",
+        "other.metadata->'resource_keys' ?| ARRAY(",
+        "SELECT DISTINCT ON (t.session_id)",
         "t.metadata->>'priority' IN ('P0','P1')",
         "t.metadata->>'nudge_exhausted_at' IS NULL",
         "COALESCE((t.metadata->>'nudge_count')::int, 0) < $1",
         "(t.metadata->>'nudge_last_at')::timestamptz < $2",
-        "NOT (t.source = 'runner_job' AND t.metadata->>'runner_status' = ANY($3::text[]))",
-        "NOT EXISTS (SELECT 1 FROM chat_messages m WHERE m.session_id = t.session_id AND m.created_at > $4)",
+        "NOT (t.metadata ?| ARRAY['runner_job_id','card_id','approval_id','approval_runner_id'])",
+        "NOT EXISTS (SELECT 1 FROM chat_messages m WHERE m.session_id = t.session_id AND m.created_at > $3)",
         "NOT EXISTS (SELECT 1 FROM chat_turn_executions e WHERE e.session_id = t.session_id AND e.status IN ('running','retrying'))",
-        "ORDER BY t.created_at LIMIT 500",
+        "ORDER BY t.session_id, t.metadata->>'priority', t.created_at, t.id",
+        "ORDER BY metadata->>'priority', created_at, id LIMIT 500",
     ):
         assert gate in normalized
-    assert args[:4] == [nudge._MAX_DISPATCH, NOW - timedelta(minutes=nudge._RETRY_AFTER_MIN),
-                        list(ACTIVE), NOW - timedelta(minutes=180)]
+    assert args[:3] == [nudge._MAX_DISPATCH, NOW - timedelta(minutes=nudge._RETRY_AFTER_MIN),
+                        NOW - timedelta(minutes=180)]
     if sessions is None:
-        assert len(args) == 4
-        assert "$5" not in sql
+        assert len(args) == 3
+        assert "$4" not in sql
     else:
-        assert args[4] == sorted(sessions)
-        assert "t.session_id = ANY($5::uuid[])" in sql
+        assert args[3] == sorted(sessions)
+        assert "t.session_id = ANY($4::uuid[])" in sql
 
 
 async def test_claim_only_updates_nudge_metadata():
@@ -153,13 +162,126 @@ async def test_claim_only_updates_nudge_metadata():
     todo = row(1)
     assert await nudge.claim(conn, todo, now=NOW) == 2
     conn.fetchval.assert_awaited_once()
-    sql, todo_id, timestamp = conn.fetchval.call_args.args
+    sql, *args = conn.fetchval.call_args.args
     assert "updated_at" not in sql.lower()
-    assert "'nudge_count', COALESCE((metadata->>'nudge_count')::int, 0) + 1" in sql
-    assert "'nudge_last_at', $2::text" in sql
-    assert "WHERE id = $1" in sql
-    assert "RETURNING (metadata->>'nudge_count')::int" in sql
-    assert (todo_id, timestamp) == (todo["id"], NOW.isoformat())
+    assert "'nudge_count', COALESCE((t.metadata->>'nudge_count')::int, 0) + 1" in sql
+    assert "'nudge_last_at', $4::text" in sql
+    assert "t.id = $5 AND t.session_id = $6 AND t.title = $7 AND t.source = $8" in sql
+    assert "t.metadata = $9::jsonb" in sql
+    assert nudge._READY in sql
+    assert "RETURNING (t.metadata->>'nudge_count')::int" in sql
+    assert args[3:8] == [NOW.isoformat(), todo["id"], todo["session_id"], todo["title"], todo["source"]]
+    assert json.loads(args[8]) == todo["metadata"]
+
+
+def test_equal_priority_and_age_are_stable_between_patrol_and_nudge():
+    first, second = row(1), row(2)
+    assert nudge.choose_targets([second, first], limit=1) == [first]
+    assert nudge.choose_targets([first, second], limit=1) == [first]
+
+
+async def test_lost_claim_never_sends_a_stale_nudge(monkeypatch, flag_row):
+    conn = Connection()
+    flag_row.return_value = flag()
+    send = AsyncMock()
+    monkeypatch.setattr(nudge, "get_pool", Mock(return_value=conn))
+    monkeypatch.setattr(nudge, "_send", send)
+    monkeypatch.setattr(nudge, "claim", AsyncMock(return_value=None))
+    result = await nudge.run_todo_nudge_cycle()
+    assert result["sent"] == 0
+    assert not nudge._send_tasks
+    send.assert_not_called()
+
+
+def resource_is_blocked(candidate, other):
+    """실제 차단 절을 SQLite JSON 구문으로 옮겨 SQL의 NULL 논리까지 검사한다."""
+    start = nudge._READY.index("SELECT 1 FROM chat_todo_items other")
+    end = nudge._READY.rindex("\n        )")
+    sql = nudge._READY[start:end].replace(nudge._dependencies_ready("other"), """
+        CASE WHEN json_type(other.metadata, '$.depends_on_todo_ids') IS NULL THEN true
+             WHEN json_type(other.metadata, '$.depends_on_todo_ids') <> 'array' THEN false
+             WHEN EXISTS (SELECT 1 FROM json_each(other.metadata, '$.depends_on_todo_ids') WHERE value=t.id) THEN true
+             ELSE NOT EXISTS (SELECT 1 FROM json_each(other.metadata, '$.depends_on_todo_ids') dep
+                 WHERE NOT EXISTS (SELECT 1 FROM chat_todo_items parent
+                     WHERE parent.session_id=other.session_id AND parent.id=dep.value AND parent.status='completed'))
+        END""")
+    sql = sql.replace("other.metadata->>'blocked_reason'", "json_extract(other.metadata, '$.blocked_reason')")
+    sql = sql.replace("other.metadata->>'approval_required'", "json_extract(other.metadata, '$.approval_required')")
+    sql = sql.replace(
+        "other.metadata->>'stale_promote_blocked'",
+        "CASE json_extract(other.metadata, '$.stale_promote_blocked') "
+        "WHEN 1 THEN 'true' WHEN 0 THEN 'false' END",
+    )
+    sql = sql.replace("other.metadata->'runner_ids'", "json_extract(other.metadata, '$.runner_ids')")
+    sql = sql.replace("'[]'::jsonb", "'[]'")
+    sql = sql.replace(
+        "other.metadata ?| ARRAY['runner_job_id','card_id','approval_id','approval_runner_id']",
+        "EXISTS (SELECT 1 FROM json_each(other.metadata) WHERE key IN "
+        "('runner_job_id','card_id','approval_id','approval_runner_id'))",
+    )
+    sql = sql.replace(
+        "other.metadata->'resource_keys' ?| ARRAY(\n"
+        "                  SELECT jsonb_array_elements_text(t.metadata->'resource_keys'))",
+        "EXISTS (SELECT 1 FROM json_each(other.metadata, '$.resource_keys') a "
+        "JOIN json_each(t.metadata, '$.resource_keys') b ON a.value = b.value)",
+    )
+    # 위 CASE는 SQLite JSON 불리언을 PostgreSQL ->> 문자열에 맞춘다.
+    with sqlite3.connect(":memory:") as db:
+        db.execute("CREATE TABLE chat_todo_items (id TEXT, session_id TEXT, status TEXT, source TEXT, metadata TEXT)")
+        for item in (candidate, other):
+            db.execute("INSERT INTO chat_todo_items VALUES (?, ?, ?, ?, ?)", (
+                str(item['id']), str(item['session_id']), item['status'], item['source'],
+                json.dumps(item['metadata']),
+            ))
+        return bool(db.execute(
+            f"SELECT EXISTS ({sql}) FROM chat_todo_items t WHERE t.id = ?", (str(candidate['id']),),
+        ).fetchone()[0])
+
+
+@pytest.mark.parametrize("metadata, session, blocked", [
+    ({"runner_ids": ["job"]}, 1, True),
+    ({"stale_promote_blocked": True}, 1, True),
+    ({"runner_ids": []}, 1, False),
+    ({"stale_promote_blocked": False}, 1, False),
+    ({}, 1, False),
+    ({"runner_ids": ["job"], "resource_keys": ["other"]}, 1, False),
+    ({"stale_promote_blocked": True}, 2, False),
+])
+def test_shared_resource_blocker_conditions(metadata, session, blocked):
+    candidate, other = row(1), row(2, session=session)
+    candidate['metadata']['resource_keys'] = ['shared']
+    other['metadata'] = {'resource_keys': ['shared'], **metadata}
+    assert resource_is_blocked(candidate, other) is blocked
+
+
+@pytest.mark.parametrize("metadata", [{"runner_ids": ["job"]}, {"stale_promote_blocked": True}])
+async def test_new_shared_resource_blocker_prevents_claim_and_send(monkeypatch, flag_row, metadata):
+    candidate, other = row(1), row(2)
+    candidate['metadata']['resource_keys'] = ['shared']
+    other['metadata'] = {'resource_keys': ['shared'], **metadata}
+
+    class ChangedConnection(Connection):
+        async def fetch(self, sql, *args):
+            if "UPDATE chat_todo_items" in sql:
+                return []
+            assert nudge._READY in sql
+            return [candidate]  # 차단 업무가 생기기 전 조회 결과
+
+        async def fetchval(self, sql, *args):
+            if "pg_try_advisory_xact_lock" in sql:
+                return True
+            assert nudge._READY in sql
+            return None if resource_is_blocked(candidate, other) else 1
+
+    conn = ChangedConnection()
+    flag_row.return_value = flag()
+    send = AsyncMock()
+    monkeypatch.setattr(nudge, "get_pool", Mock(return_value=conn))
+    monkeypatch.setattr(nudge, "_send", send)
+    result = await nudge.run_todo_nudge_cycle()
+    assert result['sent'] == 0
+    assert not nudge._send_tasks
+    send.assert_not_called()
 
 
 async def test_mark_exhausted_only_updates_metadata_and_warns(monkeypatch):
@@ -517,3 +639,53 @@ async def test_send_timeout_includes_semaphore_wait(monkeypatch, chat_stub):
     chat_stub.handoff_internal_turn_if_standby.assert_not_called()
     chat_stub.send_message_stream.assert_not_called()
     assert logger.warning.call_args.args == ("todo_nudge_send_failed",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case,blocked", [
+    ("pending", True), ("missing", True), ("foreign", True), ("completed", False),
+    ("different_resource", False), ("different_session", False), ("parent", False),
+    ("parent_with_hold", True), ("invalid", True),
+])
+async def test_resource_dependencies_postgres(case, blocked):
+    import os
+    from urllib.parse import urlparse
+    import asyncpg
+
+    dsn = os.getenv("AADS_RETRY_LEDGER_TEST_DATABASE_URL")
+    if not dsn or not urlparse(dsn).path.endswith("_test"):
+        pytest.skip("Disposable PostgreSQL required")
+    conn = await asyncpg.connect(dsn)
+    try:
+        await conn.execute("""
+            CREATE TEMP TABLE chat_todo_items(id uuid, session_id uuid, title text, status text,
+                source text, metadata jsonb, created_at timestamptz DEFAULT now());
+            CREATE TEMP TABLE chat_messages(session_id uuid, created_at timestamptz);
+            CREATE TEMP TABLE chat_turn_executions(session_id uuid, status text);
+        """)
+
+        async def add(i, key, session=1, status="pending", **extra):
+            meta = dict(priority="P0" if i == 1 else "P1", resource_keys=[key], **extra)
+            await conn.execute("INSERT INTO chat_todo_items VALUES ($1,$2,'task',$3,'chat',$4)",
+                               UUID(int=i), UUID(int=session), status, json.dumps(meta))
+
+        await add(1, "api")
+        await add(2, "ui")
+        candidate, = await nudge.fetch_candidates(conn, now=NOW, sessions=None)
+        assert candidate["id"] == UUID(int=1)
+        if case != "missing":
+            await add(4, "db", 2 if case == "foreign" else 1,
+                      "completed" if case in ("completed", "foreign") else "pending")
+        dep = str(UUID(int=1 if case.startswith("parent") else 4))
+        await add(3, "other" if case == "different_resource" else "api",
+                  2 if case == "different_session" else 1,
+                  depends_on_todo_ids=dep if case == "invalid" else [dep],
+                  blocked_reason="hold" if case == "parent_with_hold" else "")
+        visible = await nudge.fetch_candidates(conn, now=NOW, sessions=None)
+        assert visible[0]["id"] == UUID(int=2 if blocked else 1)
+        assert await nudge.claim(conn, candidate, now=NOW) == (None if blocked else 1)
+        count = await conn.fetchval("SELECT metadata->>'nudge_count' FROM chat_todo_items WHERE id=$1",
+                                    candidate["id"])
+        assert count == (None if blocked else "1")
+    finally:
+        await conn.close()

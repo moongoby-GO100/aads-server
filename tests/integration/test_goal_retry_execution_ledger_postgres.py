@@ -250,3 +250,210 @@ def test_windowed_enqueue_never_reuses_a_terminal_queue(monkeypatch):
         finally:
             await conn.close()
     _run(scenario)
+
+
+def test_simultaneous_exhaustion_records_one_lead_request_and_isolates_tenants(monkeypatch):
+    from app.services import goal_failure_retry as gfr
+    from app.services import goal_retry_exhaust_triage as triage
+    from app.services import next_step_proposals
+
+    propose_calls = []
+
+    async def forbidden_propose(**kwargs):
+        propose_calls.append(kwargs)
+        raise AssertionError("동시 소진 시 propose 를 호출하면 안 된다")
+
+    monkeypatch.setattr(next_step_proposals, "propose", forbidden_propose)
+    monkeypatch.setattr(gfr, "_MILESTONE_FAILURE_MAX", 4)
+
+    async def scenario(dsn, schema):
+        # 운영 _table_exists 의 public 스키마 한정 격리를 유지하되, 일회용 테스트 스키마만 명시 조회한다.
+        async def _schema_table_exists(conn) -> bool:
+            return bool(await conn.fetchval(f"SELECT to_regclass('{schema}.{triage._TABLE}')"))
+
+        monkeypatch.setattr(triage, "_table_exists", _schema_table_exists)
+        conn = await _connect(dsn, schema)
+        try:
+            await conn.execute("""
+                ALTER TABLE milestones
+                    ADD COLUMN goal_id uuid,
+                    ADD COLUMN title text DEFAULT 'M',
+                    ADD COLUMN evidence jsonb DEFAULT '{}'::jsonb,
+                    ADD COLUMN owner_session_id uuid,
+                    ADD COLUMN owner_role_key text,
+                    ADD COLUMN status text DEFAULT 'blocked',
+                    ADD COLUMN dispatch_note text,
+                    ADD COLUMN updated_at timestamptz DEFAULT now();
+                ALTER TABLE pipeline_jobs
+                    ADD COLUMN project text DEFAULT 'AADS',
+                    ADD COLUMN status text DEFAULT 'error',
+                    ADD COLUMN phase text DEFAULT 'error',
+                    ADD COLUMN completed_at timestamptz DEFAULT now(),
+                    ADD COLUMN updated_at timestamptz DEFAULT now(),
+                    ADD COLUMN created_at timestamptz DEFAULT now();
+                ALTER TABLE goal_task_links
+                    ADD COLUMN task_type text DEFAULT 'pipeline_job',
+                    ADD COLUMN status text DEFAULT 'failed';
+                CREATE TABLE goals (
+                    id uuid PRIMARY KEY,
+                    tenant_id uuid NOT NULL,
+                    owner_session_id uuid,
+                    status text DEFAULT 'blocked',
+                    updated_at timestamptz DEFAULT now()
+                );
+                CREATE TABLE pipeline_runner_events (
+                    job_id text,
+                    tenant_id uuid,
+                    project text,
+                    event_type text,
+                    status text,
+                    phase text,
+                    metadata jsonb
+                );
+            """)
+            await conn.execute((ROOT / "migrations/20261106_goal_retry_exhaust_requests.sql").read_text())
+            await conn.execute((ROOT / "migrations/20261130_goal_retry_cap_exceptions.sql").read_text())
+
+            goal_a = uuid.UUID("aaaaaaaa-0000-0000-0000-000000000001")
+            goal_b = uuid.UUID("bbbbbbbb-0000-0000-0000-000000000002")
+            ms_closed = uuid.UUID("33333333-3333-3333-3333-333333333333")
+            ms_cancelled = uuid.UUID("44444444-4444-4444-4444-444444444444")
+            ms_only = uuid.UUID("55555555-5555-5555-5555-555555555555")
+
+            await conn.execute(
+                "INSERT INTO goals (id, tenant_id) VALUES ($1, $2), ($3, $4)",
+                goal_a, TENANT_A, goal_b, TENANT_B,
+            )
+            await conn.execute("UPDATE milestones SET goal_id = $1, status = 'blocked' WHERE id = $2", goal_a, MS_A)
+            await conn.execute("UPDATE milestones SET goal_id = $1, status = 'blocked' WHERE id = $2", goal_b, MS_B)
+            await conn.execute(
+                "INSERT INTO milestones (id, tenant_id, goal_id, status) VALUES "
+                "($1, $2, $3, 'completed'), ($4, $2, $3, 'cancelled'), ($5, $2, $3, 'blocked')",
+                ms_closed, TENANT_A, goal_a, ms_cancelled, ms_only,
+            )
+
+            # Tenant A MS_A: 계보(2/2) + 마일스톤 실패(4/4) 동시 소진 + 미소비 예외 1건 대기
+            await conn.execute(
+                "INSERT INTO pipeline_jobs (job_id, tenant_id, instruction) VALUES ($1, $2, $3)",
+                "runner-root0001", TENANT_A, "원본 실패 작업",
+            )
+            for i in range(1, 5):
+                jid = f"runner-fail000{i}"
+                inst = _retry_instruction("runner-root0001", MS_A) if i <= 2 else "독립 실패"
+                await conn.execute(
+                    "INSERT INTO pipeline_jobs (job_id, tenant_id, instruction) VALUES ($1, $2, $3)",
+                    jid, TENANT_A, inst,
+                )
+                await conn.execute(
+                    "INSERT INTO goal_task_links (milestone_id, task_id, tenant_id, task_type, status) "
+                    "VALUES ($1, $2, $3, 'pipeline_job', 'failed')",
+                    MS_A, jid, TENANT_A,
+                )
+            assert (await _charge(conn, "runner-fail0001"))["outcome"] == "charged"
+            assert (await _charge(conn, "runner-fail0002"))["outcome"] == "charged"
+            await conn.execute(
+                "INSERT INTO goal_retry_cap_exceptions (tenant_id, milestone_id, lineage, approved_by, approval_ref, reason) "
+                "VALUES ($1, $2, 'runner-root0001', 'CEO', 'ref-1', 'keep untouched')",
+                TENANT_A, MS_A,
+            )
+
+            first = await gfr.ensure_retry_candidate(
+                conn, milestone_id=str(MS_A), goal_id=str(goal_a),
+                failed_task_id="runner-fail0002", reason="linked_task_failed",
+            )
+            assert first["created"] is False
+            assert first["why"] == "milestone_failure_limit"
+            assert first["milestone_failure_exhausted"] is True
+            assert first["lineage_retry_exhausted"] is True
+            assert first["exhaustion_reasons"] == ["milestone_failure_limit", "retry_exhausted"]
+            assert first["triage_request"] == "recorded"
+            assert first["lineage"] == "runner-root0001"
+            assert first["executions"] == 2
+            assert propose_calls == []
+            assert await conn.fetchval("SELECT count(*) FROM goal_retry_exhaust_requests WHERE kind = 'lead'") == 1
+            assert await conn.fetchval("SELECT count(*) FROM goal_retry_cap_exceptions WHERE consumed_at IS NOT NULL") == 0
+            assert await conn.fetchval("SELECT evidence FROM milestones WHERE id = $1", MS_A) == "{}"
+
+            # 반복 호출: 여전히 1건
+            second = await gfr.ensure_retry_candidate(
+                conn, milestone_id=str(MS_A), goal_id=str(goal_a),
+                failed_task_id="runner-fail0002", reason="linked_task_failed",
+            )
+            assert second["triage_request"] == "exists"
+            assert await conn.fetchval("SELECT count(*) FROM goal_retry_exhaust_requests WHERE kind = 'lead'") == 1
+
+            # 완료/취소 마일스톤: 판단 요청 미생성
+            for ms_id, expected in ((ms_closed, "skipped_completed"), (ms_cancelled, "skipped_cancelled")):
+                for i in range(4):
+                    jid = f"runner-cl{str(ms_id)[:4]}{i}"
+                    await conn.execute(
+                        "INSERT INTO pipeline_jobs (job_id, tenant_id, instruction) VALUES ($1, $2, $3)",
+                        jid, TENANT_A, "닫힌 실패",
+                    )
+                    await conn.execute(
+                        "INSERT INTO goal_task_links (milestone_id, task_id, tenant_id, task_type, status) "
+                        "VALUES ($1, $2, $3, 'pipeline_job', 'failed')",
+                        ms_id, jid, TENANT_A,
+                    )
+                await conn.execute(
+                    "INSERT INTO goal_retry_executions (tenant_id, milestone_id, lineage, job_id, slot) "
+                    "VALUES ($1, $2, 'closed-lin', $3, 1), ($1, $2, 'closed-lin', $4, 2)",
+                    TENANT_A, ms_id, f"ex1-{ms_id}", f"ex2-{ms_id}",
+                )
+                res_closed = await gfr.ensure_retry_candidate(
+                    conn, milestone_id=str(ms_id), goal_id=str(goal_a),
+                    failed_task_id="closed-lin", reason="linked_task_failed",
+                )
+                assert res_closed["triage_request"] == expected
+            assert await conn.fetchval("SELECT count(*) FROM goal_retry_exhaust_requests") == 1
+
+            # 단계만 소진(계보 미소진) 대조군: 판단 요청 미생성
+            for i in range(4):
+                jid = f"runner-mso000{i}"
+                await conn.execute(
+                    "INSERT INTO pipeline_jobs (job_id, tenant_id, instruction) VALUES ($1, $2, $3)",
+                    jid, TENANT_A, "단계 실패",
+                )
+                await conn.execute(
+                    "INSERT INTO goal_task_links (milestone_id, task_id, tenant_id, task_type, status) "
+                    "VALUES ($1, $2, $3, 'pipeline_job', 'failed')",
+                    ms_only, jid, TENANT_A,
+                )
+            res_ms_only = await gfr.ensure_retry_candidate(
+                conn, milestone_id=str(ms_only), goal_id=str(goal_a),
+                failed_task_id="runner-mso0000", reason="linked_task_failed",
+            )
+            assert res_ms_only["why"] == "milestone_failure_limit"
+            assert res_ms_only["lineage_retry_exhausted"] is False
+            assert "triage_request" not in res_ms_only
+            assert await conn.fetchval("SELECT count(*) FROM goal_retry_exhaust_requests") == 1
+
+            # 타 tenant B 격리: 동일 lineage 이름이어도 A와 독립으로 기록
+            for i in range(4):
+                jid = f"runner-tb0000{i}"
+                await conn.execute(
+                    "INSERT INTO pipeline_jobs (job_id, tenant_id, instruction) VALUES ($1, $2, $3)",
+                    jid, TENANT_B, "B 실패",
+                )
+                await conn.execute(
+                    "INSERT INTO goal_task_links (milestone_id, task_id, tenant_id, task_type, status) "
+                    "VALUES ($1, $2, $3, 'pipeline_job', 'failed')",
+                    MS_B, jid, TENANT_B,
+                )
+            await conn.execute(
+                "INSERT INTO goal_retry_executions (tenant_id, milestone_id, lineage, job_id, slot) "
+                "VALUES ($1, $2, 'runner-root0001', 'tb-ex1', 1), ($1, $2, 'runner-root0001', 'tb-ex2', 2)",
+                TENANT_B, MS_B,
+            )
+            res_b = await gfr.ensure_retry_candidate(
+                conn, milestone_id=str(MS_B), goal_id=str(goal_b),
+                failed_task_id="runner-root0001", reason="linked_task_failed",
+            )
+            assert res_b["triage_request"] == "recorded"
+            rows = await conn.fetch(
+                "SELECT tenant_id, count(*) AS n FROM goal_retry_exhaust_requests GROUP BY tenant_id",
+            )
+            assert {r["tenant_id"]: r["n"] for r in rows} == {TENANT_A: 1, TENANT_B: 1}
+        finally:
+            await conn.close()
+    _run(scenario)
