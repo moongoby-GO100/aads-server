@@ -159,6 +159,9 @@ async def _load_turn(chat_session_id: str) -> PatrolTurn | None:
     if not row or row["intent"] not in _INTENTS:
         return None
     notice = parse_notice(row["content"])
+    # Relay identifiers establish origin, but must identify the same patrol.
+    if notice and session_id and str(row["session_id"]) != str(session_id):
+        raise LookupError("patrol session mismatch")
     return PatrolTurn(notice, row["session_id"]) if notice else None
 
 
