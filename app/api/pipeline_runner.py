@@ -193,6 +193,30 @@ async def register_runner_draft(body: RunnerDraftInput, claims: dict = Depends(a
 def _tenant_id(context: TenantContext) -> str:
     return str(context["tenant"]["id"])  # type: ignore[index]
 
+
+# glibc UTF-8 [[:space:]], excluding LF, which separates instruction rows.
+_AADS_TARGET_SPACE = " \t\r\v\f\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2008\u2009\u200a\u2028\u2029\u205f\u3000"
+_AADS_TARGET_LINE = re.compile(rf"^[{re.escape(_AADS_TARGET_SPACE)}]*TARGET[{re.escape(_AADS_TARGET_SPACE)}]*:(.*)$")
+
+
+def _validate_aads_target(project: str, instruction: str, *, key: str | None = None) -> None:
+    """Apply the runner's line-based AADS TARGET rule before submission side effects."""
+    if project != "AADS":
+        return
+    rows = []
+    for line in instruction.split("\n"):
+        match = _AADS_TARGET_LINE.match(line)
+        if match:
+            rows.append(match.group(1).strip(_AADS_TARGET_SPACE))
+    if len(rows) > 1 or any(value not in {"/root/aads/aads-server", "/root/aads/aads-dashboard"} for value in rows):
+        detail = {
+            "code": "invalid_aads_target",
+            "message": "TARGET은 생략하거나 허용된 AADS 서버 또는 대시보드 경로를 한 행에 하나만 지정하세요.",
+        }
+        if key is not None:
+            detail["key"] = key
+        raise HTTPException(status_code=422, detail=detail)
+
 # H6 + M4: 허용 프로젝트 화이트리스트
 _VALID_PROJECTS = set(PROJECT_MAP) | {"ACCT"}
 _UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
@@ -2660,6 +2684,7 @@ async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
     """Shared submission operation for the API and registered approval-card tool."""
     _validate_reasoning_effort(req.reasoning_effort)
     _enforce_owner_resolved_gate(req.instruction, req.project)
+    _validate_aads_target(req.project, req.instruction)
     from app.core.db_pool import get_pool
     from app.services.approval_card_execution import current_direct_execution, lock_direct_execution, record_receipt
     pool = get_pool()
@@ -5221,13 +5246,14 @@ async def submit_batch(
 ):
     """복수 작업을 의존성 그래프로 한번에 제출.
     AADS-211: 채팅 AI(오케스트레이터)가 작업을 쪼갠 뒤 호출."""
-    from app.core.db_pool import get_pool
-    pool = get_pool()
-
     _validate_batch_dependency_graph(req.jobs)
     for item in req.jobs:
         _validate_reasoning_effort(item.reasoning_effort)
         _enforce_owner_resolved_gate(item.instruction, req.project)
+        _validate_aads_target(req.project, item.instruction, key=item.key)
+
+    from app.core.db_pool import get_pool
+    pool = get_pool()
 
     # 자동 parallel_group 생성 (미지정 시)
     pg = req.parallel_group or f"batch-{uuid.uuid4().hex[:8]}"
