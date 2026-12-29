@@ -101,6 +101,9 @@ class Conn:
         return [{"tenant_id": TENANT, "session_id": UUID(SESSION), **self.grant}]
 
     async def fetchval(self, sql, *args):
+        if "SELECT te.response_mode" in sql:
+            assert args == (SESSION,)
+            return "quality"
         if sql.startswith("SELECT instruction FROM pipeline_jobs"):
             assert args == (JOB, str(TENANT))
             return self.instruction
@@ -417,6 +420,112 @@ async def test_missing_relay_origin_cannot_fall_back_to_normal_dispatch(conn, mo
     assert await decision("write_remote_file", {}) == "patrol_guard_error"
     conn.error = RuntimeError("database unavailable")
     assert await decision("query_db", {"sql": "SELECT 1"}) == "patrol_guard_error"
+
+
+@pytest.mark.parametrize("executor_result", ["unknown", "error"])
+async def test_bridge_legacy_fallback_does_not_bypass_patrol(conn, monkeypatch, executor_result):
+    from mcp_servers import aads_tools_bridge as bridge
+
+    monkeypatch.setenv("AADS_EXECUTION_ID", EXEC)
+    monkeypatch.setenv("AADS_SESSION_ID", SESSION)
+    monkeypatch.setattr(bridge, "_ensure_db", AsyncMock())
+    legacy = AsyncMock(return_value="executed")
+    monkeypatch.setattr(ceo_chat_tools, "execute_tool", legacy)
+    execute = AsyncMock(return_value={"error": "unknown_tool"})
+    if executor_result == "error":
+        execute.side_effect = RuntimeError("executor unavailable")
+    monkeypatch.setattr(tools.ToolExecutor, "execute", execute)
+    result = json.loads(await bridge._call_tool_unguarded("todo_write", {"action": "create"}))
+    assert result["reason_code"] == "patrol_guard_error"
+    legacy.assert_not_awaited()
+    assert conn.records == 0
+
+
+@pytest.fixture
+def bridge_path(conn, monkeypatch):
+    from mcp_servers import aads_tools_bridge as bridge
+
+    monkeypatch.setenv("AADS_EXECUTION_ID", EXEC)
+    monkeypatch.setenv("AADS_SESSION_ID", SESSION)
+    monkeypatch.delenv("AADS_RESPONSE_MODE", raising=False)
+    monkeypatch.setattr(bridge, "_ensure_db", AsyncMock())
+    monkeypatch.setattr(tools, "resolve_bound_tenant_id", AsyncMock(return_value=str(TENANT)))
+    monkeypatch.setattr("app.services.tenant_usage_limits.check_tenant_usage_limit", AsyncMock())
+    return bridge
+
+
+async def test_bridge_unbound_and_forged_owner_are_denied(conn, bridge_path, monkeypatch):
+    handler = AsyncMock(return_value="executed")
+    monkeypatch.setattr(tools.ToolExecutor, "_todo_write", handler)
+    for args in ({"action": "create"}, {"action": "create", "owner_epoch": 1,
+                                        "execution_id": EXEC}):
+        result = json.loads(await bridge_path._call_tool("todo_write", args))
+        assert result["reason_code"] == "patrol_owner_lost"
+    result = json.loads(await bridge_path._call_tool("todo_write", {
+        "action": "create", "owner_epoch": 1, "execution_id": EXEC, "session_id": OTHER,
+    }))
+    assert result["reason_code"] == "patrol_target_not_owned"
+    handler.assert_not_awaited()
+    assert conn.records == 0
+
+
+async def test_bridge_normal_conversation_reaches_handler(conn, bridge_path, monkeypatch):
+    handler = AsyncMock(return_value="normal-ok")
+    monkeypatch.setattr(tools.ToolExecutor, "_todo_write", handler)
+    with bound(intent="casual"):
+        assert await bridge_path._call_tool("todo_write", {"action": "create"}) == "normal-ok"
+    handler.assert_awaited_once()
+    assert conn.records == 0
+
+
+async def test_bridge_bound_records_and_concurrent_changes(conn, bridge_path, monkeypatch):
+    todo = AsyncMock(return_value="todo-ok")
+    handover = AsyncMock(return_value="handover-ok")
+    document = AsyncMock(return_value="document-ok")
+    monkeypatch.setattr(tools.ToolExecutor, "_todo_write", todo)
+    monkeypatch.setattr(tools.ToolExecutor, "_handover_write", handover)
+    monkeypatch.setattr(tools.ToolExecutor, "_canonical_document_register", document)
+    with bound():
+        assert await bridge_path._call_tool("todo_write", {"action": "create"}) == "todo-ok"
+        assert await bridge_path._call_tool("handover_write", {"project": "AADS"}) == "handover-ok"
+        results = await asyncio.gather(*(bridge_path._call_tool(DOC, DOC_ARGS) for _ in range(2)))
+    assert results.count("document-ok") == 1
+    assert json.loads(next(r for r in results if r != "document-ok"))["reason_code"] == "patrol_change_limit"
+    todo.assert_awaited_once()
+    handover.assert_awaited_once()
+    document.assert_awaited_once()
+
+
+@pytest.mark.parametrize("owner_change", ["expired", "reassigned"])
+async def test_bridge_stale_owner_is_denied(conn, bridge_path, monkeypatch, owner_change):
+    handler = AsyncMock(return_value="executed")
+    monkeypatch.setattr(tools.ToolExecutor, "_todo_write", handler)
+    with bound():
+        if owner_change == "expired":
+            conn.alive = False
+        else:
+            conn.owner = (EXEC, SESSION, "other-instance", 2)
+        result = json.loads(await bridge_path._call_tool("todo_write", {"action": "create"}))
+    assert result["reason_code"] == "patrol_owner_lost"
+    handler.assert_not_awaited()
+    assert conn.records == 0
+
+
+@pytest.mark.parametrize("patrol_turn", [True, False])
+async def test_bridge_real_executor_unknown_result_fallback(conn, bridge_path, monkeypatch, patrol_turn):
+    handler = AsyncMock(return_value=json.dumps({"error": "unknown_tool"}))
+    legacy = AsyncMock(return_value="legacy-ok")
+    monkeypatch.setattr(tools.ToolExecutor, "_todo_write", handler)
+    monkeypatch.setattr(ceo_chat_tools, "execute_tool", legacy)
+    with bound(intent="system_trigger" if patrol_turn else "casual"):
+        result = await bridge_path._call_tool("todo_write", {"action": "create"})
+    handler.assert_awaited_once()
+    if patrol_turn:
+        assert json.loads(result)["reason_code"] == "patrol_guard_error"
+        legacy.assert_not_awaited()
+    else:
+        assert result == "legacy-ok"
+        legacy.assert_awaited_once()
 
 
 async def test_ceo_delegation_charges_once_and_cannot_reuse_the_slot(conn, monkeypatch):

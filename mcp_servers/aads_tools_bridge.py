@@ -337,6 +337,21 @@ async def _call_tool_unguarded(name: str, params: dict) -> str:
         logger.warning("lease-protected tool executor unavailable: %s", dispatch_name)
         return json.dumps({"error": "work_item_change_set_execute_failed"})
 
+    # Do not let an executor failure or an unknown tool bypass the patrol gate.
+    # The legacy executor cannot prove that it preserves the same lease checks.
+    try:
+        from app.services import patrol_guard
+
+        patrol = await patrol_guard.preflight(dispatch_name, chat_session_id=session_id)
+        if isinstance(patrol, str):
+            return patrol
+        if patrol is not None:
+            return patrol_guard.blocked(dispatch_name, "patrol_guard_error")
+    except Exception:
+        logger.warning("patrol preflight unavailable for legacy fallback: %s", dispatch_name)
+        return json.dumps({"error": "patrol_blocked", "blocked": True,
+                           "reason_code": "patrol_guard_error"})
+
     # 2순위: execute_tool (레거시 폴백 — 원래 MCP 이름으로 실행)
     # 레거시 경로는 live_trading_guard 참조가 없으므로 폴백 직전에 같은 게이트를 건다.
     # (ceo_chat_tools.execute_tool 은 다른 호출처도 있어, 브리지 폴백 한 곳만 좁게 막는다.)
