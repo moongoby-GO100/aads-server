@@ -276,6 +276,7 @@ class _RecordConn(FakeConn):
     def __init__(self, table=True, fail_insert=False):
         super().__init__()
         self.executions = {"job-x": 2}
+        self.active_failure = True
         self.table, self.fail_insert, self.rows = table, fail_insert, {}
         self.depth, self.aborted = 0, False
 
@@ -330,6 +331,10 @@ class _RecordConn(FakeConn):
 
     async def fetchval(self, q, *a):
         self._check_alive()
+        if "SELECT 1 FROM goal_task_links l" in q:
+            assert "l.tenant_id = $2::uuid" in q and "p.tenant_id = l.tenant_id" in q
+            assert "l.goal_id = $3::uuid" in q and "l.task_id = $4" in q
+            return 1 if self.active_failure else None
         if "to_regclass" in q:
             return "goal_retry_exhaust_requests" if self.table else None
         if "INSERT INTO goal_retry_exhaust_requests" in q:
@@ -457,6 +462,22 @@ def test_simultaneous_exhaustion_skips_closed_milestones(monkeypatch, status, ex
     assert result["triage_request"] == expected
     assert conn.rows == {}
     assert conn.dispatch_note is None
+
+
+@pytest.mark.parametrize("state", ["unlinked", "running", "done"])
+def test_simultaneous_exhaustion_ignores_stale_failure(monkeypatch, state):
+    _forbid_delivery(monkeypatch)
+    monkeypatch.setattr(gfr, "_MILESTONE_FAILURE_MAX", 4)
+    conn = _RecordConn()
+    conn.recent_failures = [(f"fail-{i}", datetime.now(UTC)) for i in range(4)]
+    conn.active_failure = state != "unlinked"
+    if conn.active_failure:
+        conn.successors = [{"job_id": "job-new", "status": state, "phase": state,
+                            "project": "AADS", "instruction": "RETRY_OF_LINK: job-x"}]
+    result = _ensure(conn)
+    assert result["why"] == "milestone_failure_limit" and result["created"] is False
+    assert result["failures"] == 4 and "triage_request" not in result
+    assert not conn.rows and not conn.evidence and conn.dispatch_note is None
 
 
 def test_simultaneous_controls_milestone_only_and_unexhausted(monkeypatch):

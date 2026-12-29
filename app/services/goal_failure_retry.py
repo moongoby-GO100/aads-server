@@ -512,6 +512,28 @@ async def ensure_retry_candidate(
                     exhaustion_reasons = ["milestone_failure_limit"]
                     triage = None
                     if lineage_exhausted:
+                        # 실패 총량은 유지하되 오래된 보고·이미 승계된 링크로 새 판단을 요청하지 않는다.
+                        if row.get("milestone_status") not in ("completed", "cancelled"):
+                            linked = await conn.fetchval(
+                                """SELECT 1 FROM goal_task_links l
+                                   JOIN pipeline_jobs p ON p.job_id = l.task_id AND p.tenant_id = l.tenant_id
+                                   WHERE l.milestone_id = $1::uuid AND l.tenant_id = $2::uuid
+                                     AND l.goal_id = $3::uuid AND l.task_id = $4
+                                     AND l.task_type = 'pipeline_job' AND l.status = 'failed'
+                                     AND COALESCE(l.link_state, 'active') = 'active'
+                                     AND l.superseded_by IS NULL
+                                   LIMIT 1 FOR SHARE OF l""",
+                                milestone_id, tenant_id, goal_id, failed_task_id,
+                            )
+                            successor = await find_valid_successor(
+                                conn, tenant_id, milestone_id, failed_task_id,
+                            ) if linked else None
+                            if not linked or successor:
+                                return {
+                                    "created": False, "why": stop_reason, "failures": failures,
+                                    "triage_skipped": "successor_exists" if successor else "inactive_failure_link",
+                                    "successor": successor["job_id"] if successor else None,
+                                }
                         exhaustion_reasons.append("retry_exhausted")
                         review_note = (
                             f"자동 재작업 중단 — 최근 24시간 실패 작업 "

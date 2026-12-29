@@ -293,6 +293,9 @@ def test_simultaneous_exhaustion_records_one_lead_request_and_isolates_tenants(m
                     ADD COLUMN created_at timestamptz DEFAULT now();
                 ALTER TABLE goal_task_links
                     ADD COLUMN task_type text DEFAULT 'pipeline_job',
+                    ADD COLUMN link_state text DEFAULT 'active',
+                    ADD COLUMN superseded_by text,
+                    ADD COLUMN goal_id uuid,
                     ADD COLUMN status text DEFAULT 'failed';
                 CREATE TABLE goals (
                     id uuid PRIMARY KEY,
@@ -349,6 +352,7 @@ def test_simultaneous_exhaustion_records_one_lead_request_and_isolates_tenants(m
                     "VALUES ($1, $2, $3, 'pipeline_job', 'failed')",
                     MS_A, jid, TENANT_A,
                 )
+            await conn.execute("UPDATE goal_task_links SET goal_id=$1 WHERE milestone_id=$2", goal_a, MS_A)
             assert (await _charge(conn, "runner-fail0001"))["outcome"] == "charged"
             assert (await _charge(conn, "runner-fail0002"))["outcome"] == "charged"
             await conn.execute(
@@ -356,6 +360,33 @@ def test_simultaneous_exhaustion_records_one_lead_request_and_isolates_tenants(m
                 "VALUES ($1, $2, 'runner-root0001', 'CEO', 'ref-1', 'keep untouched')",
                 TENANT_A, MS_A,
             )
+
+            # 주간 보고에서 읽은 실패가 잠금 획득 전 해제·승계되면 판단 요청을 만들지 않는다.
+            async def check_stale(job_id):
+                result = await gfr.ensure_retry_candidate(
+                    conn, milestone_id=str(MS_A), goal_id=str(goal_a),
+                    failed_task_id=job_id, reason="linked_task_failed",
+                )
+                assert not result["created"] and result["why"] == "milestone_failure_limit"
+                assert not await conn.fetchval("SELECT count(*) FROM goal_retry_exhaust_requests")
+                assert not await conn.fetchval("SELECT dispatch_note FROM milestones WHERE id=$1", MS_A)
+                assert propose_calls == []
+
+            await check_stale("runner-root0001")  # 장부에는 있지만 이 단계에 연결되지 않은 작업
+            await conn.execute("UPDATE goal_task_links SET link_state='detached' WHERE task_id='runner-fail0002'")
+            await check_stale("runner-fail0002")
+            await conn.execute("UPDATE goal_task_links SET link_state='active', superseded_by='runner-superseding' "
+                               "WHERE task_id='runner-fail0002'")
+            await check_stale("runner-fail0002")
+            await conn.execute("UPDATE goal_task_links SET superseded_by=NULL WHERE task_id='runner-fail0002'")
+            await conn.execute(
+                "INSERT INTO pipeline_jobs (job_id, tenant_id, instruction, status) VALUES ($1, $2, $3, 'running')",
+                "runner-next0001", TENANT_A, _retry_instruction("runner-fail0002", MS_A),
+            )
+            await check_stale("runner-fail0002")
+            await conn.execute("UPDATE pipeline_jobs SET status='done', phase='done' WHERE job_id='runner-next0001'")
+            await check_stale("runner-fail0002")
+            await conn.execute("UPDATE pipeline_jobs SET status='error', phase='error' WHERE job_id='runner-next0001'")
 
             first = await gfr.ensure_retry_candidate(
                 conn, milestone_id=str(MS_A), goal_id=str(goal_a),
@@ -445,9 +476,21 @@ def test_simultaneous_exhaustion_records_one_lead_request_and_isolates_tenants(m
                 "VALUES ($1, $2, 'runner-root0001', 'tb-ex1', 1), ($1, $2, 'runner-root0001', 'tb-ex2', 2)",
                 TENANT_B, MS_B,
             )
+            await conn.execute("UPDATE goal_task_links SET goal_id=$1 WHERE milestone_id=$2", goal_b, MS_B)
+            # A의 원본 ID와 B 장부의 계보명이 겹쳐도 B의 실패 링크 없이 요청할 수 없다.
             res_b = await gfr.ensure_retry_candidate(
                 conn, milestone_id=str(MS_B), goal_id=str(goal_b),
                 failed_task_id="runner-root0001", reason="linked_task_failed",
+            )
+            assert "triage_request" not in res_b
+            assert await conn.fetchval("SELECT count(*) FROM goal_retry_exhaust_requests") == 1
+            await conn.execute(
+                "UPDATE pipeline_jobs SET instruction=$1 WHERE job_id='runner-tb00000'",
+                _retry_instruction("runner-root0001", MS_B),
+            )
+            res_b = await gfr.ensure_retry_candidate(
+                conn, milestone_id=str(MS_B), goal_id=str(goal_b),
+                failed_task_id="runner-tb00000", reason="linked_task_failed",
             )
             assert res_b["triage_request"] == "recorded"
             rows = await conn.fetch(
