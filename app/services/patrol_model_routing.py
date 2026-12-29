@@ -297,6 +297,8 @@ async def stream_patrol(model, provider, prompt, messages, tools, session, *, pi
                         or result["group"] != quota.resolve_model_group(kind, name)[0]
                     ):
                         record("account_mismatch")
+                        if kind == "codex":
+                            pool.clear()
                         break
                 if contract and name != previous:
                     contract.note_switch(
@@ -348,6 +350,9 @@ async def stream_patrol(model, provider, prompt, messages, tools, session, *, pi
             if activity or stopped:
                 yield _failure(reasons, stopped=True)
                 return
+            if kind == "codex" and code == "account_unavailable":
+                pool.clear()
+                break
             if code in {"quota_exhausted", "account_unavailable", "location_unsupported"} and ref in pool:
                 pool.remove(ref)
                 continue
