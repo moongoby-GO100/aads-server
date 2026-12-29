@@ -2896,6 +2896,7 @@ def test_empty_final_answer_whitespace_and_tool_count(text, used_tools, empty):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("body", "tool_count", "terminal_event", "reason"), [
+    pytest.param("부분 응답입니다.", 1, "patrol", "relay_error", marks=pytest.mark.patrol_real),
     ("", 0, "done", "empty_final_answer"),
     ("rev3", 11, "done", "empty_final_answer"),
     ("여기까지 생성한 조사 결과를 보존합니다.", 0, "error", "incomplete_stream"),
@@ -2923,12 +2924,30 @@ async def test_chat_stream_does_not_complete_failed_answer(
             return {"settings": {}}
         return None
 
+    patrol = terminal_event == "patrol"
+    requests = []
+    if patrol:
+        from app.services import patrol_guard
+        notice = (patrol_guard.NOTICE_PREFIX + "1건\n이번 1건\n"
+                  + patrol_guard.scope_line({"AADS"}, act=True) + "\n순찰 키 " + "a" * 64)
+        monkeypatch.setattr(chat_service, "_resolve_auto_reaction_model_override",
+                            AsyncMock(return_value="codex:gpt-6.3-astra"))
+        monkeypatch.setattr(chat_service, "_defer_automatic_input_for_protected_turn", AsyncMock(return_value=False))
+
     async def model_stream(**_kwargs):
+        requests.append(_kwargs)
+        if patrol:
+            assert patrol_guard.active()
+            contract = _kwargs["intent_result"].turn_model_contract
+            assert not contract.user_pinned and contract.requested_model == "codex:gpt-6.3-astra"
         for _ in range(tool_count):
             yield {"type": "tool_use", "tool_name": "read"}
         if body:
             yield {"type": "delta", "content": body}
-        if terminal_event == "error":
+        if patrol:
+            from app.services.patrol_model_routing import _failure
+            yield _failure([{"code": "relay_error"}], stopped=True)
+        elif terminal_event == "error":
             yield {"type": "error", "error_type": reason, "terminal": True}
         elif terminal_event == "done":
             yield {"type": "done", "model": "gpt-6.2-sol", "codex_turn_completed": True}
@@ -2958,7 +2977,8 @@ async def test_chat_stream_does_not_complete_failed_answer(
     ):
         chunks = [
             chunk async for chunk in chat_service.send_message_stream(
-                session_id, "요청", model_override="codex:gpt-6.2-sol",
+                session_id, notice if patrol else "요청", model_override=None if patrol else "codex:gpt-6.2-sol",
+                intent_override="system_trigger" if patrol else None,
             )
         ]
 
@@ -2966,8 +2986,16 @@ async def test_chat_stream_does_not_complete_failed_answer(
     assert not any(event["type"] == "done" for event in events)
     failure = next(event for event in events if event.get("reason") == reason)
     assert failure["stream_status"] == "interrupted"
-    assert "다시 요청" in failure["content"]
+    if patrol:
+        assert len(requests) == 1
+        assert failure["error_code"] == "relay_error" and failure["recoverable"] is False
+        assert failure["candidate_reasons"] == [{"code": "relay_error"}]
+        assert failure["recovery_action"] == "check_result"
+        assert failure["content"] in mark_interrupted.await_args.kwargs["failure_notice"]
+        assert mark_interrupted.await_args.args[3] == "terminal_provider:relay_error"
+    else:
+        assert "다시 요청" in failure["content"]
+        assert mark_interrupted.await_args.args[3] == reason
     mark_interrupted.assert_awaited()
-    assert mark_interrupted.await_args.args[3] == reason
     assert mark_interrupted.await_args.kwargs["partial_content"] == body
     save_final.assert_not_awaited()

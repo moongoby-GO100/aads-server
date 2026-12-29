@@ -2353,7 +2353,8 @@ async def call_stream(
         _qualified_provider = str((resolved_row or {}).get("provider") or _qualified_provider or "").strip().lower() or None
     # A qualified model is an exact provider choice. Check its own registry row
     # before any governance, alias, or generic availability fallback can reroute it.
-    if _provider_pinned and (
+    from app.services import patrol_guard
+    if _provider_pinned and not patrol_guard.active() and (
         not resolved_row
         or resolved_row.get("provider") != _qualified_provider
         or resolved_row.get("is_active") is not True
@@ -2383,6 +2384,22 @@ async def call_stream(
         return
     except Exception as e:
         logger.warning("tenant_usage_preflight_failed: model=%s error=%s", model, str(e)[:120])
+
+    if patrol_guard.active():
+        from app.services.patrol_model_routing import stream_patrol
+
+        if not _byok_ctx["exempt"]:
+            yield {"type": "error", "terminal": True, "content": _BYOK_GUIDE}
+            return
+        contract = getattr(intent_result, "turn_model_contract", None)
+        pinned = bool(_effective_override or getattr(contract, "user_pinned", False)
+                      or getattr(intent_result, "model_locked", False))
+        async with aclosing(stream_patrol(
+            model, _qualified_provider, system_prompt, messages, tools, session_id, pinned=pinned, contract=contract,
+        )) as stream:
+            async for event in stream:
+                yield event
+        return
 
     # ── Dynamic Model Cascading (shadow/primary governance routing) ─────────
     _intent = getattr(intent_result, "intent", "")
@@ -2663,6 +2680,9 @@ async def call_stream(
                 )
                 logger.warning("codex_empty_response model=%s — 폴백으로 전환", model)
             if not _codex_had_error:
+                return
+            if _codex_original_error.get("terminal"):
+                yield _codex_original_error
                 return
             if _codex_is_tool_error:
                 yield {**_codex_original_error, "type": "error", "content": _codex_error_content,
@@ -4017,7 +4037,7 @@ async def _stream_cli_relay_once(
         if fresh_session_model is not None and sdk_model != fresh_session_model:
             raise ValueError("Claude model changed during stale resume recovery")
     except ValueError as exc:
-        yield {"type": "error", "content": str(exc), "error_type": "unsupported_claude_model"}
+        yield {"type": "error", "before_send": True, "content": str(exc), "error_type": "unsupported_claude_model"}
         return
     observation = ModelObservation(model, sdk_model)
 
@@ -4095,14 +4115,14 @@ async def _stream_cli_relay_once(
                     headers={"X-Claude-Relay-Secret": _load_relay_shared_secret()}, timeout=5.0,
                 )
                 if hc.status_code != 200:
-                    yield {"type": "error", "content": f"CLI Relay not healthy: {hc.status_code}"}
+                    yield {"type": "error", "before_send": True, "content": f"CLI Relay not healthy: {hc.status_code}"}
                     return
                 health = hc.json()
                 if (health.get("claude_model_contract") or {}).get("version") != CONTRACT_VERSION:
-                    yield {"type": "error", "content": "CLI Relay model_contract_version_mismatch"}
+                    yield {"type": "error", "before_send": True, "content": "CLI Relay model_contract_version_mismatch"}
                     return
                 if fresh_session_model is not None and health.get("fresh_session_supported") is not True:
-                    yield {"type": "error", "content": "CLI Relay fresh_session_unsupported"}
+                    yield {"type": "error", "before_send": True, "content": "CLI Relay fresh_session_unsupported"}
                     return
                 # An old validation receipt is not an auth failure. Only skip
                 # a slot with affirmative evidence that authentication is unavailable.
@@ -4111,11 +4131,11 @@ async def _stream_cli_relay_once(
                     yield {
                         "type": "error",
                         "content": f"CLI Relay oauth_slot_unavailable: slot={oauth_slot}",
-                        "error_type": "oauth_slot_unavailable",
+                        "error_type": "oauth_slot_unavailable", "before_send": True,
                     }
                     return
             except Exception as hc_err:
-                yield {"type": "error", "content": f"CLI Relay unreachable: {hc_err}"}
+                yield {"type": "error", "before_send": True, "content": f"CLI Relay unreachable: {hc_err}"}
                 return
 
             # oauth_usage_log.duration_ms — 릴레이 요청부터 result 까지의 호출 전체
@@ -4191,7 +4211,7 @@ async def _stream_cli_relay_once(
 
                     if event.get("type") == "error":
                         yield {
-                            "type": "error",
+                            "type": "error", "terminal": bool(event.get("terminal")),
                             "content": _redact_secret_text(
                                 event.get("content") or event.get("error") or "CLI relay error"
                             ),
@@ -4842,7 +4862,23 @@ def _is_relay_retryable_error(error_content: str) -> bool:
 
 
 def _is_codex_retryable_error(error_content: str) -> bool:
+    if _classify_codex_permanent_model_error({"content": error_content}):
+        return False
     return _is_relay_retryable_error(error_content)
+
+
+def _classify_codex_permanent_model_error(event: Dict[str, Any]) -> Optional[str]:
+    nested = event.get("error")
+    code = str(event.get("error_code") or event.get("code") or
+               (nested.get("code") if isinstance(nested, dict) else "") or "").strip().lower()
+    if code in {"model_not_found", "unsupported_model"}:
+        return code
+    content = str(event.get("content") or "").lower()
+    if "model_not_found" in content or "model not found" in content:
+        return "model_not_found"
+    if any(marker in content for marker in ("unsupported model", "not supported with a chatgpt account", "is not supported when using codex")):
+        return "unsupported_model"
+    return None
 
 
 def _is_cli_retryable_error(error_content: str) -> bool:
@@ -5183,12 +5219,19 @@ async def _stream_codex_relay_once(
     messages: List[Dict[str, Any]],
     tools: Optional[List[Dict[str, Any]]] = None,
     session_id: Optional[str] = None,
+    *,
+    reserved_account: Optional[str] = None,
 ) -> AsyncGenerator[Dict[str, Any], None]:
     """Codex CLI Relay (/codex-stream) 경유 GPT 스트리밍. ChatGPT Plus OAuth."""
     formatted = _format_messages_for_llm(messages, has_resume=False)
     formatted, image_attachments = _extract_codex_prompt_and_images(formatted)
     relay_project = await _resolve_codex_project(session_id)
     account_order = await _codex_account_order_for_project(relay_project)
+    if reserved_account is not None:
+        if reserved_account not in (account_order or ()):
+            yield {"type": "error", "error_code": "account_unavailable", "before_send": True}
+            return
+        account_order = [reserved_account]
     req_body = {
         "model": model,
         "system_prompt": system_prompt,
@@ -5209,6 +5252,8 @@ async def _stream_codex_relay_once(
     }
     if account_order is not None:
         req_body["account_order"] = account_order
+    if reserved_account is not None:
+        req_body["strict_account"] = True
     if image_attachments:
         req_body["image_attachments"] = image_attachments
     from app.services import plan_mode_guard as _plan_mode_guard
@@ -5252,7 +5297,10 @@ async def _stream_codex_relay_once(
                     headers={"X-Claude-Relay-Secret": _load_relay_shared_secret()}, timeout=5.0,
                 )
                 if hc.status_code != 200:
-                    yield {"type": "error", "content": f"Codex Relay not healthy: {hc.status_code}"}
+                    yield {"type": "error", "before_send": True, "content": f"Codex Relay not healthy: {hc.status_code}"}
+                    return
+                if reserved_account is not None and hc.json().get("codex_strict_account") is not True:
+                    yield {"type": "error", "before_send": True, "error_code": "account_unavailable"}
                     return
                 if _plan_mode:
                     # plan_mode 를 모르는 옛 릴레이는 플래그를 무시하고 전체 권한으로 Codex 를 돌린다.
@@ -5262,10 +5310,10 @@ async def _stream_codex_relay_once(
                     except Exception:
                         _plan_supported = False
                     if not _plan_supported:
-                        yield {"type": "error", "content": "Codex Relay does not support plan mode (read-only sandbox unavailable)"}
+                        yield {"type": "error", "before_send": True, "content": "Codex Relay does not support plan mode (read-only sandbox unavailable)"}
                         return
             except Exception as hc_err:
-                yield {"type": "error", "content": f"Codex Relay unreachable: {hc_err}"}
+                yield {"type": "error", "before_send": True, "content": f"Codex Relay unreachable: {hc_err}"}
                 return
             # 호출 전체 경과를 oauth_usage_log.duration_ms 에 남긴다(이전에는 항상 0).
             _usage_t0 = _time_mod.monotonic()
@@ -5276,6 +5324,14 @@ async def _stream_codex_relay_once(
             ) as resp:
                 if resp.status_code != 200:
                     body = await resp.aread()
+                    try:
+                        payload = json.loads(body)
+                    except (ValueError, UnicodeError):
+                        payload = None
+                    code = _classify_codex_permanent_model_error(payload) if isinstance(payload, dict) else None
+                    if code:
+                        yield {"type": "error", "content": code, "error_code": code, "permanent": True}
+                        return
                     yield {"type": "error", "content": f"Codex Relay {resp.status_code}: {body.decode()[:200]}"}
                     return
                 async for line in resp.aiter_lines():
@@ -5315,7 +5371,7 @@ async def _stream_codex_relay_once(
                         yield {"type": "delta", "content": event.get("text", "")}
                     elif evt_type == "thinking":
                         yield {"type": "thinking", "thinking": event.get("thinking", "")}
-                    elif evt_type == "tool_use":
+                    elif evt_type in ("tool_use", "tool_call"):
                         saw_tool_activity = True
                         tool_name = event.get("tool_name", "")
                         if _is_internal_cli_command_tool(tool_name):
@@ -5374,6 +5430,11 @@ async def _stream_codex_relay_once(
                             )
                         yield tool_event
                     elif evt_type == "error":
+                        _model_error = _classify_codex_permanent_model_error(event)
+                        if _model_error:
+                            yield {"type": "error", "content": _model_error, "error_code": _model_error,
+                                   "permanent": True, "terminal": bool(event.get("terminal"))}
+                            return
                         _codex_err = str(event.get("content", "Codex error"))
                         _codex_auth_kind = _classify_claude_auth_error(_codex_err)
                         if _codex_auth_kind != "error":
@@ -5382,7 +5443,8 @@ async def _stream_codex_relay_once(
                                 model, (session_id or "default")[:8], _codex_auth_kind,
                             )
                             _codex_err = _codex_auth_failure_message(_codex_auth_kind)
-                        yield {"type": "error", "content": _codex_err}
+                        yield {"type": "error", "content": _codex_err, "terminal": bool(event.get("terminal")),
+                               "before_send": event.get("before_send") is True}
                         return
                     elif evt_type == "result":
                         in_tok = event.get("input_tokens", 0)
@@ -5516,9 +5578,13 @@ async def _stream_codex_relay(
         yield {"type": "error", "content": _BYOK_GUIDE}
         return
 
+    from app.services import patrol_guard
+
+    await _mr.ensure_loaded()
     display_model = _CODEX_MODEL_DISPLAY.get(model, model)
     retry_messages = messages
     partial_content = ""
+    saw_activity = False
 
     yield {"type": "model_info", "model": display_model}
 
@@ -5534,9 +5600,19 @@ async def _stream_codex_relay(
             event_type = event.get("type")
             if event_type == "delta":
                 partial_content += event.get("content", "")
+                saw_activity = saw_activity or bool(event.get("content"))
                 yield event
                 continue
+            if event_type in ("tool_use", "tool_result", "tool_call") or event.get("tool_call"):
+                saw_activity = True
             if event_type == "error":
+                if patrol_guard.active() and saw_activity:
+                    yield {**event, "terminal": True}
+                    return
+                code = _classify_codex_permanent_model_error(event)
+                if code:
+                    yield {"type": "error", "content": code, "error_code": code, "permanent": True}
+                    return
                 if event.get("error_type") == "incomplete_stream":
                     yield event
                     return
@@ -5589,10 +5665,10 @@ async def _stream_antigravity_relay_once(
     try:
         enabled = await antigravity_enabled()
     except Exception:
-        yield {"type": "error", "content": "AGY 계정 활성 상태를 확인하지 못했습니다. 다시 시도해 주세요."}
+        yield {"type": "error", "before_send": True, "content": "AGY 계정 활성 상태를 확인하지 못했습니다. 다시 시도해 주세요."}
         return
     if not enabled:
-        yield {"type": "error", "content": "AGY 계정이 비활성화되어 있습니다. 설정에서 활성화해 주세요."}
+        yield {"type": "error", "before_send": True, "content": "AGY 계정이 비활성화되어 있습니다. 설정에서 활성화해 주세요."}
         return
     formatted = _format_messages_for_llm(messages, has_resume=False)
     # 이미지 첨부 턴은 formatted 가 content block list 다. 그대로 보내면 릴레이가
@@ -5619,10 +5695,10 @@ async def _stream_antigravity_relay_once(
                     headers={"X-Claude-Relay-Secret": _load_relay_shared_secret()}, timeout=5.0,
                 )
                 if hc.status_code != 200:
-                    yield {"type": "error", "content": f"Antigravity Relay not healthy: {hc.status_code}"}
+                    yield {"type": "error", "before_send": True, "content": f"Antigravity Relay not healthy: {hc.status_code}"}
                     return
             except Exception as hc_err:
-                yield {"type": "error", "content": f"Antigravity Relay unreachable: {hc_err}"}
+                yield {"type": "error", "before_send": True, "content": f"Antigravity Relay unreachable: {hc_err}"}
                 return
             async with client.stream(
                 "POST", f"{_CLAUDE_RELAY_URL}/antigravity-stream",
@@ -5645,7 +5721,8 @@ async def _stream_antigravity_relay_once(
                     if evt_type == "assistant" and event.get("subtype") == "text":
                         yield {"type": "delta", "content": event.get("text", "")}
                     elif evt_type == "error":
-                        yield {"type": "error", "content": event.get("content", "Antigravity error")}
+                        yield {"type": "error", "content": event.get("content", "Antigravity error"),
+                               "terminal": bool(event.get("terminal"))}
                         return
                     elif evt_type == "result":
                         in_tok = event.get("input_tokens", 0)
