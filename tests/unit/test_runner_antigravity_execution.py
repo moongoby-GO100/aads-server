@@ -142,11 +142,11 @@ def test_shell_token_switch_bypass_precedes_credential_lookup(runner):
     script = runner.read_text()
     start = script.index('        local slot_cred_file="" leased_token=""')
     block = script[start:script.index("        # H6: instruction 크기 제한", start)]
-    bypass = block.index('if [[ "$current_model" == antigravity:* ]]; then')
+    bypass = block.index('if ! model_requires_anthropic_auth "$current_model"; then')
     assert bypass < block.index("TOKEN_SWITCH_SKIP") < block.index("continue")
     lookup = block[:bypass]
-    assert 'if [[ "$current_model" != antigravity:* ]]; then' in lookup
-    assert lookup.index('!= antigravity:*') < lookup.index("slot_credentials_file") < lookup.index("leased_slot_token")
+    assert 'if model_requires_anthropic_auth "$current_model"; then' in lookup
+    assert lookup.index('if model_requires_anthropic_auth') < lookup.index("slot_credentials_file") < lookup.index("leased_slot_token")
 
 
 # ── Anthropic 자격증명 가드 ────────────────────────────────────────────────
@@ -175,7 +175,7 @@ def _auth_guard(runner: Path, model_cycle: list[str], *, token_1="", token_2="",
         + 'MODEL_CYCLE=("$@")\nguard; rc=$?\nprintf "rc=%s\\n" "$rc"\nprintf "%s\\n" "${CALLS[@]}"\n'
     )
     env = {
-        "PATH": os.environ["PATH"], "SLOT_AUTH": slot_auth,
+        "PATH": os.environ["PATH"], "SLOT_AUTH": slot_auth, "AADS_RUNNER_AUTH_WAIT_SEC": "0",
         "ANTHROPIC_AUTH_TOKEN": token_1, "ANTHROPIC_AUTH_TOKEN_2": token_2,
     }
     out = subprocess.run(["bash", "-c", harness, "t", *model_cycle],
@@ -191,9 +191,9 @@ def test_auth_guard_still_blocks_claude_cycle_without_any_anthropic_credential(r
 
 
 @runner_param
-def test_auth_guard_still_blocks_mixed_cycle_when_any_candidate_needs_anthropic(runner):
+def test_auth_guard_lets_mixed_cycle_run_when_any_candidate_needs_no_anthropic(runner):
     rc, calls = _auth_guard(runner, [f"antigravity:{AGY_ID}", "claude-sonnet-5-5"])
-    assert rc == 1 and "db_update" in calls
+    assert rc == 0 and "db_update" not in calls and "event:token_missing" not in calls
 
 
 @runner_param
@@ -220,7 +220,8 @@ def test_shell_helper_treats_empty_cycle_as_requiring_anthropic_auth(runner):
         return subprocess.run(["bash", "-c", helper + '\nmodel_cycle_requires_anthropic_auth "$@"', "t", *args],
                               timeout=30).returncode
 
-    assert rc() == 0 and rc("claude-sonnet-5-5") == 0 and rc("antigravity:x", "codex:gpt-5.5") == 0
+    assert rc() == 0 and rc("claude-sonnet-5-5") == 0 and rc("claude-sonnet-5-5", "unknown:x") == 0
+    assert rc("antigravity:x", "claude-sonnet-5-5") == 1 and rc("codex:gpt-5.5") == 1
     assert rc("antigravity:x") == 1 and rc("antigravity:x", "antigravity:y") == 1
 
 
@@ -433,7 +434,8 @@ def _run_attempt_loop(runner: Path, tmp_path: Path, relay_url: str, cycle: list[
         env.update({"T1": "tok-1", "T2": "tok-2"})
     assert not any(k.startswith("ANTHROPIC") or k == "CLAUDE_CODE_OAUTH_TOKEN" for k in env)
     assert tokens or not (env.get("T1") or env.get("T2"))
-    harness = 'RUNNER_ANTIGRAVITY_EXEC="$RUNNER_ANTIGRAVITY_EXEC"\n' + _loop_harness(runner)
+    helper = _between(runner.read_text(), "model_cycle_requires_anthropic_auth() {", "# 슬롯 자격증명 경로를 stdout")
+    harness = 'RUNNER_ANTIGRAVITY_EXEC="$RUNNER_ANTIGRAVITY_EXEC"\n' + helper + _loop_harness(runner)
     proc = subprocess.run(["bash", "-c", harness, "t", *cycle], capture_output=True, text=True, timeout=120, env=env)
     return proc, art
 

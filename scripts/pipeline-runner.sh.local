@@ -2496,15 +2496,72 @@ authorize_claude_model() {
     fi
 }
 
-# 모델 사이클이 전부 antigravity:* 이면 Anthropic 자격증명이 필요 없다(Google OAuth·relay 인증만 쓴다).
-# 하나라도 다른 모델이 있으면 필요하다. 빈 사이클도 필요한 쪽으로 본다.
+# 사이클의 모든 후보가 Anthropic 인증을 필요로 할 때만 0. 빈 사이클도 필요한 쪽으로 본다.
 model_cycle_requires_anthropic_auth() {
     local candidate
-    [[ $# -gt 0 ]] || return 0
     for candidate in "$@"; do
-        [[ "$candidate" == antigravity:* ]] || return 0
+        model_requires_anthropic_auth "$candidate" || return 1
+    done
+    return 0
+}
+
+# 모델 하나의 인증 필요 판정은 여기 한 곳에만 둔다. 실행 분기에서 확인한 근거:
+#   codex:*       codex CLI 가 CODEX_HOME 의 ChatGPT 로그인을 쓴다(gpt-* 는 codex: 로 정규화된다).
+#   antigravity:* Google OAuth·relay 인증만 쓴다.
+#   litellm:*     litellm_runner.py 가 LITELLM_BASE_URL·LITELLM_MASTER_KEY 만 읽는다.
+# 그 밖의 이름은 Claude CLI 분기로 가므로 필요로 본다.
+model_requires_anthropic_auth() {
+    case "${1:-}" in
+        antigravity:*|codex:*|gpt-*|litellm:*) return 1 ;;
+    esac
+    return 0
+}
+
+# 쓸 인증이 없을 때만 부른다. 기존 환경값은 지우지 않고 runner.env 의 새 값만 받는다.
+# TOKEN_1·TOKEN_2 는 run_job 의 지역 변수다(동적 범위).
+runner_refresh_fixed_tokens() {
+    [[ -r /root/scripts/runner.env ]] || return 0
+    # shellcheck disable=SC1091
+    source /root/scripts/runner.env 2>/dev/null || true
+    TOKEN_1="${ANTHROPIC_AUTH_TOKEN:-}"
+    TOKEN_2="${ANTHROPIC_AUTH_TOKEN_2:-}"
+    [[ -n "$TOKEN_1" ]] || TOKEN_1="$TOKEN_2"
+}
+
+runner_anthropic_auth_available() {
+    local slot
+    [[ -z "$TOKEN_1" && -z "$TOKEN_2" ]] || return 0
+    for slot in 1 2 3 4 5; do
+        slot_credentials_file "$slot" >/dev/null 2>&1 && return 0
+        leased_slot_token "$slot" >/dev/null 2>&1 && return 0
     done
     return 1
+}
+
+# 임시 인증이 갱신되는 몇 분의 공백을 기다린다. 0=인증 확보, 1=상한 도달, 2=취소(마감은 이미 끝났다).
+# 러너 종료: run_job 은 백그라운드 서브셸이라 cleanup 의 kill 로 바로 끝나고 _shutdown_finalize_job 이 재큐잉한다.
+# 그래서 여기에 TERM trap 을 두지 않는다 — 두면 종료가 sleep 이 끝날 때까지 늦어진다.
+runner_wait_for_anthropic_auth() {
+    local max_wait="${AADS_RUNNER_AUTH_WAIT_SEC:-720}" started=$SECONDS outcome="timeout" remaining rc=1
+    [[ "$max_wait" =~ ^[0-9]{1,5}$ ]] || max_wait=720
+    max_wait=$((10#$max_wait))
+    (( max_wait > 0 )) || return 1
+    log "  AUTH_WAIT job=$job_id Anthropic 인증 없음 — 최대 ${max_wait}초 대기"
+    record_runner_event "$job_id" "auth_wait_started" "running" "claude_code_work" "$job_model" "" "$job_size" "" "{\"max_wait_sec\":${max_wait}}" || true
+    while (( (remaining = max_wait - (SECONDS - started)) > 0 )); do
+        (( remaining <= 15 )) || remaining=15
+        sleep "$remaining" || true
+        if _cancel_abort_if_terminal "$job_id" "$project" "$parallel_group"; then
+            outcome="cancelled"; rc=2; break
+        fi
+        runner_refresh_fixed_tokens
+        if runner_anthropic_auth_available; then
+            outcome="available"; rc=0; break
+        fi
+    done
+    log "  AUTH_WAIT_END job=$job_id outcome=$outcome"
+    record_runner_event "$job_id" "auth_wait_finished" "running" "claude_code_work" "$job_model" "" "$job_size" "" "{\"outcome\":\"${outcome}\"}" || true
+    return "$rc"
 }
 
 # 슬롯 자격증명 경로를 stdout 으로 돌려준다.
@@ -8458,6 +8515,13 @@ run_job() {
     _slot_auth_available="$(slot_credentials_file 1 || slot_credentials_file 2 || slot_credentials_file 3 || slot_credentials_file 4 || slot_credentials_file 5 || leased_slot_token 1 || leased_slot_token 2 || leased_slot_token 3 || leased_slot_token 4 || leased_slot_token 5 || true)"
     if [[ -z "$TOKEN_1" && -z "$TOKEN_2" && -z "$_slot_auth_available" ]] \
         && model_cycle_requires_anthropic_auth "${MODEL_CYCLE[@]}"; then
+        local _auth_wait_rc=0
+        runner_wait_for_anthropic_auth || _auth_wait_rc=$?
+        [[ "$_auth_wait_rc" != 2 ]] || return 1
+        [[ "$_auth_wait_rc" != 0 ]] || _slot_auth_available="waited"
+    fi
+    if [[ -z "$TOKEN_1" && -z "$TOKEN_2" && -z "$_slot_auth_available" ]] \
+        && model_cycle_requires_anthropic_auth "${MODEL_CYCLE[@]}"; then
         log "FATAL: ANTHROPIC_AUTH_TOKEN / _2 모두 비어있음 — job=$job_id 실패 처리"
         db_update "UPDATE pipeline_jobs SET status='error', phase='token_missing',
                    error_detail='token_missing',
@@ -8468,7 +8532,7 @@ run_job() {
         return 1
     fi
     if [[ -z "$TOKEN_1" && -z "$TOKEN_2" && -z "$_slot_auth_available" ]]; then
-        log "  ANTIGRAVITY_NO_ANTHROPIC_AUTH job=$job_id Anthropic 자격증명 없이 진행 (모델 사이클 전부 antigravity)"
+        log "  ANTIGRAVITY_NO_ANTHROPIC_AUTH job=$job_id Anthropic 자격증명 없이 진행 (인증이 필요 없는 후보 있음)"
     fi
     # TOKEN_1이 비면 TOKEN_2로 대체
     [[ -z "$TOKEN_1" ]] && TOKEN_1="$TOKEN_2" && log "  WARN: TOKEN_1 비어있음 → TOKEN_2로 대체"
@@ -8499,16 +8563,19 @@ run_job() {
         # 2순위 — .env 고정 oat 토큰 (슬롯이 없는 서버의 기존 경로).
         # Claude Code CLI는 OAuth 토큰을 CLAUDE_CODE_OAUTH_TOKEN으로 받아야 한다.
         # oat 토큰을 ANTHROPIC_API_KEY에 넣으면 x-api-key 경로로 전송되어 Invalid API key가 발생한다.
-        # Antigravity 후보는 이 토큰 전환 전체를 우회한다 — Google OAuth·relay 인증만 쓰므로
+        # 인증이 필요 없는 후보(codex·antigravity·litellm)는 이 토큰 전환 전체를 우회한다 —
         # Anthropic 자격증명이 하나도 없어도 TOKEN_SWITCH_SKIP/continue 로 시도를 건너뛰지 않는다.
         local slot_cred_file="" leased_token=""
-        if [[ "$current_model" != antigravity:* ]]; then
+        if model_requires_anthropic_auth "$current_model"; then
             slot_cred_file="$(slot_credentials_file "$token_slot" || true)"
             if [[ -z "$slot_cred_file" ]]; then
                 leased_token="$(leased_slot_token "$token_slot" || true)"
             fi
+            if [[ -z "$slot_cred_file" && -z "$leased_token" && -z "$TOKEN_1" && -z "$TOKEN_2" ]]; then
+                runner_refresh_fixed_tokens
+            fi
         fi
-        if [[ "$current_model" == antigravity:* ]]; then
+        if ! model_requires_anthropic_auth "$current_model"; then
             unset CLAUDE_CODE_OAUTH_TOKEN 2>/dev/null || true
             unset ANTHROPIC_API_KEY 2>/dev/null || true
             unset ANTHROPIC_BASE_URL 2>/dev/null || true
