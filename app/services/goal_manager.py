@@ -714,8 +714,10 @@ class GoalStateMachine:
                         goal_id=str(link["goal_id"]) if link["goal_id"] else "",
                         failed_task_id=task_id, reason="linked_task_failed",
                     )
-                    exempt = None
-                    if link["goal_id"] and not (
+                    exempt = retry_candidate.get("why") if retry_candidate.get("why") in {
+                        "goal_paused", "cancelled_before_start",
+                    } else None
+                    if link["goal_id"] and not exempt and not (
                         retry_candidate.get("created") or retry_candidate.get("candidate_alive")
                     ):
                         exempt = await cascade_exemption_reason(

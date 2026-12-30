@@ -42,6 +42,8 @@ class FakeConn:
         self.job_instructions = {}
         self.executions = {}
         self.recent_failures = []
+        self.paused_at = None
+        self.jobs = {}
 
     def is_in_transaction(self):
         return self.outer_transaction
@@ -87,6 +89,9 @@ class FakeConn:
         raise AssertionError(query)
 
     async def fetchrow(self, query, *args):
+        if "SELECT status, phase, started_at FROM pipeline_jobs" in query:
+            assert "tenant_id = $2::uuid" in query
+            return self.jobs.get((args[0], args[1]))
         if "SELECT instruction FROM pipeline_jobs" in query:
             text = self.job_instructions.get(args[0], f"TASK_ID: {args[0]}\n원 작업 지시서")
             return {"instruction": text} if text is not None else None
@@ -102,7 +107,7 @@ class FakeConn:
                 "milestone_owner": self.owner, "goal_owner": None,
                 "owner_role_key": "builder" if self.role_session else None,
                 "tenant_id": GOAL_ID, "dispatch_note": self.dispatch_note,
-                "milestone_status": self.milestone_status,
+                "milestone_status": self.milestone_status, "paused_at": self.paused_at,
             }
         if "SELECT evidence FROM milestones" in query:
             return {"evidence": self.evidence}
@@ -797,3 +802,62 @@ def test_old_and_duplicate_failures_do_not_exhaust_milestone(harness, monkeypatc
         conn, milestone_id=MILESTONE_ID, goal_id=GOAL_ID,
         failed_task_id="new", reason="linked_task_failed",
     ))["created"]
+
+
+@pytest.mark.parametrize("paused,status,phase,started,expected", [
+    (True, "error", "error", None, "goal_paused"),
+    (False, "cancelled", "cancelled", None, "cancelled_before_start"),
+    (True, "cancelled", "cancelled", None, "goal_paused"),
+    (False, "error", "error", None, None),
+    (False, "cancelled", "cancelled", datetime.now(UTC), None),
+])
+def test_retry_pause_and_cancellation_gate(harness, monkeypatch, paused, status, phase, started, expected):
+    conn, machine = harness
+    conn.paused_at = datetime.now(UTC) if paused else None
+    conn.jobs[("job-1", GOAL_ID)] = {"status": status, "phase": phase, "started_at": started}
+    conn.dispatch_note = "기존 사유"
+    conn.recent_failures = [(str(i), datetime.now(UTC)) for i in range(4)] if expected else []
+    proposals = []
+    async def propose(**kwargs):
+        proposals.append(kwargs)
+        return {"cards": [{"id": "card-1"}]}
+    monkeypatch.setattr(next_step_proposals, "propose", propose)
+    result = _fail(machine, "job-1")["milestones_checked"][0]["retry_candidate"]
+    if expected:
+        assert result == {"created": False, "why": expected}
+        assert conn.evidence == {}
+        assert conn.dispatch_note == "기존 사유"
+        assert proposals == []
+        assert conn.goal_status == "active"
+        assert any("pipeline_runner_events" in q and expected in args[2] for q, args in conn.calls)
+    else:
+        assert result["created"] is True
+        assert len(conn.evidence["retry_candidates"]) == len(proposals) == 1
+
+
+@pytest.mark.parametrize("status,phase,expected", [("error", "error", True), ("cancelled", "cancelled", False)])
+def test_retry_after_unpause(harness, monkeypatch, status, phase, expected):
+    conn, _ = harness
+    conn.paused_at = datetime.now(UTC)
+    conn.jobs[("job-1", GOAL_ID)] = {"status": status, "phase": phase, "started_at": None}
+    async def propose(**kwargs):
+        return {"cards": [{"id": "card-1"}]}
+    monkeypatch.setattr(next_step_proposals, "propose", propose)
+    async def attempt():
+        return await ensure_retry_candidate(conn, milestone_id=MILESTONE_ID, goal_id=GOAL_ID,
+                                            failed_task_id="job-1", reason="linked_task_failed")
+    assert asyncio.run(attempt())["why"] == "goal_paused"
+    conn.paused_at = None
+    assert asyncio.run(attempt())["created"] is expected
+    assert len(conn.evidence.get("retry_candidates", [])) == int(expected)
+
+
+def test_other_tenant_cancelled_job_does_not_suppress_retry(harness, monkeypatch):
+    conn, _ = harness
+    conn.jobs[("job-1", SESSION_ID)] = {"status": "cancelled", "phase": "cancelled", "started_at": None}
+    async def propose(**kwargs):
+        return {"cards": [{"id": "card-1"}]}
+    monkeypatch.setattr(next_step_proposals, "propose", propose)
+    result = asyncio.run(ensure_retry_candidate(
+        conn, milestone_id=MILESTONE_ID, goal_id=GOAL_ID, failed_task_id="job-1", reason="linked_task_failed"))
+    assert result["created"] is True

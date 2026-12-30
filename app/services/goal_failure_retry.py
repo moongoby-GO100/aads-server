@@ -508,7 +508,7 @@ async def ensure_retry_candidate(
                 """SELECT m.title, m.evidence, m.owner_session_id::text AS milestone_owner,
                           g.owner_session_id::text AS goal_owner, m.owner_role_key,
                           m.status AS milestone_status, m.dispatch_note,
-                          g.tenant_id::text AS tenant_id
+                          g.tenant_id::text AS tenant_id, g.paused_at
                    FROM milestones m JOIN goals g ON g.id = m.goal_id
                    WHERE m.id = $1::uuid AND g.id = $2::uuid
                      AND m.tenant_id = g.tenant_id FOR UPDATE OF m""",
@@ -517,6 +517,19 @@ async def ensure_retry_candidate(
             if not row:
                 return {"created": False, "why": "milestone_not_found"}
             tenant_id = row["tenant_id"]
+            skip_reason = "goal_paused" if row["paused_at"] is not None else None
+            if not skip_reason:
+                job = await conn.fetchrow(
+                    "SELECT status, phase, started_at FROM pipeline_jobs "
+                    "WHERE job_id = $1 AND tenant_id = $2::uuid",
+                    failed_task_id, tenant_id,
+                )
+                if (job and job["status"] == "cancelled" and job["phase"] == "cancelled"
+                        and job["started_at"] is None):
+                    skip_reason = "cancelled_before_start"
+            if skip_reason:
+                await _retry_event(conn, tenant_id, failed_task_id, "skipped", {"reason": skip_reason})
+                return {"created": False, "why": skip_reason}
             # 계보 검사/후보 예약과 같은 행 잠금 안에서 검사한다. 승계된 실패도
             # 최근 실패 총량에 포함해 계보/승계 표식 변경으로 예산이 되살아나지 않게 한다.
             note = row.get("dispatch_note") or ""
