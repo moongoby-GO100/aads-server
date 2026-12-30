@@ -222,6 +222,13 @@ remote_runner_process_state() {
     case "$state" in IDLE|BUSY|UNKNOWN) printf '%s' "$state" ;; *) printf UNKNOWN ;; esac
 }
 
+remote_stale_process_state() {
+    local host="$1" service="$2" runner="$3" payload state
+    payload="$(remote_set_args "$service" "$runner")"$'\n'"$(declare -f runner_stale_process_state)"$'\n''runner_stale_process_state "$1" "$2"'
+    state=$(ssh "${SSH_OPTS[@]}" "$host" "bash -s" <<< "$payload" 2>/dev/null) || state=UNKNOWN
+    case "$state" in STALE|IDLE) printf '%s' "$state" ;; *) printf UNKNOWN ;; esac
+}
+
 # 같은 호스트에 러너 서비스가 둘 이상일 수 있다(cafe24_114: litellm + aads-pipeline-runner).
 # 동기화는 대상 서비스 하나만 재시작하므로 다른 서비스는 옛 스크립트를 메모리에 든 채 계속
 # 작업을 잡는다 — 2026-10-11 NTV2 신규 파일 diff 누락의 원인. 읽기 전용으로 찾아 경고만 한다.
@@ -283,12 +290,21 @@ runner_hold_blocks_start() {
     [[ "$rc" == 75 ]]
 }
 
+# Only the target unit's main Bash process can establish that it holds the old inode.
+runner_stale_process_state() {
+    local service="$1" runner="$2" pid link
+    pid=$(systemctl show -p MainPID --value "$service" 2>/dev/null) || return 1
+    if [[ ! "$pid" =~ ^[0-9]+$ || "$pid" == 0 ]]; then printf 'IDLE\n'; return 0; fi
+    link=$(readlink "/proc/$pid/fd/255" 2>/dev/null) || link=""
+    if [[ "$link" == "$runner (deleted)" ]]; then printf 'STALE\n'; else printf 'IDLE\n'; fi
+}
+
 # Executed on the target host, with both maintenance EX leases inherited.
 # Only regular, checksum-pinned bundle members are accepted. All active paths
 # change in this one process; there is no SCP/install/restart lease gap.
 runner_apply_bundle() {
     local service="$1" archive="$2" expected="$3" remote_runner="$4" restart="$5"
-    local changed restart_required restart_plan state restart_rc
+    local changed restart_required restart_plan state restart_rc stale_state
     read -r changed restart_required < <(AADS_APPLY_RUNNER="$remote_runner" python3 - "$archive" "$expected" "$service" <<'PY_RUNNER_BUNDLE'
 import hashlib
 import json
@@ -390,6 +406,20 @@ with tempfile.TemporaryDirectory(prefix='aads-runner-apply-') as directory:
 PY_RUNNER_BUNDLE
     ) || return 1
     [[ "$changed" =~ ^[01]$ && "$restart_required" =~ ^[01]$ ]] || return 1
+    stale_state=IDLE
+    if [[ "$restart_required" == 0 ]]; then
+        stale_state=$(runner_stale_process_state "$service" "$remote_runner") || {
+            printf 'STALE_RUNNER_DEFERRED unit=%s reason=probe_failed\n' "$service"
+            return 5
+        }
+        if [[ "$stale_state" == STALE ]]; then
+            if [[ "$restart" != 1 ]]; then
+                printf 'STALE_RUNNER_DEFERRED unit=%s reason=no_restart\n' "$service"
+                return 5
+            fi
+            restart_required=1
+        fi
+    fi
     if [[ "$restart" == 1 && "$restart_required" == 1 ]]; then
         state=$(systemctl is-active "$service" 2>/dev/null || true)
         systemctl daemon-reload || return 1
@@ -409,6 +439,7 @@ PY_RUNNER_BUNDLE
         fi
         [[ "$restart_rc" == 0 && "$state" == active ]] || return 1
         [[ "$(runner_maintenance_metadata restart-verify /run/aads-runner-maintenance "$service" "$restart_plan")" == AWARE ]] || return 1
+        [[ "$stale_state" != STALE ]] || printf 'STALE_RUNNER_RESTARTED unit=%s\n' "$service"
     fi
     printf 'MAINTENANCE_APPLIED changed=%s restart=%s\n' "$changed" "$restart_required"
 }
@@ -532,13 +563,21 @@ sync_one_target() {
         fi
         return 0
     fi
-    local archive expected remote_archive payload rc=0 deferred_stopped=0
+    local archive expected remote_archive payload stale_state rc=0 deferred_stopped=0
     archive=$(mktemp /tmp/aads-runner-bundle.XXXXXXXX.tar) || return 1
     make_runner_bundle "$archive" "$remote_runner" "$service" "$service_unit" || { rm -f "$archive"; return 1; }
     if runner_bundle_matches_remote "$archive" "$host"; then
-        rm -f "$archive"
-        log "${name}: already synced"
-        return 0
+        stale_state=$(remote_stale_process_state "$host" "$service" "$remote_runner")
+        if [[ "$stale_state" == IDLE ]]; then
+            rm -f "$archive"
+            log "${name}: already synced"
+            return 0
+        elif [[ "$stale_state" == UNKNOWN ]]; then
+            rm -f "$archive"
+            log "${name}: sync deferred — stale process probe failed"
+            [[ -n "$TARGET_STATE_FILE" ]] && printf deferred > "$TARGET_STATE_FILE"
+            return 0
+        fi
     fi
     expected=$(sha256_file "$archive")
     # The target may be this same host: never alias the local archive, which
@@ -548,7 +587,7 @@ sync_one_target() {
     rm -f "$archive"
     payload="$(remote_set_args "$service" "$remote_archive" "$expected" "$remote_runner" "$RESTART_SERVICES")"$'\n'
     if (( drain_wait > 0 )); then
-        payload+="$(declare -f runner_maintenance_metadata runner_maintenance_transaction runner_hold_gate runner_hold_blocks_start runner_apply_bundle runner_drain_apply)"
+        payload+="$(declare -f runner_maintenance_metadata runner_maintenance_transaction runner_hold_gate runner_hold_blocks_start runner_stale_process_state runner_apply_bundle runner_drain_apply)"
         payload+=$'\n''trap '\''rm -f "$2"'\'' EXIT'
         payload+=$'\n''SECONDS=0'
         payload+=$'\n'"runner_maintenance_transaction \"\$1\" ${drain_wait} /run/aads-runner-maintenance runner_drain_apply \"\$@\"; rc=\$?"
@@ -583,7 +622,7 @@ sync_one_target() {
             log "${name}: DRAIN ssh hard timeout (${drain_ssh_timeout}s) — local ssh killed; remote bash exits and closes its lock fds"
         fi
     else
-        payload+="$(declare -f runner_maintenance_metadata runner_maintenance_transaction runner_hold_gate runner_hold_blocks_start runner_apply_bundle)"
+        payload+="$(declare -f runner_maintenance_metadata runner_maintenance_transaction runner_hold_gate runner_hold_blocks_start runner_stale_process_state runner_apply_bundle)"
         payload+=$'\n''trap '\''rm -f "$2"'\'' EXIT'
         payload+=$'\n''runner_maintenance_transaction "$1" 30 /run/aads-runner-maintenance runner_apply_bundle "$@"'
         # A single SSH process owns admission EX, lifetime EX, installation and
@@ -600,6 +639,11 @@ sync_one_target() {
     if [[ "$deferred_stopped" == 1 ]]; then
         [[ -n "$TARGET_STATE_FILE" ]] && printf deferred_stopped > "$TARGET_STATE_FILE"
         rc=0
+    fi
+    if [[ "$rc" == 5 ]]; then
+        log "${name}: sync deferred — stale process restart was not performed"
+        [[ -n "$TARGET_STATE_FILE" ]] && printf deferred > "$TARGET_STATE_FILE"
+        return 0
     fi
     if [[ "$rc" == 3 ]]; then
         log "${name}: sync deferred — maintenance lease/capability could not be verified"
