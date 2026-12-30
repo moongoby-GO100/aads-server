@@ -7,8 +7,10 @@ import hashlib
 import json
 import os
 import traceback
-from dataclasses import dataclass
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from time import monotonic
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -16,7 +18,13 @@ import structlog
 
 from app.core.db_pool import get_pool
 from app.core.feature_flags import get_flag
-from app.services import ohvis_alert, patrol_guard, runner_todo_sync, session_auto_approve_policy, todo_nudge
+from app.services import (
+    ohvis_alert,
+    patrol_guard,
+    runner_todo_sync,
+    session_auto_approve_policy,
+    todo_nudge,
+)
 from app.services.chat_todo_service import _normalize_metadata, todo_priority
 from app.services.goal_failure_retry import parse_supersede_markers
 from app.services.runner_todo_sync import title_of
@@ -25,6 +33,7 @@ logger = structlog.get_logger(__name__)
 
 _FLAG = patrol_guard.FLAG
 _QUERY_SECONDS = 5
+_TODO_LOCK_SECONDS = 0.25
 _CYCLE_SECONDS = 30
 _OUTCOME_SECONDS = 10
 _MAX_PER_CYCLE = 20
@@ -35,6 +44,31 @@ _MESSAGE_BYTES = 8192
 _POLICY_BYTES = 1200
 _KST = ZoneInfo("Asia/Seoul")
 _send_tasks: dict[str, asyncio.Task] = {}
+
+
+@dataclass
+class _CycleStats:
+    stage_ms: dict[str, int] = field(default_factory=dict)
+    skipped: set[str] = field(default_factory=set)
+
+    @asynccontextmanager
+    async def stage(self, name, *, timeout=None):
+        started = monotonic()
+        try:
+            async with asyncio.timeout(timeout):
+                yield
+        except (Exception, asyncio.CancelledError):
+            self.skipped.add(name)
+            raise
+        finally:
+            elapsed = round((monotonic() - started) * 1000)
+            self.stage_ms[name] = self.stage_ms.get(name, 0) + elapsed
+
+    @asynccontextmanager
+    async def query(self, conn, name, *, timeout=None):
+        # 취소된 SQL은 savepoint로 되돌리고 외부 거래의 순찰 잠금은 유지한다.
+        async with self.stage(name), conn.transaction(), asyncio.timeout(timeout or _QUERY_SECONDS):
+            yield
 
 
 @dataclass(frozen=True)
@@ -289,25 +323,37 @@ SELECT id, message FROM alert_history WHERE category = $1 AND title = $2 ORDER B
 _UPDATE_DAILY_REPORT = "UPDATE alert_history SET message = $2 WHERE id = $1"
 _EVIDENCE_MARKER = r"(?:^|\n)순찰 키 ([0-9a-f]{64})\n근거 지문 ([0-9a-f]{64})(?=\n|$)"
 
+# 순찰 키는 세션과 무관하다. 재배정되거나 이전 세션이 사라져도 같은 테넌트의
+# 발송 기록을 찾도록 세션 조건 대신 순찰 메시지만 먼저 추려 정규식을 적용한다.
 _HISTORY = f"""
-WITH notices AS (
-    SELECT m.tenant_id, k.key[1] AS item_key, k.key[2] AS fingerprint,
-           m.created_at, m.created_at AS wake_at
+WITH messages AS MATERIALIZED (
+    SELECT m.tenant_id, m.created_at, m.content
       FROM chat_messages m
-     CROSS JOIN LATERAL regexp_matches(m.content, '{_EVIDENCE_MARKER}', 'g') AS k(key)
-     WHERE m.created_at >= $2::timestamptz - interval '2 days'
+     WHERE m.tenant_id = ANY($3::uuid[])
+       AND m.created_at >= $2::timestamptz - interval '2 days'
        AND m.role = 'user' AND m.intent IN ('system_trigger', 'auto_reaction')
-       AND m.content LIKE '%[멈춘 일] %' AND k.key[1] = ANY($1::text[])
-    UNION ALL
-    SELECT s.tenant_id, k.key[1], k.key[2], q.created_at,
+       AND m.content LIKE '%[멈춘 일] %' AND m.content LIKE '%순찰 키 %'
+), deferred AS MATERIALIZED (
+    SELECT s.tenant_id, q.created_at, q.system_message,
            CASE WHEN q.status IN ('pending', 'claimed') THEN $2::timestamptz
-                ELSE COALESCE(q.completed_at, q.created_at) END
+                ELSE COALESCE(q.completed_at, q.created_at) END AS wake_at
       FROM chat_deferred_reactions q
       JOIN chat_sessions s ON s.id = q.session_id
-     CROSS JOIN LATERAL regexp_matches(q.system_message, '{_EVIDENCE_MARKER}', 'g') AS k(key)
-     WHERE (COALESCE(q.completed_at, q.created_at) >= $2::timestamptz - interval '2 days'
+     WHERE s.tenant_id = ANY($3::uuid[])
+       AND (COALESCE(q.completed_at, q.created_at) >= $2::timestamptz - interval '2 days'
             OR q.status IN ('pending', 'claimed'))
-       AND q.system_message LIKE '[멈춘 일] %' AND k.key[1] = ANY($1::text[])
+       AND q.system_message LIKE '[멈춘 일] %' AND q.system_message LIKE '%순찰 키 %'
+), notices AS (
+    SELECT m.tenant_id, k.key[1] AS item_key, k.key[2] AS fingerprint,
+           m.created_at, m.created_at AS wake_at
+      FROM messages m
+     CROSS JOIN LATERAL regexp_matches(m.content, '{_EVIDENCE_MARKER}', 'g') AS k(key)
+     WHERE k.key[1] = ANY($1::text[])
+    UNION ALL
+    SELECT q.tenant_id, k.key[1], k.key[2], q.created_at, q.wake_at
+      FROM deferred q
+     CROSS JOIN LATERAL regexp_matches(q.system_message, '{_EVIDENCE_MARKER}', 'g') AS k(key)
+     WHERE k.key[1] = ANY($1::text[])
 )
 SELECT DISTINCT ON (tenant_id, item_key) tenant_id, item_key, fingerprint, created_at, wake_at
   FROM notices
@@ -394,6 +440,13 @@ SELECT n.position, COALESCE(direct.id, owner.id)::text AS session_id
 _RECENT_NUDGES = """
 SELECT DISTINCT session_id::text AS session_id FROM chat_todo_items
  WHERE (metadata->>'nudge_last_at')::timestamptz >= $1
+"""
+
+# 후보 판정에 실패할 때는 활성 P0/P1 또는 최근 재알림이 있는 세션만 보류한다.
+_NUDGE_RISK = """
+SELECT DISTINCT session_id::text AS session_id FROM chat_todo_items
+ WHERE (status IN ('pending', 'in_progress') AND metadata->>'priority' IN ('P0', 'P1'))
+    OR (metadata->>'nudge_last_at')::timestamptz >= $1
 """
 
 _DISABLED_RECIPIENTS = """
@@ -555,39 +608,58 @@ def _matches(row, now):
             return True
 
 
-async def _scan(conn, now, todo_settings):
-    enabled, sessions = todo_settings
+async def _scan(conn, now, todo_settings, *, stats=None):
+    stats = stats or _CycleStats()
+    enabled, sessions = todo_settings or (True, None)
     nudge_active = enabled and sessions != set()
-    if nudge_active:
-        await conn.execute("SELECT pg_advisory_xact_lock(hashtext('todo_nudge'))")
-        todo_locked = True
-    else:
-        todo_locked = await conn.fetchval(_LOCK, "todo_nudge")
+    try:
+        async with stats.query(conn, "todo_lock", timeout=_TODO_LOCK_SECONDS):
+            todo_locked = await conn.fetchval(_LOCK, "todo_nudge")
+    except Exception as exc:  # noqa: BLE001 - 잠금 실패는 TODO에만 적용한다.
+        logger.warning("stuck_work_patrol_todo_lock_failed", error_type=type(exc).__name__)
+        todo_locked = False
 
     nudge_sessions = set()
     if nudge_active:
+        # 잠금 경합 중에도 재알림 후보와 이미 커밋된 발송 세션은 제외한다.
+        cutoff = now - timedelta(seconds=todo_nudge._SEND_TIMEOUT)
         try:
-            other = await todo_nudge.fetch_candidates(conn, now=now, sessions=sessions)
-            nudge_sessions = {str(row["session_id"]) for row in todo_nudge.choose_targets(
-                other, limit=todo_nudge._MAX_PER_CYCLE,
-            )}
-            # 이미 커밋한 주기의 전송 태스크가 세마포어를 기다리는 경우도 제외한다.
-            recent = await conn.fetch(_RECENT_NUDGES, now - timedelta(seconds=todo_nudge._SEND_TIMEOUT))
-            nudge_sessions.update(row["session_id"] for row in recent
-                                  if sessions is None or row["session_id"] in sessions)
+            async with stats.query(conn, "nudge_sessions"):
+                other = await todo_nudge.fetch_candidates(conn, now=now, sessions=sessions)
+                nudge_sessions = {str(row["session_id"]) for row in todo_nudge.choose_targets(
+                    other, limit=todo_nudge._MAX_PER_CYCLE,
+                )}
+                # 이미 커밋한 주기의 전송 태스크가 세마포어를 기다리는 경우도 제외한다.
+                recent = await conn.fetch(_RECENT_NUDGES, cutoff)
         except Exception:
             logger.exception("stuck_work_patrol_todo_nudge_lookup_failed")
-            return [], set()
+            todo_locked = False
+            try:
+                async with stats.query(conn, "nudge_risk"):
+                    recent = await conn.fetch(_NUDGE_RISK, cutoff)
+            except Exception:
+                logger.exception("stuck_work_patrol_nudge_risk_failed")
+                if sessions is None:
+                    stats.skipped.update(_SCANS)
+                    return [], set()
+                recent = []
+                nudge_sessions.update(sessions)
+        nudge_sessions.update(row["session_id"] for row in recent
+                              if sessions is None or row["session_id"] in sessions)
 
+    scan_todos = todo_locked and todo_settings is not None
+    if not scan_todos:
+        stats.skipped.add("todos")
     candidates = []
     approval_card_ids = set()
     approval_deadline = asyncio.get_running_loop().time() + _OUTCOME_SECONDS
     for name, query in _SCANS.items():
-        if name == "todos" and not todo_locked:
+        if name == "todos" and not scan_todos:
             continue
         try:
             async with conn.transaction():
-                rows = await conn.fetch(query, now)
+                async with stats.stage(name, timeout=_QUERY_SECONDS):
+                    rows = await conn.fetch(query, now)
                 for record in rows:
                     row = dict(record)
                     if name == "approvals":
@@ -603,7 +675,7 @@ async def _scan(conn, now, todo_settings):
                                 remaining = approval_deadline - asyncio.get_running_loop().time()
                                 if remaining < _QUERY_SECONDS:
                                     raise TimeoutError("approval outcome deadline exceeded")
-                                async with conn.transaction(), asyncio.timeout(min(_QUERY_SECONDS, remaining)):
+                                async with stats.query(conn, "approval_outcomes"):
                                     todo = await conn.fetchrow(
                                         _APPROVED_CARD_TODO, UUID(row["session_id"]), card_id,
                                     )
@@ -621,6 +693,7 @@ async def _scan(conn, now, todo_settings):
                                         }:
                                             continue
                             except Exception as exc:
+                                stats.skipped.add("approval_outcomes")
                                 logger.warning("stuck_work_patrol_approval_outcome_lookup_failed",
                                                card_id=card_id, error=str(exc) or type(exc).__name__)
                                 continue
@@ -633,6 +706,7 @@ async def _scan(conn, now, todo_settings):
                     if _matches(row, now):
                         candidates.append(row)
         except Exception as exc:
+            stats.skipped.add(name)
             logger.exception("stuck_work_patrol_scan_failed", scan=name, error_type=type(exc).__name__,
                              error_message=str(exc), traceback=traceback.format_exc())
     if approval_card_ids:
@@ -651,16 +725,22 @@ def _cycle_limit():
         return _MAX_PER_CYCLE
 
 
-async def _prepare(conn, rows, now, *, limit, nudge_sessions):
+async def _prepare(conn, rows, now, *, limit, nudge_sessions, stats=None):
     if not rows or not limit:
         return [], 0
+    stats = stats or _CycleStats()
     sources = [{
         "tenant_id": str(row["tenant_id"]) if row["tenant_id"] is not None else None,
         "session_id": row["session_id"], "project": row["project"], "position": position,
     } for position, row in enumerate(rows)]
-    recipients = {row["position"]: row["session_id"] for row in await conn.fetch(
-        _RECIPIENTS, json.dumps(sources),
-    )}
+    try:
+        async with stats.query(conn, "recipients"):
+            recipients = {row["position"]: row["session_id"] for row in await conn.fetch(
+                _RECIPIENTS, json.dumps(sources),
+            )}
+    except Exception as exc:  # noqa: BLE001 - 수신자가 확정된 항목만 발송한다.
+        logger.warning("stuck_work_patrol_recipients_lookup_failed", error_type=type(exc).__name__)
+        return [], 0
     excluded = nudge_sessions | _send_tasks.keys()
     eligible = [(row, sid) for position, row in enumerate(rows)
                 if (sid := recipients.get(position)) is not None and sid not in excluded]
@@ -670,7 +750,7 @@ async def _prepare(conn, rows, now, *, limit, nudge_sessions):
     recipient_keys = {(row["tenant_id"], UUID(sid)) for row, sid in eligible}
     tenant_ids, session_ids = zip(*recipient_keys)
     try:
-        async with conn.transaction():
+        async with stats.query(conn, "settings"):
             settings = await conn.fetch(_DISABLED_RECIPIENTS, tenant_ids, session_ids)
     except Exception as exc:
         # 설정을 확인할 수 없으면 꺼둔 세션을 깨우지 않도록 주기 전체를 건너뛴다.
@@ -688,9 +768,17 @@ async def _prepare(conn, rows, now, *, limit, nudge_sessions):
         return [], len(skipped_disabled)
 
     keys = [_message_keys(row) for row, _ in enabled]
-    history = {(record["tenant_id"], record["item_key"]): record for record in await conn.fetch(
-        _HISTORY, [item_key for item_key, _ in keys], now,
-    )}
+    try:
+        async with stats.query(conn, "history"):
+            records = await conn.fetch(
+                _HISTORY, [item_key for item_key, _ in keys], now,
+                list({row["tenant_id"] for row, _ in enabled}),
+            )
+            history = {(record["tenant_id"], record["item_key"]): record for record in records}
+    except Exception as exc:  # noqa: BLE001 - 이력 확인 실패 시 모든 발송을 보류한다.
+        logger.warning("stuck_work_patrol_history_lookup_failed", error_type=type(exc).__name__,
+                       error=str(exc) or type(exc).__name__, elapsed_ms=stats.stage_ms["history"])
+        return [], len(skipped_disabled)
 
     bundles = {}
     selected = set()
@@ -707,13 +795,15 @@ async def _prepare(conn, rows, now, *, limit, nudge_sessions):
             safe_id = False
         if previous and safe_id:
             if deadline - asyncio.get_running_loop().time() < _QUERY_SECONDS:
+                stats.skipped.add("outcomes")
                 continue
             try:
-                async with conn.transaction(), asyncio.timeout(_QUERY_SECONDS):
+                async with stats.query(conn, "outcomes"):
                     result = await conn.fetch(_OUTCOME, row["tenant_id"], item_keys[0], UUID(session_id),
                                               row["project"], row["item_id"], now)
                 state, evidence = _outcome(result[0] if result else None)
             except Exception as exc:
+                stats.skipped.add("outcomes")
                 logger.warning("stuck_work_patrol_outcome_lookup_failed", item_key=item_keys[0],
                                error=str(exc) or type(exc).__name__)
                 continue
@@ -808,21 +898,28 @@ async def _send(notice, *, allowed_categories):
 
 
 async def run_stuck_work_patrol_cycle() -> int:
+    stats = _CycleStats()
     try:
         active_policies = {}
         async with asyncio.timeout(_CYCLE_SECONDS):
-            async with asyncio.timeout(_QUERY_SECONDS):
+            async with stats.stage("flag", timeout=_QUERY_SECONDS):
                 if not await get_flag(_FLAG, default=False):
                     return 0
-            async with asyncio.timeout(_QUERY_SECONDS):
-                todo_settings = await todo_nudge.resolve_settings()
+            try:
+                async with stats.stage("todo_settings", timeout=_QUERY_SECONDS):
+                    todo_settings = await todo_nudge.resolve_settings()
+            except Exception as exc:  # noqa: BLE001 - 재알림 설정을 모르면 전체 범위를 보호한다.
+                logger.warning("stuck_work_patrol_todo_settings_failed", error_type=type(exc).__name__)
+                # 설정을 모르면 전체 재알림 범위로 간주하고 TODO만 보류한다.
+                todo_settings = None
 
             async with get_pool().acquire() as conn, conn.transaction():
-                await conn.execute("SET LOCAL statement_timeout = '5s'")
-                if not await conn.fetchval(_LOCK, _FLAG):
-                    return 0
+                async with stats.stage("patrol_lock"):
+                    await conn.execute("SET LOCAL statement_timeout = '5s'")
+                    if not await conn.fetchval(_LOCK, _FLAG):
+                        return 0
                 now = datetime.now(UTC)
-                rows, nudge_sessions = await _scan(conn, now, todo_settings)
+                rows, nudge_sessions = await _scan(conn, now, todo_settings, stats=stats)
                 actionable, human_decisions = [], []
                 for row in rows:
                     if reason := _human_decision(row):
@@ -830,20 +927,22 @@ async def run_stuck_work_patrol_cycle() -> int:
                     else:
                         actionable.append(row)
                 notices, skipped_disabled = await _prepare(
-                    conn, actionable, now, limit=_cycle_limit(), nudge_sessions=nudge_sessions,
+                    conn, actionable, now, limit=_cycle_limit(), nudge_sessions=nudge_sessions, stats=stats,
                 )
                 if notices:
                     recipients = [(notice.tenant_id, UUID(notice.session_id)) for notice in notices]
                     try:
                         # 정책 조회 실패가 순찰 트랜잭션을 중단하지 않도록 한다.
-                        async with conn.transaction(), asyncio.timeout(_QUERY_SECONDS):
+                        async with stats.query(conn, "policies"):
                             active_policies = await session_auto_approve_policy.read_active_policies(conn, recipients)
                     except Exception as exc:
                         active_policies = {}
                         logger.warning("stuck_work_patrol_policy_lookup_failed", error=str(exc) or type(exc).__name__)
-                if human_decisions:
+                if human_decisions and "history" in stats.skipped:
+                    stats.skipped.add("human_report")
+                elif human_decisions:
                     try:
-                        async with conn.transaction(), asyncio.timeout(_QUERY_SECONDS):
+                        async with stats.query(conn, "human_report"):
                             await _report_human_decisions(conn, human_decisions, now)
                     except Exception as exc:  # noqa: BLE001 - reporting cannot block actionable notices
                         logger.warning("stuck_work_patrol_human_report_failed", error=str(exc) or type(exc).__name__)
@@ -859,9 +958,11 @@ async def run_stuck_work_patrol_cycle() -> int:
         sent = len(notices)
         logger.info("stuck_work_patrol_cycle", detected=len(rows), scheduled=sent, skipped_disabled=skipped_disabled,
                     act_mode=act_mode, report_mode=sent - act_mode,
-                    bundled_items=sum(len(notice.evidence) for notice in notices))
+                    bundled_items=sum(len(notice.evidence) for notice in notices),
+                    stage_ms=stats.stage_ms, skipped_stages=sorted(stats.skipped))
         return sent
     except Exception as exc:
         logger.exception("stuck_work_patrol_cycle_failed", error_type=type(exc).__name__,
-                         error_message=str(exc), traceback=traceback.format_exc())
+                         error_message=str(exc), traceback=traceback.format_exc(),
+                         stage_ms=stats.stage_ms, skipped_stages=sorted(stats.skipped))
         return 0
