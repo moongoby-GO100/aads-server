@@ -73,6 +73,11 @@ def _uncertain_write(text: str) -> bool:
     return bool(_INLINE_WRITE.search(text) or _UNCERTAIN_WRITE.search(text))
 
 
+def _opaque_code_writes(code: str, has_secret: bool, runtime_file: bool) -> bool:
+    references_runtime_file = runtime_file and bool(_RUNTIME_ENV_NAME.search(code))
+    return (has_secret or references_runtime_file) and _uncertain_write(code)
+
+
 def _skip_options(args: list[str], with_value: set[str]) -> list[str]:
     index = 0
     while index < len(args) and args[index].startswith("-"):
@@ -271,10 +276,10 @@ def _segment_writes(
         operands = _skip_options(args, {"-e", "--expression", "-f", "--file"})
         return any(map(target, operands if has_program else operands[1:]))
     if command in {"perl", "ruby"}:
-        inplace = any(re.fullmatch(r"-[pnl]*i(?:\.[\w.-]+)?", arg) for arg in args)
+        inplace = any(re.fullmatch(r"-[0-9pnlwai]*i(?:\.[\w.-]+)?", arg) for arg in args)
         if inplace and any(map(target, _skip_options(args, {"-e", "-f"}))):
             return True
-        return has_secret and _uncertain_write(" ".join(args))
+        return _opaque_code_writes(" ".join(args), has_secret, runtime_file)
     if command == "awk":
         program = _skip_options(args, {"-F", "-v"})
         return bool(program and re.search(r">\s*['\"]?[^\s;]+", program[0]) and is_secret_path(program[0]))
@@ -366,7 +371,7 @@ def _segment_writes(
         return True
     if command in {"eval", "source", "."} or command.startswith(("python", "perl", "ruby", "node")):
         code = " ".join(args)
-        return (has_secret or (runtime_file and bool(_RUNTIME_ENV_NAME.search(code)))) and _uncertain_write(code)
+        return _opaque_code_writes(code, has_secret, runtime_file)
     return False
 
 
@@ -434,12 +439,13 @@ def _shell_writes(
     if not has_secret and not runtime_file and "run_secret_op" not in text and "scripts/secret_ops/" not in text:
         return False
     words = []
-    # Exclude only unpiped, explicitly read-only segments from dynamic redirects.
+    # Exclude read-only segments only when their output cannot feed a later read.
     relevant = []
     segment = []
+    can_feed_read = any("|" in token for token in tokens) or bool(re.search(r"\b(?:while|read)\b", text))
     for token in tokens + [";"]:
         if token and all(char in _PUNCTUATION for char in token):
-            if not (segment and segment[0] in {".", "source", "stat"} and "|" not in token):
+            if can_feed_read or not (segment and segment[0] in {".", "source", "stat"} and "|" not in token):
                 relevant.extend(segment)
                 relevant.append(token)
             segment = []

@@ -501,6 +501,9 @@ def test_long_command_finishes_within_half_second():
     ("ls .env | while read f; do echo a > $f; done", True),
     ("find /x -name .env | while read f; do echo a >> $f; done", True),
     ("stat -c %n .env | while read f; do echo a > $f; done", True),
+    ("(stat -c %n .env) | while read f; do echo a > $f; done", True),
+    ("(stat -c %n .env; echo b) | while read f; do echo a > $f; done", True),
+    ("stat -c %n .env > /tmp/l; while read f; do echo a > $f; done < /tmp/l", True),
     ("printf -v P .env; echo a > $P", True),
     ("export P=.env; bash -c 'echo a > $P'", True),
     ("P=/x/.env bash -c 'echo a >> $P'", True),
@@ -510,8 +513,15 @@ def test_long_command_finishes_within_half_second():
     ("perl -i -e 'open(F,\">.env\")' x", True),
     ("perl -pi -e 's/a/b/' .env", True),
     ("perl -i.bak -pe 's/a/b/' .env", True),
+    ("perl -0pi -e 's/a/b/' .env", True),
+    ("perl -0777pi -e 's/a/b/' .env", True),
+    ("perl -wpi -e 's/a/b/' .env", True),
     ("perl -MFile::Basename -ne 'print' .env", False),
+    ("perl -0777 -ne 'print' .env", False),
     ("perl -ne 'print if /x/' .env", False),
+    ("AADS_RUNTIME_ENV_FILE=/x/.env perl -e 'open(F,\">$ENV{AADS_RUNTIME_ENV_FILE}\")'", True),
+    ("AADS_RUNTIME_ENV_FILE=/x/.env; perl -e 'open(F,\">$ENV{AADS_RUNTIME_ENV_FILE}\")'", True),
+    ("AADS_RUNTIME_ENV_FILE=/x/.env ruby -e 'File.write(ENV[\"AADS_RUNTIME_ENV_FILE\"],1)'", True),
     ("curl -so /x/.env http://a", True),
     ("curl -sLo .env http://a", True),
     ("wget -qO .env http://a", True),
@@ -526,6 +536,7 @@ def test_long_command_finishes_within_half_second():
     ("find /x -name .env -exec stat {} +", False),
     ("find /x -name .env -exec cp {} /tmp/a ;", False),
     ("bash -c 'stat .env; echo a > $P'", True),
+    ("stat .env > $OUT", False),
 ])
 def test_r2_secret_write_regressions(command, expected):
     assert gate.secret_write_required(TOOL, {"command": command}) is expected
