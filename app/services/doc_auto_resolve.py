@@ -560,6 +560,17 @@ async def create_card(conn: Any, tenant: str, project: str, head: Mapping, revis
             {'project': project, 'document_key': head.get('document_key')}, ensure_ascii=False))
         return {'card_id': None, 'created': False, 'decision': 'routed_to_auto'}
     cards = out.get('cards') or []
+    if cards and not cards[0].get('reused'):
+        # Bind only newly issued server cards. Proposal text alone is forgeable.
+        binding = {'project': project, 'document_key': head['document_key'],
+                   'revision_id': str(revision['id']), 'option': 'revise'}
+        await conn.execute(
+            """UPDATE agent_permission_requests
+                  SET approval_scope=jsonb_set(approval_scope, '{doc_auto_resolve}', $4::jsonb)
+                WHERE tenant_id=$1::uuid AND id=$2::uuid AND requested_by=$3
+                  AND decision='pending' AND gate_source='next_step' AND action_type='next_step'""",
+            tenant, cards[0]['id'], session_id, json.dumps(binding),
+        )
     return {'card_id': cards[0]['id'] if cards else None, 'created': bool(cards), 'decision': 'pending',
             'card_ids': [c['id'] for c in cards]}
 
@@ -712,7 +723,8 @@ async def maybe_auto_resolve(conn: Any, tenant: str, project: str, head_id: Any,
     return out
 
 
-async def on_card_approved(conn: Any, tenant: str, action_summary: str, *, now: Optional[datetime] = None) -> Optional[dict]:
+async def on_card_approved(conn: Any, tenant: str, action_summary: str, *, now: datetime | None = None,
+                           managed: bool = False) -> dict | None:
     """대표님이 카드를 승인했을 때(approvals_decide) 선택안을 feedback 으로 새 판본 작업에 제출한다. 거절·무응답은 호출되지 않는다.
 
     keep 은 아무것도 하지 않는다. 낡은 판본(최신이 아님)이면 제출하지 않는다. 같은 카드 재호출은 마커로 멱등.
@@ -728,7 +740,8 @@ async def on_card_approved(conn: Any, tenant: str, action_summary: str, *, now: 
     if head_id is None:
         return {'path': 'none', 'reasons': ['head_missing'], 'job_id': None, 'idempotent': False}
     body = '\n'.join(line for line in _s(action_summary).splitlines() if CARD_PREFIX not in line)
-    feedback = fix._clean('대표님이 고른 안: ' + body, fix.FEEDBACK_LIMIT)
+    prefix = '관리 세션이 대리 승인한 안: ' if managed else '대표님이 고른 안: '
+    feedback = fix._clean(prefix + body, fix.FEEDBACK_LIMIT)
     return await _submit_locked(conn, tenant, mark['project'], head_id, mark['revision_id'], 'card',
                                 feedback=feedback, option=mark['option'], now=now)
 

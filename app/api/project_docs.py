@@ -1374,7 +1374,9 @@ def _next_step_decision_prompt(rows: list[dict]) -> str:
     """Build one instruction for every approved card attached to a reply."""
     approved = [r for r in rows if r["decision"] == "approved" and r["active"]]
     skipped = [r for r in rows if r not in approved]
-    lines = ["[시스템] 대표님이 다음 단계 제안 묶음을 결정했습니다."]
+    managed = any(str(r.get("decided_by") or "").startswith("manager:") for r in rows)
+    lines = ["[시스템] 다음 단계 제안 묶음에 관리 세션의 대리 결정이 포함되어 있습니다."
+             if managed else "[시스템] 대표님이 다음 단계 제안 묶음을 결정했습니다."]
     if approved:
         lines.extend(["", "승인되어 실행할 항목:"])
         for i, row in enumerate(approved, 1):
@@ -1382,6 +1384,8 @@ def _next_step_decision_prompt(rows: list[dict]) -> str:
             # Retry scope must survive the approval-to-execution boundary intact.
             if not re.search(r"^REMEDIATION_PURPOSE: failed_link_retry[ \t\r]*$", summary, re.MULTILINE):
                 summary = summary[:1000]
+            if str(row.get("decided_by") or "").startswith("manager:"):
+                summary = "[관리 세션 대리 승인] " + summary
             lines.append(f"{i}. {summary}")
             if row.get("already_submitted_job_id"):
                 lines.append(f"(이미 제출됨: {row['already_submitted_job_id']})")
@@ -1416,6 +1420,7 @@ async def _notify_chat_of_approval_decision(
     vault_result: Optional[Dict[str, Any]] = None,
     recipe_result: Optional[Dict[str, Any]] = None,
     card_execution: Optional[Dict[str, Any]] = None,
+    managed: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """결정을 그 대화에 남기고, 남은 대기 건이 없으면 막힌 작업을 이어서 돌린다.
 
@@ -1436,6 +1441,8 @@ async def _notify_chat_of_approval_decision(
 
     approved = decision == "approved"
     head = "✅ 승인" if approved else "⛔ 거절"
+    if managed:
+        head = "✅ 관리 세션 대리 승인" if approved else "⛔ 관리 세션 대리 거절"
     is_owner_session = (tool or "") == _OWNER_SESSION_ACTION
     # 제안 카드는 도구 이름(`next_step`)을 보여 봐야 뜻이 없다.
     label = {
@@ -1485,6 +1492,8 @@ async def _notify_chat_of_approval_decision(
             "scheduled_job": "예약 작업 전체 기간 (카드에 명시된 주기·종료 조건)",
         }.get(scope, f"같은 대상 작업 (최대 {grant_executions}회)")
         validity = "" if scope == "scheduled_job" else f" · 유효 {hours}시간"
+        if managed:
+            validity = " · 최대 2시간, 정책·카드 만료 시 종료"
         next_step_note = "같은 응답의 승인 결정을 모아 실행 큐에 등록합니다."
         if card_execution:
             execution_status = card_execution["status"]
@@ -1494,6 +1503,8 @@ async def _notify_chat_of_approval_decision(
                 next_step_note = evidence_reason(card_execution)
             elif execution_status == "failed":
                 next_step_note = f"승인 카드 실행 실패 · {card_execution['reason']}"
+            elif execution_status == "document_submitted":
+                next_step_note = f"새 판본 작업을 제출했습니다. 작업 ID {card_execution['job_id']}"
             else:
                 next_step_note = "승인을 기록했습니다. 직접 실행 처리를 기다립니다."
         note = (
@@ -1537,7 +1548,7 @@ async def _notify_chat_of_approval_decision(
                         FROM agent_permission_requests WHERE id = $2::uuid
                     )
                     SELECT r.id::text AS id, r.action_summary, r.decision, r.decided_at,
-                           r.approval_scope,
+                           r.approval_scope, r.decided_by,
                            r.expires_at > NOW() AS active,
                            r.source_message_id::text AS source_message_id
                     FROM agent_permission_requests r, anchor a
@@ -1637,15 +1648,18 @@ async def _notify_chat_of_approval_decision(
                     "역할 프롬프트가 없다면 무엇을 하는 담당인지 정리해 올리세요."
                 )
         elif approved:
+            actor = "관리 세션이 대리" if managed else "대표님이"
             prompt = (
-                f"[시스템] 대표님이 승인했습니다 — 도구 `{tool}`, 범위 {scope}, "
-                f"유효 {hours}시간.\n요청 내용: {(summary or '')[:500]}\n\n"
+                f"[시스템] {actor} 승인했습니다 — 도구 `{tool}`, 범위 {scope}, "
+                f"{'정책·카드 만료까지 최대 2시간' if managed else f'유효 {hours}시간'}.\n"
+                f"요청 내용: {(summary or '')[:500]}\n\n"
                 "보호 게이트에 막혀 중단됐던 그 작업을 지금 이어서 수행하고 결과를 보고하세요. "
                 "승인 범위를 벗어나는 변경은 하지 마세요."
             )
         else:
+            actor = "관리 세션이 대리" if managed else "대표님이"
             prompt = (
-                f"[시스템] 대표님이 거절했습니다 — 도구 `{tool}`.\n"
+                f"[시스템] {actor} 거절했습니다 — 도구 `{tool}`.\n"
                 f"요청 내용: {(summary or '')[:500]}\n\n"
                 "이 작업은 진행하지 말고, 대신 가능한 대안과 남은 영향만 간단히 보고하세요."
             )
@@ -2128,43 +2142,10 @@ async def approvals_decide(
                 request_id[:8], type(exc).__name__,
             )
 
-    # 정본 문서 결정 카드(doc_auto_resolve): 승인되면 서버가 고른 안을 새 판본 작업으로 제출한다. 거절·무응답은 아무 일도 하지 않는다.
-    # 실패해도 결정은 되돌리지 않는다.
-    if decision == "approved" and row["action_type"] == "next_step" and "DOC_AUTO_RESOLVE_CARD:" in (row["action_summary"] or ""):
-        try:
-            from app.services import doc_auto_resolve
-
-            async with get_pool().acquire() as _conn:
-                await doc_auto_resolve.on_card_approved(_conn, str(row["tenant_id"] or ""), row["action_summary"])
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("doc_auto_resolve_card_submit_failed request=%s error=%s", request_id[:8], str(exc)[:200])
-
-    execution_kwargs = {}
-    if decision == "approved" and row["action_type"] == "next_step" and row["gate_source"] == "next_step":
-        card_state = json.loads(row["scope_json"] or "{}").get("approval_execution") or {}
-        if card_state.get("direct_allowed"):
-            from app.services.approval_card_execution import execute_approved_card
-
-            try:
-                execution_kwargs["card_execution"] = await execute_approved_card(request_id, _tenant_id(context))
-            except Exception as exc:
-                logger.warning("approval_card_dispatch_deferred", request_id=request_id, error_type=type(exc).__name__)
-                execution_kwargs["card_execution"] = {"status": "pending"}
-
-    # 결정은 대화로 돌아간다 — 누른 결과가 화면에 보이고, 막힌 작업이 이어진다.
-    reaction_dispatch = await _notify_chat_of_approval_decision(
-        session_id=row["requested_by"],
-        request_id=request_id,
-        tool=row["action_type"],
-        summary=row["action_summary"],
-        decision=decision,
-        scope=effective_scope,
-        grant_executions=grant_executions,
-        hours=hours,
-        owner_scope=owner_scope,
-        owner_result=owner_result,
-        vault_result=vault_result,
-        **execution_kwargs,
+    reaction_dispatch = await finish_card_decision(
+        row, tenant_id=_tenant_id(context), effective_scope=effective_scope,
+        grant_executions=grant_executions, hours=hours, owner_scope=owner_scope,
+        owner_result=owner_result, vault_result=vault_result,
     )
     # 예약 승인은 명령·주기에 묶인 전체 기간 범위다. 일반 호출의 시간/횟수
     # 상한을 예약 승인 응답에 표시하지 않는다.
@@ -2184,6 +2165,74 @@ async def approvals_decide(
     if vault_result is not None:
         resp["vault_save"] = vault_result
     return resp
+
+
+async def finish_card_decision(
+    row, *, tenant_id, effective_scope, grant_executions, hours,
+    owner_scope=None, owner_result=None, vault_result=None, manager_conn=None,
+):
+    """Run the shared effects once, after the pending-to-decided transaction commits."""
+    from app.core.db_pool import get_pool
+
+    request_id, decision = row["id"], row["decision"]
+    managed = manager_conn is not None
+    execution_kwargs = {}
+    # 정본 문서 결정 카드(doc_auto_resolve): 승인되면 서버가 고른 안을 새 판본 작업으로 제출한다. 거절·무응답은 아무 일도 하지 않는다.
+    # 실패해도 결정은 되돌리지 않는다.
+    if decision == "approved" and row["action_type"] == "next_step" and "DOC_AUTO_RESOLVE_CARD:" in (row["action_summary"] or ""):
+        try:
+            from app.services import doc_auto_resolve
+
+            if managed:
+                from app.services.approval_card_manager import manager_authority
+
+                async with manager_conn.transaction():
+                    await manager_authority(
+                        manager_conn, tenant_id, json.loads(row["scope_json"])["manager_session_id"],
+                        policy_id=row["decided_by"].removeprefix("manager:"), lock=True,
+                    )
+                    outcome = await doc_auto_resolve.on_card_approved(
+                        manager_conn, tenant_id, row["action_summary"], managed=True,
+                    )
+                if outcome and outcome.get("job_id"):
+                    execution_kwargs["card_execution"] = {"status": "document_submitted", "job_id": outcome["job_id"]}
+                else:
+                    execution_kwargs["card_execution"] = {"status": "failed", "reason": "새 판본 작업 미제출"}
+            else:
+                async with get_pool().acquire() as _conn:
+                    await doc_auto_resolve.on_card_approved(_conn, str(row["tenant_id"] or ""), row["action_summary"])
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("doc_auto_resolve_card_submit_failed request=%s error=%s", request_id[:8], str(exc)[:200])
+            if managed:
+                execution_kwargs["card_execution"] = {"status": "failed", "reason": "새 판본 작업 미제출"}
+
+    if decision == "approved" and row["action_type"] == "next_step" and row["gate_source"] == "next_step":
+        card_state = json.loads(row["scope_json"] or "{}").get("approval_execution") or {}
+        if card_state.get("direct_allowed"):
+            from app.services.approval_card_execution import execute_approved_card
+
+            try:
+                execution_kwargs["card_execution"] = await execute_approved_card(request_id, tenant_id)
+            except Exception as exc:
+                logger.warning("approval_card_dispatch_deferred", request_id=request_id, error_type=type(exc).__name__)
+                execution_kwargs["card_execution"] = {"status": "pending"}
+
+    # 결정은 대화로 돌아간다 — 누른 결과가 화면에 보이고, 막힌 작업이 이어진다.
+    return await _notify_chat_of_approval_decision(
+        session_id=row["requested_by"],
+        request_id=request_id,
+        tool=row["action_type"],
+        summary=row["action_summary"],
+        decision=decision,
+        scope=effective_scope,
+        grant_executions=grant_executions,
+        hours=hours,
+        owner_scope=owner_scope,
+        owner_result=owner_result,
+        vault_result=vault_result,
+        managed=managed,
+        **execution_kwargs,
+    )
 
 
 @router.post("/approvals/decide-bulk")

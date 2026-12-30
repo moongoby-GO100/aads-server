@@ -1467,3 +1467,46 @@ def test_renew_rejects_agent(monkeypatch):
     response = client.request('POST', f'/api/v1/chat/sessions/{SESSION}/auto-approve-policy/renew')
     assert response.status_code == 403
     assert db.db.execute('SELECT count(*) FROM chat_messages').fetchone()[0] == 0
+
+
+def test_manager_decide_is_explicit_human_only_and_bounded(monkeypatch):
+    db = DB()
+    human = {'auth_type': 'human_session', 'user_id': 'ceo', 'is_admin': True}
+    client = api_client(monkeypatch, db, human)
+    url = f'/api/v1/chat/sessions/{SESSION}/auto-approve-policy'
+    assert not client.get(url).json()['manager_decide']
+    assert not client.put(url, json={'allow_any': True, 'allow_all': True}).json()['manager_decide']
+    payload = {'allowed_opt_in': ['manager_decide']}
+    for key in ('hours', 'max_count'):
+        assert client.put(url, json={**payload, key: None}).status_code == 422
+    saved = client.put(url, json=payload).json()
+    assert saved['manager_decide'] and client.get(url).json()['manager_decide']
+    assert saved['allowed_opt_in'] == ['manager_decide']
+    assert policy.MANAGER_DECIDE_MARKER in json.loads(db.grant_state(saved['id'])['excluded_categories'])
+    assert policy.MANAGER_DECIDE_MARKER not in saved['excluded_categories']
+    agent = api_client(monkeypatch, db, {'auth_type': 'agent', 'user_id': 'agent:1', 'is_admin': True})
+    assert agent.put(url, json={}).status_code == 403
+    assert agent.delete(url).status_code == 403
+    assert client.get(url).json()['manager_decide']
+    assert not client.delete(url).json()['manager_decide']
+    assert client.request('POST', url + '/renew').json()['policy']['manager_decide']
+    assert not client.put(url, json={}).json()['manager_decide']
+    assert agent.put(url, json=payload).status_code == 403
+
+
+def test_last_manager_reservation_protects_direct_execution_until_finished():
+    db = DB()
+    grant = db.grant(used=20, excluded=[policy.MANAGER_DECIDE_MARKER])
+    card = db.card(session=OTHER_SESSION, action='next_step', gate='next_step', scope={
+        'manager_session_id': SESSION,
+        'approval_execution': {'status': 'pending', 'direct_allowed': True},
+    })
+    db.db.execute("UPDATE agent_permission_requests SET decision='approved', decided_by=? WHERE id=?",
+                  ('manager:' + grant, card))
+    run(policy.sweep_spent_policies(db))
+    assert db.grant_state(grant)['enabled']
+    assert not run(policy.read_policy(db, TENANT, SESSION))['manager_decide']
+    db.db.execute("UPDATE agent_permission_requests SET approval_scope=json_set("
+                  "approval_scope, '$.approval_execution.status', 'done') WHERE id=?", (card,))
+    run(policy.sweep_spent_policies(db))
+    assert not db.grant_state(grant)['enabled']

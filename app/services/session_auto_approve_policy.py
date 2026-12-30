@@ -17,6 +17,7 @@ OPT_IN_CATEGORIES = ("runner_push_only", "doc_draft", GOAL_WORK_CATEGORY, GOAL_S
 OPT_IN_MARKER = "opt_in:v1"
 OPT_IN_V2_MARKER = "opt_in:v2"
 _ALLOW_ANY_MARKER = "opt_in:any"
+MANAGER_DECIDE_MARKER = "opt_in:manager_decide"
 _MANUAL_MARKER_PREFIX = "opt_in:manual:"
 _ALWAYS_MANUAL_CATEGORIES = {
     "critical_risk": "최고위험 작업",
@@ -316,21 +317,27 @@ def _renew_payload(row):
     return {
         "enabled": True, "hours": hours, "max_count": row["max_count"],
         "excluded_categories": [x for x in exclusions if x in SELECTABLE_CATEGORIES or x == "read_only"],
-        "allowed_opt_in": allowed, "allow_all": len(allowed) == len(SELECTABLE_CATEGORIES),
+        "allowed_opt_in": allowed + (["manager_decide"] if MANAGER_DECIDE_MARKER in exclusions else []),
+        "allow_all": len(allowed) == len(SELECTABLE_CATEGORIES),
         "allow_any": _ALLOW_ANY_MARKER in exclusions,
         "allowed_always_manual": _allowed_always_manual(exclusions),
     }
 
 
+_PENDING_POLICY_EXECUTION = """(
+    (a.decided_by = 'policy:' || p.id::text AND a.requested_by = p.session_id::text)
+    OR (a.decided_by = 'manager:' || p.id::text AND a.approval_scope->>'manager_session_id' = p.session_id::text)
+)"""
+
+
 async def sweep_spent_policies(conn, *, limit=50):
     """Find a bounded batch; disable_spent remains the transition authority."""
     rows = await conn.fetch(
-        """SELECT p.tenant_id, p.session_id FROM session_auto_approve_policies p
+        f"""SELECT p.tenant_id, p.session_id FROM session_auto_approve_policies p
            WHERE p.enabled AND ((p.expires_at IS NOT NULL AND p.expires_at <= now())
              OR (p.max_count IS NOT NULL AND p.used_count >= p.max_count AND NOT EXISTS (
                  SELECT 1 FROM agent_permission_requests a
-                 WHERE a.tenant_id = p.tenant_id AND a.requested_by = p.session_id::text
-                   AND a.decided_by = 'policy:' || p.id::text AND a.decision = 'approved'
+                 WHERE a.tenant_id = p.tenant_id AND {_PENDING_POLICY_EXECUTION} AND a.decision = 'approved'
                    AND a.expires_at > now()
                    AND a.approval_scope->'approval_execution'->>'direct_allowed' = 'true'
                    AND a.approval_scope->'approval_execution'->>'status' IN ('pending', 'claimed', 'retry')
@@ -346,7 +353,7 @@ async def disable_spent(conn, tenant_id, session_id):
     # an approval transaction. Only the writer that changes enabled gets a row.
     async with conn.transaction():
         row = await conn.fetchrow(
-        """UPDATE session_auto_approve_policies AS p
+        f"""UPDATE session_auto_approve_policies AS p
            SET enabled=false, disabled_at=now(),
                disabled_reason=CASE WHEN expires_at IS NOT NULL AND expires_at <= now()
                                     THEN 'expired' ELSE 'count_exhausted' END
@@ -354,8 +361,7 @@ async def disable_spent(conn, tenant_id, session_id):
              AND ((expires_at IS NOT NULL AND expires_at <= now())
                   OR (max_count IS NOT NULL AND used_count >= max_count AND NOT EXISTS (
                       SELECT 1 FROM agent_permission_requests a
-                      WHERE a.tenant_id = p.tenant_id AND a.requested_by = p.session_id::text
-                        AND a.decided_by = 'policy:' || p.id::text AND a.decision = 'approved'
+                      WHERE a.tenant_id = p.tenant_id AND {_PENDING_POLICY_EXECUTION} AND a.decision = 'approved'
                         AND a.expires_at > now()
                         AND a.approval_scope->'approval_execution'->>'direct_allowed' = 'true'
                         AND a.approval_scope->'approval_execution'->>'status' IN ('pending', 'claimed', 'retry')
@@ -810,6 +816,10 @@ def _allowed_always_manual(exclusions):
 
 
 def _validate_policy_limits(exclusions, *, hours, max_count):
+    if MANAGER_DECIDE_MARKER in exclusions and (not hours or not max_count or hours < 0 or max_count < 0):
+        from fastapi import HTTPException
+
+        raise HTTPException(422, "Manager decisions require positive time and count limits")
     if hours is not None and max_count is not None:
         return
     if (
@@ -852,6 +862,7 @@ async def read_policy(conn, tenant_id, session_id):
     exclusions = result.get("excluded_categories", DEFAULT_EXCLUSIONS)
     allowed = _selectable_allowed_categories(exclusions)
     enabled, remaining, seconds = _policy_status(row, datetime.now(timezone.utc))
+    manager_decide = bool(enabled and remaining and seconds and MANAGER_DECIDE_MARKER in exclusions)
     result.update(
         policy_id=str(row["id"]) if row else None,
         enabled=enabled,
@@ -860,10 +871,12 @@ async def read_policy(conn, tenant_id, session_id):
         remaining_count=remaining, remaining_seconds=seconds,
         excluded_categories=[category for category in exclusions
                              if category not in (OPT_IN_MARKER, OPT_IN_V2_MARKER, _GOAL_WORK_OPT_IN_MARKER,
-                                                 _GOAL_STATE_OPT_IN_MARKER, _ALLOW_ANY_MARKER)
+                                                 _GOAL_STATE_OPT_IN_MARKER, _ALLOW_ANY_MARKER, MANAGER_DECIDE_MARKER)
                              and not (isinstance(category, str) and category.startswith(_MANUAL_MARKER_PREFIX))],
+        manager_decide=manager_decide,
         available_opt_in_categories=list(OPT_IN_CATEGORIES),
-        allowed_opt_in=[category for category in OPT_IN_CATEGORIES if category in allowed],
+        allowed_opt_in=[category for category in OPT_IN_CATEGORIES if category in allowed]
+                       + (["manager_decide"] if manager_decide else []),
         selectable_categories=[{"key": key, "label": label, "risk": risk}
                                for key, (label, risk) in SELECTABLE_CATEGORIES.items()],
         allowed_categories=allowed,
@@ -914,6 +927,10 @@ async def put_policy(conn, tenant_id, session_id, user_id, *, enabled, hours, ma
     # The unique session row + per-(tenant,session) advisory lock serialize renewal against count reservations.
     selectable = set(SELECTABLE_CATEGORIES)
     exclusions = set(excluded_categories)
+    exclusions.discard(MANAGER_DECIDE_MARKER)
+    if "manager_decide" in allowed_opt_in:
+        exclusions.add(MANAGER_DECIDE_MARKER)
+        _validate_policy_limits(exclusions, hours=hours, max_count=max_count)
     if allow_all:
         exclusions.difference_update(selectable)
     else:
@@ -981,9 +998,15 @@ async def apply_policy_to_pending(conn, tenant_id, session_id, grant):
     return await read_policy(conn, tenant_id, session_id)
 
 
-async def delete_policy(conn, tenant_id, session_id):
+async def delete_policy(conn, tenant_id, session_id, *, user=None):
     async with conn.transaction():
         await _lock_session_policy_key(conn, tenant_id, session_id)
+        existing = await conn.fetchrow(
+            """SELECT excluded_categories FROM session_auto_approve_policies
+               WHERE tenant_id=$1::uuid AND session_id=$2::uuid FOR UPDATE""", tenant_id, session_id,
+        )
+        if existing and MANAGER_DECIDE_MARKER in (existing["excluded_categories"] or ()):
+            require_human_owner(user or {})
         await conn.execute(
             """UPDATE session_auto_approve_policies
                SET id=gen_random_uuid(), enabled=false, disabled_at=now(), disabled_reason='manual'

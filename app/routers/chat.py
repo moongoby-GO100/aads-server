@@ -1176,7 +1176,7 @@ class SessionAutoApprovePolicyIn(BaseModel):
     ]] = Field(default_factory=list)
     allowed_opt_in: List[Literal[
         "production_deploy", "db_write", "live_trading", "cost_over_5", "external_send",
-        "runner_push_only", "doc_draft", "goal_work_registration", "goal_state_verified",
+        "runner_push_only", "doc_draft", "goal_work_registration", "goal_state_verified", "manager_decide",
     ]] = Field(default_factory=list)
     allow_all: bool = False
     allow_any: bool = False
@@ -1287,7 +1287,7 @@ async def delete_session_auto_approve_policy(
 
     await _auto_approve_session(session_id, context)
     async with get_pool().acquire() as conn:
-        return await delete_policy(conn, _tenant_id(context), session_id)
+        return await delete_policy(conn, _tenant_id(context), session_id, user=context["user"])
 
 
 @router.get("/chat/auto-approve-policies", tags=["chat-session"])

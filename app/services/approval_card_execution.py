@@ -138,6 +138,7 @@ class DirectExecution:
     tool: str
     lease_token: str
     context: dict | None = None
+    manager_session_id: str | None = None
 
 
 current_direct_execution: ContextVar[DirectExecution | None] = ContextVar(
@@ -147,9 +148,16 @@ current_direct_execution: ContextVar[DirectExecution | None] = ContextVar(
 
 async def _execution_context(conn, card: DirectExecution, *, lock: bool = False) -> dict:
     """Reconstruct the approver from the live tenant membership and user rows."""
-    from app.auth import ADMIN_EMAIL, TenantRole, _is_internal_tenant_principal, tenant_role_allows
-    from app.services.work_recipe.registration import is_human_principal
+    if card.decided_by.startswith("manager:"):
+        from app.services.approval_card_manager import manager_authority
 
+        # The last reservation may have spent the entire budget. Check the
+        # exact grant that funded it, including at the effect/receipt lock.
+        _, context = await manager_authority(
+            conn, card.tenant_id, card.manager_session_id, lock=lock,
+            policy_id=card.decided_by.removeprefix("manager:"),
+        )
+        return context
     policy_approval = card.decided_by.startswith("policy:")
     user_id = card.decided_by
     if policy_approval:
@@ -164,6 +172,13 @@ async def _execution_context(conn, card: DirectExecution, *, lock: bool = False)
         if not user_id:
             raise HTTPException(403, "approval_card_policy_disabled_or_expired")
 
+    return await approver_context(conn, card.tenant_id, user_id, policy_approval=policy_approval, lock=lock)
+
+
+async def approver_context(conn, tenant_id, user_id, *, policy_approval, lock):
+    from app.auth import ADMIN_EMAIL, TenantRole, _is_internal_tenant_principal, tenant_role_allows
+    from app.services.work_recipe.registration import is_human_principal
+
     row = await conn.fetchrow(
         """
         SELECT u.email, u.role AS user_role, m.id::text AS membership_id,
@@ -176,7 +191,7 @@ async def _execution_context(conn, card: DirectExecution, *, lock: bool = False)
           AND COALESCE(u.status, 'active') = 'active' AND u.deleted_at IS NULL
           AND t.status = 'active' AND t.deleted_at IS NULL
         """ + (" FOR SHARE OF m, u, t" if lock else ""),
-        card.tenant_id, user_id,
+        tenant_id, user_id,
     )
     denied = HTTPException(403, "approval_card_permission_changed")
     if not row:
@@ -188,7 +203,7 @@ async def _execution_context(conn, card: DirectExecution, *, lock: bool = False)
     is_admin = bool(ADMIN_EMAIL and str(email).strip().lower() == ADMIN_EMAIL.strip().lower())
     internal_principal = _is_internal_tenant_principal(email, user_role)
     context = {
-        "tenant": {"id": card.tenant_id, "kind": tenant_kind},
+        "tenant": {"id": tenant_id, "kind": tenant_kind},
         "user": {"user_id": user_id, "email": email, "user_role": user_role,
                  "is_admin": is_admin, "is_internal_admin": internal_principal},
         "membership": {"id": row["membership_id"], "role": membership_role, "user_id": user_id},
@@ -211,6 +226,9 @@ async def lock_direct_execution(conn, card: DirectExecution, *, binding: dict | 
     if binding is not None:
         match = "AND approval_scope->'exec_input' @> $7::jsonb"
         args += (json.dumps(binding),)
+    if card.decided_by.startswith("manager:"):
+        args += (card.manager_session_id,)
+        match += f" AND approval_scope->>'manager_session_id' = ${len(args)} AND approval_scope->>'scope' = 'single'"
     if not await conn.fetchval(
         f"""
         SELECT 1 FROM agent_permission_requests
@@ -434,7 +452,8 @@ async def execute_approved_card(card_id: str, tenant_id: str) -> dict:
     row = dict(claim)
     scope = json.loads(row["scope_json"])
     tool, inputs = scope.get("exec_tool"), scope.get("exec_input")
-    card = DirectExecution(card_id, tenant_id, row["requested_by"], row["decided_by"] or "", tool, token)
+    card = DirectExecution(card_id, tenant_id, row["requested_by"], row["decided_by"] or "", tool, token,
+                           manager_session_id=scope.get("manager_session_id"))
     execution = scope["approval_execution"]
     receipt = scope.get("approval_receipt")
     attempts = execution.get("attempt_count", 0)
@@ -468,7 +487,7 @@ async def execute_approved_card(card_id: str, tenant_id: str) -> dict:
                     runner_meta = scope.get("runner_approval")
                     if isinstance(runner_meta, dict) and runner_meta.get("job_id") not in (None, inputs.get("job_id")):
                         raise ToolResultError("approval_card_job_scope_changed", permanent=True)
-                    if card.decided_by.startswith("policy:") or (
+                    if card.decided_by.startswith(("policy:", "manager:")) or (
                         isinstance(runner_meta, dict) and runner_meta.get("auto_continue") is True
                     ):
                         from app.services.runner_approval_continuation import (
