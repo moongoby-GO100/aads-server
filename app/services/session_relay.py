@@ -918,7 +918,7 @@ async def ask(origin_session_id: str, target: str, question: str,
         #
         # 끼어들지 않는다는 원래 판단은 그대로 지킨다(진행 중 응답이 깨진다).
         # 지금 보내지 않을 뿐, 끝나면 보낸다.
-        if pair_busy or target_busy or paused_reason:
+        if pair_busy or target_busy or paused_reason or os.getenv("AADS_MCP_BRIDGE") == "1":
             queued_id = str(uuid.uuid4())
             has_context = await conn.fetchval(
                 "SELECT EXISTS (SELECT 1 FROM pg_attribute "
@@ -951,6 +951,12 @@ async def ask(origin_session_id: str, target: str, question: str,
                 return {
                     **queued, "reason": "goal_paused", "paused_reason": paused_reason,
                     "message": f"목표 {goal_id}의 일시 정지로 대기열에 넣었습니다. 정지 사유는 {paused_reason}입니다.",
+                }
+            if not pair_busy and not target_busy:
+                return {
+                    **queued, "reason": "server_dispatch",
+                    "message": f"{tgt.get('role_key') or tgt['title']} 에게 보낼 질문을 서버 대기열에 넣었습니다. "
+                               "서버가 곧 전달하고 답을 이 대화에 전합니다.",
                 }
             return {
                 **queued, "reason": "pair_in_flight" if pair_busy else "target_busy",
