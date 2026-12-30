@@ -250,10 +250,13 @@ SELECT 'todo' AS kind, t.id::text AS item_id, s.tenant_id, s.id::text AS session
 """
 
 _APPROVED_CARD_TODO = """
-SELECT id, session_id, status, metadata
-  FROM chat_todo_items
- WHERE session_id = $1::uuid AND source = 'approved_card' AND metadata->>'card_id' = $2
- ORDER BY id DESC LIMIT 1
+SELECT DISTINCT ON (t.session_id, t.metadata->>'card_id')
+       t.id, t.session_id, t.status, t.metadata
+  FROM chat_todo_items t
+  JOIN unnest($1::uuid[], $2::text[]) AS cards(session_id, card_id)
+    ON t.session_id = cards.session_id AND t.metadata->>'card_id' = cards.card_id
+ WHERE t.source = 'approved_card'
+ ORDER BY t.session_id, t.metadata->>'card_id', t.id DESC
 """
 
 _DEPLOYS = """
@@ -666,7 +669,6 @@ async def _scan(conn, now, todo_settings, *, stats=None):
         stats.skipped.add("todos")
     candidates = []
     approval_card_ids = set()
-    approval_deadline = asyncio.get_running_loop().time() + _OUTCOME_SECONDS
     for name, query in _SCANS.items():
         if name == "todos" and not scan_todos:
             continue
@@ -674,6 +676,31 @@ async def _scan(conn, now, todo_settings, *, stats=None):
             async with conn.transaction():
                 async with stats.stage(name, timeout=_QUERY_SECONDS):
                     rows = await conn.fetch(query, now)
+                approval_todos = {}
+                approval_batch_failed = False
+                approval_budget_held = 0
+                if name == "approvals":
+                    approval_deadline = asyncio.get_running_loop().time() + _OUTCOME_SECONDS
+                    targets = [row for row in rows if _approval_kind(row, now) is not None
+                               and row.get("evidence_status") == "approved" and not row.get("executed")
+                               and not row.get("replacement_id") and row.get("session_id")]
+                    if targets:
+                        try:
+                            async with stats.query(conn, "approval_outcomes"):
+                                todos = await conn.fetch(
+                                    _APPROVED_CARD_TODO,
+                                    [UUID(str(row["session_id"])) for row in targets],
+                                    [row["item_id"] for row in targets],
+                                )
+                            approval_todos = {
+                                (UUID(str(todo["session_id"])), _normalize_metadata(todo["metadata"]).get("card_id")): todo
+                                for todo in todos
+                            }
+                        except Exception as exc:  # noqa: BLE001 - 확인 실패 시 모든 대상 카드를 보류한다.
+                            approval_batch_failed = True
+                            stats.skipped.add("approval_outcomes")
+                            logger.warning("stuck_work_patrol_approval_outcome_lookup_failed",
+                                           error=str(exc) or type(exc).__name__)
                 for record in rows:
                     row = dict(record)
                     if name == "approvals":
@@ -685,32 +712,35 @@ async def _scan(conn, now, todo_settings, *, stats=None):
                         if (row.get("evidence_status") == "approved" and not row.get("executed")
                                 and not row.get("replacement_id") and row.get("session_id")):
                             card_id = row["item_id"]
-                            try:
-                                remaining = approval_deadline - asyncio.get_running_loop().time()
-                                if remaining < _QUERY_SECONDS:
-                                    raise TimeoutError("approval outcome deadline exceeded")
-                                async with stats.query(conn, "approval_outcomes"):
-                                    todo = await conn.fetchrow(
-                                        _APPROVED_CARD_TODO, UUID(row["session_id"]), card_id,
-                                    )
-                                    if todo and str(todo["status"]).lower() in {
-                                        "completed", "skipped", "failed",
-                                    }:
-                                        continue
-                                    if todo:
+                            if approval_batch_failed:
+                                continue
+                            todo = approval_todos.get((UUID(str(row["session_id"])), card_id))
+                            if todo and str(todo["status"]).lower() in {"completed", "skipped", "failed"}:
+                                continue
+                            if todo:
+                                now_tick = asyncio.get_running_loop().time()
+                                cycle_remaining = (float("inf") if stats.deadline is None
+                                                   else stats.deadline - now_tick)
+                                if (approval_deadline - now_tick < _QUERY_SECONDS
+                                        or cycle_remaining < 2 * _QUERY_SECONDS + _OUTCOME_SECONDS):
+                                    stats.skipped.add("approval_outcomes")
+                                    approval_budget_held += 1
+                                    continue
+                                try:
+                                    async with stats.query(conn, "approval_outcomes"):
                                         metadata = copy.deepcopy(_normalize_metadata(todo["metadata"]))
                                         outcome = await runner_todo_sync._handoff_outcome(
                                             conn, todo, metadata, now,
                                         )
-                                        if outcome and outcome[0] in {
-                                            "completed", "skipped", "in_progress", "failed",
-                                        }:
-                                            continue
-                            except Exception as exc:
-                                stats.skipped.add("approval_outcomes")
-                                logger.warning("stuck_work_patrol_approval_outcome_lookup_failed",
-                                               card_id=card_id, error=str(exc) or type(exc).__name__)
-                                continue
+                                    if outcome and outcome[0] in {
+                                        "completed", "skipped", "in_progress", "failed",
+                                    }:
+                                        continue
+                                except Exception as exc:  # noqa: BLE001 - 해당 카드만 보류한다.
+                                    stats.skipped.add("approval_outcomes")
+                                    logger.warning("stuck_work_patrol_approval_outcome_lookup_failed",
+                                                   card_id=card_id, error=str(exc) or type(exc).__name__)
+                                    continue
                     if row["session_id"] in nudge_sessions and not _human_decision(row):
                         continue
                     if name == "runner_jobs":
@@ -719,6 +749,9 @@ async def _scan(conn, now, todo_settings, *, stats=None):
                             row["has_followup"], row["failed_followup_id"] = _runner_followups(row)
                     if _matches(row, now):
                         candidates.append(row)
+                if approval_budget_held:
+                    logger.warning("stuck_work_patrol_approval_outcome_budget_exhausted",
+                                   count=approval_budget_held)
         except Exception as exc:
             stats.skipped.add(name)
             logger.exception("stuck_work_patrol_scan_failed", scan=name, error_type=type(exc).__name__,

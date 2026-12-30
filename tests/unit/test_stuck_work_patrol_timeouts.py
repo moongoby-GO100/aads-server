@@ -232,3 +232,110 @@ async def test_recent_history_survives_reassignment(conn, session_id, monkeypatc
     async with conn.transaction():
         notices, _ = await patrol._prepare(conn, [moved], NOW, limit=1, nudge_sessions=set())
     assert not notices
+
+
+async def test_approval_todos_are_fetched_once_for_matching_pairs(conn, monkeypatch):
+    other = str(UUID(int=21))
+    cards = [item("approval", item_id="same", session_id=sid) for sid in (SESSION, other)]
+    conn.rows[patrol._APPROVALS] = cards
+    calls = []
+    fetch = conn.fetch
+
+    async def batch(sql, *args):
+        if sql == patrol._APPROVED_CARD_TODO:
+            calls.append(args)
+            return [{"id": 9, "session_id": UUID(other), "status": "completed",
+                     "metadata": {"card_id": "same"}}]
+        return await fetch(sql, *args)
+
+    monkeypatch.setattr(conn, "fetch", batch)
+    rows, _ = await patrol._scan(conn, NOW, (False, set()))
+    assert len(calls) == 1
+    assert {(str(sid), card) for sid, card in zip(*calls[0], strict=True)} == {
+        (SESSION, "same"), (other, "same")}
+    assert [(row["session_id"], row["item_id"]) for row in rows] == [(SESSION, "same")]
+    sql = patrol._APPROVED_CARD_TODO.lower()
+    assert "distinct on (t.session_id, t.metadata->>'card_id')" in sql
+    assert "t.session_id = cards.session_id and t.metadata->>'card_id' = cards.card_id" in sql
+    assert "order by t.session_id, t.metadata->>'card_id', t.id desc" in sql
+
+
+async def test_approval_budget_only_holds_pending_todos(conn, monkeypatch):
+    cards = [item("approval", item_id=name) for name in ("missing", "done", "pending")]
+    conn.rows[patrol._APPROVALS] = cards
+    fetch = conn.fetch
+
+    async def batch(sql, *args):
+        if sql == patrol._APPROVED_CARD_TODO:
+            return [{"id": i, "session_id": UUID(SESSION), "status": status,
+                     "metadata": {"card_id": name}} for i, (name, status) in enumerate(
+                         [("done", "completed"), ("pending", "pending")])]
+        return await fetch(sql, *args)
+
+    monkeypatch.setattr(conn, "fetch", batch)
+    monkeypatch.setattr(patrol, "_OUTCOME_SECONDS", 0)
+    handoff = AsyncMock()
+    monkeypatch.setattr(patrol.runner_todo_sync, "_handoff_outcome", handoff)
+    stats = patrol._CycleStats()
+    with capture_logs() as logs:
+        rows, _ = await patrol._scan(conn, NOW, (False, set()), stats=stats)
+    assert [row["item_id"] for row in rows] == ["missing"]
+    assert "approval_outcomes" in stats.skipped
+    assert len([log for log in logs if log["event"] == "stuck_work_patrol_approval_outcome_budget_exhausted"]) == 1
+    handoff.assert_not_awaited()
+
+
+@pytest.mark.parametrize("error", [TimeoutError(), QueryCanceledError("cancelled")])
+async def test_approval_batch_failure_holds_cards_and_keeps_other_scans(conn, monkeypatch, error):
+    conn.rows[patrol._APPROVALS] = [item("approval", item_id="a"), item("approval", item_id="b")]
+    conn.rows[patrol._DEPLOYS] = [item("deploy", status="blocked")]
+    fetch = conn.fetch
+    depths = []
+
+    async def batch(sql, *args):
+        if sql == patrol._APPROVED_CARD_TODO:
+            depths.append(conn.transaction_depth)
+            raise error
+        return await fetch(sql, *args)
+
+    monkeypatch.setattr(conn, "fetch", batch)
+    stats = patrol._CycleStats()
+    rows, _ = await patrol._scan(conn, NOW, (False, set()), stats=stats)
+    assert [row["kind"] for row in rows] == ["deploy"]
+    assert depths == [2]
+    assert "approval_outcomes" in stats.skipped
+
+
+async def test_approval_budget_starts_after_scan_and_reserves_cycle_time(conn, monkeypatch):
+    conn.rows[patrol._APPROVALS] = [item("approval", item_id="a")]
+    fetch = conn.fetch
+    clock = [100.0]
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "time", lambda: clock[0])
+
+    async def batch(sql, *args):
+        if sql == patrol._APPROVALS:
+            clock[0] += 6
+        if sql == patrol._APPROVED_CARD_TODO:
+            return [{"id": 1, "session_id": UUID(SESSION), "status": "pending",
+                     "metadata": {"card_id": "a"}}]
+        return await fetch(sql, *args)
+
+    monkeypatch.setattr(conn, "fetch", batch)
+    handoff = AsyncMock(return_value=None)
+    monkeypatch.setattr(patrol.runner_todo_sync, "_handoff_outcome", handoff)
+    rows, _ = await patrol._scan(conn, NOW, (False, set()), stats=patrol._CycleStats(deadline=130))
+    assert [row["item_id"] for row in rows] == ["a"]
+    handoff.assert_awaited_once()
+    handoff.reset_mock()
+    clock[0] = 100
+    stats = patrol._CycleStats(deadline=125)
+    rows, _ = await patrol._scan(conn, NOW, (False, set()), stats=stats)
+    assert rows == [] and "approval_outcomes" in stats.skipped
+    handoff.assert_not_awaited()
+
+
+async def test_no_approval_targets_skips_batch(conn):
+    conn.rows[patrol._APPROVALS] = [item("approval", executed=True)]
+    await patrol._scan(conn, NOW, (False, set()))
+    assert patrol._APPROVED_CARD_TODO not in conn.sql

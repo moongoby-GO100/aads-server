@@ -108,9 +108,6 @@ class Connection:
 
     async def fetchrow(self, sql, *args):
         self.sql.append(sql)
-        if sql == patrol._APPROVED_CARD_TODO:
-            category, title = args
-            return self.approved_todos.get((str(category), title))
         category, title = args
         assert sql == patrol._DAILY_REPORT
         alert = self.alerts.get(title)
@@ -128,6 +125,10 @@ class Connection:
 
     async def fetch(self, sql, *params):
         self.sql.append(sql)
+        if sql == patrol._APPROVED_CARD_TODO:
+            assert self.transaction_depth >= 2
+            return [self.approved_todos[str(sid), card] for sid, card in zip(*params, strict=True)
+                    if (str(sid), card) in self.approved_todos]
         if sql == patrol._OUTCOME:
             assert isinstance(params[0], UUID) and isinstance(params[2], UUID)
             result = self.outcomes.get(params[4])
@@ -593,6 +594,31 @@ async def test_settings_lookup_failure_skips_cycle_and_logs_warning(conn, delive
     assert patrol._HISTORY not in conn.sql
     assert not patrol._send_tasks and not conn.messages
     delivery.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cycle_sends_only_approved_card_without_terminal_todo(conn, delivery):
+    now = datetime.now(UTC)
+    missing = item("approval", item_id="missing-card", title="Missing todo card",
+                   stalled_at=now - timedelta(hours=3), expires_at=now + timedelta(hours=3))
+    done = item("approval", item_id="done-card", title="Completed todo card",
+                stalled_at=now - timedelta(hours=3), expires_at=now + timedelta(hours=3))
+    conn.rows[patrol._APPROVALS] = [missing, done]
+    conn.approved_todos[SESSION, done["item_id"]] = {
+        "id": 44, "session_id": UUID(SESSION), "status": "completed",
+        "metadata": {"card_id": done["item_id"]},
+    }
+
+    with capture_logs() as logs:
+        assert await patrol.run_stuck_work_patrol_cycle() == 1
+        await asyncio.gather(*patrol._send_tasks.values())
+
+    sent, = conn.messages
+    assert "Missing todo card" in sent["content"]
+    assert "Completed todo card" not in sent["content"]
+    assert conn.sql.count(patrol._APPROVED_CARD_TODO) == 1
+    cycle, = [log for log in logs if log["event"] == "stuck_work_patrol_cycle"]
+    assert "approval_outcomes" not in cycle["skipped_stages"]
 
 
 @pytest.mark.asyncio
