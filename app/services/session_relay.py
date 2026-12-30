@@ -27,6 +27,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import os
 import re
+import unicodedata
 import uuid
 from typing import Any, Dict, Optional
 
@@ -52,8 +53,9 @@ _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 # 2026-09-14 에 `chat_messages.embedding` 이 정확히 그 방식으로 소리 없이
 # 실패하고 있었다 — assistant 메시지의 9.6% 만 임베딩돼 있었다.
 _running: set[asyncio.Task] = set()
-# 이 프로세스에서 `_run_relay` 가 지금 돌고 있는 relay id. 고아 회수가 살아 있는 태스크를 건드리지 않게 한다.
+# 질문 실행과 회신 배달을 모두 추적한다. 다른 프로세스의 배달권은 DB에서 확인한다.
 _active_relays: set[str] = set()
+_recovering_origins: set[str] = set()
 
 
 _GOAL_MARKER = re.compile(r"\bGOAL_ID:\s*([^\s,;]*)", re.IGNORECASE)
@@ -327,7 +329,7 @@ def _ambiguous_response(amb: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-async def _target_is_busy(target_session_id: str) -> bool:
+async def _target_is_busy(target_session_id: str, *, strict: bool = False) -> bool:
     """대상이 이미 응답을 만들고 있으면 끼어들지 않는다.
 
     진행 중인 작업에 끼어들면 그 작업이 깨진다. 오늘 세션 5090a247 에서
@@ -344,6 +346,8 @@ async def _target_is_busy(target_session_id: str) -> bool:
         )
         return bool(n)
     except Exception:
+        if strict:
+            raise
         return False
 
 
@@ -540,7 +544,8 @@ _DELIVER_LOCKS: Dict[str, asyncio.Lock] = {}
 
 
 async def _deliver_answer(origin_session_id: str, content: str,
-                          goal_id: Optional[str] = None, relay_id: str = "") -> bool:
+                          goal_id: Optional[str] = None, relay_id: str = "", *,
+                          recovery: bool = False, ready: asyncio.Future | None = None) -> bool | None:
     """회신을 물어본 세션에 넣고 **다음 행동을 하게 한다.**
 
     2026-09-14 첫 구현은 회신을 assistant 메시지로 넣었다. 루프를 막으려는
@@ -566,8 +571,13 @@ async def _deliver_answer(origin_session_id: str, content: str,
     async with lock:
 
         still_busy = False
-        for attempt in range(_DELIVER_WAIT_TRIES):
-            if not await _target_is_busy(origin_session_id):
+        for attempt in range(1 if recovery else _DELIVER_WAIT_TRIES):
+            busy = (await _target_is_busy(origin_session_id, strict=True) if recovery
+                    else await _target_is_busy(origin_session_id))
+            if not busy:
+                break
+            if recovery:
+                still_busy = True
                 break
             logger.info(
                 "session_relay_delivery_waiting origin=%s attempt=%d",
@@ -587,7 +597,7 @@ async def _deliver_answer(origin_session_id: str, content: str,
         if await cs.handoff_internal_turn_if_standby(
             origin_session_id, content, source="session_relay_reply",
         ):
-            return True
+            return None if recovery else True
 
         if still_busy:
             try:
@@ -596,17 +606,23 @@ async def _deliver_answer(origin_session_id: str, content: str,
                     "session_relay_reply_deferred",
                     origin=origin_session_id[:8], relay=(relay_id or "")[:8],
                 )
-                return True
+                return None if recovery else True
             except Exception as exc:
+                if recovery:
+                    raise
                 logger.warning(
                     "session_relay_defer_failed_fallback",
-                    origin=origin_session_id[:8], relay=(relay_id or "")[:8], error=str(exc),
+                    origin=origin_session_id[:8], relay=(relay_id or "")[:8],
+                    error=type(exc).__name__,
                 )
 
+        model = await cs._resolve_auto_reaction_model_override(origin_session_id)
+        if ready is not None and not ready.done():
+            ready.set_result("delivered")
         async for chunk in cs.send_message_stream(
             session_id=origin_session_id,
             content=content,
-            model_override=await cs._resolve_auto_reaction_model_override(origin_session_id),
+            model_override=model,
             intent_override="system_trigger",
             response_mode="quality",
         ):
@@ -644,11 +660,53 @@ async def _record_target_execution(pool: Any, relay_id: str, execution_id: str) 
                        relay_id[:8], str(exc)[:160])
 
 
-async def _claim_reply(pool: Any, relay_id: str, reply: str, answer_id: Optional[str]) -> bool:
-    """회신 배달권을 선점한다. `pending_reply` 가 채워진 행은 다른 경로가 건드리지 않는다.
+@asynccontextmanager
+async def _reply_connection(pool: Any):
+    """긴 턴 동안 공용 풀의 연결을 점유하지 않는다. DB 세션 종료가 잠금 해제다."""
+    from app.core import db_pool
 
-    살아 있는 태스크와 고아 회수가 같은 답을 동시에 배달하지 못하게 하는 단일 관문이다.
-    """
+    if db_pool.asyncpg is None or not isinstance(pool, db_pool.asyncpg.Pool):
+        async with pool.acquire() as conn:
+            yield conn
+        return
+    conn = await db_pool.asyncpg.connect(db_pool._db_url(), timeout=10, command_timeout=30)
+    try:
+        yield conn
+    finally:
+        await conn.close(timeout=5)
+
+
+@asynccontextmanager
+async def _reply_guard(pool: Any, relay_id: str, *, recovery: bool = False):
+    """선점 전부터 스트림 종료 및 최종 UPDATE까지 같은 DB 세션을 유지한다."""
+    if not hasattr(pool, "acquire"):
+        # 단일 연결 어댑터는 기존 조건부 선점만 지원한다. 회수에는 DB 잠금이 필수다.
+        yield None if recovery else pool
+        return
+    async with _reply_connection(pool) as conn:
+        locked = await conn.fetchval(
+            "SELECT pg_try_advisory_lock(hashtextextended($1, 0))",
+            "session_relay_reply:" + relay_id,
+        )
+        if not locked or (recovery and locked is not True):
+            yield None
+            return
+        owner = asyncio.current_task()
+
+        def lost_connection(_conn):
+            owner.cancel()
+
+        if hasattr(conn, "add_termination_listener"):
+            conn.add_termination_listener(lost_connection)
+        try:
+            yield conn
+        finally:
+            if hasattr(conn, "remove_termination_listener"):
+                conn.remove_termination_listener(lost_connection)
+
+
+async def _claim_reply(pool: Any, relay_id: str, reply: str, answer_id: Optional[str]) -> bool:
+    """배달 잠금 아래에서 처음 완성된 답을 한 번만 기록한다."""
     claimed = await pool.execute(
         "UPDATE session_relay SET pending_reply = $2, answer_message_id = $3::uuid "
         "WHERE id = $1::uuid AND status = 'pending' AND pending_reply IS NULL",
@@ -727,30 +785,27 @@ async def _run_relay(relay_id: str, target_session_id: str, prompt: str,
             target_session_id,
         ) or "담당"
         reply = _format_reply(target_name, question, answer, relay_id)
-        if not await _claim_reply(pool, relay_id, reply, answer_id):
-            # 고아 회수가 먼저 집었거나 운영이 닫은 행이다. 다시 배달하면 중복이다.
-            logger.info("session_relay_reply_already_claimed relay=%s", relay_id[:8])
-            return
-        if not await _deliver_answer(origin_session_id, reply, goal_id, relay_id):
-            await pool.execute(
-                "UPDATE session_relay SET status='blocked', pending_reply=$2, "
-                "answer_message_id=$3::uuid, error='goal_paused' WHERE id=$1::uuid",
-                relay_id, reply, answer_id,
-            )
-            return
-
-        await pool.execute(
-            "UPDATE session_relay SET status='answered', answer_message_id=$2::uuid, "
-            "answered_at=now(), pending_reply=NULL WHERE id=$1::uuid",
-            relay_id, answer_id,
-        )
+        async with _reply_guard(pool, relay_id) as conn:
+            if conn is None or not await _claim_reply(conn, relay_id, reply, answer_id):
+                logger.info("session_relay_reply_already_claimed relay=%s", relay_id[:8])
+                return
+            if not await _deliver_answer(origin_session_id, reply, goal_id, relay_id):
+                await conn.execute(
+                    "UPDATE session_relay SET status='blocked', error='goal_paused' "
+                    "WHERE id=$1::uuid AND status='pending' AND pending_reply=$2",
+                    relay_id, reply,
+                )
+                return
+            if not await _close_reply(conn, relay_id, reply):
+                return
         logger.info("session_relay_answered relay=%s target=%s chars=%d",
                     relay_id[:8], target_session_id[:8], len(answer))
     except Exception as exc:
-        logger.warning("session_relay_failed relay=%s error=%s", relay_id[:8], str(exc)[:200])
+        logger.warning("session_relay_failed relay=%s error=%s", relay_id[:8], type(exc).__name__)
         try:
             await pool.execute(
-                "UPDATE session_relay SET status='failed', error=$2 WHERE id=$1::uuid",
+                "UPDATE session_relay SET status='failed', error=$2 WHERE id=$1::uuid "
+                "AND status='pending' AND pending_reply IS NULL",
                 relay_id, str(exc)[:500],
             )
         except Exception:
@@ -863,7 +918,7 @@ async def ask(origin_session_id: str, target: str, question: str,
         #
         # 끼어들지 않는다는 원래 판단은 그대로 지킨다(진행 중 응답이 깨진다).
         # 지금 보내지 않을 뿐, 끝나면 보낸다.
-        if pair_busy or target_busy or paused_reason:
+        if pair_busy or target_busy or paused_reason or os.getenv("AADS_MCP_BRIDGE") == "1":
             queued_id = str(uuid.uuid4())
             has_context = await conn.fetchval(
                 "SELECT EXISTS (SELECT 1 FROM pg_attribute "
@@ -896,6 +951,12 @@ async def ask(origin_session_id: str, target: str, question: str,
                 return {
                     **queued, "reason": "goal_paused", "paused_reason": paused_reason,
                     "message": f"목표 {goal_id}의 일시 정지로 대기열에 넣었습니다. 정지 사유는 {paused_reason}입니다.",
+                }
+            if not pair_busy and not target_busy:
+                return {
+                    **queued, "reason": "server_dispatch",
+                    "message": f"{tgt.get('role_key') or tgt['title']} 에게 보낼 질문을 서버 대기열에 넣었습니다. "
+                               "서버가 곧 전달하고 답을 이 대화에 전합니다.",
                 }
             return {
                 **queued, "reason": "pair_in_flight" if pair_busy else "target_busy",
@@ -1040,43 +1101,111 @@ _RELAY_PAUSED_MAX_AGE_HOURS = max(
 )
 
 
+async def _close_reply(conn: Any, relay_id: str, reply: str) -> bool:
+    updated = await conn.execute(
+        "UPDATE session_relay SET status='answered', answered_at=now(), "
+        "pending_reply=NULL, error=NULL WHERE id=$1::uuid "
+        "AND status='pending' AND pending_reply=$2",
+        relay_id, reply,
+    )
+    return updated == "UPDATE 1"
+
+
 async def _resume_blocked_reply(relay_id: str, origin_session_id: str,
-                                reply: str, goal_id: Optional[str]) -> None:
-    """목표 멈춤으로 붙잡아 둔 회신을 넣는다. 사이클 밖에서 돈다."""
+                                reply: str, goal_id: str | None, *,
+                                answer_id: str | None = None, blocked: bool = False,
+                                recovery: bool = False, ready: asyncio.Future | None = None) -> str:
+    """배달 태스크가 직접 잠금을 잡는다. 선점과 태스크 시작 사이에 빈 구간이 없다."""
     from app.core.db_pool import get_pool
 
-    pool = get_pool()
+    if relay_id in _active_relays:
+        return "held"
+    _active_relays.add(relay_id)
     try:
-        delivered = await _deliver_answer(origin_session_id, reply, goal_id, relay_id)
-    except Exception as exc:
-        # 스트림 도중 실패면 회신이 이미 일부 들어갔을 수 있다. 다시 넣으면
-        # 중복이므로 재시도하지 않고 실패로 닫는다(`_run_relay` 와 같은 처리).
-        logger.warning("session_relay_reply_resume_failed relay=%s error=%s",
-                       relay_id[:8], str(exc)[:200])
-        try:
-            await pool.execute(
-                "UPDATE session_relay SET status='failed', pending_reply=NULL, error=$2 "
-                "WHERE id=$1::uuid AND status='pending'",
-                relay_id, f"reply_resume_failed: {str(exc)[:450]}",
-            )
-        except Exception:
-            pass
-        return
-    if not delivered:
-        # 집은 뒤 배달 직전에 다시 멈췄다. 다음 해제를 기다린다.
-        await pool.execute(
-            "UPDATE session_relay SET status='blocked', error='goal_paused' "
-            "WHERE id=$1::uuid AND status='pending'",
-            relay_id,
-        )
-        return
-    await pool.execute(
-        "UPDATE session_relay SET status='answered', answered_at=now(), "
-        "pending_reply=NULL, error=NULL WHERE id=$1::uuid",
-        relay_id,
-    )
-    logger.info("session_relay_reply_resumed relay=%s origin=%s",
-                relay_id[:8], origin_session_id[:8])
+        async with _reply_guard(get_pool(), relay_id, recovery=recovery) as conn:
+            if conn is None:
+                return "held"
+            if recovery:
+                decision = await _recover_reply(conn, relay_id, origin_session_id, reply)
+                if decision != "deliver":
+                    return decision
+            elif blocked:
+                claimed = await conn.execute(
+                    "UPDATE session_relay SET status='pending' WHERE id=$1::uuid "
+                    "AND status='blocked' AND pending_reply=$2",
+                    relay_id, reply,
+                )
+                if claimed != "UPDATE 1":
+                    return "held"
+            elif answer_id and not await _claim_reply(conn, relay_id, reply, answer_id):
+                return "held"
+
+            if not recovery and ready is not None and not ready.done():
+                ready.set_result("delivered")
+            try:
+                if recovery:
+                    delivered = await _deliver_answer(
+                        origin_session_id, reply, goal_id, relay_id, recovery=True, ready=ready,
+                    )
+                else:
+                    delivered = await _deliver_answer(origin_session_id, reply, goal_id, relay_id)
+            except Exception as exc:
+                logger.warning("session_relay_reply_resume_failed relay=%s error=%s",
+                               relay_id[:8], type(exc).__name__)
+                if not recovery:
+                    await conn.execute(
+                        "UPDATE session_relay SET status='failed', pending_reply=NULL, error=$2 "
+                        "WHERE id=$1::uuid AND status='pending' AND pending_reply=$3",
+                        relay_id, f"reply_resume_failed: {type(exc).__name__}", reply,
+                    )
+                return "held"
+            if delivered is None:
+                return "deferred"  # 지연 큐가 인계받았다. 도착 확인은 다음 주기에서 한다.
+            if not delivered:
+                await conn.execute(
+                    "UPDATE session_relay SET status='blocked', error='goal_paused' "
+                    "WHERE id=$1::uuid AND status='pending' AND pending_reply=$2",
+                    relay_id, reply,
+                )
+                return "blocked"
+            if await _close_reply(conn, relay_id, reply):
+                logger.info("session_relay_reply_resumed relay=%s origin=%s",
+                            relay_id[:8], origin_session_id[:8])
+                return "delivered"
+            return "held"
+    finally:
+        _active_relays.discard(relay_id)
+
+
+async def _start_reply(relay_id: str, origin: str, reply: str, goal_id: str | None, *,
+                       answer_id: str | None = None, blocked: bool = False,
+                       recovery: bool = False) -> str:
+    """판정까지만 기다리고, 발신 세션의 긴 턴은 주기 밖에서 끝낸다."""
+    if origin in _recovering_origins or len(_recovering_origins) >= _RELAY_QUEUE_BATCH:
+        return "held"
+    _recovering_origins.add(origin)
+    ready = asyncio.get_running_loop().create_future()
+    task = asyncio.create_task(_resume_blocked_reply(
+        relay_id, origin, reply, goal_id, answer_id=answer_id, blocked=blocked,
+        recovery=recovery, ready=ready,
+    ))
+    _running.add(task)
+
+    def finished(done: asyncio.Task):
+        _running.discard(done)
+        _recovering_origins.discard(origin)
+        if not done.cancelled() and done.exception() is not None:
+            logger.warning("session_relay_reply_task_failed relay=%s error=%s",
+                           relay_id[:8], type(done.exception()).__name__)
+
+    task.add_done_callback(finished)
+    try:
+        await asyncio.wait((task, ready), return_when=asyncio.FIRST_COMPLETED)
+    except asyncio.CancelledError:
+        if not ready.done():
+            task.cancel()
+        raise
+    return ready.result() if ready.done() else task.result()
 
 
 # ── 고아 pending 회수 ─────────────────────────────────────────────────────
@@ -1094,7 +1223,7 @@ async def _resume_blocked_reply(relay_id: str, origin_session_id: str,
 _ORPHAN_AFTER_SEC = max(30, int(os.getenv("SESSION_RELAY_ORPHAN_AFTER_SEC", "120")))
 # 실행 정보를 끝내 못 찾는 행을 포기하는 나이.
 _ORPHAN_GIVEUP_SEC = max(_ORPHAN_AFTER_SEC, int(os.getenv("SESSION_RELAY_ORPHAN_GIVEUP_SEC", "1800")))
-# 이보다 묵은 pending 은 건드리지 않는다. 며칠 전 답을 지금 회신하면 맥락이 달라 엉뚱한 답이 된다.
+# 답이 없는 질문은 이 창 안에서만 찾는다. 완성된 회신은 창 밖에서도 도착 확인 후 종결한다.
 _ORPHAN_MAX_AGE_HOURS = max(1, int(os.getenv("SESSION_RELAY_ORPHAN_MAX_AGE_HOURS", "6")))
 _ORPHAN_BATCH = max(1, int(os.getenv("SESSION_RELAY_ORPHAN_BATCH", "50")))
 # `_run_relay` 의 목록과 같아야 한다(tests/unit/test_session_relay.py 가 대조한다).
@@ -1207,33 +1336,225 @@ async def _reconcile_relay(pool: Any, relay: Dict[str, Any]) -> str:
         relay["target"],
     ) or "담당"
     reply = _format_reply(target_name, relay["question"], found["content"], relay_id)
-    # 선점이 곧 중복 방지다 — 먼저 집은 쪽만 배달하고, 못 집은 쪽은 아무것도 하지 않는다.
-    if not await _claim_reply(pool, relay_id, reply, found["id"]):
+    outcome = await _start_reply(relay_id, relay["origin"], reply, relay["goal_id"],
+                                 answer_id=found["id"])
+    if outcome != "delivered":
         return "skipped"
     logger.info("session_relay_orphan_reclaimed relay=%s target=%s method=%s execution=%s chars=%d",
                 relay_id[:8], relay["target"][:8], method, execution_id[:8], len(found["content"]))
-    # 배달은 원 대상 세션이 응답 중이면 기다리므로 사이클을 붙잡지 않게 따로 띄운다.
-    task = asyncio.create_task(_resume_blocked_reply(
-        relay_id, relay["origin"], reply, relay["goal_id"],
-    ))
-    _running.add(task)
-    task.add_done_callback(_running.discard)
     return "answered"
 
 
-async def reconcile_orphan_relays() -> Dict[str, int]:
+_reply_cursors: dict[bool, tuple[Any, str] | None] = {False: None, True: None}
+_reply_expired_first = False
+_REPLY_MIN_CHARS = 96
+_REPLY_END_TAG = re.compile(r"\(relay_id=([0-9a-fA-F-]{36})\)\s*$")
+_REPLY_HEADER = re.compile(r"^\s*📨\s+\*\*.*?의\s+답이\s+도착했습니다\*\*", re.DOTALL)
+
+
+async def _pending_replies(pool: Any, expired: bool) -> list:
+    """배달 창 안팎을 각각 순환하며 오래된 회신부터 읽는다."""
+    sql = (
+        "SELECT id::text AS id, origin_session_id::text AS origin, "
+        "goal_id::text AS goal_id, pending_reply, created_at FROM session_relay "
+        "WHERE status='pending' AND pending_reply IS NOT NULL "
+    )
+    # 같은 발신 세션의 연속 후보를 건너뛰어도 다른 세션까지 볼 수 있게 넓게 읽는다.
+    sql += ("AND created_at < now() - ($2::int * interval '1 hour') " if expired else
+            "AND created_at >= now() - ($2::int * interval '1 hour') ")
+    args = [_ORPHAN_BATCH, _ORPHAN_MAX_AGE_HOURS]
+    if _reply_cursors[expired]:
+        sql += "AND (created_at, id) > ($3::timestamptz, $4::uuid) "
+        args.extend(_reply_cursors[expired])
+    return await pool.fetch(sql + "ORDER BY created_at, id LIMIT $1", *args)
+
+
+def _normalized_text(content: str) -> str:
+    return "".join(unicodedata.normalize("NFKC", content).split())
+
+
+def _reply_body(content: str) -> str:
+    """고정 머리말, 질문 인용, 다음 행동 안내를 제외한 실제 답만 비교한다."""
+    if not _REPLY_HEADER.match(content):
+        return ""
+    body = re.split(r"\n[ \t]*\n", content, maxsplit=1)[-1]
+    return _normalized_text(body).split("──이제할일──", 1)[0]
+
+
+async def _reply_evidence(conn: Any, relay_id: str, origin: str,
+                          reply: str, created_at: Any) -> str:
+    # 지연 큐 소비자는 여러 회신을 한 user 메시지로 합칠 수 있다. 각 회신의 끝 표식만 인정한다.
+    rows = await conn.fetch(
+        "SELECT content, created_at, NULL AS state FROM chat_messages "
+        "WHERE session_id=$1::uuid AND role='user' AND created_at >= $2::timestamptz "
+        "AND (intent IN ('system_trigger', 'auto_reaction') OR intent IS NULL) "
+        "AND content LIKE '%📨%' "
+        "UNION ALL SELECT system_message, created_at, status FROM chat_deferred_reactions "
+        "WHERE session_id=$1::uuid AND created_at >= $2::timestamptz "
+        "AND system_message LIKE '%📨%'",
+        origin, created_at,
+    )
+    untagged = []
+    arrived = False
+    uncertain = False
+    for row in rows:
+        for content in re.split(r"\n\n(?=📨 \*\*)", row["content"] or ""):
+            if not _REPLY_HEADER.match(content):
+                continue
+            tag = _REPLY_END_TAG.search(content)
+            if tag and tag.group(1).lower() != relay_id:
+                continue
+            if not tag:
+                untagged.append((row, _reply_body(content)))
+                continue
+            if row["state"] is None:
+                arrived = True
+            elif row["state"] in ("pending", "claimed"):
+                return "held"
+            elif row["state"] != "failed":
+                uncertain = True
+    if arrived:
+        return "closed"
+    body = _reply_body(reply)
+    if not body:
+        return "held"
+    for row, prefix in untagged:
+        if not prefix or not body.startswith(prefix[:_REPLY_MIN_CHARS]):
+            continue
+        if len(prefix) < _REPLY_MIN_CHARS:
+            uncertain = True
+            continue
+        if row["state"] is not None:
+            uncertain |= row["state"] != "failed"
+            continue
+        peers = await conn.fetch(
+            "SELECT r.pending_reply, m.content FROM session_relay r "
+            "LEFT JOIN chat_messages m ON m.id=r.answer_message_id "
+            "WHERE r.origin_session_id=$1::uuid AND r.id<>$2::uuid "
+            "AND r.created_at <= $3::timestamptz "
+            "AND (r.pending_reply IS NOT NULL OR m.id IS NOT NULL)",
+            origin, relay_id, row["created_at"],
+        )
+        for peer in peers:
+            other = (_reply_body(peer["pending_reply"]) if peer["pending_reply"]
+                     else _normalized_text(peer["content"] or ""))
+            if other.startswith(prefix[:_REPLY_MIN_CHARS]):
+                return "held"
+        arrived = True
+    if arrived:
+        return "closed"
+    return "held" if uncertain else "deliver"
+
+
+async def _recover_reply(conn: Any, relay_id: str, origin: str, reply: str) -> str:
+    """잠금 뒤 최신 행을 확인한다. 이전 슬롯이 이미 닫은 후보는 건너뛴다."""
+    row = await conn.fetchrow(
+        "SELECT created_at, goal_id::text AS goal_id, "
+        "created_at < now() - ($4::int * interval '1 hour') AS expired "
+        "FROM session_relay WHERE id=$1::uuid AND status='pending' "
+        "AND origin_session_id=$2::uuid AND pending_reply=$3",
+        relay_id, origin, reply, _ORPHAN_MAX_AGE_HOURS,
+    )
+    if not row:
+        return "held"
+    evidence = await _reply_evidence(conn, relay_id, origin, reply, row["created_at"])
+    if evidence == "closed":
+        return "closed" if await _close_reply(conn, relay_id, reply) else "held"
+    if evidence == "held":
+        return "held"
+    if await _relay_paused(row["goal_id"], relay_id):
+        result = await conn.execute(
+            "UPDATE session_relay SET status='blocked', error='goal_paused' "
+            "WHERE id=$1::uuid AND status='pending' AND pending_reply=$2",
+            relay_id, reply,
+        )
+        return "blocked" if result == "UPDATE 1" else "held"
+    if row["expired"]:
+        result = await conn.execute(
+            "UPDATE session_relay SET status='failed', error='reply_expired_undelivered' "
+            "WHERE id=$1::uuid AND status='pending' AND pending_reply=$2",
+            relay_id, reply,
+        )
+        return "expired" if result == "UPDATE 1" else "held"
+    return "deliver"
+
+
+async def _reconcile_pending_replies(pool: Any, used_origins: set[str]) -> dict[str, int]:
+    global _reply_expired_first
+    counts = {"closed": 0, "delivered": 0, "expired": 0, "held": 0, "blocked": 0, "deferred": 0}
+    groups = {expired: await _pending_replies(pool, expired) for expired in (False, True)}
+    # 끝에 도달한 순환은 같은 주기에서 처음부터 다시 읽는다.
+    for expired in (False, True):
+        if not groups[expired] and _reply_cursors[expired] is not None:
+            _reply_cursors[expired] = None
+            groups[expired] = await _pending_replies(pool, expired)
+    remaining = max(0, _RELAY_QUEUE_BATCH - len(used_origins))
+    first = _reply_expired_first
+    order = (first, not first)
+    positions = {False: 0, True: 0}
+    frozen = {False: False, True: False}
+    expired_processed = False
+    while any(positions[group] < len(groups[group]) for group in order):
+        for group in order:
+            index = positions[group]
+            if index >= len(groups[group]):
+                continue
+            row = groups[group][index]
+            positions[group] += 1
+            rid = row["id"]
+            origin = row["origin"]
+            outcome = "held"
+            if origin not in used_origins and len(used_origins) < _RELAY_QUEUE_BATCH:
+                try:
+                    outcome = await _start_reply(rid, origin, row["pending_reply"], row["goal_id"],
+                                                 recovery=True)
+                except Exception as exc:
+                    logger.warning("session_relay_reply_recovery_error relay=%s error=%s",
+                                   rid[:8], type(exc).__name__)
+                used_origins.add(origin)
+                expired_processed |= group
+                if not frozen[group]:
+                    _reply_cursors[group] = (row["created_at"], row["id"])
+            else:
+                # 건너뛴 첫 후보를 다음 주기에 다시 본다.
+                frozen[group] = True
+            counts[outcome] += 1
+            logger.info("session_relay_reply_recovery relay=%s outcome=%s", rid[:8], outcome)
+    for group in order:
+        if not frozen[group] and len(groups[group]) < _ORPHAN_BATCH:
+            _reply_cursors[group] = None
+    if remaining and groups[False] and groups[True]:
+        _reply_expired_first = not expired_processed
+    if any(counts.values()):
+        logger.info("session_relay_reply_recovery_summary", **counts)
+    return counts
+
+
+async def reconcile_orphan_relays() -> dict[str, int]:
     """실행 태스크가 사라진 pending relay 를 대상 실행의 답으로 회신하거나 실패로 닫는다."""
     from app.core.db_pool import get_pool
+    from app.services import chat_service
 
     pool = get_pool()
     counts = {"answered": 0, "failed": 0, "waiting": 0, "skipped": 0}
+    used_origins: set[str] = set()
+    if not chat_service._is_local_active_api_slot():
+        return {**counts, "closed": 0, "delivered": 0, "expired": 0, "held": 0,
+                "blocked": 0, "deferred": 0}
     for relay in await _orphan_candidates(pool):
         try:
-            counts[await _reconcile_relay(pool, dict(relay))] += 1
+            if relay["origin"] in used_origins or len(used_origins) >= _RELAY_QUEUE_BATCH:
+                counts["skipped"] += 1
+                continue
+            outcome = await _reconcile_relay(pool, dict(relay))
+            counts[outcome] += 1
+            if outcome == "answered":
+                used_origins.add(relay["origin"])
         except Exception as exc:
             # 한 건의 실패로 나머지 회수가 멈추면 안 된다.
             logger.warning("session_relay_orphan_error relay=%s error=%s",
-                           str(relay["id"])[:8], str(exc)[:200])
+                           str(relay["id"])[:8], type(exc).__name__)
+    counts.update(await _reconcile_pending_replies(pool, used_origins))
     return counts
 
 
@@ -1298,23 +1619,16 @@ async def dispatch_queued_relays() -> Dict[str, int]:
         try:
             if await _target_is_busy(reply["origin"]):
                 continue
-            claimed = await pool.execute(
-                "UPDATE session_relay SET status='pending' "
-                "WHERE id=$1::uuid AND status='blocked'",
-                reply["id"],
-            )
-            if str(claimed).split()[-1] != "1":
-                continue
-            task = asyncio.create_task(_resume_blocked_reply(
+            outcome = await _start_reply(
                 reply["id"], reply["origin"], reply["pending_reply"], reply["goal_id"],
-            ))
-            _running.add(task)
-            task.add_done_callback(_running.discard)
-            sent += 1
+                blocked=True,
+            )
+            if outcome == "delivered":
+                sent += 1
         except Exception as exc:
             # 한 건의 실패로 사이클 전체(만료·대기열 배달)가 멈추면 안 된다.
             logger.warning("session_relay_reply_resume_error relay=%s error=%s",
-                           reply["id"][:8], str(exc)[:200])
+                           reply["id"][:8], type(exc).__name__)
 
     # 멈춘 목표의 질문은 SQL 에서 거른다. 루프에서 `continue` 로 건너뛰면
     # DISTINCT ON 이 대상당 가장 오래된 한 건만 집으므로, 멈춘 목표의 질문
@@ -1392,7 +1706,7 @@ async def dispatch_queued_relays() -> Dict[str, int]:
         orphans = await reconcile_orphan_relays()
         reclaimed, orphan_failed = orphans["answered"], orphans["failed"]
     except Exception as exc:
-        logger.warning("session_relay_orphan_sweep_error error=%s", str(exc)[:200])
+        logger.warning("session_relay_orphan_sweep_error error=%s", type(exc).__name__)
 
     if sent or expired or reclaimed or orphan_failed:
         logger.info("session_relay_queue_swept sent=%d expired=%d reclaimed=%d orphan_failed=%d",
