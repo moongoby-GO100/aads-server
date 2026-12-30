@@ -54,3 +54,40 @@ async def post_session_notify(
         workspace_id=str(payload.workspace_id) if payload.workspace_id else None,
         tenant_id=tenant_id,
     )
+
+
+class RelayCancelRequest(BaseModel):
+    reason: str
+
+
+async def _human_session_context(context: dict[str, Any], session_id: UUID) -> str:
+    from fastapi import HTTPException
+    from app.services.chat_service import get_session
+
+    if context.get('user', {}).get('auth_type') != 'human_session':
+        raise HTTPException(status_code=401, detail='로그인이 필요합니다.')
+    tenant_id = str(context['tenant']['id'])
+    if not await get_session(str(session_id), tenant_id=tenant_id):
+        raise HTTPException(status_code=404, detail='session not found')
+    return tenant_id
+
+
+@router.get('/chat/sessions/{session_id}/relays/queued')
+async def get_queued_relays(session_id: UUID, context: dict[str, Any] = Depends(require_tenant_member)):
+    from app.core.db_pool import get_pool
+    from app.services.session_relay_cancel import list_queued_relays
+
+    tenant_id = await _human_session_context(context, session_id)
+    async with get_pool().acquire() as conn:
+        return {'relays': await list_queued_relays(conn, tenant_id, str(session_id))}
+
+
+@router.post('/chat/sessions/{session_id}/relays/{relay_id}/cancel')
+async def post_cancel_relay(session_id: UUID, relay_id: str, payload: RelayCancelRequest,
+                            context: dict[str, Any] = Depends(require_tenant_member)):
+    from app.core.db_pool import get_pool
+    from app.services.session_relay_cancel import cancel_queued_relay
+
+    tenant_id = await _human_session_context(context, session_id)
+    async with get_pool().acquire() as conn:
+        return await cancel_queued_relay(conn, tenant_id, relay_id, str(session_id), payload.reason)

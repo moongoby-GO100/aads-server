@@ -1353,6 +1353,8 @@ class ToolExecutor:
             # AI-to-AI: 다관점 토론
             "run_debate":             self._run_debate,
             "ask_session":            self._ask_session,
+            "session_relay_list": self._session_relay_list,
+            "session_relay_cancel": self._session_relay_cancel,
             "my_milestones":          self._my_milestones,
             "report_milestone_done":  self._report_milestone_done,
             "confirm_milestone":      self._confirm_milestone,
@@ -6409,6 +6411,27 @@ class ToolExecutor:
             logger.exception("work_item_review_write failed item=%s", item_id)
             return fail("work_item_write_failed")
         return {"ok": True, "work_item_id": item_id, **result}
+
+    async def _session_relay_action(self, inp: Dict[str, Any], cancel: bool) -> Any:
+        from app.core.db_pool import get_pool
+        from app.services.session_relay_cancel import cancel_queued_relay, list_queued_relays
+
+        session_id = _resolve_bound_chat_session_id()
+        if not session_id:
+            return {"error": "origin_session_missing"}
+        tenant_id = await resolve_bound_tenant_id(explicit_session_id=session_id)
+        if not tenant_id:
+            return {"error": "tenant_id_missing"}
+        async with get_pool().acquire() as conn:
+            if cancel:
+                return await cancel_queued_relay(conn, tenant_id, inp.get("relay_id"), session_id, inp.get("reason"))
+            return {"relays": await list_queued_relays(conn, tenant_id, session_id)}
+
+    async def _session_relay_list(self, inp: Dict[str, Any]) -> Any:
+        return await self._session_relay_action(inp, False)
+
+    async def _session_relay_cancel(self, inp: Dict[str, Any]) -> Any:
+        return await self._session_relay_action(inp, True)
 
     async def _ask_session(self, inp: Dict[str, Any]) -> Any:
         """다른 담당에게 묻는다. 답은 나중에 이 대화로 돌아온다.
