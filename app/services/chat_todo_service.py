@@ -439,7 +439,7 @@ def response_indicates_failure(response_text: str) -> bool:
 
 def is_evidence_required_todo(item: dict[str, Any]) -> str:
     """Classify response ownership separately from evidence requirements."""
-    if item.get("source") in ("runner_job", "approved_card"):
+    if item.get("source") in ("runner_job", "approved_card", "ceo_instruction", "relay_followup"):
         return "response_excluded"
     title = str(item.get("title") or "")
     if re.search(r"구현|배포|반영|릴리스|push|푸시|커밋|적용|제출|수정|재시작|runner-[0-9a-f]{8}", title):
