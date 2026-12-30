@@ -449,6 +449,7 @@ def test_execution_contract_has_complete_worker_identity_and_no_editor_notice():
     preview = html.split("function contractPreviewHtml(contract)", 1)[1].split("function updateContractPreview", 1)[0]
     assert 'class="identity-table"' in preview
     assert 'aria-label="계약 당사자 인적사항"' in preview
+    assert "생년월일·국적" in preview
     assert "주민등록번호·국적" in preview
     assert "급여계좌" in preview
     assert "입사서류 확인" not in preview
