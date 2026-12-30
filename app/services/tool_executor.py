@@ -983,6 +983,12 @@ class ToolExecutor:
         direct = card is not None and card.tool == tool_name
         try:
             tool_input = dict(tool_input or {})
+            if tool_name in {"managed_cards_list", "managed_card_decide"}:
+                error = self._managed_card_context_error(tool_input)
+                if error:
+                    return json.dumps(error, ensure_ascii=False)
+                if "tenant_id" in tool_input:
+                    return json.dumps({"error": "unexpected_input", "blocked": True})
             # 계획만 모드: 프로젝트 포괄 승인·자동 승인보다 먼저 판정한다.
             from app.services import plan_mode_guard
             _plan_block = plan_mode_guard.check(tool_name, tool_input)
@@ -1253,6 +1259,8 @@ class ToolExecutor:
             "canonical_document_lookup":   self._canonical_document_lookup,
             "canonical_document_review":   self._canonical_document_review,
             "canonical_document_approve":  self._canonical_document_approve,
+            "managed_cards_list":          self._managed_cards_list,
+            "managed_card_decide":         self._managed_card_decide,
             "skill_find":                  self._skill_find,
             "skill_load":                  self._skill_load,
             "skill_execute":               self._skill_execute,
@@ -1859,6 +1867,58 @@ class ToolExecutor:
             if document.get("approval_card"):
                 result["approval_card"] = document["approval_card"]
         return result
+
+    @staticmethod
+    def _managed_card_context_error(inp: dict[str, Any]) -> dict[str, Any] | None:
+        session = str(current_chat_session_id.get("") or "").strip()
+        tenant = str(current_tenant_id.get("") or "").strip()
+        try:
+            session = str(uuid.UUID(session))
+            uuid.UUID(tenant)
+        except (ValueError, AttributeError):
+            return {"error": "managed_card_context_required", "blocked": True}
+        if "session_id" in inp:
+            try:
+                supplied = str(uuid.UUID(str(inp["session_id"])))
+            except (ValueError, TypeError, AttributeError):
+                supplied = ""
+            if supplied != session:
+                return {"error": "managed_card_session_mismatch", "blocked": True}
+        return None
+
+    async def _managed_cards_list(self, inp: dict[str, Any]) -> Any:
+        error = self._managed_card_context_error(inp)
+        if error:
+            return error
+        if set(inp) - {"session_id", "tenant_id"}:
+            return {"error": "unexpected_input", "blocked": True}
+        from fastapi import HTTPException
+
+        from app.core.db_pool import get_pool
+        from app.services.approval_card_manager import list_managed_cards
+
+        try:
+            async with get_pool().acquire() as conn:
+                return await list_managed_cards(conn, current_tenant_id.get(), current_chat_session_id.get())
+        except HTTPException as exc:
+            return {"error": exc.detail, "status_code": exc.status_code, "blocked": True}
+
+    async def _managed_card_decide(self, inp: dict[str, Any]) -> Any:
+        error = self._managed_card_context_error(inp)
+        if error:
+            return error
+        if set(inp) - {"card_id", "decision", "reason", "session_id", "tenant_id"}:
+            return {"error": "unexpected_input", "blocked": True}
+        if not all(key in inp for key in ("card_id", "decision", "reason")):
+            return {"error": "missing_input", "blocked": True}
+        from app.core.db_pool import get_pool
+        from app.services.approval_card_manager import decide_managed_card
+
+        async with get_pool().acquire() as conn:
+            return await decide_managed_card(
+                conn, current_tenant_id.get(), current_chat_session_id.get(),
+                inp["card_id"], inp["decision"], inp["reason"],
+            )
 
     async def _canonical_document_approve(self, inp: Dict[str, Any]) -> Any:
         """Delegated approval: only sessions holding a human-granted delegation, cross-review passed."""

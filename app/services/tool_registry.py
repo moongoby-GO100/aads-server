@@ -41,6 +41,8 @@ _DEFER_LOADING: Dict[str, bool] = {
     "canonical_document_lookup": True,   # 문서 정본 등록 여부 조회 (읽기 전용)
     "canonical_document_review": True,   # 정본 최신 판본 초안→검토 전환 (PM·CEO 통합지시 한정, 승인 없음)
     "canonical_document_approve": True,  # 정본 위임 승인 (사람이 부여한 위임 + 교차검수 통과 조건, 위임 없으면 거절)
+    "managed_cards_list": True,
+    "managed_card_decide": True,
     "mockup_review_submit": True,        # 목업 검토 생성·리비전·제출·조회 (승인·철회 없음)
     "braming_lookup": True,
     "braming_manage": True,
@@ -436,6 +438,25 @@ def _goal_register_work_schema(child_key: str | None = None, child: dict | None 
 
 
 _TOOLS: Dict[str, Dict[str, Any]] = {
+    "managed_cards_list": {
+        "name": "managed_cards_list",
+        "description": "관리 세션에서 위임 결정 가능한 승인 카드와 대표님 결정이 필요한 카드를 조회합니다.",
+        "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    "managed_card_decide": {
+        "name": "managed_card_decide",
+        "description": "관리 세션에 위임된 승인 카드 하나를 결정합니다. 권한과 대상 제한은 서버가 검증합니다.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "card_id": {"type": "string"},
+                "decision": {"type": "string", "enum": ["approved", "rejected"]},
+                "reason": {"type": "string"},
+            },
+            "required": ["card_id", "decision", "reason"],
+            "additionalProperties": False,
+        },
+    },
     "goal_register": {
         "name": "goal_register",
         "description": (
@@ -4263,6 +4284,8 @@ _GROUPS: Dict[str, List[str]] = {
     # started only through an explicit discussion request path.
     "all": [name for name in _TOOLS.keys() if name != "run_debate"],
 }
+
+_GROUPS["action"].extend(["managed_cards_list", "managed_card_decide"])
 
 # Phase A: 인텐트별 도구 필터링 — 코어 도구 + 인텐트별 그룹 조합
 _CORE_TOOLS = [
