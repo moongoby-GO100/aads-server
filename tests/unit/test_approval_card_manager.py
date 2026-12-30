@@ -37,6 +37,10 @@ class ManagerDB(DB):
         self.db.executescript("""
             ALTER TABLE agent_permission_requests ADD COLUMN max_executions int;
             ALTER TABLE agent_permission_requests ADD COLUMN work_key text;
+            ALTER TABLE agent_permission_requests ADD COLUMN source_message_id text;
+            ALTER TABLE chat_deferred_reactions ADD COLUMN status text DEFAULT 'pending';
+            ALTER TABLE chat_deferred_reactions ADD COLUMN created_at real DEFAULT (now());
+            ALTER TABLE chat_deferred_reactions ADD COLUMN updated_at real;
             ALTER TABLE chat_sessions ADD COLUMN workspace_id text;
             ALTER TABLE chat_sessions ADD COLUMN role_key text;
             CREATE TABLE work_item_change_sets (
@@ -88,6 +92,15 @@ class ManagerDB(DB):
         return self.transaction_owner is asyncio.current_task()
 
     def query(self, sql, args):
+        if "pg_advisory_xact_lock" in sql:
+            assert self.is_in_transaction()
+            return self.db.execute("SELECT 1")
+        sql = sql.replace("isfinite(expires_at)", "expires_at < 1e30")
+        sql = sql.replace(
+            "to_char(expires_at AT TIME ZONE 'Asia/Seoul', 'YYYY-MM-DD HH24:MI:SS')",
+            "datetime(expires_at, 'unixepoch', '+9 hours')",
+        )
+        sql = sql.replace("approval_scope || $3::jsonb", "json_patch(approval_scope,$3)")
         sql = sql.replace(" FOR UPDATE OF p", "").replace(" FOR UPDATE OF a", "")
         sql = sql.replace(" FOR UPDATE OF c", "").replace("FOR UPDATE LIMIT", "LIMIT")
         sql = sql.replace(" FOR SHARE OF m, u, t", "").replace(" FOR SHARE OF s,w", "")
@@ -372,14 +385,23 @@ async def test_requester_chat_note_and_prompt_use_manager_identity(chat_db, monk
     db = chat_db
     trigger = AsyncMock()
     monkeypatch.setattr(chat_service, "trigger_ai_reaction", trigger)
-    db.db.execute("UPDATE agent_permission_requests SET decision=? WHERE id=?", (decision, db.card_id))
-    await project_docs._notify_chat_of_approval_decision(
+    db.db.execute(
+        """UPDATE agent_permission_requests SET decision=?, decided_by='manager:grant',
+           action_summary='문서 열람', approval_scope=? WHERE id=?""",
+        (decision, json.dumps({**PROJECT, "scope": "single"}), db.card_id),
+    )
+    result = await project_docs._notify_chat_of_approval_decision(
         session_id=OTHER_SESSION, request_id=db.card_id, tool="read_file", summary="문서 열람",
         decision=decision, scope="single", grant_executions=1, hours=2, managed=True,
     )
     note = db.db.execute("SELECT content FROM chat_messages").fetchone()[0]
     assert "관리 세션 " + label in note
-    assert "관리 세션이 " + label in trigger.await_args.args[1]
+    trigger.assert_not_awaited()
+    prompt = db.db.execute(
+        "SELECT system_message FROM chat_deferred_reactions WHERE id=?", (result["queue_id"],)
+    ).fetchone()[0]
+    assert "관리 세션이 " + label in prompt
+    assert "요청 내용: 문서 열람" in prompt
 
 
 def test_mixed_batch_identifies_delegated_approval():

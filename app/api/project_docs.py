@@ -1405,6 +1405,22 @@ def _next_step_decision_prompt(rows: list[dict]) -> str:
     return "\n".join(lines)
 
 
+async def _write_approval_note(conn, sid: str, note: str) -> None:
+    await conn.execute(
+        """INSERT INTO chat_messages
+               (session_id, role, content, intent, cost, tokens_in, tokens_out,
+                attachments, sources, tools_called)
+           VALUES ($1::uuid, 'assistant', $2, 'approval_decision', 0, 0, 0,
+                   '[]'::jsonb, '[]'::jsonb, '[]'::jsonb)""",
+        sid, note,
+    )
+    await conn.execute(
+        "UPDATE chat_sessions SET message_count = message_count + 1,"
+        " updated_at = now() WHERE id = $1::uuid",
+        sid,
+    )
+
+
 async def _notify_chat_of_approval_decision(
     *,
     session_id: str,
@@ -1422,7 +1438,7 @@ async def _notify_chat_of_approval_decision(
     card_execution: Optional[Dict[str, Any]] = None,
     managed: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    """결정을 그 대화에 남기고, 남은 대기 건이 없으면 막힌 작업을 이어서 돌린다.
+    """결정을 대화에 남기고 재개 요청을 영속 큐에 등록한다.
 
     2026-09-15 CEO 지적 — "승인 거절 누르면 해당 채팅창에 전달되나 액션이 없다".
     그전까지 `/approvals/{id}/decide` 는 DB 행만 바꿨다. 화면에서는 카드가
@@ -1433,7 +1449,7 @@ async def _notify_chat_of_approval_decision(
     에서 눌러도 대화에 남아야 나중에 "누가 언제 무엇을 허락했나" 가 보인다.
     ② 다음 단계 제안은 같은 버블의 결정이 모두 끝난 뒤 승인된 항목
     전체를 한 영속 반응에 담는다. 다른 버블의 대기 카드는 막지 않는다.
-    일반 보호 게이트는 기존 세션 단위 재개 규칙을 유지한다.
+    일반 보호 게이트는 승인 즉시 등록하고 거절만 같은 응답의 미결 건을 기다린다.
     """
     sid = (session_id or "").strip()
     if not _SESSION_UUID_RE.match(sid):
@@ -1511,7 +1527,7 @@ async def _notify_chat_of_approval_decision(
             f"**{head}** — {label}\n\n"
             f"- 범위: {scope_label}{validity}\n"
             f"- 요청: {(summary or '')[:300]}\n\n" +
-            (next_step_note if tool == "next_step" else "이어서 진행합니다.")
+            (next_step_note if tool == "next_step" else "승인을 기록했습니다. 재개 요청을 등록합니다.")
         )
     else:
         note = (
@@ -1527,19 +1543,7 @@ async def _notify_chat_of_approval_decision(
     try:
         pool = get_pool()
         async with pool.acquire() as conn:
-            await conn.execute(
-                """INSERT INTO chat_messages
-                       (session_id, role, content, intent, cost, tokens_in, tokens_out,
-                        attachments, sources, tools_called)
-                   VALUES ($1::uuid, 'assistant', $2, 'approval_decision', 0, 0, 0,
-                           '[]'::jsonb, '[]'::jsonb, '[]'::jsonb)""",
-                sid, note,
-            )
-            await conn.execute(
-                "UPDATE chat_sessions SET message_count = message_count + 1,"
-                " updated_at = now() WHERE id = $1::uuid",
-                sid,
-            )
+            await _write_approval_note(conn, sid, note)
             if tool == "next_step":
                 proposal_rows = [dict(r) for r in await conn.fetch(
                     """
@@ -1572,13 +1576,6 @@ async def _notify_chat_of_approval_decision(
                     r["decision"] == "pending" and r["active"]
                     for r in proposal_rows
                 )
-            else:
-                remaining = await conn.fetchval(
-                    """SELECT count(*) FROM agent_permission_requests
-                        WHERE requested_by = $1 AND decision = 'pending'
-                          AND expires_at > now()""",
-                    sid,
-                )
     except Exception as exc:
         logger.warning(
             "approval_decision_note_failed request=%s error=%s", request_id[:8], str(exc)
@@ -1589,7 +1586,7 @@ async def _notify_chat_of_approval_decision(
         # 막혀서 멈춘 작업이 없다 — 서버가 이미 끝냈으므로 에이전트를 깨우지 않는다.
         return {"status": "note_only"}
 
-    if remaining:
+    if tool == "next_step" and remaining:
         return card_execution or {"status": "waiting_for_decisions"}
 
     try:
@@ -1616,8 +1613,9 @@ async def _notify_chat_of_approval_decision(
             )
             return card_execution or {"status": queued["queue_status"],
                     "queue_id": queued["queue_id"], "created": queued["created"]}
-        from app.services.chat_service import trigger_ai_reaction
+        from app.services.gate_approval_resume import enqueue_gate_approval_resume
 
+        prompt = None
         if is_owner_session:
             # 여기서 "막혀서 중단된 작업을 이어서 수행하세요" 를 쓰면 안 된다.
             # 서버가 이미 실행을 끝냈다 — 주도는 있지도 않은 중단 지점을
@@ -1647,29 +1645,21 @@ async def _notify_chat_of_approval_decision(
                     "지금 그 담당에게 따로 말을 걸 필요는 없습니다. "
                     "역할 프롬프트가 없다면 무엇을 하는 담당인지 정리해 올리세요."
                 )
-        elif approved:
-            actor = "관리 세션이 대리" if managed else "대표님이"
-            prompt = (
-                f"[시스템] {actor} 승인했습니다 — 도구 `{tool}`, 범위 {scope}, "
-                f"{'정책·카드 만료까지 최대 2시간' if managed else f'유효 {hours}시간'}.\n"
-                f"요청 내용: {(summary or '')[:500]}\n\n"
-                "보호 게이트에 막혀 중단됐던 그 작업을 지금 이어서 수행하고 결과를 보고하세요. "
-                "승인 범위를 벗어나는 변경은 하지 마세요."
-            )
-        else:
-            actor = "관리 세션이 대리" if managed else "대표님이"
-            prompt = (
-                f"[시스템] {actor} 거절했습니다 — 도구 `{tool}`.\n"
-                f"요청 내용: {(summary or '')[:500]}\n\n"
-                "이 작업은 진행하지 말고, 대신 가능한 대안과 남은 영향만 간단히 보고하세요."
-            )
-        await trigger_ai_reaction(sid, prompt)
-        return {"status": "reaction_started"}
+        return await enqueue_gate_approval_resume(pool, sid, request_id, owner_prompt=prompt)
     except Exception as exc:
         logger.warning(
             "approval_decision_reaction_failed request=%s error=%s",
             request_id[:8], str(exc),
         )
+        if tool != "next_step":
+            try:
+                async with pool.acquire() as conn:
+                    await _write_approval_note(conn, sid, "재개 요청 등록 실패 — 다시 지시해 주십시오")
+            except Exception as note_exc:  # noqa: BLE001
+                logger.warning(
+                    "approval_resume_failure_note_failed request=%s error=%s",
+                    request_id[:8], str(note_exc)[:160],
+                )
         return card_execution or {"status": "enqueue_failed", "error": str(exc)[:160]}
 
 
