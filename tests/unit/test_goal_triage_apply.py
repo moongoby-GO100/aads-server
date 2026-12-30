@@ -83,7 +83,7 @@ class StateConn:
 
     async def execute(self, sql, *a):
         s = self.state
-        if "pg_advisory_xact_lock" in sql:
+        if "pg_advisory_xact_lock" in sql or sql.startswith("SELECT set_config('aads.audit_source'"):
             return "SELECT 1"
         if sql.startswith("UPDATE goals SET priority"):
             s["goals"][a[0]]["priority"] = a[2]

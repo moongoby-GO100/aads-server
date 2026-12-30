@@ -353,6 +353,9 @@ def test_report_done_clears_block_markers(monkeypatch) -> None:
             return {"status": "in_progress", "title": "제목", "completion_criteria": "",
                     "goal_id": "g"}
 
+        async def fetch(self, *_a):
+            return []
+
         async def execute(self, query, *_a):
             self.executed.append(query)
             return "UPDATE 1"

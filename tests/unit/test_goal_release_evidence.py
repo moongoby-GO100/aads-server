@@ -399,6 +399,9 @@ class _FakeDB:
         self.queries.append((q, args))
         self.executed.append(q)
 
+        if q.startswith("SELECT set_config('aads.audit_source'"):
+            return "SELECT 1"
+
         if "UPDATE goal_task_links" in q and "release_deploy_run_id = $2::bigint" in q:
             link_id, run_id, release_sha, relationship, tenant_id = args
             link = self._link(link_id)
