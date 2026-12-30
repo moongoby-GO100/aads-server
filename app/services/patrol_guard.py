@@ -1,11 +1,15 @@
 """자율 순찰 턴의 도구 권한. 모델이 보낸 인자로 실행 출처나 lease를 정하지 않는다."""
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import os
 import re
 import sys
-from contextlib import contextmanager
+import time
+from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack, contextmanager, nullcontext
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from typing import Any
@@ -57,6 +61,27 @@ class PatrolNotice:
 class PatrolTurn:
     notice: PatrolNotice
     session_id: str
+    message_digest: bytes
+
+
+@dataclass(frozen=True)
+class RequestLifetime:
+    """API 내부에서만 설정한다. 모델 인자나 다른 요청과 공유하지 않는다."""
+    active: Callable[[], bool]
+    confirm: Callable[[], Awaitable[bool]]
+    release_on_dispatch: Callable[[AsyncExitStack], None]
+
+
+_request: ContextVar[RequestLifetime | None] = ContextVar("patrol_request", default=None)
+
+
+@contextmanager
+def bind_request(lifetime: RequestLifetime):
+    token = _request.set(lifetime)
+    try:
+        yield
+    finally:
+        _request.reset(token)
 
 
 def scope_line(projects: set[str], act: bool) -> str:
@@ -93,7 +118,7 @@ _current: ContextVar[Any] = ContextVar("patrol_turn", default=_LOOKUP)
 
 def bind_turn(content: str | None, intent: str | None, session_id: str) -> Token:
     notice = parse_notice(content) if intent in _INTENTS else None
-    return _current.set(PatrolTurn(notice, str(session_id)) if notice else None)
+    return _current.set(PatrolTurn(notice, str(session_id), hashlib.sha256((content or "").encode()).digest()) if notice else None)
 
 
 def bind_resume() -> Token:
@@ -162,7 +187,7 @@ async def _load_turn(chat_session_id: str) -> PatrolTurn | None:
     # Relay identifiers establish origin, but must identify the same patrol.
     if notice and session_id and str(row["session_id"]) != str(session_id):
         raise LookupError("patrol session mismatch")
-    return PatrolTurn(notice, row["session_id"]) if notice else None
+    return PatrolTurn(notice, row["session_id"], hashlib.sha256(row["content"].encode()).digest()) if notice else None
 
 
 async def preflight(tool: str, *, chat_session_id: str = "") -> PatrolTurn | str | None:
@@ -355,6 +380,39 @@ RETURNING id
 _LIVE_OWNER = "SELECT 1 FROM chat_turn_executions" + _LEASE
 
 
+_REMAINING_LEASE = (
+    "SELECT EXTRACT(EPOCH FROM lease_expires_at - clock_timestamp())::float8"
+    " FROM chat_turn_executions" + _LEASE + " FOR SHARE NOWAIT"
+)
+
+
+async def _confirm_write(request: RequestLifetime, session_id: str) -> bool:
+    """Fence the relay confirmation against takeover without claiming another slot."""
+    from app.services import chat_service
+
+    lease = (chat_service._current_execution_id.get(), session_id,
+             chat_service._EXECUTION_OWNER_INSTANCE, chat_service._current_execution_owner_epoch.get())
+    # Check after releasing the policy connection, before borrowing another.
+    if not request.active() or not await request.confirm() or not request.active():
+        return False
+    async with AsyncExitStack() as resources:
+        conn = await resources.enter_async_context(db_pool.get_pool().acquire())
+        # Takeover must not race the last confirmation. Fail on lock contention
+        # and limit the time a relay can hold up heartbeat or ownership changes.
+        async with asyncio.timeout(1.0):
+            await resources.enter_async_context(conn.transaction())
+            checked = time.monotonic()
+            remaining = await conn.fetchval(_REMAINING_LEASE, *lease)
+            if remaining is None or remaining <= 0 or not request.active():
+                return False
+            if not await request.confirm() or not request.active() or time.monotonic() >= checked + remaining:
+                return False
+            # No suspending release between confirmation and handler entry.
+            # On any earlier failure the stack unwinds here, before returning.
+            request.release_on_dispatch(resources.pop_all())
+            return True
+
+
 async def _claim(conn, session_id: str, tool: str) -> str | None:
     from app.services import chat_service
 
@@ -363,14 +421,88 @@ async def _claim(conn, session_id: str, tool: str) -> str | None:
     epoch = chat_service._current_execution_owner_epoch.get()
     if not execution_id or not instance or type(epoch) is not int or epoch < 1:
         return "patrol_owner_lost"
+    request = _request.get()
+    if request and not request.active():
+        return "patrol_owner_lost"
     lease = (execution_id, session_id, instance, epoch)
     record = tool in RECORD_TOOLS
     sql = _BOOKKEEPING_CLAIM if record else _CLAIM
     if await conn.fetchval(sql, *lease, _RECORD_LIMIT if record else tool) is not None:
+        # 대기 중 요청이 끝났거나 실행 소유자가 바뀌면 슬롯을 재사용하지 않는다.
+        if request and (not request.active() or not await conn.fetchval(_LIVE_OWNER, *lease)):
+            return "patrol_owner_lost"
         return None
     if not await conn.fetchval(_LIVE_OWNER, *lease):
         return "patrol_owner_lost"
     return "patrol_bookkeeping_limit" if record else "patrol_change_limit"
+
+
+# Match stuck_work_patrol._message_keys against the execution's own server message.
+# Never infer authority from a historic job elsewhere in the same workspace.
+_SCOPE_WORK = """
+SELECT tenant_id, project, session_id FROM (
+    SELECT j.tenant_id, j.project, j.chat_session_id AS session_id,
+           'runner_job:' || j.job_id AS ref
+      FROM pipeline_jobs j
+     WHERE j.tenant_id = $1::uuid AND j.project = 'AADS' AND j.chat_session_id = $2::text
+       AND j.status = 'error'
+    UNION ALL
+    SELECT r.tenant_id, r.project_key, r.source_session_id::text, 'document:' || r.id::text
+      FROM project_document_revisions r JOIN project_document_heads h
+        ON h.id = r.head_id AND h.latest_revision_id = r.id
+       AND h.tenant_id = r.tenant_id AND h.project_key = r.project_key
+     WHERE r.tenant_id = $1::uuid AND r.project_key = 'AADS' AND r.source_session_id::text = $2::text
+       AND h.approved_revision_id IS DISTINCT FROM r.id
+) work
+WHERE encode(sha256(convert_to('stuck_work_patrol:' || tenant_id::text || ':' || ref, 'UTF8')), 'hex')
+      = ANY($3::text[])
+LIMIT 1
+"""
+_HANDOVER_TARGET = """
+SELECT tenant_id, project_key AS project, source_session_id::text AS session_id, revision
+  FROM project_handover_entries
+ WHERE tenant_id = $1::uuid AND project_key = 'AADS' AND entry_key = $2
+"""
+
+
+async def _scope_work_owned(conn, turn: PatrolTurn, tenant: UUID) -> bool:
+    from app.services import chat_service
+
+    execution = chat_service._current_execution_id.get()
+    row = await conn.fetchrow(_TURN, execution) if execution else None
+    if (not row or row["intent"] != "system_trigger" or row["session_id"] != turn.session_id
+            or parse_notice(row["content"]) != turn.notice
+            or hashlib.sha256(row["content"].encode()).digest() != turn.message_digest):
+        return False
+    # Only the trailing server-generated evidence pairs count, never text in a title.
+    lines = row["content"].splitlines()
+    keys = []
+    while len(lines) >= 2 and re.fullmatch(r"근거 지문 [0-9a-f]{64}", lines[-1]) and _EVIDENCE.fullmatch(lines[-2]):
+        keys.append(lines[-2][-64:])
+        del lines[-2:]
+    if not keys:
+        return False
+    work = await conn.fetchrow(_SCOPE_WORK, tenant, turn.session_id, keys)
+    return _owns(work, tenant, "AADS", turn.session_id)
+
+
+async def _handover_owned(conn, args: dict, tenant: UUID, session_id: str) -> bool:
+    from app.services.handover_store import make_entry_key
+
+    key = str(args.get("entry_key") or "") or make_entry_key(
+        str(args.get("title") or ""), source_path=str(args.get("source_path") or "") or None,
+    )
+    key = key.strip()[:200]
+    if not key:
+        return False
+    head = await conn.fetchrow(_HANDOVER_TARGET, tenant, key)
+    if head and not _owns(head, tenant, "AADS", session_id):
+        return False
+    revision = head["revision"] if head else 0
+    if args.get("expected_revision") not in (None, revision):
+        return False
+    args.update(entry_key=key, expected_revision=revision)
+    return True
 
 
 async def _decide(conn, turn: PatrolTurn, tool: str, args: dict) -> str | None:
@@ -395,6 +527,19 @@ async def _decide(conn, turn: PatrolTurn, tool: str, args: dict) -> str | None:
     if tool in READ_ONLY_TOOLS:
         return None
 
+    cross_scope = project == "CEO" and (
+        (tool in {"canonical_document_register", "pipeline_runner_submit", "handover_write"}
+         and args.get("project") == "AADS")
+        or (tool == "pipeline_runner_approve" and args.get("project") in (None, "AADS")
+            and turn.notice.projects == {"AADS"})
+    )
+    if cross_scope:
+        if not turn.notice.act:
+            return "patrol_report_only"
+        if "AADS" not in turn.notice.projects or not await _scope_work_owned(conn, turn, tenant):
+            return "patrol_target_not_owned"
+        project = "AADS"
+
     if tool == "handover_write":
         metadata = args.get("metadata") or {}
         if not isinstance(metadata, dict) or {"policy_broadcast", "policy_targets"} & metadata.keys():
@@ -416,14 +561,19 @@ async def _decide(conn, turn: PatrolTurn, tool: str, args: dict) -> str | None:
         return "patrol_target_not_owned"
     if "project" in args and args["project"] != project:
         return "patrol_target_not_owned"
-    if tool in CHANGE_TOOLS:
+    if cross_scope and tool == "handover_write" and not await _handover_owned(conn, args, tenant, session_id):
+        return "patrol_target_not_owned"
+    if tool in CHANGE_TOOLS or cross_scope:
         key = (tenant, UUID(session_id))
         allowed = (await policy.read_active_policies(conn, [key])).get(key)
         if not allowed:
             return "patrol_policy_inactive"
-        if await _category(conn, tenant, tool, args) not in allowed:
+        if tool in CHANGE_TOOLS and await _category(conn, tenant, tool, args) not in allowed:
             return "patrol_category_not_allowed"
-    return await _claim(conn, session_id, tool)
+    # Without an explicit transaction, the pending UPDATE can auto-commit
+    # after caller cancellation if a row unlock beats asyncpg's cancel packet.
+    async with conn.transaction() if _request.get() is not None else nullcontext():
+        return await _claim(conn, session_id, tool)
 
 
 async def authorize(turn: PatrolTurn, tool: str, args: dict) -> str | None:
@@ -433,6 +583,10 @@ async def authorize(turn: PatrolTurn, tool: str, args: dict) -> str | None:
             return blocked(tool, "patrol_flag_off")
         async with db_pool.get_pool().acquire() as conn:
             reason = await _decide(conn, turn, tool, args)
+        # Return the policy connection before the bounded write confirmation.
+        request = _request.get()
+        if not reason and request and tool not in READ_ONLY_TOOLS and not await _confirm_write(request, turn.session_id):
+            reason = "patrol_owner_lost"
     except Exception as exc:  # noqa: BLE001 — DB·정책 확인 실패는 모두 실행 금지
         logger.warning("patrol_guard_failed", tool=tool, error=type(exc).__name__)
         reason = "patrol_guard_error"

@@ -26,6 +26,7 @@ import shutil
 import sys
 import tempfile
 import time
+import weakref
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib import error as urllib_error
@@ -863,7 +864,9 @@ def _build_claude_env(token, slot=None, cli_mode=""):
     access token is retained only for a slot whose credential file is absent.
     """
     if not _DIRECT_OAUTH_ENABLED:
-        return dict(os.environ, CLAUDE_CODE_MAX_OUTPUT_TOKENS="16384")
+        env = _strip_cli_secret_env(os.environ)
+        env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = "16384"
+        return env
     env = {}
     for k in ("PATH", "LANG", "LC_ALL", "TERM", "USER", "LOGNAME",
               "SHELL", "TMPDIR", "XDG_RUNTIME_DIR", "NODE_PATH",
@@ -970,8 +973,85 @@ async def _stream_prepare(response, request):
         raise
 
 
+_STREAM_WRITE_LOCKS = weakref.WeakKeyDictionary()
+_PATROL_DISPATCHES = {}
+_PATROL_TOOL_TIMEOUT_SEC = float(os.getenv("AADS_PATROL_TOOL_TIMEOUT_SEC", "60"))
+
+
+class _PendingPatrolRequest:
+    def __init__(self, future, deadline_at, session_id, execution_id, tool, request):
+        self.future = future
+        self.deadline_at = deadline_at
+        self.session_id = session_id
+        self.execution_id = execution_id
+        self.tool = tool
+        self.claimed = False
+        self.caller = asyncio.current_task()
+        self.transport = getattr(request, "transport", None)
+
+    def disconnected(self):
+        # aiohttp does not necessarily cancel the handler on peer disconnect.
+        return (self.transport is None or self.transport.is_closing()
+                or getattr(self.caller, "cancelling", lambda: False)())
+
+
+class _RelayPatrolDispatch:
+    def __init__(self, dispatch_id, session_id, execution_id, response, ttl_sec=None):
+        self.dispatch_id = dispatch_id
+        self.session_id = session_id
+        self.execution_id = execution_id
+        self.response = response
+        self.expires_at = time.monotonic() + float(ttl_sec if ttl_sec is not None else _MAX_LEASE_SEC)
+        self.closed = False
+        self.pending = {}
+        self.seen_request_ids = set()
+
+    def is_alive(self):
+        return (not self.closed) and time.monotonic() < self.expires_at
+
+    def close(self):
+        self.closed = True
+        for request_id, entry in list(self.pending.items()):
+            fut = entry.future if isinstance(entry, _PendingPatrolRequest) else entry
+            if not fut.done():
+                fut.set_exception(RuntimeError("patrol_dispatch_closed"))
+        self.pending.clear()
+
+
+def _open_patrol_dispatch(body, session_id, response):
+    dispatch_id = str((body or {}).get("patrol_dispatch_id") or "").strip()
+    execution_id = str((body or {}).get("execution_id") or "").strip()
+    sid = str(session_id or "").strip()
+    if not dispatch_id or not execution_id or not sid:
+        return None
+    if dispatch_id in _PATROL_DISPATCHES:
+        logger.warning("patrol_dispatch_duplicate_ignored session=%s", _short_session(sid))
+        return None
+    dispatch = _RelayPatrolDispatch(dispatch_id, sid, execution_id, response)
+    _PATROL_DISPATCHES[dispatch_id] = dispatch
+    return dispatch
+
+
+def _close_patrol_dispatch(dispatch):
+    if dispatch is None:
+        return
+    if _PATROL_DISPATCHES.get(dispatch.dispatch_id) is dispatch:
+        _PATROL_DISPATCHES.pop(dispatch.dispatch_id, None)
+    dispatch.close()
+
+
 async def _stream_write(response, payload):
+    lock = _STREAM_WRITE_LOCKS.get(response)
+    if lock is None:
+        lock = asyncio.Lock()
+        try:
+            _STREAM_WRITE_LOCKS[response] = lock
+        except TypeError:
+            lock = None
     try:
+        if lock is not None:
+            async with lock:
+                return await response.write(payload)
         return await response.write(payload)
     except Exception as exc:
         if _is_client_disconnect_error(exc):
@@ -1045,10 +1125,119 @@ def _copy_server_cfg(cfg):
     }
 
 
+_CLI_STRIPPED_SECRET_ENV_KEYS = frozenset({
+    "CLAUDE_RELAY_SHARED_SECRET",
+    "CLAUDE_RELAY_SHARED_SECRET_FILE",
+    "AADS_MONITOR_KEY",
+    "AADS_HANDOVER_WRITE_KEY",
+    "AADS_HANDOVER_WRITE_KEY_SHA256",
+    "JWT_SECRET_KEY",
+    "CODEX_SHELL_AUDIT_HMAC_KEY",
+})
+
+_CODEX_EXTRA_STRIPPED_ENV_KEYS = frozenset({
+    "OPENAI_BASE_URL",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_AUTH_TOKEN_2",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_OAUTH_TOKEN_2",
+})
+
+
+def _strip_cli_secret_env(env):
+    """Strip relay shared secrets and admin/auth keys from CLI subprocess env."""
+    cleaned = dict(env)
+    for key in _CLI_STRIPPED_SECRET_ENV_KEYS:
+        cleaned.pop(key, None)
+    return cleaned
+
+
 def _turn_env(env, execution_id):
-    """Replace any inherited turn ID, including when the request has none."""
-    updated = dict(env)
+    """Replace any inherited turn ID and strip relay secrets from CLI env."""
+    updated = _strip_cli_secret_env(env)
     updated["AADS_EXECUTION_ID"] = str(execution_id or "").strip()
+    return updated
+
+
+def _resolve_active_mcp_container():
+    container = (os.getenv("AADS_MCP_CONTAINER") or "").strip()
+    if container:
+        return container
+    active_file = Path(os.getenv(
+        "AADS_ACTIVE_CONTAINER_FILE",
+        str(_REPO_ROOT / ".active_container"),
+    ))
+    try:
+        text = active_file.read_text(encoding="utf-8").strip()
+        if text:
+            return text
+    except OSError:
+        pass
+    return "aads-server"
+
+
+def _inject_patrol_dispatch_into_cfg(cfg, dispatch_id):
+    """Bind AADS_PATROL_DISPATCH_ID only for verified AADS MCP bridge paths.
+
+    Never place shared secrets in CLI-visible MCP configs. Unrecognized paths
+    are returned unchanged so they remain fail-closed (patrol_owner_lost).
+    """
+    value = str(dispatch_id or "").strip()
+    updated = _copy_server_cfg(cfg)
+    if not value:
+        return updated
+
+    cmd = str(updated.get("command", "") or "").strip()
+    cmd_name = Path(cmd).name if cmd else ""
+    args = list(updated.get("args", []) or [])
+    env_map = _strip_cli_secret_env(updated.get("env", {}) or {})
+
+    if cmd_name == "mcp-active-bridge.sh":
+        # Expand to docker exec directly so scripts/mcp-active-bridge.sh stays untouched.
+        safe_sid = str(env_map.get("AADS_SESSION_ID") or "default")
+        exec_id = str(env_map.get("AADS_EXECUTION_ID") or "")
+        resident_mode = str(env_map.get("AADS_TOOL_RESIDENT_MODE") or os.getenv("AADS_TOOL_RESIDENT_MODE", "0"))
+        resident_list = str(env_map.get("AADS_TOOL_RESIDENT_LIST") or os.getenv("AADS_TOOL_RESIDENT_LIST", ""))
+        container = _resolve_active_mcp_container()
+        env_map["AADS_PATROL_DISPATCH_ID"] = value
+        updated["command"] = shutil.which("docker") or "docker"
+        updated["args"] = [
+            "exec", "-i",
+            "-e", "AADS_SESSION_ID=" + safe_sid,
+            "-e", "AADS_EXECUTION_ID=" + exec_id,
+            "-e", "AADS_PATROL_DISPATCH_ID=" + value,
+            "-e", "AADS_TOOL_RESIDENT_MODE=" + resident_mode,
+            "-e", "AADS_TOOL_RESIDENT_LIST=" + resident_list,
+            container,
+            "python3", "-m", "mcp_servers.aads_tools_bridge",
+        ]
+        updated["env"] = env_map
+        return updated
+
+    if cmd_name == "docker" and args[:1] == ["exec"] and "mcp_servers.aads_tools_bridge" in args:
+        filtered = []
+        i = 0
+        while i < len(args):
+            if args[i] in ("-e", "--env") and i + 1 < len(args) and str(args[i + 1]).split("=", 1)[0] == "AADS_PATROL_DISPATCH_ID":
+                i += 2
+            elif str(args[i]).startswith(("--env=AADS_PATROL_DISPATCH_ID", "-eAADS_PATROL_DISPATCH_ID")):
+                i += 1
+            else:
+                filtered.append(args[i])
+                i += 1
+        insert_at = 2 if filtered[:2] == ["exec", "-i"] else 1
+        filtered[insert_at:insert_at] = ["-e", "AADS_PATROL_DISPATCH_ID=" + value]
+        env_map["AADS_PATROL_DISPATCH_ID"] = value
+        updated["args"] = filtered
+        updated["env"] = env_map
+        return updated
+
+    if cmd_name.startswith("python") and args[:2] == ["-m", "mcp_servers.aads_tools_bridge"]:
+        env_map["AADS_PATROL_DISPATCH_ID"] = value
+        updated["env"] = env_map
+        return updated
+
     return updated
 
 
@@ -1681,7 +1870,7 @@ class _ReservedAccountUnavailable(RuntimeError):
     """Do not substitute a default account for a subscription reservation."""
 
 
-def _build_codex_home(session_id, mcp_cfg=None, account_order=None, sandbox_mode=None, *, strict_account=False):
+def _build_codex_home(session_id, mcp_cfg=None, account_order=None, sandbox_mode=None, *, strict_account=False, patrol_dispatch_id=""):
     _CODEX_HOME_ROOT.mkdir(parents=True, exist_ok=True)
     safe_session = re.sub(r"[^A-Za-z0-9_.-]+", "_", session_id or "default")
     if strict_account:
@@ -1689,7 +1878,10 @@ def _build_codex_home(session_id, mcp_cfg=None, account_order=None, sandbox_mode
                 or not isinstance(account_order[0], str) or not account_order[0].strip()):
             raise _ReservedAccountUnavailable()
         # A concurrent normal chat must not rebind a reserved patrol's HOME.
-        safe_session = "patrol-" + hashlib.sha256(json.dumps([session_id, account_order]).encode()).hexdigest()
+        hash_parts = [session_id, account_order]
+        if patrol_dispatch_id:
+            hash_parts.append(patrol_dispatch_id)
+        safe_session = "patrol-" + hashlib.sha256(json.dumps(hash_parts).encode()).hexdigest()
     home = _CODEX_HOME_ROOT / safe_session
     codex_dir = home / ".codex"
     codex_dir.mkdir(parents=True, exist_ok=True)
@@ -1952,6 +2144,7 @@ async def handle_stream(request):
     is_resume = cli_session_id is not None
 
     mcp_config_path = None
+    patrol_dispatch = None
     try:
         async with _SemaphoreLease(
             _semaphore,
@@ -2008,7 +2201,6 @@ async def handle_stream(request):
                 }, status=503)
             servers["aads-tools"] = selected_cfg
             servers["aads-tools"] = _inject_execution_into_cfg(servers["aads-tools"], body.get("execution_id"))
-            mcp_config_path = _build_mcp_config(aads_session_id, template=mcp_template)
 
             response = web.StreamResponse(status=200, reason="OK", headers={
                 "Content-Type": "application/x-ndjson",
@@ -2023,6 +2215,13 @@ async def handle_stream(request):
                     aads_session_id[:8],
                 )
                 return response
+
+            patrol_dispatch = _open_patrol_dispatch(body, aads_session_id, response)
+            if patrol_dispatch is not None:
+                servers["aads-tools"] = _inject_patrol_dispatch_into_cfg(
+                    servers["aads-tools"], patrol_dispatch.dispatch_id,
+                )
+            mcp_config_path = _build_mcp_config(aads_session_id, template=mcp_template)
 
             if use_stream_json_input:
                 stdin_payload = _build_stream_json_stdin(content_blocks, system_prompt, is_resume)
@@ -2415,6 +2614,7 @@ async def handle_stream(request):
             "detail": "No Claude relay slot became available within %.1f seconds" % _SEMAPHORE_ACQUIRE_TIMEOUT_SEC,
         }, status=503)
     finally:
+        _close_patrol_dispatch(patrol_dispatch)
         if mcp_config_path:
             try:
                 os.unlink(mcp_config_path)
@@ -2678,6 +2878,7 @@ async def handle_codex_stream(request):
         + prompt
     )
     response = None
+    patrol_dispatch = None
     try:
         async with _SemaphoreLease(
             _semaphore,
@@ -2733,11 +2934,17 @@ async def handle_codex_stream(request):
                 )
                 return response
             servers["aads-tools"] = _inject_execution_into_cfg(servers["aads-tools"], body.get("execution_id"))
+            patrol_dispatch = _open_patrol_dispatch(body, session_id, response)
+            if patrol_dispatch is not None:
+                servers["aads-tools"] = _inject_patrol_dispatch_into_cfg(
+                    servers["aads-tools"], patrol_dispatch.dispatch_id,
+                )
             strict_account = body.get("strict_account") is True
             try:
                 codex_home = _build_codex_home(
                     session_id, mcp_cfg=mcp_template, account_order=account_order,
                     sandbox_mode=codex_sandbox_mode, strict_account=strict_account,
+                    patrol_dispatch_id=patrol_dispatch.dispatch_id if patrol_dispatch is not None else "",
                 )
             except _ReservedAccountUnavailable:
                 await _stream_write(response, json.dumps({
@@ -2779,9 +2986,8 @@ async def handle_codex_stream(request):
             )
             proc_env = _turn_env(os.environ, body.get("execution_id"))
             # Genspark 프록시 리다이렉트 차단 — ChatGPT Plus OAuth(auth.json) 직접 사용
-            proc_env.pop("OPENAI_BASE_URL", None)
-            proc_env.pop("OPENAI_API_KEY", None)
-            proc_env.pop("CODEX_SHELL_AUDIT_HMAC_KEY", None)
+            for _stripped_key in _CODEX_EXTRA_STRIPPED_ENV_KEYS:
+                proc_env.pop(_stripped_key, None)
             proc_env["AADS_SESSION_ID"] = session_id or "default"
             if plan_mode:
                 proc_env["AADS_RESPONSE_MODE"] = "plan"
@@ -2940,6 +3146,7 @@ async def handle_codex_stream(request):
                         transport.close()
                 except Exception:
                     pass
+                _close_patrol_dispatch(patrol_dispatch)
             try:
                 await _stream_write_eof(response)
             except ConnectionResetError:
@@ -2971,6 +3178,8 @@ async def handle_codex_stream(request):
                 pass
             return response
         return web.json_response({"error": str(e)}, status=500)
+    finally:
+        _close_patrol_dispatch(patrol_dispatch)
 
 
 def _antigravity_clean_env():
@@ -3422,6 +3631,7 @@ async def handle_antigravity_stream(request):
     sid = (session_id or "default")[:8]
     agy_sem = _get_antigravity_semaphore()
     agy_sem_held = False
+    patrol_dispatch = None
     try:
         await asyncio.wait_for(agy_sem.acquire(), timeout=_ANTIGRAVITY_ACQUIRE_TIMEOUT_SEC)
         agy_sem_held = True
@@ -3474,12 +3684,17 @@ async def handle_antigravity_stream(request):
             tool_calls = 0
             tool_errors = 0
             seen_tool_ids = set()
+            patrol_dispatch = _open_patrol_dispatch(body, session_id, response)
             try:
                 cmd = None
                 if agy_mode == "tools":
                     try:
-                        server_names = _write_antigravity_tools_workspace(
-                            workdir, _load_mcp_template(session_id, body.get("execution_id")))
+                        agy_template = _load_mcp_template(session_id, body.get("execution_id"))
+                        if patrol_dispatch is not None and "aads-tools" in (agy_template.get("mcpServers") or {}):
+                            agy_template["mcpServers"]["aads-tools"] = _inject_patrol_dispatch_into_cfg(
+                                agy_template["mcpServers"]["aads-tools"], patrol_dispatch.dispatch_id,
+                            )
+                        server_names = _write_antigravity_tools_workspace(workdir, agy_template)
                         hard_timeout = _ANTIGRAVITY_TOOLS_HARD_TIMEOUT_SEC
                         cmd = _build_antigravity_command(
                             agy_bin, agy_model, agent=_ANTIGRAVITY_TOOLS_AGENT,
@@ -3660,6 +3875,7 @@ async def handle_antigravity_stream(request):
                 logger.error("Antigravity spawn failed: %s", _antigravity_mask_sensitive(exc))
                 await _emit_error("Antigravity CLI spawn failed: %s" % _antigravity_mask_sensitive(exc)[:200])
             finally:
+                _close_patrol_dispatch(patrol_dispatch)
                 if proc is not None:
                     _antigravity_kill_group(proc)
                 if owns_workdir:
@@ -3697,6 +3913,7 @@ async def handle_antigravity_stream(request):
         logger.error("Antigravity handler error: %s", e)
         return web.json_response({"error": str(e)}, status=500)
     finally:
+        _close_patrol_dispatch(patrol_dispatch)
         if agy_sem_held:
             agy_sem.release()
 
@@ -4289,6 +4506,162 @@ async def handle_oauth_switch(request):
     })
 
 
+async def _read_json_object(request):
+    try:
+        body = await request.json()
+    except Exception:
+        return None, web.json_response({"error": "invalid JSON"}, status=400)
+    if not isinstance(body, dict):
+        return None, web.json_response({"error": "JSON object required"}, status=400)
+    return body, None
+
+
+async def handle_patrol_tool_call(request):
+    """Forward a dispatch-bound MCP patrol tool call to its originating API stream."""
+    body, err_resp = await _read_json_object(request)
+    if err_resp is not None:
+        return err_resp
+
+    dispatch_id = str(body.get("dispatch_id") or "").strip()
+    request_id = str(body.get("request_id") or "").strip()
+    session_id = str(body.get("session_id") or "").strip()
+    execution_id = str(body.get("execution_id") or "").strip()
+    tool = str(body.get("tool") or "").strip()
+    arguments = body.get("arguments")
+    if not dispatch_id or not request_id or not tool or not isinstance(arguments, dict):
+        return web.json_response({"error": "invalid_patrol_tool_request"}, status=400)
+
+    dispatch = _PATROL_DISPATCHES.get(dispatch_id)
+    if dispatch is None or not dispatch.is_alive():
+        return web.json_response({"error": "patrol_dispatch_unavailable"}, status=410)
+    if session_id != dispatch.session_id or execution_id != dispatch.execution_id:
+        return web.json_response({"error": "patrol_dispatch_mismatch"}, status=403)
+    if request_id in dispatch.seen_request_ids:
+        return web.json_response({"error": "patrol_request_duplicate"}, status=409)
+    dispatch.seen_request_ids.add(request_id)
+
+    remaining_dispatch = max(0.0, dispatch.expires_at - time.monotonic())
+    effective_timeout = min(max(0.001, float(_PATROL_TOOL_TIMEOUT_SEC)), remaining_dispatch)
+    if effective_timeout <= 0:
+        _close_patrol_dispatch(dispatch)
+        return web.json_response({"error": "patrol_dispatch_unavailable"}, status=410)
+    deadline_at = time.time() + effective_timeout
+
+    loop = asyncio.get_event_loop()
+    fut = loop.create_future()
+    entry = _PendingPatrolRequest(fut, deadline_at, session_id, execution_id, tool, request)
+    if entry.disconnected():
+        _close_patrol_dispatch(dispatch)
+        return web.json_response({"error": "patrol_dispatch_closed"}, status=410)
+    dispatch.pending[request_id] = entry
+    event = {
+        "type": "patrol_tool_request",
+        "dispatch_id": dispatch_id,
+        "request_id": request_id,
+        "session_id": session_id,
+        "execution_id": execution_id,
+        "tool": tool,
+        "arguments": arguments,
+        "expires_at": deadline_at,
+    }
+    try:
+        await _stream_write(dispatch.response, json.dumps(event, ensure_ascii=False).encode("utf-8") + b"\n")
+        result = await asyncio.wait_for(fut, timeout=max(0, deadline_at - time.time()))
+    except asyncio.TimeoutError:
+        _close_patrol_dispatch(dispatch)
+        return web.json_response({"error": "patrol_tool_timeout"}, status=504)
+    except (ConnectionResetError, RuntimeError):
+        _close_patrol_dispatch(dispatch)
+        return web.json_response({"error": "patrol_dispatch_closed"}, status=410)
+    except asyncio.CancelledError:
+        _close_patrol_dispatch(dispatch)
+        raise
+    finally:
+        dispatch.pending.pop(request_id, None)
+    return web.json_response({"ok": True, "result": result})
+
+
+async def handle_patrol_tool_claim(request):
+    """Verify an in-flight patrol tool request is still live and claim it once before execution."""
+    body, err_resp = await _read_json_object(request)
+    if err_resp is not None:
+        return err_resp
+
+    dispatch_id = str(body.get("dispatch_id") or "").strip()
+    request_id = str(body.get("request_id") or "").strip()
+    session_id = str(body.get("session_id") or "").strip()
+    execution_id = str(body.get("execution_id") or "").strip()
+    tool = str(body.get("tool") or "").strip()
+    if not dispatch_id or not request_id or not session_id or not execution_id or not tool:
+        return web.json_response({"error": "invalid_patrol_tool_claim"}, status=400)
+
+    dispatch = _PATROL_DISPATCHES.get(dispatch_id)
+    if dispatch is None or not dispatch.is_alive():
+        return web.json_response({"error": "patrol_dispatch_unavailable"}, status=410)
+    if session_id != dispatch.session_id or execution_id != dispatch.execution_id:
+        return web.json_response({"error": "patrol_dispatch_mismatch"}, status=403)
+    entry = dispatch.pending.get(request_id)
+    if entry is None or entry.future.done():
+        return web.json_response({"error": "patrol_request_not_pending"}, status=410)
+    if entry.tool != tool:
+        return web.json_response({"error": "patrol_request_mismatch"}, status=403)
+    phase = body.get("phase", "claim")
+    if phase not in ("claim", "watch", "confirm"):
+        return web.json_response({"error": "invalid_patrol_phase"}, status=400)
+    if phase != "claim" and not entry.claimed:
+        return web.json_response({"error": "patrol_request_unclaimed"}, status=409)
+    if phase == "watch":
+        # Wait for disposal without propagating watcher cancellation to the caller.
+        # Bound each wait so an abandoned HTTP watch cannot outlive the request.
+        until = time.monotonic() + 4.0
+        while not entry.future.done() and not entry.disconnected() and dispatch.is_alive():
+            remaining = min(until - time.monotonic(), entry.deadline_at - time.time())
+            if remaining <= 0:
+                break
+            await asyncio.wait([entry.future], timeout=min(remaining, 0.1))
+    if entry.future.done() or dispatch.pending.get(request_id) is not entry:
+        return web.json_response({"error": "patrol_request_not_pending"}, status=410)
+    if time.time() >= entry.deadline_at:
+        # The waiting caller owns expiry and must return 504, not a disconnect.
+        return web.json_response({"error": "patrol_request_expired"}, status=410)
+    if not dispatch.is_alive() or entry.disconnected():
+        _close_patrol_dispatch(dispatch)
+        return web.json_response({"error": "patrol_dispatch_closed"}, status=410)
+    if phase == "claim":
+        if entry.claimed:
+            return web.json_response({"error": "patrol_request_already_claimed"}, status=409)
+        entry.claimed = True
+    return web.json_response({"ok": True, "phase": phase, "expires_at": entry.deadline_at})
+
+
+async def handle_patrol_tool_result(request):
+    """Receive an originating API's tool execution result for an in-flight patrol call."""
+    body, err_resp = await _read_json_object(request)
+    if err_resp is not None:
+        return err_resp
+
+    dispatch_id = str(body.get("dispatch_id") or "").strip()
+    request_id = str(body.get("request_id") or "").strip()
+    result = body.get("result")
+    if not dispatch_id or not request_id or not isinstance(result, str):
+        return web.json_response({"error": "invalid_patrol_tool_result"}, status=400)
+
+    dispatch = _PATROL_DISPATCHES.get(dispatch_id)
+    if dispatch is None or not dispatch.is_alive():
+        return web.json_response({"error": "patrol_dispatch_unavailable"}, status=410)
+    entry = dispatch.pending.pop(request_id, None)
+    if entry is None:
+        return web.json_response({"error": "patrol_request_not_pending"}, status=404)
+    fut = entry.future if isinstance(entry, _PendingPatrolRequest) else entry
+    if fut.done():
+        return web.json_response({"error": "patrol_request_not_pending"}, status=404)
+    if isinstance(entry, _PendingPatrolRequest) and time.time() >= entry.deadline_at:
+        _close_patrol_dispatch(dispatch)
+        return web.json_response({"error": "patrol_request_expired"}, status=410)
+    fut.set_result(result)
+    return web.json_response({"ok": True})
+
+
 async def handle_sessions(request):
     return web.json_response(_session_map)
 
@@ -4362,6 +4735,9 @@ def create_app():
     app.router.add_post("/stream", handle_stream)
     app.router.add_post("/codex-stream", handle_codex_stream)
     app.router.add_post("/antigravity-stream", handle_antigravity_stream)
+    app.router.add_post("/patrol-tool-call", handle_patrol_tool_call)
+    app.router.add_post("/patrol-tool-claim", handle_patrol_tool_claim)
+    app.router.add_post("/patrol-tool-result", handle_patrol_tool_result)
     app.router.add_post(_SUBSCRIPTION_IMAGE_PATH, handle_subscription_image)
     app.router.add_get("/antigravity-models", handle_antigravity_models)
     app.router.add_get("/codex-models", handle_codex_models)

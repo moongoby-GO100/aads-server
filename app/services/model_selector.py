@@ -4031,6 +4031,31 @@ def _relay_turn_execution_id() -> str:
     return str(_current_execution_id.get(None) or "")
 
 
+def _parse_relay_event(line, dispatch, client):
+    if not line.strip():
+        return None
+    try:
+        event = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(event, dict) or _consume_patrol_tool_request(event, dispatch, client):
+        return None
+    return event
+
+
+def _consume_patrol_tool_request(event, dispatch, client) -> bool:
+    """Keep owner requests out of the model output, including when unbound."""
+    if event.get("type") != "patrol_tool_request":
+        return False
+    if dispatch is not None and dispatch.is_alive():
+        from app.services import patrol_owner_dispatch
+
+        patrol_owner_dispatch.spawn_relay_tool_reply(
+            dispatch, client, _CLAUDE_RELAY_URL, _load_relay_shared_secret(), event,
+        )
+    return True
+
+
 async def _stream_cli_relay_once(
     model: str,
     system_prompt: str,
@@ -4064,6 +4089,9 @@ async def _stream_cli_relay_once(
     _has_resume = bool(cached_cli_sid) and fresh_session_model is None
     formatted = _format_messages_for_llm(messages, has_resume=_has_resume)
 
+    from app.services import patrol_owner_dispatch as _patrol_owner_dispatch
+
+    _patrol_dispatch = _patrol_owner_dispatch.current_dispatch.get()
     req_body: Dict[str, Any] = {
         "model": sdk_model,
         "requested_model": model,
@@ -4073,6 +4101,8 @@ async def _stream_cli_relay_once(
         "execution_id": _relay_turn_execution_id(),
         "temperature": _ctx_temperature.get(0.2),
     }
+    if _patrol_dispatch is not None:
+        req_body["patrol_dispatch_id"] = _patrol_dispatch.dispatch_id
     if oauth_slot:
         req_body["oauth_slot"] = oauth_slot
     if force_oauth_refresh:
@@ -4179,6 +4209,9 @@ async def _stream_cli_relay_once(
                     try:
                         event = json.loads(line)
                     except json.JSONDecodeError:
+                        continue
+
+                    if _consume_patrol_tool_request(event, _patrol_dispatch, client):
                         continue
 
                     if _effort_ack_pending and event.get("type") != "heartbeat":
@@ -5247,6 +5280,9 @@ async def _stream_codex_relay_once(
             yield {"type": "error", "error_code": "account_unavailable", "before_send": True}
             return
         account_order = [reserved_account]
+    from app.services import patrol_owner_dispatch as _patrol_owner_dispatch
+
+    _patrol_dispatch = _patrol_owner_dispatch.current_dispatch.get()
     req_body = {
         "model": model,
         "system_prompt": system_prompt,
@@ -5265,6 +5301,8 @@ async def _stream_codex_relay_once(
             if t.get("name")
         ],
     }
+    if _patrol_dispatch is not None:
+        req_body["patrol_dispatch_id"] = _patrol_dispatch.dispatch_id
     if account_order is not None:
         req_body["account_order"] = account_order
     if reserved_account is not None:
@@ -5350,12 +5388,8 @@ async def _stream_codex_relay_once(
                     yield {"type": "error", "content": f"Codex Relay {resp.status_code}: {body.decode()[:200]}"}
                     return
                 async for line in resp.aiter_lines():
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        event = json.loads(line)
-                    except json.JSONDecodeError:
+                    event = _parse_relay_event(line, _patrol_dispatch, client)
+                    if event is None:
                         continue
                     evt_type = event.get("type", "")
                     if _effort_ack_pending and evt_type != "heartbeat":
@@ -5689,6 +5723,9 @@ async def _stream_antigravity_relay_once(
     # 이미지 첨부 턴은 formatted 가 content block list 다. 그대로 보내면 릴레이가
     # str+list 연결로 500 을 내고 Codex 로 폴백하므로, Codex 와 같이 텍스트/이미지로 분리한다.
     formatted, image_attachments = _extract_codex_prompt_and_images(formatted)
+    from app.services import patrol_owner_dispatch as _patrol_owner_dispatch
+
+    _patrol_dispatch = _patrol_owner_dispatch.current_dispatch.get()
     req_body: Dict[str, Any] = {
         "model": model,
         "system_prompt": system_prompt,
@@ -5697,6 +5734,8 @@ async def _stream_antigravity_relay_once(
         "execution_id": _relay_turn_execution_id(),
         "allow_tools": bool(tools),
     }
+    if _patrol_dispatch is not None:
+        req_body["patrol_dispatch_id"] = _patrol_dispatch.dispatch_id
     if image_attachments:
         req_body["image_attachments"] = image_attachments
     display_model = _ANTIGRAVITY_MODEL_DISPLAY.get(model, model)
@@ -5725,12 +5764,8 @@ async def _stream_antigravity_relay_once(
                     yield {"type": "error", "content": f"Antigravity Relay {resp.status_code}: {body.decode()[:200]}"}
                     return
                 async for line in resp.aiter_lines():
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        event = json.loads(line)
-                    except json.JSONDecodeError:
+                    event = _parse_relay_event(line, _patrol_dispatch, client)
+                    if event is None:
                         continue
                     evt_type = event.get("type", "")
                     if evt_type == "assistant" and event.get("subtype") == "text":

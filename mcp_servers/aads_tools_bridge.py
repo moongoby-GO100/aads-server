@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import sys
+import uuid
 from pathlib import Path
 from uuid import UUID
 
@@ -158,6 +159,74 @@ _RELAY_EXECUTION_ID = str(os.environ.get("AADS_EXECUTION_ID", "") or "").strip()
 _TURN_LEASE_TOOLS = frozenset({"work_item_change_set_execute"})
 _MANAGED_CARD_TOOLS = frozenset({"managed_cards_list", "managed_card_decide"})
 _MCP_DB_TOOL_DEADLINE_SECONDS = float(os.getenv("AADS_MCP_DB_TOOL_DEADLINE_SECONDS", "28"))
+_PATROL_OWNER_TIMEOUT_SECONDS = float(os.getenv("AADS_PATROL_TOOL_TIMEOUT_SEC", "65"))
+
+
+def _load_relay_shared_secret() -> str:
+    secret = (os.getenv("CLAUDE_RELAY_SHARED_SECRET") or "").strip()
+    if secret:
+        return secret
+    candidates = [
+        os.getenv("CLAUDE_RELAY_SHARED_SECRET_FILE", ""),
+        "/app/scripts/claude_relay_secret.txt",
+        str(_REPO_ROOT / "scripts" / "claude_relay_secret.txt"),
+    ]
+    for raw_path in candidates:
+        if not raw_path:
+            continue
+        try:
+            value = Path(raw_path).read_text(encoding="utf-8").strip()
+            if value:
+                return value
+        except OSError:
+            continue
+    return ""
+
+
+def _patrol_relay_url() -> str:
+    configured = (os.getenv("CLAUDE_RELAY_URL") or "").strip()
+    if configured:
+        return configured.rstrip("/")
+    if Path("/.dockerenv").exists():
+        return "http://host.docker.internal:8199"
+    return "http://127.0.0.1:8199"
+
+
+async def _call_patrol_owner(name: str, params: dict, dispatch_id: str) -> str:
+    """Forward a patrol tool call to the originating API dispatch via the private relay channel."""
+    import httpx
+    from app.services import patrol_guard
+
+    dispatch_name = TOOL_NAME_MAP.get(name, name)
+    session_id = str(os.getenv("AADS_SESSION_ID", "") or "").strip()
+    execution_id = str(os.getenv("AADS_EXECUTION_ID", "") or "").strip()
+    secret = _load_relay_shared_secret()
+    if not dispatch_id or not session_id or not execution_id or not secret:
+        return patrol_guard.blocked(dispatch_name, "patrol_owner_lost")
+
+    payload = {
+        "dispatch_id": dispatch_id,
+        "request_id": uuid.uuid4().hex,
+        "session_id": session_id,
+        "execution_id": execution_id,
+        "tool": dispatch_name,
+        "arguments": dict(params or {}),
+    }
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(_PATROL_OWNER_TIMEOUT_SECONDS, connect=5.0)) as client:
+            resp = await client.post(
+                f"{_patrol_relay_url()}/patrol-tool-call",
+                json=payload,
+                headers={"X-Claude-Relay-Secret": secret},
+            )
+        if resp.status_code == 200:
+            data = resp.json()
+            if isinstance(data, dict) and data.get("ok") is True and isinstance(data.get("result"), str):
+                return data["result"]
+        logger.warning("patrol_owner_forward_rejected tool=%s status=%s", dispatch_name, resp.status_code)
+    except Exception as exc:  # noqa: BLE001 — fail closed without exposing secrets
+        logger.warning("patrol_owner_forward_failed tool=%s error=%s", dispatch_name, type(exc).__name__)
+    return patrol_guard.blocked(dispatch_name, "patrol_owner_lost")
 
 
 def _bind_aads_chat_session(name: str, params: dict) -> tuple[dict, str]:
@@ -222,6 +291,10 @@ async def _session_in_plan_mode(session_id: str) -> bool:
 
 
 async def _call_tool(name: str, params: dict) -> str:
+    patrol_dispatch_id = str(os.getenv("AADS_PATROL_DISPATCH_ID", "") or "").strip()
+    if patrol_dispatch_id:
+        return await _call_patrol_owner(name, params, patrol_dispatch_id)
+
     from mcp_servers import plan_mode_guard
 
     # Source inspection must work even when container DNS is unavailable.

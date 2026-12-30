@@ -8,7 +8,13 @@ import re
 import uuid
 from contextlib import aclosing
 
-from app.services import model_registry, model_roles, oauth_usage_tracker, slot_projects
+from app.services import (
+    model_registry,
+    model_roles,
+    oauth_usage_tracker,
+    patrol_owner_dispatch,
+    slot_projects,
+)
 from app.services import model_selector as ms
 from app.services import subscription_quota as quota
 
@@ -195,21 +201,39 @@ async def _accounts(provider, project):
     return {"litellm"}
 
 
-def _dispatch(provider, model, ref, prompt, messages, tools, session):
+async def _dispatch(provider, model, ref, prompt, messages, tools, session, *, on_write_attempt=None):
+    patrol_dispatch = await patrol_owner_dispatch.capture(session) if provider in _BACKENDS else None
+    dispatch_token = patrol_owner_dispatch.current_dispatch.set(patrol_dispatch)
     kwargs = {"tools": tools, "session_id": session}
     args = (model, prompt, messages)
-    if provider == "anthropic":
-        return ms._stream_cli_relay_once(*args, oauth_slot=ref.removeprefix("anthropic:slot"), **kwargs)
-    if provider == "codex":
-        return ms._stream_codex_relay_once(*args, reserved_account=ref.removeprefix("codex:"), **kwargs)
-    if provider == "antigravity":
-        from app.core.agy_effort import AGY_EFFORT_LEVELS
+    try:
+        if provider == "anthropic":
+            gen = ms._stream_cli_relay_once(*args, oauth_slot=ref.removeprefix("anthropic:slot"), **kwargs)
+        elif provider == "codex":
+            gen = ms._stream_codex_relay_once(*args, reserved_account=ref.removeprefix("codex:"), **kwargs)
+        elif provider == "antigravity":
+            from app.core.agy_effort import AGY_EFFORT_LEVELS
 
-        level = model.rsplit("-", 1)[-1]
-        return ms._stream_antigravity_relay_once(
-            *args, effort=level if level in AGY_EFFORT_LEVELS else None, **kwargs
-        )
-    return ms._stream_litellm_openai(*args, **kwargs)
+            level = model.rsplit("-", 1)[-1]
+            gen = ms._stream_antigravity_relay_once(
+                *args, effort=level if level in AGY_EFFORT_LEVELS else None, **kwargs
+            )
+        else:
+            gen = ms._stream_litellm_openai(*args, **kwargs)
+        async with aclosing(gen) as stream:
+            async for event in stream:
+                if patrol_dispatch is not None and patrol_dispatch.write_attempted and on_write_attempt:
+                    on_write_attempt()
+                yield event
+    finally:
+        try:
+            patrol_owner_dispatch.current_dispatch.reset(dispatch_token)
+        except (ValueError, RuntimeError):
+            patrol_owner_dispatch.current_dispatch.set(None)
+        if patrol_dispatch is not None:
+            if patrol_dispatch.write_attempted and on_write_attempt:
+                on_write_attempt()
+            await patrol_dispatch.aclose()
 
 
 async def stream_patrol(model, provider, prompt, messages, tools, session, *, pinned, contract=None):
@@ -310,7 +334,14 @@ async def stream_patrol(model, provider, prompt, messages, tools, session, *, pi
                 previous = name
                 yield {"type": "model_info", "model": name}
                 system = prompt + f"\n<aads_model_identity>{kind}:{name}</aads_model_identity>"
-                async with aclosing(_dispatch(kind, name, ref, system, messages, tools, session)) as stream:
+                def _mark_write_attempt():
+                    nonlocal activity
+                    activity = True
+
+                async with aclosing(_dispatch(
+                    kind, name, ref, system, messages, tools, session,
+                    on_write_attempt=_mark_write_attempt,
+                )) as stream:
                     outcome = "uncertain"
                     async for event in stream:
                         etype = event.get("type")
