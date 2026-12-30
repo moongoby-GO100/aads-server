@@ -2955,6 +2955,21 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
                 "job_id": {"type": "string", "description": "작업 ID"},
                 "action": {"type": "string", "enum": ["approve", "reject"], "description": "승인/거부"},
                 "feedback": {"type": "string", "description": "피드백 (거부 시 사유)"},
+                "expected_commit_sha": {
+                    "type": "string",
+                    "pattern": "^[0-9a-fA-F]{40}$",
+                    "description": "승인 대상 전체 commit SHA (40자리 hex)",
+                },
+                "expected_diff_sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-fA-F]{64}$",
+                    "description": "승인 대상 전체 git_diff SHA-256",
+                },
+                "review_id": {
+                    "type": "string",
+                    "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+                    "description": "검수 PASS 근거 code_reviews.id (UUID)",
+                },
             },
             "required": ["job_id", "action"],
         },

@@ -46,6 +46,10 @@ def evaluate_approval_gates(
     commit_hash: str,
     changed_files: Any,
     review: Optional[Mapping[str, Any]],
+    expected_commit_sha: Optional[str] = None,
+    expected_diff_sha256: Optional[str] = None,
+    expected_review_id: Optional[str] = None,
+    require_review_binding: bool = False,
 ) -> list[dict[str, str]]:
     """승인 시점 게이트를 순서대로 판정한다. fail 의 detail 이 곧 409 메시지다."""
     skipped = "DEPLOY_ONLY 작업 — 검사 생략"
@@ -85,6 +89,22 @@ def evaluate_approval_gates(
     else:
         checks.append(_check("ai_review", PASS, f"APPROVE (score={review['score']})"))
 
+    has_expected = any(
+        value is not None
+        for value in (expected_commit_sha, expected_diff_sha256, expected_review_id)
+    )
+    if require_review_binding or has_expected:
+        checks.append(_evaluate_candidate_binding_check(
+            deploy_only=deploy_only,
+            git_diff=git_diff,
+            commit_hash=commit_hash,
+            review=review,
+            expected_commit_sha=expected_commit_sha,
+            expected_diff_sha256=expected_diff_sha256,
+            expected_review_id=expected_review_id,
+            require_review_binding=require_review_binding,
+        ))
+
     return checks
 
 
@@ -93,6 +113,57 @@ def first_failure(checks: Sequence[Mapping[str, str]]) -> Optional[Mapping[str, 
         if item["status"] == FAIL:
             return item
     return None
+
+
+def _evaluate_candidate_binding_check(
+    *,
+    deploy_only: bool,
+    git_diff: str,
+    commit_hash: str,
+    review: Optional[Mapping[str, Any]],
+    expected_commit_sha: Optional[str],
+    expected_diff_sha256: Optional[str],
+    expected_review_id: Optional[str],
+    require_review_binding: bool,
+) -> dict[str, str]:
+    from app.services.runner_approval_continuation import (
+        compute_diff_sha256,
+        extract_review_evidence,
+        normalize_commit_sha,
+        normalize_diff_sha256,
+        normalize_review_id,
+    )
+
+    if deploy_only:
+        return _check("candidate_binding", FAIL, "승인 차단: 후보 결합 승인은 DEPLOY_ONLY 작업에 사용할 수 없습니다")
+    evidence = extract_review_evidence(review)
+    live_sha = normalize_commit_sha(commit_hash)
+    live_diff_sha256 = compute_diff_sha256(git_diff or "")
+    req_sha = normalize_commit_sha(expected_commit_sha) if expected_commit_sha is not None else None
+    req_diff_sha256 = (
+        normalize_diff_sha256(expected_diff_sha256) if expected_diff_sha256 is not None else None
+    )
+    req_review_id = normalize_review_id(expected_review_id) if expected_review_id is not None else None
+
+    if not evidence:
+        return _check("candidate_binding", FAIL, "승인 차단: 검수 기록에 후보 SHA/diff 해시 증거가 없습니다")
+    if require_review_binding and not (req_sha and req_diff_sha256 and req_review_id):
+        return _check("candidate_binding", FAIL, "승인 차단: 자동 승인 요청에 후보 SHA/diff/검수 식별이 누락되었습니다")
+    if expected_commit_sha is not None and not req_sha:
+        return _check("candidate_binding", FAIL, "승인 차단: 요청의 expected_commit_sha 형식이 유효하지 않습니다")
+    if expected_diff_sha256 is not None and not req_diff_sha256:
+        return _check("candidate_binding", FAIL, "승인 차단: 요청의 expected_diff_sha256 형식이 유효하지 않습니다")
+    if expected_review_id is not None and not req_review_id:
+        return _check("candidate_binding", FAIL, "승인 차단: 요청의 review_id 형식이 유효하지 않습니다")
+    if req_review_id is not None and evidence["review_id"] != req_review_id:
+        return _check("candidate_binding", FAIL, "승인 차단: 검수 식별자(review_id)가 최신 PASS 검수 기록과 일치하지 않습니다")
+    if not live_sha or evidence["commit_sha"] != live_sha or (req_sha is not None and req_sha != live_sha):
+        return _check("candidate_binding", FAIL, "승인 차단: 후보 commit_sha가 검수 기록 또는 현재 작업과 일치하지 않습니다")
+    if evidence["diff_sha256"] != live_diff_sha256 or (
+        req_diff_sha256 is not None and req_diff_sha256 != live_diff_sha256
+    ):
+        return _check("candidate_binding", FAIL, "승인 차단: 후보 diff_sha256가 검수 기록 또는 현재 작업과 일치하지 않습니다")
+    return _check("candidate_binding", PASS, f"후보·검수 증거 일치 ({live_sha[:12]})")
 
 
 async def _run_git(repo: str, *args: str) -> tuple[int, str]:
@@ -250,6 +321,8 @@ def _as_file_list(value: Any) -> list[str]:
 
 async def precheck(
     job_id: str, *, conn: Any, tenant_id: str, repo_dir: Optional[str] = None,
+    expected_commit_sha: str | None = None, expected_diff_sha256: str | None = None,
+    review_id: str | None = None,
 ) -> Optional[dict[str, Any]]:
     """승인 전 사전검증. 작업이 없으면 None. 읽기 전용이다."""
     row = await conn.fetchrow(
@@ -270,16 +343,14 @@ async def precheck(
     checks = [_check("status", PASS, AWAITING_APPROVAL)]
 
     changed_files = _get(row, "actual_changed_files") or []
-    review = await conn.fetchrow(
-        """
-        SELECT verdict, score, flag_category, needs_retry
-        FROM code_reviews
-        WHERE job_id = $1
-        ORDER BY created_at DESC
-        LIMIT 1
-        """,
-        job_id,
-    )
+    from app.services.runner_approval_continuation import evaluate_auto_continuation_eligibility
+    from app.services.runner_review_evidence import latest_review
+
+    explicit = any(v is not None for v in (expected_commit_sha, expected_diff_sha256, review_id))
+    bound = explicit or bool(re.search(
+        r"(?im)^\s*AUTO_CONTINUE_PUSH_ONLY\s*:\s*true\b", _get(row, "instruction") or "",
+    ))
+    review = await latest_review(conn, row, bound=bound)
     deploy_only = is_deploy_only_instruction(_get(row, "instruction") or "")
     commit_hash = (_get(row, "commit_hash") or "").strip()
     checks += evaluate_approval_gates(
@@ -288,7 +359,14 @@ async def precheck(
         commit_hash=commit_hash,
         changed_files=changed_files,
         review=review,
+        expected_commit_sha=expected_commit_sha,
+        expected_diff_sha256=expected_diff_sha256,
+        expected_review_id=review_id,
+        require_review_binding=explicit,
     )
+    if bound:
+        eligible, reason, _ = evaluate_auto_continuation_eligibility(job=row, review=review)
+        checks.append(_check("auto_continue", PASS if eligible else FAIL, reason))
 
     project = _get(row, "project") or ""
     if deploy_only:

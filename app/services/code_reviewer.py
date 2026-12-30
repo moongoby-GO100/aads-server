@@ -23,6 +23,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+from uuid import UUID
 
 logger = logging.getLogger(__name__)
 
@@ -490,6 +491,7 @@ class ReviewVerdict:
     failure_stage: Optional[str] = None
     needs_retry: bool = False
     model_used: Optional[str] = None
+    pending_diff_size: int | None = None
 
 
 _PRESERVATION_LINE_GATE_NOTE = (
@@ -2341,42 +2343,48 @@ async def _save_review_result(
     diff_size: int,
     model_used: Optional[str],
     cost: float,
-) -> None:
+    conn=None,
+) -> UUID | None:
     # Defend the persistence boundary as well as verdict construction: future
     # callers must not be able to store unredacted model/proxy text directly.
     safe_feedback = _sanitize_review_feedback(verdict.feedback)
+    # Only the completion transaction can associate a review id with a request.
+    if isinstance(safe_feedback, dict):
+        for key in ("commit_sha", "diff_sha256", "review_id", "trusted_binding"):
+            safe_feedback.pop(key, None)
     if isinstance(safe_feedback, dict) and model_used:
         from app.services.doc_tier import provider_of
-        context = await _job_review_context(job_id)
+        if conn is None:
+            context = await _job_review_context(job_id)
+        else:
+            context = await conn.fetchrow(
+                "SELECT size,actual_model FROM pipeline_jobs WHERE job_id=$1", job_id,
+            ) or {}
         author = provider_of(context.get('actual_model'))
         safe_feedback['cross'] = author in ('anthropic', 'openai') and provider_of(model_used) in ('anthropic', 'openai') and author != provider_of(model_used)
     exemption = _PRESERVATION_EXEMPTIONS.get()
     if exemption and exemption[0] == job_id and isinstance(safe_feedback, dict):
         for key, value in exemption[1].items():
             safe_feedback.setdefault(key, value)
+    # Serialize even unbound reviews with approval. A competing insert must
+    # acquire the same job lock before it can become the latest review.
+    insert = """INSERT INTO code_reviews
+        (job_id, project, verdict, score, feedback, diff_size, model_used, cost,
+         flag_category, failure_stage, needs_retry, created_at)
+        VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,$8,$9,$10,$11,
+                COALESCE((SELECT clock_timestamp() FROM pipeline_jobs WHERE job_id=$1 FOR UPDATE),
+                         clock_timestamp()))"""
+    args = (job_id, project, verdict.verdict, verdict.score, json.dumps(safe_feedback, ensure_ascii=False),
+            diff_size, model_used, cost, verdict.flag_category, verdict.failure_stage, verdict.needs_retry)
+    if conn is not None:
+        return await conn.fetchval(insert + " RETURNING id", *args)
     try:
         from app.core.db_pool import get_pool
 
         pool = get_pool()
         async with pool.acquire() as conn:
             try:
-                await conn.execute(
-                    """INSERT INTO code_reviews
-                       (job_id, project, verdict, score, feedback, diff_size, model_used, cost,
-                        flag_category, failure_stage, needs_retry)
-                       VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11)""",
-                    job_id,
-                    project,
-                    verdict.verdict,
-                    verdict.score,
-                    json.dumps(safe_feedback, ensure_ascii=False),
-                    diff_size,
-                    model_used,
-                    cost,
-                    verdict.flag_category,
-                    verdict.failure_stage,
-                    verdict.needs_retry,
-                )
+                await conn.execute(insert, *args)
             except Exception as schema_err:
                 logger.warning(
                     "code_reviewer_db_save_new_schema_failed: %s",
@@ -2397,6 +2405,7 @@ async def _save_review_result(
                 )
     except Exception as db_err:
         logger.warning("code_reviewer_db_save_error: error=%s", _sanitize_review_text(db_err, limit=200))
+    return None
 
 
 _BASIS_VISIBLE = "visible_code"
@@ -2519,6 +2528,7 @@ async def review_code_diff(
     revert_of_verified: Optional[dict] = None,
     result_output: Optional[str] = None,
     result_evidence: Optional[dict] = None,
+    defer_save: bool = False,
 ) -> ReviewVerdict:
     """코드 diff를 독립 AI로 리뷰. Claude Haiku 사용.
 
@@ -3042,6 +3052,7 @@ async def review_code_diff(
         flag_category = details.get("flag_category")
         failure_stage = details.get("failure_stage")
         needs_retry = bool(details.get("needs_retry", False))
+        retry_requested = needs_retry
         if verdict == "APPROVE":
             needs_retry = False
             details["needs_retry"] = False
@@ -3114,14 +3125,19 @@ async def review_code_diff(
             **diff_measure,
         )
         _attach_review_measurement(verdict_obj, measurement)
-        await _save_review_result(
-            job_id=job_id,
-            project=project,
-            verdict=verdict_obj,
-            diff_size=len(diff),
-            model_used=used_model,
-            cost=0.01,
-        )
+        if defer_save:
+            verdict_obj.pending_diff_size = len(diff)
+            if retry_requested or len(attempt_evidence) != 1:
+                verdict_obj.needs_retry = True
+        else:
+            await _save_review_result(
+                job_id=job_id,
+                project=project,
+                verdict=verdict_obj,
+                diff_size=len(diff),
+                model_used=used_model,
+                cost=0.01,
+            )
 
         duration_ms = int((time.time() - start) * 1000)
         logger.info(

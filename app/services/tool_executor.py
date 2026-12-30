@@ -6857,16 +6857,20 @@ class ToolExecutor:
         )
         job_id = inp.get("job_id", "")
         action = inp.get("action", "approve")
+        payload: Dict[str, Any] = {
+            "action": action,
+            "feedback": inp.get("feedback", ""),
+            "defer_screen_evidence": bool(inp.get("defer_screen_evidence", False)),
+            "defer_reason": inp.get("defer_reason", "") or "",
+        }
+        for key in ("expected_commit_sha", "expected_diff_sha256", "review_id"):
+            if inp.get(key) is not None:
+                payload[key] = inp[key]
         async with httpx.AsyncClient() as client:
             resp = await client.post(
                 get_pipeline_runner_api_url(f"jobs/{job_id}/approve"),
                 headers=INTERNAL_PIPELINE_HEADERS,
-                json={
-                    "action": action,
-                    "feedback": inp.get("feedback", ""),
-                    "defer_screen_evidence": bool(inp.get("defer_screen_evidence", False)),
-                    "defer_reason": inp.get("defer_reason", "") or "",
-                },
+                json=payload,
                 timeout=10,
             )
             result = resp.json()

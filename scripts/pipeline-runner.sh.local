@@ -31,6 +31,89 @@ with open(sys.argv[2], encoding="utf-8", errors="replace") as stream:
 print(json.dumps(body, ensure_ascii=False))
 ' "$1" "$2"
 }
+
+# 원격 러너에도 있는 표준 라이브러리만 사용한다. 검수용 파일 순서와 Git 출력
+# 순서가 달라도 각 파일의 전체 패치가 정확히 한 번씩 포함되어야 한다.
+runner_review_hashes() {
+    printf '%s' "$1" | python3 -c '
+import hashlib, json, re, subprocess, sys
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+repo, base, head = sys.argv[1:]
+body = json.load(sys.stdin)
+
+def git(*args):
+    return subprocess.check_output(["git", "-C", repo, *args])
+
+if git("rev-parse", "HEAD").strip().decode() != head or base == head:
+    sys.exit(1)
+git("merge-base", "--is-ancestor", base, head)
+raw = git("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames",
+          "--src-prefix=a/", "--dst-prefix=b/", base, head, "--")
+sections = re.split(rb"(?m)(?=^diff --git )", raw)
+if sections.pop(0) or not sections or b"\x00" in raw:
+    sys.exit(1)
+patches = {}
+for section in sections:
+    line = section.split(b"\n", 1)[0]
+    match = re.fullmatch(rb"diff --git a/([A-Za-z0-9_./-]+) b/\1", line)
+    if not match or b"\n@@ " not in section or b"\nBinary files " in section:
+        sys.exit(1)
+    name = match[1].decode()
+    if name in patches or not section.endswith(b"\n"):
+        sys.exit(1)
+    patches[name] = section[:-1]
+files = body["files_changed"]
+if sorted(files) != sorted(patches):
+    sys.exit(1)
+diff = b"\n".join(patches[name] for name in files)
+review = body["diff"].encode()
+if (review.count(diff) != 1 or len(re.findall(rb"(?m)^diff --git ", review)) != len(files)
+        or b"\n[Runner commit] " + head.encode() + b" " not in review):
+    sys.exit(1)
+if body.get("result_output_truncated") is not False or not body.get("result_output"):
+    sys.exit(1)
+wire = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+print(sha(raw), sha(diff), sha(review), sha(body["instruction"].encode()), sha(wire))
+' "$2" "$3" "$4" 2>/dev/null
+}
+
+# 요청 ID와 실행 소유권을 함께 확인한 뒤 전송 전에 원장을 기록한다.
+# 본문 보류·부분 증거·구형 DB는 일반 검수만 허용한다.
+record_runner_review_evidence() {
+    local body="$1" repo="$2" base="$3" head="$4" request_id="$5" owner_pid="$6" epoch="$7"
+    local hashes full diff input inst wire saved
+    [[ "$diff_body_withheld" == false && -z "$review_diff_prefix" ]] || return 1
+    [[ "$git_diff" != *'# [TRUNCATED]'* && "$git_diff" != *'# [withheld]'* ]] || return 1
+    [[ "$base" =~ ^[0-9a-f]{40}$ && "$head" =~ ^[0-9a-f]{40}$ && "$epoch" =~ ^[0-9]+$ ]] || return 1
+    [[ "$owner_pid" =~ ^[1-9][0-9]*$ && "$request_id" =~ ^[a-f0-9-]{36}$ ]] || return 1
+    hashes=$(runner_review_hashes "$body" "$repo" "$base" "$head") || return 1
+    read -r full diff input inst wire <<< "$hashes"
+    [[ "$hashes" =~ ^[0-9a-f]{64}(\ [0-9a-f]{64}){4}$ ]] || return 1
+    [[ "$diff" == "$(printf '%s' "$git_diff" | sha256sum | cut -d' ' -f1)" ]] || return 1
+    saved=$(db_exec "INSERT INTO runner_review_evidence
+        (request_id, job_id, tenant_id, session_id, project, runner_host, runner_pid, started_at,
+         base_sha, commit_sha, full_diff_sha256, diff_sha256, input_sha256,
+         instruction_sha256, wire_sha256, files_changed)
+        SELECT review_request_id, job_id, tenant_id, chat_session_id::text, project,
+               runner_host, runner_pid, started_at, '$base', commit_hash, '$full', '$diff',
+               '$input', '$inst', '$wire', actual_changed_files
+          FROM pipeline_jobs
+         WHERE job_id=$(sql_escape "$job_id") AND project=$(sql_escape "$project")
+           AND tenant_id IS NOT NULL AND chat_session_id::text=$(sql_escape "$session_id")
+           AND chat_session_id::text <> '' AND status='running' AND phase='ai_review'
+           AND runner_host=$(sql_escape "$RUNNER_HOST_NAME") AND runner_pid=$owner_pid
+           AND (extract(epoch FROM started_at)*1000000)::bigint=$epoch
+           AND commit_hash='$head' AND review_request_id='$request_id'::uuid
+           AND encode(sha256(convert_to(instruction,'UTF8')),'hex')='$inst'
+           AND actual_changed_files=$(sql_escape "$(printf '%s' "$actual_changed_files" | json_array_from_lines)")::jsonb
+           AND NOT EXISTS (SELECT 1 FROM code_review_requests WHERE request_id='$request_id'::uuid)
+         FOR UPDATE
+         ON CONFLICT DO NOTHING RETURNING request_id;" 2>/dev/null) || return 1
+    [[ "$saved" == "$request_id" ]]
+}
 # ═══════════════════════════════════════════════════════════════════════
 # AADS Pipeline Runner v2.1 — 호스트 독립 실행기
 #
@@ -8152,6 +8235,10 @@ run_job() {
     mark_job_started_or_abort "$job_id" "$project" "$parallel_group" || return 1
     # LR01/LR03: 실행 위치 receipt + 워커 우선순위. 계측 실패는 null 로 남기고 작업은 계속한다.
     local _job_runner_pid="$BASHPID" _queue_wait_s="" _worker_nice=0 _worker_nice_applied=false
+    local review_owner_epoch=""
+    review_owner_epoch=$(db_exec "SELECT (extract(epoch FROM started_at)*1000000)::bigint
+         FROM pipeline_jobs WHERE job_id=$(sql_escape "$job_id") AND status='running'
+          AND runner_pid=$_job_runner_pid AND runner_host=$(sql_escape "$RUNNER_HOST_NAME");") || review_owner_epoch=""
     local _worker_nice_cmd=() _job_cpu_ms_total=0 _job_cpu_measured=false _job_started_epoch="${EPOCHSECONDS:-$(date +%s)}"
     _queue_wait_s=$(db_exec "SELECT floor(EXTRACT(EPOCH FROM (started_at - created_at)))::bigint FROM pipeline_jobs WHERE job_id='${job_id}';" 2>/dev/null | head -n1 | tr -d '[:space:]') || _queue_wait_s=""
     _worker_nice=$(runner_worker_nice_value "$instruction")
@@ -9326,6 +9413,11 @@ $(printf '%s\n' "$_dirty_status" | head -20)
     local review_flag_category=""
     local review_needs_retry="false"
     local review_issues=""
+    local review_owner_sql="AND status='running' AND runner_pid=${_job_runner_pid} AND commit_hash='${approval_commit_sha}'"
+    review_owner_sql+=" AND runner_host=$(sql_escape "$RUNNER_HOST_NAME")"
+    if [[ "$review_owner_epoch" =~ ^[0-9]+$ ]]; then
+        review_owner_sql+=" AND (extract(epoch FROM started_at)*1000000)::bigint=$review_owner_epoch"
+    fi
     if [[ -n "$git_diff" && ${#git_diff} -gt 10 ]]; then
         if looks_like_git_diff "$git_diff"; then
             log "  AI_REVIEW job=$job_id"
@@ -9339,7 +9431,8 @@ $(printf '%s\n' "$_dirty_status" | head -20)
                 promote_next_queued "$project"
                 return 1
             fi
-            db_update "UPDATE pipeline_jobs SET phase='ai_review', runner_pid=${BASHPID}, updated_at=NOW() WHERE job_id='${job_id}' AND status='running';"
+            db_update "UPDATE pipeline_jobs SET phase='ai_review', runner_pid=${BASHPID}, updated_at=NOW()
+                       WHERE job_id='${job_id}' $review_owner_sql;"
             if [[ "$(get_job_status "$job_id")" != "running" ]]; then
                 log "  AI_REVIEW_ABORTED_TERMINAL job=$job_id"
                 _release_work_lock "$project" "$job_id" "$parallel_group"
@@ -9378,13 +9471,6 @@ $(printf '%s\n' "$_dirty_status" | head -20)
 
             # JSON body 생성 (jq 사용)
             local review_body=""
-            review_body=$(jq -n \
-                --arg jid "$job_id" \
-                --arg proj "$project" \
-                --arg diff "$review_diff" \
-                --arg inst "$instruction" \
-                --arg files "$changed_files" \
-                '{job_id: $jid, project: $proj, diff: $diff, instruction: $inst, files_changed: ($files | split(","))}')
 
             # 최초 검수도 스위퍼와 같은 durable async 경로를 쓴다. 요청 ID를
             # pipeline_jobs에 먼저 남기므로 슬롯 전환/응답 유실 뒤에도 같은 DB
@@ -9396,7 +9482,19 @@ $(printf '%s\n' "$_dirty_status" | head -20)
             local review_request_id
             review_request_id=$(cat /proc/sys/kernel/random/uuid)
             db_update "UPDATE pipeline_jobs SET review_request_id='${review_request_id}'::uuid, updated_at=NOW()
-                       WHERE job_id='${job_id}' AND status='running';"
+                       WHERE job_id='${job_id}' AND status='running' AND phase='ai_review'
+                         $review_owner_sql;"
+            review_owner_sql+=" AND review_request_id='${review_request_id}'::uuid"
+            # 명령 치환 안의 BASHPID는 서브셸 PID이므로 작업 소유 조건을 그대로 재사용한다.
+            local stored_review_request_id
+            if [[ ! "$review_owner_epoch" =~ ^[0-9]+$ ]] ||
+                ! stored_review_request_id=$(db_exec "SELECT review_request_id FROM pipeline_jobs
+                        WHERE job_id='${job_id}' AND phase='ai_review' $review_owner_sql;" 2>/dev/null) ||
+                [[ "$stored_review_request_id" != "$review_request_id" ]]; then
+                log "  AI_REVIEW_REQUEST_OWNERSHIP_LOST job=$job_id"
+                _release_work_lock "$project" "$job_id" "$parallel_group"
+                return 1
+            fi
             review_body=$(jq -n \
                 --arg rid "$review_request_id" \
                 --arg jid "$job_id" \
@@ -9422,7 +9520,7 @@ $(printf '%s\n' "$_dirty_status" | head -20)
                 # 리뷰어가 sha·patch_id 가 같을 때만 면제한다(files 도 이 기록의 값을 쓴다).
                 local _sq="'" _sq2="''"
                 db_update "UPDATE pipeline_jobs SET revert_of_verified='${revert_verified//$_sq/$_sq2}'::jsonb
-                           WHERE job_id='${job_id}';"
+                           WHERE job_id='${job_id}' $review_owner_sql;"
                 review_body=$(printf '%s' "$review_body" | jq -c --argjson rv "$revert_verified" '. + {revert_of_verified: $rv}') \
                     || review_body=$(jq -n --arg rid "$review_request_id" --arg jid "$job_id" --arg proj "$project" --arg diff "$review_diff" --arg inst "$instruction" --arg files "$changed_files" '{request_id: $rid, job_id: $jid, project: $proj, diff: $diff, instruction: $inst, files_changed: ($files | split(","))}')
                 log "  REVERT_OF_VERIFIED job=$job_id sha=$(printf '%s' "$revert_verified" | jq -r '.sha[0:12]' 2>/dev/null) — 리뷰 요청에 revert_of_verified 동봉"
@@ -9432,6 +9530,10 @@ $(printf '%s\n' "$_dirty_status" | head -20)
             local evidence_body=""
             if evidence_body=$(review_body_with_current_result "$review_body" "$output_file"); then
                 review_body="$evidence_body"
+                if ! record_runner_review_evidence "$review_body" "$worktree_dir" "$pre_exec_sha" \
+                    "$approval_commit_sha" "$review_request_id" "$_job_runner_pid" "$review_owner_epoch"; then
+                    log "  REVIEW_BINDING_UNAVAILABLE job=$job_id request_id=$review_request_id"
+                fi
             else
                 log "REVIEW_EVIDENCE_UNAVAILABLE job=$job_id"
             fi
@@ -9477,7 +9579,9 @@ $(printf '%s\n' "$_dirty_status" | head -20)
                     review_poll_http_code=$(echo "$review_response" | tail -1)
                     review_response=$(echo "$review_response" | sed '$d')
                     if [[ "$review_poll_http_code" == "200" && -n "$review_response" ]]; then
-                        review_request_status=$(echo "$review_response" | jq -r '.status // empty' 2>/dev/null || true)
+                        review_request_status=$(printf '%s' "$review_response" | jq -r \
+                            --arg rid "$review_request_id" --arg jid "$job_id" --arg proj "$project" \
+                            'select(.request_id == $rid and .job_id == $jid and .project == $proj) | .status // empty' 2>/dev/null || true)
                         if [[ "$review_request_status" == "completed" || "$review_request_status" == "failed" ]]; then
                             review_http_code="$review_poll_http_code"
                             break
@@ -9490,8 +9594,8 @@ $(printf '%s\n' "$_dirty_status" | head -20)
             [[ "$diff_body_withheld" != "true" ]] || sanitize_withheld_review_requests "$job_id" "$stored_git_diff"
 
             if [[ "$review_http_code" == "200" && "$review_request_status" == "completed" && -n "$review_response" ]]; then
-                review_verdict=$(echo "$review_response" | jq -r '.verdict // "APPROVE"')
-                review_score=$(echo "$review_response" | jq -r '.score // "1.0"')
+                review_verdict=$(echo "$review_response" | jq -r '.verdict // "FLAG"')
+                review_score=$(echo "$review_response" | jq -r 'if (.score | type) == "number" then .score else 0 end')
                 review_flag_category=$(echo "$review_response" | jq -r '.flag_category // empty')
                 review_needs_retry=$(echo "$review_response" | jq -r '.needs_retry // false')
                 log "  AI_REVIEW_RESULT job=$job_id request_id=${review_request_id} verdict=$review_verdict score=$review_score flag_category=${review_flag_category:-none} needs_retry=$review_needs_retry"
@@ -9533,7 +9637,7 @@ $(printf '%s\n' "$_dirty_status" | head -20)
                    review_flag_category=NULLIF($(sql_escape "$review_flag_category"), ''),
                    review_needs_retry=$([[ "$review_needs_retry" == "true" ]] && echo TRUE || echo FALSE),
                    updated_at=NOW()
-               WHERE job_id='${job_id}';" 2>/dev/null || true
+               WHERE job_id='${job_id}' $review_owner_sql;" 2>/dev/null || true
     record_runner_event "$job_id" "ai_review_result" "running" "ai_review" "$job_model" "" "$job_size" "" "{\"verdict\":\"${review_verdict}\",\"score\":\"${review_score}\",\"flag_category\":\"${review_flag_category}\",\"needs_retry\":$([[ "$review_needs_retry" == "true" ]] && echo true || echo false)}"
 
     # P0: 인프라 원인(리뷰 API/모델/파서 장애)과 실제 코드 반려를 구분
@@ -9568,7 +9672,7 @@ $(printf '%s\n' "$_dirty_status" | head -20)
                    git_diff=$(sql_escape "$stored_git_diff"),
                    review_needs_retry=$([[ "$review_needs_retry" == "true" ]] && echo TRUE || echo FALSE),
                    review_feedback=COALESCE(review_feedback,'') || E'\n[AI Reviewer] ' || $(sql_escape "$_ai_reviewer_note"),
-                   completed_at=NOW(), updated_at=NOW() WHERE job_id='${job_id}';"
+                   completed_at=NOW(), updated_at=NOW() WHERE job_id='${job_id}' $review_owner_sql;"
         # 위 UPDATE 는 result_output·git_diff 를 통째로 싣는다. 그게 어떤 이유로든
         # 실패하면 행은 여전히 status='running' 이고, 60초 안에 watchdog 이
         # 'process_died' 로 덮어쓴다(runner-1bf4a718 이 그렇게 사라졌다).
@@ -9583,7 +9687,7 @@ $(printf '%s\n' "$_dirty_status" | head -20)
                        error_detail=$(sql_escape "$review_error_detail"),
                        review_needs_retry=$([[ "$review_needs_retry" == "true" ]] && echo TRUE || echo FALSE),
                        review_feedback=COALESCE(review_feedback,'') || E'\n[AI Reviewer] ' || $(sql_escape "$_ai_reviewer_note"),
-                       completed_at=NOW(), updated_at=NOW() WHERE job_id='${job_id}';"
+                       completed_at=NOW(), updated_at=NOW() WHERE job_id='${job_id}' $review_owner_sql;"
         fi
         record_runner_event "$job_id" "job_terminal" "$review_hold_status" "$review_hold_phase" "$job_model" "" "$job_size" "" "{\"error_detail\":\"${review_hold_phase}\",\"verdict\":\"${review_verdict}\",\"flag_category\":\"${review_flag_category}\",\"policy\":\"FLAG+hold\"}"
         if [[ "$review_flag_category" == "REVIEW_DIFF_TRUNCATED" ]]; then
@@ -9625,7 +9729,7 @@ $(printf '%s\n' "$_dirty_status" | head -20)
                error_detail=NULL,
                runner_pid=NULL,
                approval_requested_at=NOW(),
-               updated_at=NOW() WHERE job_id='${job_id}';"
+               updated_at=NOW() WHERE job_id='${job_id}' $review_owner_sql;"
     # 큰 payload 또는 인코딩 문제로 UPDATE가 실패해도 승인 상태와 커밋은
     # 잃으면 안 된다. event 를 쓰기 전에 실제 상태를 읽어 확인하고, 실패 시
     # payload 없는 최소 UPDATE로 한 번 더 전이한다.
@@ -9637,11 +9741,15 @@ $(printf '%s\n' "$_dirty_status" | head -20)
         db_update "UPDATE pipeline_jobs SET phase='awaiting_approval',
                    status='awaiting_approval', error_detail=NULL, runner_pid=NULL,
                    approval_requested_at=NOW(), updated_at=NOW()
-                   WHERE job_id='${job_id}' AND commit_hash='${approval_commit_sha}';"
+                   WHERE job_id='${job_id}' $review_owner_sql;"
         _approval_now=$(db_exec "SELECT status FROM pipeline_jobs WHERE job_id='${job_id}';" 2>/dev/null || true)
         _approval_now="${_approval_now// /}"
     fi
     if [[ "$_approval_now" != "awaiting_approval" ]]; then
+        if [[ "$(db_exec "SELECT 1 FROM pipeline_jobs WHERE job_id='${job_id}' $review_owner_sql;" 2>/dev/null)" != "1" ]]; then
+            _release_work_lock "$project" "$job_id" "$parallel_group"
+            return 1
+        fi
         _fail_job "$job_id" "$session_id" "approval_state_persist_failed" "승인 상태 DB 저장 실패 — commit ${approval_commit_sha} worktree 보존"
         _release_work_lock "$project" "$job_id" "$parallel_group"
         return 1

@@ -1611,6 +1611,15 @@ class JobApproveRequest(BaseModel):
         False, description="호환용(no-op). 화면 증거는 승인 시 요구하지 않고 배포 후 워치독이 검증한다"
     )
     defer_reason: str = Field("", max_length=2000, description="호환용(no-op)")
+    expected_commit_sha: Optional[str] = Field(
+        None, description="승인 대상 전체 commit SHA (40자리 hex)"
+    )
+    expected_diff_sha256: Optional[str] = Field(
+        None, description="승인 대상 전체 git_diff SHA-256"
+    )
+    review_id: Optional[str] = Field(
+        None, description="검수 PASS 근거 code_reviews.id (UUID)"
+    )
 
     @field_validator('action')
     @classmethod
@@ -1618,6 +1627,36 @@ class JobApproveRequest(BaseModel):
         if v not in ("approve", "reject"):
             raise ValueError("action은 approve 또는 reject만 가능")
         return v
+
+    @field_validator("expected_commit_sha")
+    @classmethod
+    def validate_expected_commit_sha(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        normalized = value.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{40}", normalized):
+            raise ValueError("expected_commit_sha must be a full 40-character hexadecimal git SHA")
+        return normalized
+
+    @field_validator("expected_diff_sha256")
+    @classmethod
+    def validate_expected_diff_sha256(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        normalized = value.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", normalized):
+            raise ValueError("expected_diff_sha256 must be a 64-character SHA-256 digest")
+        return normalized
+
+    @field_validator("review_id")
+    @classmethod
+    def validate_review_id(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        normalized = value.strip().lower()
+        if not _UUID_RE.match(normalized):
+            raise ValueError("review_id must be a UUID")
+        return normalized
 
 
 class PipelineReviewAdjudicateRequest(BaseModel):
@@ -4499,6 +4538,9 @@ def _is_deploy_only_instruction(instruction: str) -> bool:
 async def approval_precheck(
     job_id: str,
     context: TenantContext = Depends(require_tenant_viewer),
+    expected_commit_sha: str | None = None,
+    expected_diff_sha256: str | None = None,
+    review_id: str | None = None,
 ):
     """승인 전 사전검증 — 승인 게이트와 stale_base 등을 미리 보여준다 (읽기 전용)."""
     if not _JOB_ID_RE.match(job_id) and not job_id.startswith("pc-"):
@@ -4506,7 +4548,11 @@ async def approval_precheck(
 
     from app.core.db_pool import get_pool
     async with get_pool().acquire() as conn:
-        result = await precheck_approval(job_id, conn=conn, tenant_id=_tenant_id(context))
+        result = await precheck_approval(
+            job_id, conn=conn, tenant_id=_tenant_id(context),
+            expected_commit_sha=expected_commit_sha, expected_diff_sha256=expected_diff_sha256,
+            review_id=review_id,
+        )
     if result is None:
         raise HTTPException(status_code=404, detail="작업을 찾을 수 없습니다")
     return result
@@ -4552,7 +4598,9 @@ async def decide_runner_job(job_id: str, req: JobApproveRequest, context: Tenant
                 decision_ts_clause = "rejected_at = NOW(),"
             row = await conn.fetchrow(
                 f"""
-                SELECT job_id, project, status, phase, git_diff, instruction, chat_session_id,
+                SELECT job_id, tenant_id, project, status, phase, git_diff, instruction, chat_session_id,
+                       review_request_id, review_verdict, review_needs_retry, review_flag_category,
+                       runner_host, runner_pid, started_at,
                        {commit_hash_expr} AS commit_hash,
                        {actual_files_expr} AS actual_changed_files
                 FROM pipeline_jobs
@@ -4565,10 +4613,17 @@ async def decide_runner_job(job_id: str, req: JobApproveRequest, context: Tenant
             if not row or row["status"] != AWAITING_APPROVAL:
                 raise HTTPException(status_code=400, detail="승인 대기 상태가 아닙니다")
             if card and (
-                req.action != "approve" or row["chat_session_id"] != card.session_id
+                req.action != "approve" or str(row["chat_session_id"]) != card.session_id
                 or not push_only_instruction(row["instruction"] or "")
             ):
                 raise HTTPException(409, "approval_card_job_scope_changed")
+
+            is_policy_auto = bool(card and card.decided_by.startswith("policy:"))
+            has_explicit_binding = any(
+                value is not None
+                for value in (req.expected_commit_sha, req.expected_diff_sha256, req.review_id)
+            )
+            require_binding = is_policy_auto or has_explicit_binding
 
             latest_review = None
             if req.action == "approve":
@@ -4579,6 +4634,22 @@ async def decide_runner_job(job_id: str, req: JobApproveRequest, context: Tenant
                         gate_files = json.loads(gate_files)
                     except json.JSONDecodeError:
                         gate_files = []
+                if require_binding:
+                    from app.services.runner_approval_continuation import (
+                        continuation_instruction_check,
+                        continuation_risk_check,
+                    )
+
+                    if not (req.expected_commit_sha and req.expected_diff_sha256 and req.review_id):
+                        raise HTTPException(409, "approval_card_candidate_binding_missing")
+                    ok_inst, inst_reason = continuation_instruction_check(row["instruction"] or "")
+                    if not ok_inst:
+                        raise HTTPException(409, f"approval_card_auto_continue_ineligible:{inst_reason}")
+                    ok_risk, risk_reason = continuation_risk_check(
+                        row["instruction"] or "", list(gate_files), row["git_diff"] or "",
+                    )
+                    if not ok_risk:
+                        raise HTTPException(409, f"approval_card_auto_continue_ineligible:{risk_reason}")
                 try:
                     await apply_screen_approval_gate(
                         conn,
@@ -4593,25 +4664,39 @@ async def decide_runner_job(job_id: str, req: JobApproveRequest, context: Tenant
                 except ValueError as exc:
                     raise HTTPException(status_code=409, detail=str(exc)) from exc
                 deploy_only = _is_deploy_only_instruction(row["instruction"])
-                latest_review = await conn.fetchrow(
-                    """
-                    SELECT verdict, score, flag_category, needs_retry
-                    FROM code_reviews
-                    WHERE job_id = $1
-                    ORDER BY created_at DESC
-                    LIMIT 1
-                    """,
-                    job_id,
-                )
+                from app.services.runner_review_evidence import latest_review as load_review
+                latest_review = await load_review(conn, row, bound=require_binding, lock=True)
                 blocked = first_failure(evaluate_approval_gates(
                     deploy_only=deploy_only,
                     git_diff=row["git_diff"] or "",
                     commit_hash=(row["commit_hash"] or "").strip(),
                     changed_files=row["actual_changed_files"] or [],
                     review=latest_review,
+                    expected_commit_sha=req.expected_commit_sha,
+                    expected_diff_sha256=req.expected_diff_sha256,
+                    expected_review_id=req.review_id,
+                    require_review_binding=require_binding,
                 ))
                 if blocked:
                     raise HTTPException(status_code=409, detail=blocked["detail"])
+                if require_binding:
+                    from app.services.runner_approval_continuation import evaluate_auto_continuation_eligibility
+                    eligible, reason, _ = evaluate_auto_continuation_eligibility(job=row, review=latest_review)
+                    if not eligible:
+                        raise HTTPException(409, f"approval_card_auto_continue_ineligible:{reason}")
+                    if card:
+                        await lock_direct_execution(conn, card, binding={
+                            "job_id": job_id, "action": "approve", "review_id": req.review_id,
+                            "expected_commit_sha": req.expected_commit_sha,
+                            "expected_diff_sha256": req.expected_diff_sha256,
+                        })
+                    consumed = await conn.execute(
+                        """UPDATE runner_review_evidence SET consumed_at=clock_timestamp()
+                           WHERE request_id=$1 AND review_id=$2::uuid AND consumed_at IS NULL""",
+                        row["review_request_id"], req.review_id,
+                    )
+                    if consumed != "UPDATE 1":
+                        raise HTTPException(409, "approval_card_candidate_already_consumed")
 
             result = await conn.execute(
                 f"""
@@ -4639,6 +4724,8 @@ async def decide_runner_job(job_id: str, req: JobApproveRequest, context: Tenant
                 str(latest_review["score"]) if latest_review else None,
                 tenant_id,
             )
+            if result != "UPDATE 1":
+                raise HTTPException(status_code=409, detail="승인 처리 중 상태가 변경되었습니다")
             if await conn.fetchval("SELECT to_regclass('public.pipeline_runner_events') IS NOT NULL"):
                 await conn.execute(
                     """
@@ -4669,11 +4756,15 @@ async def decide_runner_job(job_id: str, req: JobApproveRequest, context: Tenant
                     tenant_id,
                 )
             if card and result == "UPDATE 1":
-                await record_receipt(conn, card, job_id=job_id, commit=(row["commit_hash"] or "").strip())
-
-    affected = int(result.split()[-1]) if result else 0
-    if affected == 0:
-        raise HTTPException(status_code=409, detail="승인 처리 중 상태가 변경되었습니다")
+                receipt_fields = {
+                    "job_id": job_id,
+                    "commit": (row["commit_hash"] or "").strip(),
+                }
+                if req.expected_diff_sha256:
+                    receipt_fields["diff_sha256"] = req.expected_diff_sha256
+                if req.review_id:
+                    receipt_fields["review_id"] = req.review_id
+                await record_receipt(conn, card, **receipt_fields)
 
     # CEO 승인/거부도 durable 상태 write 다 — 목표 링크에 즉시 반영한다.
     # (approved → completed, rejected → failed 로 정규화)
@@ -5112,6 +5203,7 @@ async def adjudicate_review_from_origin_session(
                             "summary": findings,
                             "source": adjudicator,
                             "commit_sha": commit_sha,
+                            "diff_sha256": diff_sha256,
                         },
                         ensure_ascii=False,
                     ),

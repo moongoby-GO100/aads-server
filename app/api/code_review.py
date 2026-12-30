@@ -10,11 +10,14 @@ import json
 import logging
 import os
 import time
+from contextlib import nullcontext
 from datetime import datetime
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field, PrivateAttr
+
+from app.services.runner_review_evidence import bind_completed_review, payload_digest
 
 logger = logging.getLogger(__name__)
 
@@ -112,8 +115,7 @@ def _payload_sha256(req: CodeReviewRequest) -> str:
     # once, preserving legacy hashes when RESULT is absent.
     if req._result_evidence is not None:
         payload["result_evidence"] = req._result_evidence
-    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    return payload_digest(payload)
 
 
 def _schedule_review_request(request_id: UUID) -> None:
@@ -139,7 +141,7 @@ async def _execute_review_request(request_id: UUID) -> None:
                     error_detail=NULL
                 WHERE request_id=$1 AND status='queued'
                 RETURNING job_id, project, diff, instruction, files_changed,
-                          created_at, started_at, attempts,
+                          created_at, started_at, attempts, payload_sha256,
                           to_jsonb(code_review_requests)->'result_evidence' AS result_evidence,
                           to_jsonb(code_review_requests)->>'result_output' AS result_output,
                           to_jsonb(code_review_requests)->'revert_of_verified' AS revert_of_verified
@@ -180,6 +182,9 @@ async def _execute_review_request(request_id: UUID) -> None:
             if isinstance(evidence, str):
                 evidence = json.loads(evidence)
             hard_limit, _ = _review_deadlines()
+            from app.services.runner_approval_continuation import continuation_instruction_check
+
+            defer_save = continuation_instruction_check(row["instruction"] or "")[0]
             result = await asyncio.wait_for(
                 do_review(
                     project=row["project"],
@@ -188,6 +193,7 @@ async def _execute_review_request(request_id: UUID) -> None:
                     instruction=row["instruction"] or "",
                     files_changed=list(files_changed or []),
                     deadline_sec=_REVIEW_ASYNC_DEADLINE_SEC,
+                    defer_save=defer_save,
                     **({"result_evidence": evidence} if evidence is not None else
                        {"result_output": row.get("result_output")}),
                     revert_of_verified=await _attest_revert_of_verified(
@@ -200,8 +206,13 @@ async def _execute_review_request(request_id: UUID) -> None:
                 ),
                 timeout=hard_limit,
             )
-            async with pool.acquire() as conn:
-                await conn.execute(
+            async with pool.acquire() as conn, (conn.transaction() if defer_save else nullcontext()):
+                job = None
+                if defer_save:
+                    job = await conn.fetchrow(
+                        "SELECT * FROM pipeline_jobs WHERE job_id=$1 FOR UPDATE", row["job_id"],
+                    )
+                update_status = await conn.execute(
                     """
                     UPDATE code_review_requests
                     SET status='completed', verdict=$2, score=$3,
@@ -222,6 +233,29 @@ async def _execute_review_request(request_id: UUID) -> None:
                     result.model_used,
                     row["attempts"],
                 )
+                if update_status != "UPDATE 1":
+                    logger.warning(
+                        "review.request.stale_completion request_id=%s job_id=%s attempt=%s",
+                        request_id, row["job_id"], row["attempts"],
+                    )
+                    return
+                if defer_save and job and job["review_request_id"] and job["review_request_id"] != request_id:
+                    logger.warning("review.request.superseded request_id=%s job_id=%s", request_id, row["job_id"])
+                    return
+                if defer_save and result.pending_diff_size is not None:
+                    from app.services.code_reviewer import _save_review_result
+
+                    review_id = await _save_review_result(
+                        conn=conn, job_id=row["job_id"], project=row["project"], verdict=result,
+                        diff_size=result.pending_diff_size, model_used=result.model_used, cost=0.01,
+                    )
+                    if not review_id:
+                        raise RuntimeError("missing persisted review id")
+                    if (result.verdict == "APPROVE" and not result.issues
+                            and result.needs_retry is False and result.flag_category is None
+                            and result.failure_stage is None
+                            and result.feedback["measurement"]["diff_truncated"] is False):
+                        await bind_completed_review(conn, job, request_id, review_id, row["payload_sha256"])
             logger.info(
                 "review_measurement label=review.request.completed path=async stage=request "
                 "outcome=completed request_id=%s job_id=%s run_ms=%s total_ms=%s "

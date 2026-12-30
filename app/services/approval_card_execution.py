@@ -77,10 +77,44 @@ def direct_payload(step: dict, metadata: dict) -> dict:
         or not push_only_instruction(inputs["instruction"])
     ):
         return {}
-    if tool == "pipeline_runner_approve" and (
-        inputs["action"] != "approve" or not metadata.get("runner_approval")
-    ):
-        return {}
+    if tool == "pipeline_runner_approve":
+        runner_meta = metadata.get("runner_approval")
+        if inputs["action"] != "approve" or not isinstance(runner_meta, dict):
+            return {}
+        if runner_meta.get("job_id") and runner_meta.get("job_id") != inputs.get("job_id"):
+            return {}
+        from app.services.runner_approval_continuation import (
+            normalize_commit_sha,
+            normalize_diff_sha256,
+            normalize_review_id,
+        )
+
+        binding_keys = ("expected_commit_sha", "expected_diff_sha256", "review_id")
+        has_binding = (
+            runner_meta.get("auto_continue") is True
+            or any(key in inputs for key in binding_keys)
+            or any(key in runner_meta for key in binding_keys)
+        )
+        if has_binding:
+            sha = normalize_commit_sha(inputs.get("expected_commit_sha"))
+            diff_hash = normalize_diff_sha256(inputs.get("expected_diff_sha256"))
+            review_id = normalize_review_id(inputs.get("review_id"))
+            if not (sha and diff_hash and review_id):
+                return {}
+            meta_pairs = (
+                ("expected_commit_sha", sha, normalize_commit_sha),
+                ("expected_diff_sha256", diff_hash, normalize_diff_sha256),
+                ("review_id", review_id, normalize_review_id),
+            )
+            for key, normalized, normalizer in meta_pairs:
+                if key in runner_meta and normalizer(runner_meta.get(key)) != normalized:
+                    return {}
+            inputs = {
+                **inputs,
+                "expected_commit_sha": sha,
+                "expected_diff_sha256": diff_hash,
+                "review_id": review_id,
+            }
     if tool == "canonical_document_register" and step.get("approval_class") != "approve":
         return {}
     return {"exec_tool": tool, "exec_input": inputs}
@@ -171,20 +205,28 @@ async def _execution_context(conn, card: DirectExecution, *, lock: bool = False)
 
 
 # The effect and its receipt share the transaction that holds these locks.
-async def lock_direct_execution(conn, card: DirectExecution) -> None:
+async def lock_direct_execution(conn, card: DirectExecution, *, binding: dict | None = None) -> None:
+    match = ""
+    args = (card.card_id, card.tenant_id, card.session_id, card.tool, card.lease_token, card.decided_by)
+    if binding is not None:
+        match = "AND approval_scope->'exec_input' @> $7::jsonb"
+        args += (json.dumps(binding),)
     if not await conn.fetchval(
-        """
+        f"""
         SELECT 1 FROM agent_permission_requests
         WHERE id = $1::uuid AND tenant_id = $2::uuid AND requested_by = $3
+          AND gate_source='next_step' AND action_type='next_step'
           AND approval_scope->>'exec_tool' = $4 AND decided_by = $6
+          AND approval_scope->'approval_execution'->>'direct_allowed' = 'true'
           AND approval_scope->'approval_execution'->>'lease_token' = $5
           AND approval_scope->'approval_execution'->>'status' = 'claimed'
           AND (approval_scope->'approval_execution'->>'lease_expires_at')::timestamptz > clock_timestamp()
           AND decision = 'approved' AND expires_at > clock_timestamp()
           AND jsonb_typeof(approval_scope->'approval_receipt') IS DISTINCT FROM 'object'
+          {match}
         FOR UPDATE
         """,
-        card.card_id, card.tenant_id, card.session_id, card.tool, card.lease_token, card.decided_by,
+        *args,
     ):
         raise HTTPException(409, "approval_card_claim_lost")
     await _execution_context(conn, card, lock=True)
@@ -272,6 +314,8 @@ _PERMANENT_TOOL_CODES = {
     "permission_denied", "forbidden", "unauthorized", "access_denied",
     "missing_tenant_id", "tenant_access_denied", "tenant_membership_inactive",
     "plan_mode_blocked", "approval_card_claim_lost", "approval_card_permission_changed",
+    "approval_card_policy_disabled_or_expired", "approval_card_job_scope_changed",
+    "approval_card_candidate_binding_missing", "approval_card_auto_continue_ineligible",
 }
 
 
@@ -418,8 +462,40 @@ async def execute_approved_card(card_id: str, tenant_id: str) -> dict:
                 card = replace(card, context=await _execution_context(pool, card))
                 if tool == "pipeline_runner_submit" and not push_only_instruction(inputs["instruction"]):
                     raise ToolResultError("approval_card_job_scope_changed", permanent=True)
-                if tool == "pipeline_runner_approve" and inputs["action"] != "approve":
-                    raise ToolResultError("approval_card_job_scope_changed", permanent=True)
+                if tool == "pipeline_runner_approve":
+                    if inputs["action"] != "approve":
+                        raise ToolResultError("approval_card_job_scope_changed", permanent=True)
+                    runner_meta = scope.get("runner_approval")
+                    if isinstance(runner_meta, dict) and runner_meta.get("job_id") not in (None, inputs.get("job_id")):
+                        raise ToolResultError("approval_card_job_scope_changed", permanent=True)
+                    if card.decided_by.startswith("policy:") or (
+                        isinstance(runner_meta, dict) and runner_meta.get("auto_continue") is True
+                    ):
+                        from app.services.runner_approval_continuation import (
+                            normalize_commit_sha,
+                            normalize_diff_sha256,
+                            normalize_review_id,
+                        )
+
+                        sha = normalize_commit_sha(inputs.get("expected_commit_sha"))
+                        diff_hash = normalize_diff_sha256(inputs.get("expected_diff_sha256"))
+                        review_id = normalize_review_id(inputs.get("review_id"))
+                        if not (sha and diff_hash and review_id):
+                            raise ToolResultError("approval_card_candidate_binding_missing", permanent=True)
+                        if isinstance(runner_meta, dict):
+                            for key, normalized, normalizer in (
+                                ("expected_commit_sha", sha, normalize_commit_sha),
+                                ("expected_diff_sha256", diff_hash, normalize_diff_sha256),
+                                ("review_id", review_id, normalize_review_id),
+                            ):
+                                if key in runner_meta and normalizer(runner_meta.get(key)) != normalized:
+                                    raise ToolResultError("approval_card_job_scope_changed", permanent=True)
+                        inputs = {
+                            **inputs,
+                            "expected_commit_sha": sha,
+                            "expected_diff_sha256": diff_hash,
+                            "review_id": review_id,
+                        }
                 receipt = await _dispatch(card, inputs)
                 outcome = {"status": "done", "receipt": receipt}
             except Exception as exc:
