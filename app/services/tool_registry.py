@@ -70,6 +70,8 @@ _DEFER_LOADING: Dict[str, bool] = {
     "spawn_parallel_subagents": True,     # 병렬 서브에이전트 — 지연 로드
     "run_agent_team": False,              # 멀티에이전트 팀 — 핵심 오케스트레이션
     "run_debate": True,                    # 다관점 토론 — 온디맨드 (CEO 요청 시)
+    "session_relay_list": True,
+    "session_relay_cancel": True,
     "ask_session": True,                   # 세션 간 협업 — 담당끼리 묻고 답함 (2026-09-14)
     "my_milestones": True,                 # 내 목표·마일스톤 조회 (2026-09-17)
     "report_milestone_done": True,         # 마일스톤 완료 신고 (2026-09-14)
@@ -720,6 +722,17 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
             },
             "required": ["goal_id", "type", "milestone_id", "title", "acceptance_criteria", "idempotency_key"],
         },
+    },
+    "session_relay_list": {
+        "name": "session_relay_list", "description": "이 세션에서 보낸 대기 지시를 조회합니다.",
+        "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    "session_relay_cancel": {
+        "name": "session_relay_cancel", "description": "이 세션에서 보낸 대기 지시를 취소합니다.",
+        "input_schema": {"type": "object", "properties": {
+            "relay_id": {"type": "string", "description": "전체 UUID 또는 유일한 앞 8자리"},
+            "reason": {"type": "string", "description": "공백 제외 5자 이상 취소 사유"},
+        }, "required": ["relay_id", "reason"], "additionalProperties": False},
     },
     "ask_session": {
         "name": "ask_session",

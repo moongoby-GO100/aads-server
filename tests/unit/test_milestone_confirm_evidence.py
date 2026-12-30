@@ -124,11 +124,14 @@ def test_confirm_evidence_and_retry(review, monkeypatch, jobs):
     assert len(conn.evidence) == 2 * max(1, len(jobs))
 
 
-def install_pool(monkeypatch, conn):
+def install_pool(monkeypatch, conn, *, paused_at=None):
     @asynccontextmanager
     async def acquire():
         yield conn
-    pool = types.SimpleNamespace(acquire=acquire)
+    pool = types.SimpleNamespace(
+        acquire=acquire,
+        fetchrow=AsyncMock(return_value={'paused_at': paused_at, 'paused_reason': None}),
+    )
     import app.core as core
     module = types.SimpleNamespace(get_pool=lambda: pool)
     monkeypatch.setitem(sys.modules, 'app.core.db_pool', module)
@@ -238,6 +241,25 @@ def test_confirm_notifies_lead_about_unclosed_cards(review, monkeypatch):
     assert result['unclosed_cards'][0]['id'] == 'draft-card'
     assert notify.await_args.args[0] == 'lead'
     assert '미연결 업무' in notify.await_args.args[1]
+
+
+def test_confirm_does_not_notify_for_paused_goal(review, monkeypatch):
+    conn = Conn({'summary': '검증 결과'})
+    conn.cards.append(dict(id='draft-card', title='미연결 업무', type='task', status='draft',
+                           parent_id=None, tenant_id='tenant', project='AADS', goal_id='g', version=1))
+    install_pool(monkeypatch, conn, paused_at='2026-12-31T00:00:00Z')
+    monkeypatch.setattr(review, '_lead_session', AsyncMock(return_value='lead'))
+    notify = AsyncMock(return_value=True)
+    chat = types.SimpleNamespace(handoff_internal_turn_if_standby=notify,
+                                 send_message_stream=AsyncMock())
+    import app.services as services
+    monkeypatch.setitem(sys.modules, 'app.services.chat_service', chat)
+    monkeypatch.setattr(services, 'chat_service', chat, raising=False)
+    result = asyncio.run(review.confirm('m', True))
+    assert result['status'] == 'completed'
+    assert result['unclosed_cards'][0]['id'] == 'draft-card'
+    notify.assert_not_awaited()
+    chat.send_message_stream.assert_not_called()
 
 
 @pytest.mark.parametrize('mode', ['slow', 'same_session', 'failure'])

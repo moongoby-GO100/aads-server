@@ -335,6 +335,11 @@ async def _notify_unclosed_cards(pool, goal_id, milestone_id, cards, confirming_
         if not lead or str(lead) == str(confirming_session_id):
             return
         from app.services import chat_service as cs
+        from app.services.orchestration_limits import goal_paused
+
+        paused, _ = await goal_paused(str(goal_id))
+        if paused:
+            return
         text = f"마일스톤 판정 후 미종결 업무 카드: {cards}"
         if not await cs.handoff_internal_turn_if_standby(lead, text, source="milestone_review"):
             async for _ in cs.send_message_stream(

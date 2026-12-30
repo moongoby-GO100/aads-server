@@ -56,36 +56,89 @@ _running: set[asyncio.Task] = set()
 _active_relays: set[str] = set()
 
 
-async def _relay_goal(origin_session_id: str, target_session_id: str, question: str) -> Optional[str]:
-    """명시한 목표 또는 양쪽 세션의 유일한 공통 목표에만 릴레이를 묶는다."""
+_GOAL_MARKER = re.compile(r"\bGOAL_ID:\s*([^\s,;]*)", re.IGNORECASE)
+_CEO_WORKSPACE = """(w.name = '[CEO] 통합지시' OR
+    (upper(btrim(w.project_key)) = 'CEO' AND btrim(w.display_name) = '[CEO] 통합지시'))"""
+
+
+def _goal_error(error: str, goal_id: str | None) -> dict[str, Any]:
+    return {
+        "sent": False, "error": error, "goal_id": goal_id, "correction_required": True,
+        "message": "발신자에게 목표 ID와 발신·수신 세션의 목표 소속을 확인하고 정정해 달라고 요청하세요.",
+    }
+
+
+def _explicit_goal(question: str, context: str, goal_id: str | None) -> str | None | dict[str, Any]:
+    values = [] if goal_id is None else [str(goal_id).strip()]
+    for text in (question, context):
+        values.extend(_GOAL_MARKER.findall(text or ""))
+    if not values:
+        return None
+    if len({value.lower() for value in values}) > 1:
+        return _goal_error("goal_id_conflict", values[0])
+    if not _UUID_RE.fullmatch(values[0]):
+        return _goal_error("invalid_goal_id", values[0])
+    return values[0].lower()
+
+
+async def _relay_goal(origin_session_id: str, target_session_id: str, question: str = "",
+                      context: str = "", goal_id: str | None = None, *,
+                      conn: Any = None) -> str | None | dict[str, Any]:
+    """명시한 목표만 검증한다. 공통 연결은 질문의 목표를 추론하는 근거가 아니다."""
     from app.core.db_pool import get_pool
 
-    rows = await get_pool().fetch(
-        "SELECT DISTINCT a.goal_id::text AS goal_id FROM goal_task_links a "
-        "JOIN goal_task_links b ON b.goal_id = a.goal_id "
-        "WHERE a.task_type = 'chat_session' AND a.task_id = $1 "
-        "AND b.task_type = 'chat_session' AND b.task_id = $2 "
-        "AND COALESCE(a.link_state, 'active') = 'active' "
-        "AND COALESCE(b.link_state, 'active') = 'active'",
-        origin_session_id, target_session_id,
+    explicit = _explicit_goal(question, context, goal_id)
+    if not isinstance(explicit, str):
+        return explicit
+    row = await (conn or get_pool()).fetchrow(
+        f"""
+        SELECT g.tenant_id::text AS goal_tenant, o.tenant_id::text AS origin_tenant,
+               t.tenant_id::text AS target_tenant, {_CEO_WORKSPACE} AS origin_ceo,
+               (g.owner_session_id = o.id OR EXISTS (
+                   SELECT 1 FROM goal_task_links l
+                    WHERE l.goal_id = g.id AND l.task_type = 'chat_session'
+                      AND l.link_state = 'active' AND l.task_id = o.id::text
+               )) AS origin_linked,
+               (g.owner_session_id = t.id OR EXISTS (
+                   SELECT 1 FROM goal_task_links l
+                    WHERE l.goal_id = g.id AND l.task_type = 'chat_session'
+                      AND l.link_state = 'active' AND l.task_id = t.id::text
+               )) AS target_linked
+          FROM goals g
+          LEFT JOIN chat_sessions o ON o.id = $2::uuid
+          LEFT JOIN chat_sessions t ON t.id = $3::uuid
+          LEFT JOIN chat_workspaces w ON w.id = o.workspace_id AND w.tenant_id = o.tenant_id
+         WHERE g.id = $1::uuid
+        """,
+        explicit, origin_session_id, target_session_id,
     )
-    linked = {r["goal_id"] for r in rows}
-    explicit = re.search(r"GOAL_ID:\s*([0-9a-f-]{36})", question, re.I)
-    if explicit and explicit.group(1) in linked:
-        return explicit.group(1)
-    return next(iter(linked)) if len(linked) == 1 else None
+    if not row:
+        return _goal_error("goal_not_found", explicit)
+    tenant = row["goal_tenant"]
+    if not tenant or tenant != row["origin_tenant"] or tenant != row["target_tenant"]:
+        return _goal_error("goal_tenant_mismatch", explicit)
+    if not row["target_linked"]:
+        return _goal_error("goal_target_mismatch", explicit)
+    if not (row["origin_linked"] or row["origin_ceo"]):
+        return _goal_error("goal_access_denied", explicit)
+    return explicit
 
 
-async def _relay_paused(goal_id: Optional[str], relay_id: str) -> bool:
+async def _relay_pause_reason(goal_id: str | None, relay_id: str) -> str:
     if not goal_id:
-        return False
+        return ""
     from app.services.orchestration_limits import goal_paused
 
     paused, why = await goal_paused(goal_id)
     if paused:
         logger.info("session_relay_goal_paused", goal=goal_id, milestone=None,
                     relay=relay_id, why=why)
-    return paused
+        return why or "목표가 일시 정지되었습니다."
+    return ""
+
+
+async def _relay_paused(goal_id: Optional[str], relay_id: str) -> bool:
+    return bool(await _relay_pause_reason(goal_id, relay_id))
 
 
 _CANDIDATE_LIMIT = 10
@@ -308,22 +361,26 @@ _PAIR_QUEUE_LIMIT = 5
 # 고아 회수는 6시간 초과 pending 을 건드리지 않는다. 오래된 잔존 행이 새
 # 질문과 배달을 영구히 막지 않도록 등록과 drainer 모두 기존 2시간 창을 쓴다.
 _PAIR_RECENT_SQL = "created_at > now() - interval '2 hours'"
+_PAIR_SQL = """((origin_session_id=$1::uuid AND target_session_id=$2::uuid)
+             OR (origin_session_id=$2::uuid AND target_session_id=$1::uuid))"""
+_PENDING_QUESTION_SQL = f"status='pending' AND pending_reply IS NULL AND {_PAIR_RECENT_SQL}"
+_GOAL_RUNNING_SQL = """NOT EXISTS (SELECT 1 FROM goals g WHERE g.id = session_relay.goal_id
+                                   AND g.paused_at IS NOT NULL)"""
+_READY_QUESTION_SQL = f"status='queued' AND {_GOAL_RUNNING_SQL}"
 
 
 async def _pair_in_flight(origin: str, target: str, conn: Any = None) -> bool:
     from app.core.db_pool import get_pool
 
-    try:
-        n = await (conn if conn is not None else get_pool()).fetchval(
-            "SELECT count(*) FROM session_relay "
-            "WHERE status IN ('pending', 'queued') AND " + _PAIR_RECENT_SQL + " "
-            "AND ((origin_session_id = $1::uuid AND target_session_id = $2::uuid) "
-            "  OR (origin_session_id = $2::uuid AND target_session_id = $1::uuid))",
-            origin, target,
-        )
-        return bool(n)
-    except Exception:
-        return False
+    db = conn if conn is not None else get_pool()
+    # 답을 선점한 뒤에는 발신 세션으로의 회신만 남는다. 유효한 대기 질문은
+    # 2시간이 지나도 만료 전까지 새 지시보다 먼저 배달한다.
+    return bool(await db.fetchval(
+        f"""SELECT count(*) FROM session_relay WHERE {_PAIR_SQL}
+              AND (({_PENDING_QUESTION_SQL}) OR
+                   ({_READY_QUESTION_SQL} AND created_at > now() - ($3::int * interval '1 hour')))""",
+        origin, target, _RELAY_QUEUE_MAX_AGE_HOURS,
+    ))
 
 
 # 질문·회신 끝에 붙이는 표식. 이 턴이 어느 relay 줄기에서 왔는지 DB 에서 되짚는 열쇠다.
@@ -703,7 +760,7 @@ async def _run_relay(relay_id: str, target_session_id: str, prompt: str,
 
 
 async def ask(origin_session_id: str, target: str, question: str,
-              context: str = "") -> Dict[str, Any]:
+              context: str = "", goal_id: str | None = None) -> dict[str, Any]:
     """다른 담당에게 묻는다. 답은 나중에 이 대화로 돌아온다."""
     from app.core.db_pool import get_pool
 
@@ -731,6 +788,9 @@ async def ask(origin_session_id: str, target: str, question: str,
     if not (question or "").strip():
         return {"sent": False, "error": "question_required", "message": "무엇을 물을지 적어야 합니다."}
 
+    explicit = _explicit_goal(question, context, goal_id)
+    if isinstance(explicit, dict):
+        return explicit
     pool = get_pool()
 
     base_hop, hop_basis = await _hop_basis(origin_session_id)
@@ -757,30 +817,33 @@ async def ask(origin_session_id: str, target: str, question: str,
     if tgt["id"] == origin_session_id:
         return {"sent": False, "error": "self_target", "message": "자기 자신에게는 물을 수 없습니다."}
 
+    binding = await _relay_goal(origin_session_id, tgt["id"], goal_id=explicit)
+    if isinstance(binding, dict):
+        return binding
+    goal_id = binding
+
     from app.services.session_mission import is_mission_flag_on, ensure_mission
     if await is_mission_flag_on('mission_charter', tgt['id']):
         async with pool.acquire() as mission_conn:
             await ensure_mission(mission_conn, tgt['id'], question)
 
-    goal_id = await _relay_goal(origin_session_id, tgt["id"], question)
     target_busy = await _target_is_busy(tgt["id"])
-    goal_paused = await _relay_paused(goal_id, "new")
+    paused_reason = await _relay_pause_reason(goal_id, "new")
     async with _pair_guard(pool, origin_session_id, tgt["id"]) as conn:
         pair_busy = await _pair_in_flight(origin_session_id, tgt["id"], conn)
         duplicate = await conn.fetchval(
-            "SELECT count(*) FROM session_relay WHERE status IN ('pending', 'queued') "
-            "AND ((origin_session_id=$1::uuid AND target_session_id=$2::uuid) "
-            "OR (origin_session_id=$2::uuid AND target_session_id=$1::uuid)) "
-            "AND " + _PAIR_RECENT_SQL + " AND md5(question) = md5($3)",
-            origin_session_id, tgt["id"], question[:QUESTION_LIMIT],
+            f"""SELECT count(*) FROM session_relay WHERE {_PAIR_SQL}
+                  AND {_PAIR_RECENT_SQL} AND md5(question) = md5($3)
+                  AND ((status='pending' AND pending_reply IS NULL)
+                    OR (status='queued' AND ({_GOAL_RUNNING_SQL} OR goal_id=$4::uuid)))""",
+            origin_session_id, tgt["id"], question[:QUESTION_LIMIT], goal_id,
         )
         if duplicate:
             return {"sent": False, "error": "duplicate_question",
                     "message": "같은 질문이 이미 진행 중이거나 대기열에 있습니다."}
         queued_count = await conn.fetchval(
-            "SELECT count(*) FROM session_relay WHERE status='queued' AND " + _PAIR_RECENT_SQL + " "
-            "AND ((origin_session_id=$1::uuid AND target_session_id=$2::uuid) "
-            "OR (origin_session_id=$2::uuid AND target_session_id=$1::uuid))",
+            f"SELECT count(*) FROM session_relay WHERE {_READY_QUESTION_SQL} "
+            f"AND {_PAIR_RECENT_SQL} AND {_PAIR_SQL}",
             origin_session_id, tgt["id"],
         )
         if (queued_count or 0) >= _PAIR_QUEUE_LIMIT:
@@ -800,36 +863,42 @@ async def ask(origin_session_id: str, target: str, question: str,
         #
         # 끼어들지 않는다는 원래 판단은 그대로 지킨다(진행 중 응답이 깨진다).
         # 지금 보내지 않을 뿐, 끝나면 보낸다.
-        if pair_busy or target_busy or goal_paused:
+        if pair_busy or target_busy or paused_reason:
             queued_id = str(uuid.uuid4())
             has_context = await conn.fetchval(
                 "SELECT EXISTS (SELECT 1 FROM pg_attribute "
                 "WHERE attrelid = 'session_relay'::regclass AND attname = 'context' "
                 "AND NOT attisdropped)"
             )
+            columns = "id, origin_session_id, target_session_id, hop, question, status, goal_id"
+            values = "$1::uuid, $2::uuid, $3::uuid, $4, $5, 'queued', $6::uuid"
+            args = [queued_id, origin_session_id, tgt["id"], hop, question[:QUESTION_LIMIT], goal_id]
             if has_context:
-                await conn.execute(
-                    "INSERT INTO session_relay (id, origin_session_id, target_session_id, hop, question, status, goal_id, context) "
-                    "VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, 'queued', $6::uuid, $7)",
-                    queued_id, origin_session_id, tgt["id"], hop, question[:QUESTION_LIMIT], goal_id,
-                    (context or "")[:CONTEXT_LIMIT],
-                )
-            else:
-                await conn.execute(
-                    "INSERT INTO session_relay (id, origin_session_id, target_session_id, hop, question, status, goal_id) "
-                    "VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, 'queued', $6::uuid)",
-                    queued_id, origin_session_id, tgt["id"], hop, question[:QUESTION_LIMIT], goal_id,
-                )
+                columns += ", context"
+                values += ", $7"
+                args.append((context or "")[:CONTEXT_LIMIT])
+            if paused_reason:
+                columns += ", error"
+                values += ", 'goal_paused'"
+            await conn.execute(f"INSERT INTO session_relay ({columns}) VALUES ({values})", *args)
             logger.info("session_relay_queued relay=%s origin=%s target=%s hop=%d basis=%s",
                         queued_id[:8], origin_session_id[:8], tgt["id"][:8], hop, hop_basis)
-            return {
+            queued = {
                 "sent": True,
                 "queued": True,
-                "reason": "pair_in_flight" if pair_busy else "target_busy_or_goal_paused",
                 "relay_id": queued_id,
                 "target_session": tgt["id"],
                 "target_role": tgt.get("role_key") or tgt["title"],
                 "hop": hop,
+                "goal_id": goal_id,
+            }
+            if paused_reason:
+                return {
+                    **queued, "reason": "goal_paused", "paused_reason": paused_reason,
+                    "message": f"목표 {goal_id}의 일시 정지로 대기열에 넣었습니다. 정지 사유는 {paused_reason}입니다.",
+                }
+            return {
+                **queued, "reason": "pair_in_flight" if pair_busy else "target_busy",
                 "message": (f"{tgt.get('role_key') or tgt['title']} 와 이미 주고받는 중이라 "
                             "추가지시로 대기열에 넣었습니다. 진행 중인 대화가 끝나면 자동으로 전달됩니다."
                             if pair_busy else f"{tgt.get('role_key') or tgt['title']} 가 지금 다른 작업 중이라 "
@@ -864,12 +933,95 @@ async def ask(origin_session_id: str, target: str, question: str,
     return {
         "sent": True,
         "relay_id": relay_id,
+        "goal_id": goal_id,
         "target_session": tgt["id"],
         "target_role": tgt.get("role_key") or tgt["title"],
         "hop": hop,
         "message": f"{tgt.get('role_key') or tgt['title']} 에게 보냈습니다. "
                    "답은 이 대화에 자동으로 들어옵니다 — 기다리지 말고 다른 일을 계속하세요.",
     }
+
+
+async def rebind_queued_relay_goal(
+    relay_id: str, new_goal_id: str | None, actor_session_id: str, *,
+    reason: str = "", dry_run: bool = False,
+) -> dict[str, Any]:
+    """배달 전 목표만 정정한다. 배달은 기존 대기열의 pending 선점에 맡긴다."""
+    from app.core.db_pool import get_pool
+
+    rejected = {"ok": False, "error": "relay_not_rebindable", "relay_id": relay_id}
+    if not _UUID_RE.fullmatch(relay_id):
+        return rejected
+    relay_id = relay_id.lower()
+    if relay_id in _active_relays:
+        return rejected
+    if not _UUID_RE.fullmatch(actor_session_id or ""):
+        return _goal_error("goal_access_denied", new_goal_id)
+
+    pool = get_pool()
+    pair = await pool.fetchrow(
+        "SELECT origin_session_id::text AS origin, target_session_id::text AS target "
+        "FROM session_relay WHERE id=$1::uuid", relay_id,
+    )
+    if not pair:
+        return rejected
+    origin, target = pair["origin"], pair["target"]
+    async with _pair_guard(pool, origin, target) as conn:
+        row = await conn.fetchrow(
+            f"""
+            SELECT r.status, r.target_execution_id, r.answer_message_id, r.goal_id::text AS goal_id,
+                   (a.id = o.id OR {_CEO_WORKSPACE}) AS authorized
+              FROM session_relay r
+              JOIN chat_sessions o ON o.id = r.origin_session_id
+              JOIN chat_sessions t ON t.id = r.target_session_id AND t.tenant_id = o.tenant_id
+              LEFT JOIN chat_sessions a ON a.id = $2::uuid AND a.tenant_id = o.tenant_id
+              LEFT JOIN chat_workspaces w ON w.id = a.workspace_id AND w.tenant_id = a.tenant_id
+             WHERE r.id = $1::uuid AND r.origin_session_id = $3::uuid AND r.target_session_id = $4::uuid
+               AND r.created_at > now() - ($5::int * interval '1 hour')
+             FOR UPDATE OF r
+            """,
+            relay_id, actor_session_id, origin, target, _RELAY_QUEUE_MAX_AGE_HOURS,
+        )
+        if (not row or row["status"] != "queued" or row["target_execution_id"] is not None
+                or row["answer_message_id"] is not None or relay_id in _active_relays):
+            return rejected
+        if not row["authorized"]:
+            return _goal_error("goal_access_denied", new_goal_id)
+
+        binding = await _relay_goal(origin, target, goal_id=new_goal_id, conn=conn)
+        if isinstance(binding, dict):
+            return binding
+        result = {
+            "ok": True, "dry_run": dry_run, "relay_id": relay_id, "status": "queued",
+            "current_goal_id": row["goal_id"], "new_goal_id": binding,
+        }
+        paused = False
+        if binding:
+            # 같은 연결에서 정지 상태를 잠가 정정 중 정지 전환과 직렬화한다.
+            goal = await conn.fetchrow(
+                "SELECT paused_at, paused_reason FROM goals WHERE id=$1::uuid FOR SHARE", binding,
+            )
+            if not goal:
+                return _goal_error("goal_not_found", binding)
+            paused = goal["paused_at"] is not None
+            if paused:
+                result.update(ok=False, error="goal_paused", goal_id=binding,
+                              paused_reason=goal["paused_reason"] or "목표가 일시 정지되었습니다.")
+        if dry_run:
+            return result
+        if relay_id in _active_relays:
+            return rejected
+        updated = await conn.execute(
+            "UPDATE session_relay SET goal_id=$2::uuid, error=$3 "
+            "WHERE id=$1::uuid AND status='queued' AND target_execution_id IS NULL "
+            "AND answer_message_id IS NULL",
+            relay_id, binding, "goal_paused" if paused else None,
+        )
+        if updated != "UPDATE 1":
+            return rejected
+    logger.info("session_relay_goal_rebound", relay=relay_id, actor=actor_session_id,
+                old_goal=row["goal_id"], new_goal=binding, reason=reason[:300], paused=paused)
+    return result
 
 
 # 대기열에 넣은 질문을 대상이 한가해지면 배달한다.
@@ -1168,7 +1320,7 @@ async def dispatch_queued_relays() -> Dict[str, int]:
     # DISTINCT ON 이 대상당 가장 오래된 한 건만 집으므로, 멈춘 목표의 질문
     # 한 건이 그 대상에게 가는 다른 목표·목표 없는 질문을 전부 막는다.
     rows = await pool.fetch(
-        """
+        f"""
         SELECT id, origin, target, question, context, goal_id FROM (
             SELECT DISTINCT ON (target_session_id)
                    id::text AS id, origin_session_id::text AS origin, target_session_id::text AS target,
@@ -1176,8 +1328,7 @@ async def dispatch_queued_relays() -> Dict[str, int]:
                    created_at, id AS sort_id
               FROM session_relay
              WHERE status = 'queued'
-               AND NOT EXISTS (SELECT 1 FROM goals g WHERE g.id = session_relay.goal_id
-                               AND g.paused_at IS NOT NULL)
+               AND {_GOAL_RUNNING_SQL}
              ORDER BY target_session_id, created_at ASC, id ASC
         ) candidates
         ORDER BY created_at ASC, sort_id ASC
@@ -1194,20 +1345,21 @@ async def dispatch_queued_relays() -> Dict[str, int]:
         async with _pair_guard(pool, r["origin"], r["target"]) as conn:
             # ask 와 같은 2시간 창의 pending 만 보호한다. 반대 방향도 같은 쌍이다.
             blocked = await conn.fetchval(
-                "SELECT count(*) FROM session_relay WHERE "
-                "((status='pending' AND " + _PAIR_RECENT_SQL + " AND "
-                "((origin_session_id=$1::uuid AND target_session_id=$2::uuid) "
-                "OR (origin_session_id=$2::uuid AND target_session_id=$1::uuid))) "
-                "OR (status='queued' AND origin_session_id=$1::uuid "
-                "AND target_session_id=$2::uuid AND "
-                "(created_at, id) < (SELECT created_at, id FROM session_relay WHERE id=$3::uuid)))",
+                f"""SELECT count(*) FROM session_relay
+                     WHERE ({_PENDING_QUESTION_SQL} AND {_PAIR_SQL})
+                        OR ({_READY_QUESTION_SQL} AND origin_session_id=$1::uuid
+                            AND target_session_id=$2::uuid
+                            AND (created_at, id) < (SELECT created_at, id FROM session_relay
+                                                     WHERE id=$3::uuid))""",
                 r["origin"], r["target"], r["id"],
             )
             if blocked:
                 continue
+            # 후보 조회 후 정정된 목표는 다음 주기에 다시 선별한다.
             claimed = await conn.execute(
-                "UPDATE session_relay SET status='pending' WHERE id=$1::uuid AND status='queued'",
-                r["id"],
+                "UPDATE session_relay SET error=NULL, status='pending' WHERE id=$1::uuid AND status='queued' "
+                f"AND goal_id IS NOT DISTINCT FROM $2::uuid AND {_GOAL_RUNNING_SQL}",
+                r["id"], r["goal_id"],
             )
             if str(claimed).split()[-1] != "1":
                 continue
@@ -1221,7 +1373,7 @@ async def dispatch_queued_relays() -> Dict[str, int]:
         )
         prompt = _build_question(
             origin["title"] if origin else "", origin["role_key"] if origin else "",
-            r["origin"], tgt_role or "", r["question"], r["context"] or "", r["id"],
+            r["origin"], tgt_role or "", r["question"], r.get("context") or "", r["id"],
         )
         task = asyncio.create_task(
             _run_relay(r["id"], r["target"], prompt, r["origin"], r["question"], r["goal_id"])

@@ -135,9 +135,10 @@ class Connection:
                 raise result
             return [result] if result else []
         if sql == patrol._HISTORY:
+            assert self.transaction_depth == 2
             latest = {}
             for row in sorted(self.history, key=lambda row: (row["created_at"], row["wake_at"])):
-                if row["item_key"] in params[0]:
+                if row["item_key"] in params[0] and row["tenant_id"] in params[2]:
                     latest[row["tenant_id"], row["item_key"]] = row
             return list(latest.values())
         if sql == patrol._RECIPIENTS:
@@ -555,6 +556,8 @@ async def test_disabled_resolved_recipient_is_skipped_and_missing_setting_defaul
     assert conn.settings_batches == [{(TENANT, UUID(SESSION)), (TENANT, other_session)}]
     assert conn.policy_batches == [{(TENANT, other_session)}]
     assert [message["session_id"] for message in conn.messages] == [str(other_session)]
+    assert logs[-1].pop("skipped_stages") == []
+    assert "history" in logs[-1].pop("stage_ms")
     assert logs == [{"event": "stuck_work_patrol_cycle", "log_level": "info",
                      "detected": 3, "scheduled": 1, "skipped_disabled": 1, "act_mode": 0, "report_mode": 1, "bundled_items": 1}]
 
@@ -675,6 +678,8 @@ async def test_cycle_batches_policies_for_resolved_recipients_and_logs_modes(con
     messages = {message["session_id"]: message["content"] for message in conn.messages}
     assert "자동승인 범위(허용: 러너 푸시 전용, 문서 초안)" in messages[SESSION]
     assert "근거와 다음에 필요한 조치만 보고하세요." in messages[str(reporter)]
+    assert logs[-1].pop("skipped_stages") == []
+    assert "policies" in logs[-1].pop("stage_ms")
     assert logs == [{"event": "stuck_work_patrol_cycle", "log_level": "info", "detected": 2,
                      "scheduled": 2, "skipped_disabled": 0, "act_mode": 1, "report_mode": 1, "bundled_items": 2}]
 
@@ -696,6 +701,8 @@ async def test_policy_lookup_failure_reports_and_warns(conn, delivery, error, lo
 
     sent, = conn.messages
     assert "승인 카드, 배포, 러너 작업은 생성하거나 실행하지 마세요." in sent["content"]
+    assert logs[-1].pop("skipped_stages") == ["policies"]
+    assert "policies" in logs[-1].pop("stage_ms")
     assert logs == [
         {"event": "stuck_work_patrol_policy_lookup_failed", "log_level": "warning", "error": log_error},
         {"event": "stuck_work_patrol_cycle", "log_level": "info", "detected": 1,
@@ -710,7 +717,9 @@ async def test_scan_failure_does_not_block_other_categories(conn, delivery):
     with capture_logs() as logs:
         assert await patrol.run_stuck_work_patrol_cycle() == 1
     await asyncio.gather(*patrol._send_tasks.values())
-    failure, _ = logs
+    failure, cycle = logs
+    assert cycle["skipped_stages"] == ["documents"]
+    assert cycle["stage_ms"]["documents"] >= 0
     assert failure["event"] == "stuck_work_patrol_scan_failed"
     assert failure["scan"] == "documents"
     assert failure["error_type"] == "RuntimeError"
@@ -817,6 +826,50 @@ def test_deploy_scan_returns_recent_blocked_runs_without_a_newer_run():
         ).fetchall()
     assert {row["item_id"] for row in results} == {4, 5}
     assert next(row["stalled_at"] for row in results if row["item_id"] == 4) == "2026-12-02 01:00:00"
+
+
+def test_todo_scan_filters_only_paused_goal_links_and_resumes():
+    query = (patrol._TODOS.replace("::text", "").replace("btrim(", "trim(")
+             .replace("$1::timestamptz - interval '120 minutes'", "datetime(:now, '-120 minutes')")
+             .replace("t.title ~ ", "t.title REGEXP ")
+             .replace("substring(t.title FROM ", "priority_tag(t.title, "))
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.create_function("regexp", 2, lambda pattern, title: bool(re.search(pattern, title)))
+        db.create_function("priority_tag", 2, lambda title, pattern: None)
+        db.executescript("""
+            CREATE TABLE chat_sessions (id, tenant_id, workspace_id);
+            CREATE TABLE chat_workspaces (id, tenant_id, project_key);
+            CREATE TABLE chat_todo_items (id, session_id, title, status, source, metadata, updated_at);
+            CREATE TABLE goals (id, paused_at);
+            CREATE TABLE goal_task_links (goal_id, task_type, task_id);
+            INSERT INTO chat_sessions VALUES ('s', 'tenant', 'w');
+            INSERT INTO chat_workspaces VALUES ('w', 'tenant', 'AADS');
+            INSERT INTO goals VALUES ('paused', 'now'), ('active', NULL);
+            INSERT INTO goal_task_links VALUES
+                ('paused', 'pipeline_job', 'job-p'), ('active', 'pipeline_job', 'job-a'),
+                ('paused', 'chat_session', 's');
+        """)
+        cases = [
+            ("paused", "manual", {"goal_id": "paused"}),
+            ("paused-job", "runner_job", {"runner_job_id": "job-p"}),
+            ("active", "manual", {"goal_id": "active"}),
+            ("active-job", "runner_job", {"runner_job_id": "job-a"}),
+            ("unlinked", "manual", {}),
+            ("unknown", "runner_job", {"goal_id": "invalid", "runner_job_id": "unknown"}),
+            ("other-source", "manual", {"runner_job_id": "job-p"}),
+        ]
+        db.executemany("""
+            INSERT INTO chat_todo_items VALUES (?, 's', '작업', 'pending', ?, ?, '2026-12-01')
+        """, [(item_id, source, json.dumps(dict(metadata, priority="P1")))
+              for item_id, source, metadata in cases])
+
+        def selected():
+            return {row[1] for row in db.execute(query, {"now": NOW.isoformat()})}
+
+        assert selected() == {"active", "active-job", "unlinked", "unknown", "other-source"}
+        db.execute("UPDATE goals SET paused_at=NULL WHERE id='paused'")
+        assert selected() == {case[0] for case in cases}
+        assert db.execute("SELECT DISTINCT status FROM chat_todo_items").fetchall() == [("pending",)]
 
 
 @pytest.fixture

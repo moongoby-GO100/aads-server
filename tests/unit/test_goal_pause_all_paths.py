@@ -5,6 +5,8 @@ import ast
 import asyncio
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
@@ -296,22 +298,33 @@ def test_relay_binds_only_unambiguous_shared_goal(monkeypatch):
     from app.core import db_pool
     from app.services import session_relay
 
-    class Pool:
-        def __init__(self):
-            self.rows = [{"goal_id": "00000000-0000-4000-8000-000000000001"},
-                         {"goal_id": "00000000-0000-4000-8000-000000000002"}]
-
-        async def fetch(self, *_args):
-            return self.rows
-
-    pool = Pool()
-    monkeypatch.setattr(db_pool, "get_pool", lambda: pool)
+    goal_id = "00000000-0000-4000-8000-000000000002"
+    lookup = AsyncMock(return_value={
+        "goal_tenant": "tenant", "origin_tenant": "tenant", "target_tenant": "tenant",
+        "origin_linked": True, "target_linked": True, "origin_ceo": False,
+    })
+    monkeypatch.setattr(db_pool, "get_pool", lambda: SimpleNamespace(fetchrow=lookup))
     assert asyncio.run(session_relay._relay_goal("origin", "target", "unrelated")) is None
+    lookup.assert_not_awaited()
     assert asyncio.run(session_relay._relay_goal(
-        "origin", "target", "GOAL_ID: 00000000-0000-4000-8000-000000000002"
-    )) == pool.rows[1]["goal_id"]
-    pool.rows = pool.rows[:1]
-    assert asyncio.run(session_relay._relay_goal("origin", "target", "work")) == pool.rows[0]["goal_id"]
+        "origin", "target", f"GOAL_ID: {goal_id}"
+    )) == goal_id
+    lookup.assert_awaited_once()
+    assert asyncio.run(session_relay._relay_goal("origin", "target", "work")) is None
+    lookup.assert_awaited_once()
+
+
+async def test_paused_goal_skips_unclosed_card_notification(monkeypatch):
+    from app.services import chat_service
+
+    gate = AsyncMock(return_value=(True, "stop"))
+    handoff = AsyncMock()
+    monkeypatch.setattr(orchestration_limits, "goal_paused", gate)
+    monkeypatch.setattr(milestone_review, "_lead_session", AsyncMock(return_value="lead"))
+    monkeypatch.setattr(chat_service, "handoff_internal_turn_if_standby", handoff)
+    await milestone_review._notify_unclosed_cards(_RelayPool(), "goal", "m", ["card"], "reviewer")
+    gate.assert_awaited_once_with("goal")
+    handoff.assert_not_awaited()
 
 
 def test_paused_relay_question_stays_queued(monkeypatch):
@@ -371,7 +384,7 @@ class _RelayPool:
     async def execute(self, query, *args):
         self.writes.append((query, args))
         self.events.append("expire" if "queue_expired" in query else "write")
-        if "SET status='pending'" in query:
+        if "status='pending' WHERE" in query:
             return "UPDATE 1"
         return "UPDATE 0"
 
@@ -520,7 +533,11 @@ def test_system_trigger_sites_have_goal_pause_gate():
     root = Path(__file__).resolve().parents[2]
     automatic = {
         "app/services/goal_dispatch.py": {"_consume": "goal_paused"},
-        "app/services/milestone_review.py": {"ask_pending_reviews": "goal_paused"},
+        "app/services/milestone_review.py": {
+            "ask_pending_reviews": "goal_paused", "_notify_unclosed_cards": "goal_paused",
+        },
+        "app/services/stuck_work_patrol.py": {"consume": "paused_at IS NULL"},
+        "app/services/todo_nudge.py": {"consume": "paused_at IS NOT NULL"},
         "app/services/session_relay.py": {
             "_run_relay": "_relay_paused",
             "_deliver_answer": "_relay_paused",
@@ -551,6 +568,18 @@ def test_system_trigger_sites_have_goal_pause_gate():
             gate = automatic[rel][node.name]
             if rel.endswith("goal_dispatch.py"):
                 assert gate in source[source.index("async def dispatch_pending_milestones"):]
+            elif rel.endswith("stuck_work_patrol.py"):
+                from app.services import stuck_work_patrol
+
+                for name in ("documents", "runner_jobs", "milestones", "deploys"):
+                    assert gate in stuck_work_patrol._SCANS[name], (rel, node.name, name)
+                assert "g.paused_at IS NOT NULL" in stuck_work_patrol._TODOS
+            elif rel.endswith("todo_nudge.py"):
+                from app.services import todo_nudge
+
+                candidates = next(n for n in functions if n.name == "fetch_candidates")
+                assert "TODO_GOAL_PAUSE_FILTER" in ast.get_source_segment(source, candidates)
+                assert gate in todo_nudge.TODO_GOAL_PAUSE_FILTER
             else:
                 assert gate in own, (rel, node.name)
             sites.append((rel, node.name))

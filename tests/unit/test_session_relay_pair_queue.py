@@ -1,7 +1,8 @@
 """같은 쌍 추가지시의 등록, 제한, 순차 배달 회귀시험."""
 import asyncio
 import hashlib
-from contextlib import asynccontextmanager
+import sqlite3
+from contextlib import asynccontextmanager, closing
 from unittest.mock import AsyncMock
 
 import pytest
@@ -33,7 +34,7 @@ class Pool:
             self.rows.append(dict(id=args[0], origin=args[1], target=args[2],
                                   question=args[4], goal_id=args[5], context=args[6] if len(args) > 6 else None,
                                   status='queued' if "'queued'" in sql else 'pending'))
-        if "SET status='pending'" in sql:
+        if "status='pending' WHERE" in sql:
             row = next(r for r in self.rows if r['id'] == args[0])
             if row['status'] != 'queued':
                 return 'UPDATE 0'
@@ -47,21 +48,25 @@ class Pool:
             return getattr(self, 'has_context', True)
         if 'FROM session_relay' not in sql:
             return '담당'
-        pair = [r for r in self.rows if {r['origin'], r['target']} == set(args[:2])]
-        if 'md5(question)' in sql:
-            digest = lambda q: hashlib.md5(q.encode()).digest()
-            return sum(r['status'] in ('pending', 'queued') and not r.get('old') and digest(r['question']) == digest(args[2])
-                       for r in pair)
-        if '(created_at, id)' in sql:
-            assert "status='pending'" in sql and "status='queued'" in sql
-            i = next(i for i, r in enumerate(pair) if r['id'] == args[2])
-            return sum((r['status'] == 'pending' and not r.get('old')) or (r['status'] == 'queued' and r['origin'] == args[0] and r['target'] == args[1] and j < i)
-                       for j, r in enumerate(pair))
-        if "status='queued'" in sql:
-            assert relay._PAIR_RECENT_SQL in sql
-            return sum(r['status'] == 'queued' and not r.get('old') for r in pair)
-        assert relay._PAIR_RECENT_SQL in sql
-        return sum(r['status'] in ('pending', 'queued') and not r.get('old') for r in pair)
+        # 기존 행 목록을 스냅샷으로 옮기고 실제 쌍 검사 SQL을 실행한다.
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.create_function("now", 0, lambda: 100000)
+            db.create_function("md5", 1, lambda q: hashlib.md5(q.encode()).digest())
+            db.executescript("""
+                CREATE TABLE session_relay (id, origin_session_id, target_session_id,
+                    question, status, goal_id, pending_reply, created_at);
+                CREATE TABLE goals (id, paused_at);
+                INSERT INTO goals VALUES ('paused', 'now');
+            """)
+            db.executemany("INSERT INTO session_relay VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [
+                (r['id'], r['origin'], r['target'], r['question'], r['status'],
+                 'paused' if r.get('paused') else r['goal_id'], r.get('pending_reply'),
+                 0 if r.get('old') else 99000 + i)
+                for i, r in enumerate(self.rows)
+            ])
+            sql = sql.replace("::uuid", "").replace("::int", "")
+            sql = sql.replace("interval '2 hours'", "7200").replace("interval '1 hour'", "3600")
+            return db.execute(sql, {str(i): arg for i, arg in enumerate(args, 1)}).fetchone()[0]
 
     async def fetch(self, sql, *args):
         self.queries.append(sql)
@@ -215,19 +220,20 @@ async def test_oldest_target_is_examined_first(harness):
 
 
 @pytest.mark.asyncio
-async def test_reverse_queued_does_not_block_but_same_direction_fifo_does(harness):
+async def test_reverse_and_paused_queued_do_not_block_valid_question(harness):
     harness.rows.clear()
     harness.rows.extend([
         dict(id='reverse', origin=TARGET, target=ORIGIN, question='역방향', status='queued', goal_id=None, context=None),
-        dict(id='first', origin=ORIGIN, target=TARGET, question='먼저', status='queued', goal_id=None, context=None, paused=True),
+        dict(id='first', origin=ORIGIN, target=TARGET, question='먼저', status='queued', goal_id='paused', context=None, paused=True),
         dict(id='second', origin=ORIGIN, target=TARGET, question='나중', status='queued', goal_id=None, context=None),
     ])
     relay._target_is_busy.side_effect = lambda target: target == ORIGIN
-    assert (await relay.dispatch_queued_relays())['sent'] == 0
-    harness.rows[1]['status'] = 'answered'
     assert (await relay.dispatch_queued_relays())['sent'] == 1
     await asyncio.sleep(0)
     assert relay._run_relay.call_args.args[0] == 'second'
+    assert [r['status'] for r in harness.rows] == ['queued', 'queued', 'pending']
+    assert (await relay.dispatch_queued_relays())['sent'] == 0
+    relay._run_relay.assert_awaited_once()
 
 
 @pytest.mark.asyncio

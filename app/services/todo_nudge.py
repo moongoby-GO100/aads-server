@@ -22,6 +22,17 @@ logger = structlog.get_logger(__name__)
 _send_tasks: set[asyncio.Task] = set()
 
 
+TODO_GOAL_PAUSE_FILTER = """AND NOT EXISTS (
+               SELECT 1 FROM goals g
+                WHERE ((t.metadata->>'goal_id' IS NOT NULL AND g.id::text = t.metadata->>'goal_id')
+                    OR (t.source = 'runner_job' AND t.metadata->>'runner_job_id' IS NOT NULL
+                        AND EXISTS (SELECT 1 FROM goal_task_links l
+                                     WHERE l.goal_id = g.id AND l.task_type = 'pipeline_job'
+                                       AND l.task_id = t.metadata->>'runner_job_id')))
+                  AND g.paused_at IS NOT NULL
+           )"""
+
+
 def allowed_sessions() -> set[str] | None:
     """전체 허용은 None, 그 외에는 호출 시점의 세션 허용 목록."""
     if os.getenv("TODO_NUDGE_ALL_SESSIONS", "0") == "1":
@@ -97,6 +108,7 @@ async def fetch_candidates(conn, *, now, sessions) -> list[dict]:
                            WHERE m.session_id = t.session_id AND m.created_at > $4)
            AND NOT EXISTS (SELECT 1 FROM chat_turn_executions e
                            WHERE e.session_id = t.session_id AND e.status IN ('running','retrying'))
+           {TODO_GOAL_PAUSE_FILTER}
            {session_filter}
          ORDER BY t.created_at
          LIMIT 500
