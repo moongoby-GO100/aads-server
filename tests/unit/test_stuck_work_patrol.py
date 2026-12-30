@@ -558,6 +558,7 @@ async def test_disabled_resolved_recipient_is_skipped_and_missing_setting_defaul
     assert [message["session_id"] for message in conn.messages] == [str(other_session)]
     assert logs[-1].pop("skipped_stages") == []
     assert "history" in logs[-1].pop("stage_ms")
+    assert logs[-1].pop("history_retried") is False
     assert logs == [{"event": "stuck_work_patrol_cycle", "log_level": "info",
                      "detected": 3, "scheduled": 1, "skipped_disabled": 1, "act_mode": 0, "report_mode": 1, "bundled_items": 1}]
 
@@ -680,6 +681,7 @@ async def test_cycle_batches_policies_for_resolved_recipients_and_logs_modes(con
     assert "근거와 다음에 필요한 조치만 보고하세요." in messages[str(reporter)]
     assert logs[-1].pop("skipped_stages") == []
     assert "policies" in logs[-1].pop("stage_ms")
+    assert logs[-1].pop("history_retried") is False
     assert logs == [{"event": "stuck_work_patrol_cycle", "log_level": "info", "detected": 2,
                      "scheduled": 2, "skipped_disabled": 0, "act_mode": 1, "report_mode": 1, "bundled_items": 2}]
 
@@ -703,6 +705,7 @@ async def test_policy_lookup_failure_reports_and_warns(conn, delivery, error, lo
     assert "승인 카드, 배포, 러너 작업은 생성하거나 실행하지 마세요." in sent["content"]
     assert logs[-1].pop("skipped_stages") == ["policies"]
     assert "policies" in logs[-1].pop("stage_ms")
+    assert logs[-1].pop("history_retried") is False
     assert logs == [
         {"event": "stuck_work_patrol_policy_lookup_failed", "log_level": "warning", "error": log_error},
         {"event": "stuck_work_patrol_cycle", "log_level": "info", "detected": 1,
