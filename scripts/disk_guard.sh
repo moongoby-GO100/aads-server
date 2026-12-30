@@ -12,8 +12,9 @@ set -uo pipefail
 
 THRESHOLD="${AADS_DISK_GUARD_THRESHOLD:-82}"
 RECLAIM_THRESHOLD="${AADS_STALE_IMAGE_RECLAIM_THRESHOLD:-74}"
-CLEANUP="/root/aads/aads-server/scripts/disk_cleanup_v2.sh"
-STAMP="/tmp/.aads-disk-guard-last"
+CLEANUP="${AADS_DISK_GUARD_CLEANUP:-/root/aads/aads-server/scripts/disk_cleanup_v2.sh}"
+STAMP="${AADS_DISK_GUARD_STAMP:-/tmp/.aads-disk-guard-last}"
+SCRIPT_DIR="$(dirname "${BASH_SOURCE[0]}")"
 # 연속 실행으로 정리가 겹치지 않도록 최소 간격을 둔다.
 MIN_INTERVAL="${AADS_DISK_GUARD_MIN_INTERVAL:-1800}"
 
@@ -28,15 +29,47 @@ send_alert() {
     return 1
 }
 
-usage_pct() { df -P / | awk 'NR==2 {gsub(/%/,"",$5); print $5}'; }
+disk_state() { df -P -B1 / | awk 'NR==2 {gsub(/%/,"",$5); print $5, $4}'; }
 
-USED="$(usage_pct)"
+report_outcome() {
+    local outcome
+    if (( image_rc != 0 || cleanup_rc != 0 || (idle_rc != 0 && idle_rc != 75) )); then
+        outcome="정리 실패"
+    elif (( idle_rc == 75 )) || [[ "$image_output" == *deferred* || "$cleanup_output" == *deferred* || "$cleanup_output" == *보류* ]]; then
+        outcome="정리 보류"
+    elif [[ "$removed" == unknown || ! "$before_bytes" =~ ^[0-9]+$ || ! "$after_bytes" =~ ^[0-9]+$ ]]; then
+        outcome="정리 결과 확인 실패"
+    elif (( after_bytes <= before_bytes )); then
+        outcome="회수 0바이트"
+    else
+        outcome="정리 완료"
+    fi
+    echo "$(date '+%F %T') $outcome removed=$removed ${initial_used}% → ${AFTER}% idle_rc=$idle_rc cleanup_rc=$cleanup_rc before_bytes=$before_bytes after_bytes=$after_bytes"
+}
+
+initial="$(disk_state)" || exit 0
+read -r USED before_bytes <<< "$initial"
 [[ "$USED" =~ ^[0-9]+$ ]] || exit 0
+initial_used="$USED"
 
+image_rc=0
+image_output=""
 if [[ "$RECLAIM_THRESHOLD" =~ ^[0-9]{1,3}$ ]] && [ "$USED" -ge "$RECLAIM_THRESHOLD" ]; then
-    bash "$(dirname "${BASH_SOURCE[0]}")/reclaim_stale_release_images.sh"
-    USED="$(usage_pct)"
-    [[ "$USED" =~ ^[0-9]+$ ]] || exit 0
+    image_output="$(bash "$SCRIPT_DIR/reclaim_stale_release_images.sh" 2>&1)" || image_rc=$?
+    printf '%s\n' "$image_output"
+    echo "[disk-guard] image_rc=$image_rc"
+    state="$(disk_state)" || state="unknown unknown"
+    read -r USED after_bytes <<< "$state"
+    if [[ ! "$USED" =~ ^[0-9]+$ ]] || [ "$USED" -lt "$THRESHOLD" ]; then
+        # 이미지 정리만으로 임계치 아래가 되면 사본 회수와 v2는 건너뛴다.
+        AFTER="$USED"
+        idle_rc=0
+        cleanup_rc=0
+        cleanup_output=""
+        removed=0
+        report_outcome
+        exit 0
+    fi
 fi
 
 if [ "$USED" -lt "$THRESHOLD" ]; then
@@ -88,14 +121,26 @@ fi
 printf '%s' "$now" > "$STAMP"
 
 echo "$(date '+%F %T') disk=${USED}% >= ${THRESHOLD}% — 즉시 정리 시작"
+# v2는 자체적으로 같은 잠금을 잡는다. 사본 회수 동안만 가드가 잠금을 유지한다.
+idle_output="$(flock -n -E 75 "$DEPLOY_LOCK" bash "$SCRIPT_DIR/reclaim_idle_worktrees.sh" --apply 2>&1)"
+idle_rc=$?
+printf '%s\n' "$idle_output"
 if [ -x "$CLEANUP" ]; then
-    "$CLEANUP" >/dev/null 2>&1 || true
+    cleanup_output="$("$CLEANUP" 2>&1)"
+    cleanup_rc=$?
 else
-    echo "  cleanup 스크립트 없음: $CLEANUP"
-    docker image prune -f --filter "dangling=true" >/dev/null 2>&1 || true
+    cleanup_output="cleanup 스크립트 없음: $CLEANUP"
+    cleanup_rc=127
 fi
-AFTER="$(usage_pct)"
-echo "$(date '+%F %T') 정리 완료: ${USED}% → ${AFTER}%"
+printf '%s\n' "$cleanup_output"
+state="$(disk_state)" || state="unknown unknown"
+read -r AFTER after_bytes <<< "$state"
+removed=unknown
+summary="${idle_output##*$'\n'}"
+if [[ "$summary" =~ ^\[idle\]\ eligible=[0-9]+\ removed=([0-9]+)(\ failures=0)?$ ]]; then
+    removed="${BASH_REMATCH[1]}"
+fi
+report_outcome
 
 # 정리하고도 임계치를 못 내리면 사람이 개입해야 한다.
 if [[ "$AFTER" =~ ^[0-9]+$ ]] && [ "$AFTER" -ge "$THRESHOLD" ]; then
