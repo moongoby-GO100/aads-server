@@ -44,6 +44,7 @@ ANSWER_LIMIT = int(os.getenv("SESSION_RELAY_ANSWER_CHARS", "6000"))
 # 그 응답이 통째로 버려진다.
 _DELIVER_WAIT_TRIES = int(os.getenv("SESSION_RELAY_DELIVER_WAIT_TRIES", "20"))
 _DELIVER_WAIT_SEC = float(os.getenv("SESSION_RELAY_DELIVER_WAIT_SEC", "30"))
+_REPLY_DECISION_TIMEOUT_SEC = float(os.getenv("SESSION_RELAY_REPLY_DECISION_TIMEOUT_SEC", "20"))
 
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 
@@ -586,7 +587,7 @@ _DELIVER_LOCKS: Dict[str, asyncio.Lock] = {}
 
 async def _deliver_answer(origin_session_id: str, content: str,
                           goal_id: Optional[str] = None, relay_id: str = "", *,
-                          recovery: bool = False, ready: asyncio.Future | None = None) -> bool | None:
+                          recovery: bool = False, ready: asyncio.Future | None = None) -> bool | None | str:
     """회신을 물어본 세션에 넣고 **다음 행동을 하게 한다.**
 
     2026-09-14 첫 구현은 회신을 assistant 메시지로 넣었다. 루프를 막으려는
@@ -609,6 +610,8 @@ async def _deliver_answer(origin_session_id: str, content: str,
 
     # 같은 origin 으로 가는 배달은 직렬화한다(다른 origin 은 서로 막지 않는다).
     lock = _DELIVER_LOCKS.setdefault(origin_session_id, asyncio.Lock())
+    if recovery and lock.locked():
+        return "held"
     async with lock:
 
         still_busy = False
@@ -1409,6 +1412,8 @@ async def _resume_blocked_reply(relay_id: str, origin_session_id: str,
 
     if relay_id in _active_relays:
         return "held"
+    if recovery and _DELIVER_LOCKS.setdefault(origin_session_id, asyncio.Lock()).locked():
+        return "held"
     _active_relays.add(relay_id)
     try:
         async with _reply_guard(get_pool(), relay_id, recovery=recovery) as conn:
@@ -1447,6 +1452,8 @@ async def _resume_blocked_reply(relay_id: str, origin_session_id: str,
                         "WHERE id=$1::uuid AND status='pending' AND pending_reply=$3",
                         relay_id, f"reply_resume_failed: {type(exc).__name__}", reply,
                     )
+                return "held"
+            if delivered == "held":
                 return "held"
             if delivered is None:
                 return "deferred"  # 지연 큐가 인계받았다. 도착 확인은 다음 주기에서 한다.
@@ -1489,12 +1496,19 @@ async def _start_reply(relay_id: str, origin: str, reply: str, goal_id: str | No
 
     task.add_done_callback(finished)
     try:
-        await asyncio.wait((task, ready), return_when=asyncio.FIRST_COMPLETED)
+        await asyncio.wait((task, ready), timeout=_REPLY_DECISION_TIMEOUT_SEC,
+                           return_when=asyncio.FIRST_COMPLETED)
     except asyncio.CancelledError:
         if not ready.done():
             task.cancel()
         raise
-    return ready.result() if ready.done() else task.result()
+    if ready.done():
+        return ready.result()
+    if task.done():
+        return task.result()
+    logger.warning("session_relay_reply_decision_timeout relay=%s", relay_id[:8])
+    task.cancel()
+    return "held"
 
 
 # ── 고아 pending 회수 ─────────────────────────────────────────────────────
