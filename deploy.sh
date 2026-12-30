@@ -4251,6 +4251,21 @@ case "$MODE" in
         echo "[deploy.sh] ✅ ${NEW_CONTAINER} Claude CLI 호환성 확인: ${CANDIDATE_CLAUDE_VERSION}"
         deploy_phase_end "candidate_health" "success" "elapsed=${BG_ELAPSED}s"
 
+        # FastAPI may build its schema synchronously on the first request.
+        # Warm it before traffic switches, outside the nginx lock.
+        if ! curl -sf --max-time 60 "http://127.0.0.1:${NEW_PORT}/openapi.json" >/dev/null 2>&1; then
+            echo "[deploy.sh] ⚠️ ${NEW_CONTAINER} OpenAPI 사전 생성 실패 또는 시간 초과 — 계속 진행"
+        fi
+        if ! curl -sf --max-time 5 "http://127.0.0.1:${NEW_PORT}/api/v1/health" >/dev/null 2>&1; then
+            echo "[deploy.sh] ❌ ${NEW_CONTAINER} 사전 생성 후 헬스체크 실패 — 롤백"
+            docker stop "$NEW_CONTAINER" 2>/dev/null || true
+            docker rm "$NEW_CONTAINER" 2>/dev/null || true
+            notify "❌ Blue-Green 실패: ${NEW_CONTAINER} 사전 생성 후 헬스체크 실패"
+            deploy_phase_end "candidate_health" "failed" "${NEW_CONTAINER} health check failed after OpenAPI warmup"
+            record_deploy "failed" "$MODE" "${NEW_CONTAINER} health check failed after OpenAPI warmup"
+            exit 1
+        fi
+
         # 전환 전 현재 슬롯은 계속 신규 트래픽을 받으므로 여기서 기다려도
         # busy 서비스에서는 0이 되지 않는다(최근 48시간 p50 68초). 기본은
         # 소유 lease를 스냅샷만 남기고 즉시 graceful nginx cutover한다. 기존
@@ -4625,8 +4640,20 @@ while [[ "$MONITOR_ELAPSED" -lt "$MONITOR_SECONDS" ]]; do
     # 놓친다. 헬스까지 같이 확인해 검증을 넓히고, 그 대신 전 구간이 깨끗하면
     # 최소 관측 시간만 채우고 끝낸다. 300초 고정 대기는 배포 시간의 25%였다.
     if ! curl -sf --max-time 5 "$HEALTH_URL" >/dev/null 2>&1; then
-        echo "[deploy.sh] ❌ Phase 7: health check 실패 (${MONITOR_ELAPSED}s)"
-        p0p1_monitor_fail "Phase 7 health failed" "at ${MONITOR_ELAPSED}s ${HEALTH_URL}"
+        MONITOR_HEALTH_RECOVERED=false
+        for MONITOR_HEALTH_ATTEMPT in 2 3; do
+            sleep 5
+            MONITOR_ELAPSED=$((MONITOR_ELAPSED + 5))
+            if curl -sf --max-time 5 "$HEALTH_URL" >/dev/null 2>&1; then
+                echo "[deploy.sh] ⚠️ Phase 7: health check ${MONITOR_HEALTH_ATTEMPT}번째 시도에서 회복"
+                MONITOR_HEALTH_RECOVERED=true
+                break
+            fi
+        done
+        if [[ "$MONITOR_HEALTH_RECOVERED" != "true" ]]; then
+            echo "[deploy.sh] ❌ Phase 7: health check 3회 연속 실패 (${MONITOR_ELAPSED}s)"
+            p0p1_monitor_fail "Phase 7 health failed" "at ${MONITOR_ELAPSED}s ${HEALTH_URL}"
+        fi
     fi
     echo "[deploy.sh] Phase 7: monitoring ${MONITOR_ELAPSED}/${MONITOR_SECONDS}초 이상 없음"
     if [[ "$MONITOR_ELAPSED" -ge "$MONITOR_MIN_SECONDS" ]]; then
