@@ -1,4 +1,5 @@
 """진전 없는 자동 재작업의 실제 세션 보고 저장 회귀 검증."""
+import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -10,6 +11,8 @@ SESSION = "11111111-1111-4111-8111-111111111111"
 
 @pytest.fixture
 def alert(monkeypatch):
+    if not os.environ.get("JWT_SECRET_KEY"):
+        monkeypatch.setenv("JWT_SECRET_KEY", "test-only-jwt-secret-key")
     from app.api import pipeline_runner as api
     from app.core import db_pool
     from app.services import pipeline_auto_rework as rework

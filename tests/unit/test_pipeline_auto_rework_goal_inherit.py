@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import re
 from contextlib import asynccontextmanager
 
 import pytest
@@ -93,6 +95,42 @@ def _insert_args(conn):
     return inserts[0]
 
 
+def _insert_bindings(conn) -> dict[str, object]:
+    """Parse INSERT INTO pipeline_jobs SQL and map column names to actual bound $N args."""
+    inserts = [(s, a) for s, a in conn.executed if "INSERT INTO pipeline_jobs" in s]
+    assert len(inserts) == 1
+    sql, args = inserts[0]
+    m = re.search(r"INSERT INTO pipeline_jobs\s*\(([^)]+)\)\s*VALUES\s*\((.*)\)\s*$", sql, re.DOTALL)
+    assert m is not None, f"unparseable INSERT SQL: {sql}"
+    cols = [c.strip() for c in m.group(1).split(",")]
+    raw_vals = m.group(2)
+    exprs: list[str] = []
+    depth = 0
+    buf: list[str] = []
+    for ch in raw_vals:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            exprs.append("".join(buf).strip())
+            buf = []
+            continue
+        buf.append(ch)
+    if buf:
+        exprs.append("".join(buf).strip())
+    assert len(cols) == len(exprs), f"column/value count mismatch: {len(cols)} != {len(exprs)}"
+    bound: dict[str, object] = {}
+    for col, expr in zip(cols, exprs):
+        pm = re.match(r"^\$(\d+)(?:::\w+)?$", expr)
+        if pm:
+            bound[col] = args[int(pm.group(1)) - 1]
+    gs = re.search(r"'goal_source'\s*,\s*\$(\d+)(?:::\w+)?", raw_vals)
+    if gs:
+        bound["goal_source"] = args[int(gs.group(1)) - 1]
+    return bound
+
+
 def _submit(conn):
     return asyncio.run(ar.maybe_submit_auto_rework(conn, "runner-aaaaaaaa"))
 
@@ -101,6 +139,10 @@ def test_active_link_overrides_stale_parent_column():
     conn = PgLikeConn(_parent(), link_rows=[{"goal_id": G2, "milestone_id": M2}])
     res = _submit(conn)
     args = _insert_args(conn)
+    bound = _insert_bindings(conn)
+    assert (bound["goal_id"], bound["milestone_id"]) == (G2, M2)
+    assert bound["tenant_id"] == TENANT
+    assert bound["goal_source"] == ar.GOAL_SOURCE_PARENT_ACTIVE_LINK
     assert (args[-4], args[-3]) == (G2, M2)
     assert (res["goal_id"], res["milestone_id"]) == (G2, M2)
     assert res["goal_source"] == ar.GOAL_SOURCE_PARENT_ACTIVE_LINK
@@ -111,9 +153,49 @@ def test_no_active_link_keeps_column_values():
     conn = PgLikeConn(_parent())
     res = _submit(conn)
     args = _insert_args(conn)
+    bound = _insert_bindings(conn)
+    assert (bound["goal_id"], bound["milestone_id"]) == (G1, M1)
+    assert bound["tenant_id"] == TENANT
+    assert bound["goal_source"] == ar.GOAL_SOURCE_PARENT_COLUMN
     assert (args[-4], args[-3]) == (G1, M1)
     assert (res["goal_id"], res["milestone_id"]) == (G1, M1)
     assert res["goal_source"] == ar.GOAL_SOURCE_PARENT_COLUMN
+
+
+def test_unspecified_goal_and_milestone_fallback_preserved():
+    conn = PgLikeConn(_parent(goal_id=None, milestone_id=None))
+    res = _submit(conn)
+    bound = _insert_bindings(conn)
+    assert (bound["goal_id"], bound["milestone_id"]) == (None, None)
+    assert (res["goal_id"], res["milestone_id"]) == (None, None)
+    assert res["goal_source"] == ar.GOAL_SOURCE_PARENT_COLUMN
+
+
+def test_self_verify_rework_binds_goal_milestone_and_depends_on_accurately(monkeypatch):
+    if not os.environ.get("JWT_SECRET_KEY"):
+        monkeypatch.setenv("JWT_SECRET_KEY", "test-only-jwt-secret-key")
+    inst = "AUTO_VERIFY_REWORK: true\nTARGET_FILES: app/example.py\nTASK_ID: X\n\n본문\n"
+    fb = (
+        "[Runner self-verify] related tests: pytest -q tests/unit/test_example.py rc=1 interpreter=python\n"
+        "E   AssertionError: confidential-val\n"
+        "app/example.py:42: AssertionError\n"
+        "FAILED tests/unit/test_example.py::test_example - AssertionError\n"
+        "1 failed in 0.05s\n"
+    )
+    conn = PgLikeConn(
+        _parent(
+            instruction=inst, phase="error", error_detail="self_verify_failed",
+            review_feedback=fb, depends_on="runner-dep12345",
+        ),
+        link_rows=[{"goal_id": G2, "milestone_id": M2}],
+    )
+    res = _submit(conn)
+    bound = _insert_bindings(conn)
+    assert (bound["goal_id"], bound["milestone_id"]) == (G2, M2)
+    assert bound["depends_on"] == "runner-dep12345"
+    assert bound["tenant_id"] == TENANT
+    assert bound["goal_source"] == ar.GOAL_SOURCE_PARENT_ACTIVE_LINK
+    assert (res["goal_id"], res["milestone_id"]) == (G2, M2)
 
 
 def test_lookup_only_selects_active_unsuperseded_links_of_same_tenant():

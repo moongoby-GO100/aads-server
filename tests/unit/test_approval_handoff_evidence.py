@@ -1,4 +1,5 @@
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -209,7 +210,9 @@ async def test_pipeline_evidence_requires_exact_target_tool_session_and_time():
 
 
 @pytest.mark.asyncio
-async def test_pipeline_evidence_accepts_only_the_exact_generated_storage_suffix():
+async def test_pipeline_evidence_accepts_only_the_exact_generated_storage_suffix(monkeypatch):
+    if not os.environ.get("JWT_SECRET_KEY"):
+        monkeypatch.setenv("JWT_SECRET_KEY", "test-only-jwt-secret-key")
     from app.api.pipeline_runner import _compute_instruction_hash
 
     instruction = 'TASK: run custom_handoff for target alpha\nVERIFY_ONLY: true\n'
@@ -258,7 +261,9 @@ async def test_submit_handoff_rejects_links_across_projects(directive, verified_
 @pytest.mark.parametrize('boundary', ['expires_at', 'replacement_at'])
 @pytest.mark.parametrize('archived_retry', [False, True])
 @pytest.mark.asyncio
-async def test_submit_handoff_requires_exact_root_and_follows_only_scoped_links(boundary, archived_retry):
+async def test_submit_handoff_requires_exact_root_and_follows_only_scoped_links(monkeypatch, boundary, archived_retry):
+    if not os.environ.get("JWT_SECRET_KEY"):
+        monkeypatch.setenv("JWT_SECRET_KEY", "test-only-jwt-secret-key")
     from app.api.pipeline_runner import _compute_instruction_hash
     from app.services.pipeline_auto_rework import build_rework_instruction
 
