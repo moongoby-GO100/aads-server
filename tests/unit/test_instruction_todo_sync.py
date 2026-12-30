@@ -99,6 +99,7 @@ class Store:
         self.locked = False
         self.calls = Counter()
         self.db.executescript("""
+            CREATE TABLE system_memory (category, key, value, updated_at, UNIQUE(category, key));
             CREATE TABLE feature_flags (flag_key PRIMARY KEY, enabled, scope);
             CREATE TABLE chat_workspaces (id, tenant_id, project_key);
             CREATE TABLE chat_sessions (id PRIMARY KEY, tenant_id, title, role_key, workspace_id);
@@ -179,7 +180,7 @@ async def test_repeat_and_two_slots_create_one_item(store):
     item, = store.items()
     assert item["session_id"] == ORIGIN
     assert item["source"] == "ceo_instruction"
-    assert item["metadata"] == {"kind": "ceo_instruction", "instruction_message_id": mid}
+    assert item["metadata"] == {"kind": "ceo_instruction", "instruction_message_id": mid, "auto_title": "[대기] 재검토 후 보고"}
     assert item["status"] == "pending" and item["title"] == "[대기] 재검토 후 보고"
     assert store.updates == 0
     assert store.calls[sync._INSTRUCTIONS] == 4
@@ -227,7 +228,7 @@ async def test_instruction_candidates_and_open_items_are_disjoint(store):
     recent_new = store.instruction()
 
     async with store.acquire() as conn:
-        rows = await conn.fetch(sync._INSTRUCTIONS, NOW - timedelta(hours=2))
+        rows = await conn.fetch(sync._INSTRUCTIONS, NOW - timedelta(hours=2), None)
     assert Counter(row["id"] for row in rows) == Counter([old_open, recent_open, recent_new])
     assert await sync.sync_instruction_todos() == {"saved": 3, "errors": 0}
     saved = store.items()
@@ -259,7 +260,7 @@ async def test_instruction_filters_apply_to_both_branches(store, has_todo):
             [(ORIGIN, json.dumps({"instruction_message_id": mid})) for mid in excluded],
         )
     async with store.acquire() as conn:
-        assert await conn.fetch(sync._INSTRUCTIONS, NOW - timedelta(hours=2)) == []
+        assert await conn.fetch(sync._INSTRUCTIONS, NOW - timedelta(hours=2), None) == []
 
 
 @pytest.mark.asyncio
@@ -398,7 +399,7 @@ async def test_lookback_and_environment_override(store, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_clear_session_todos_recreates_recent_item(store):
+async def test_clear_session_todos_does_not_recreate_recent_item(store):
     mid = store.instruction()
     await sync.sync_instruction_todos()
     store.db.execute("UPDATE chat_todo_items SET status='completed'")
@@ -406,9 +407,7 @@ async def test_clear_session_todos_recreates_recent_item(store):
         assert await todos.clear_session_todos(session_id=ORIGIN, conn=conn) == 1
     assert not store.items()
     await sync.sync_instruction_todos()
-    new, = store.items()
-    assert new["metadata"]["instruction_message_id"] == mid
-    assert new["status"] == "pending"
+    assert not store.items()
 
 
 @pytest.mark.asyncio

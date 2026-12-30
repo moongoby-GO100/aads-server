@@ -1,6 +1,8 @@
 """접수된 추가 지시와 세션 간 질문을 보낸 쪽의 TODO에 반영한다."""
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import re
@@ -47,6 +49,7 @@ SELECT c.message_id AS id, c.session_id, c.state, c.followup_status,
   JOIN chat_sessions s ON s.id = c.session_id AND s.tenant_id = m.tenant_id
  WHERE m.role = 'user' AND m.deleted_at IS NULL
    AND COALESCE(m.intent, '') NOT IN ('system_trigger', 'auto_reaction', 'interruption_notice')
+   AND ($2::text[] IS NULL OR c.session_id::text = ANY($2::text[]))
    AND COALESCE(c.idempotency_key, '') NOT LIKE 'relay:%'
    AND COALESCE(m.idempotency_key, '') NOT LIKE 'relay:%'
 """
@@ -117,6 +120,19 @@ async def _sync_source(conn, sql, params, *, source, key, describe, now, counts)
         logger.warning("instruction_todo_query_failed source=%s", source)
         return
 
+    try:
+        async with conn.transaction():
+            record = await conn.fetchrow(
+                "SELECT value FROM system_memory WHERE category='instruction_todo_sync' AND key=$1", source)
+            fingerprints = json.loads(record["value"]) if record and isinstance(record["value"], str) else (
+                record["value"] if record else {})
+            if not isinstance(fingerprints, dict):
+                raise ValueError("invalid fingerprint record")
+    except Exception:  # noqa: BLE001 - 기록을 읽지 못하면 해당 원본을 건너뛴다.
+        counts["errors"] += 1
+        logger.warning("instruction_todo_history_failed source=%s", source)
+        return
+
     for row in rows:
         value = str(row["id"])
         try:
@@ -124,18 +140,54 @@ async def _sync_source(conn, sql, params, *, source, key, describe, now, counts)
             if display is None:
                 continue
             title, reason = display
-            if not reason and row["todo_title"] == title:
-                continue
-            metadata = {"kind": source, key: value}
-            if reason:
-                metadata["reason"] = reason
-            # PostgreSQL에서 한 행의 오류가 바깥 트랜잭션을 중단시키지 않도록 한다.
+            fingerprint = hashlib.sha256(value.encode()).hexdigest()[:32]
             async with conn.transaction():
-                await _save(
-                    conn, session_id=row["session_id"], source=source, key=key, value=value,
-                    title=title, status="skipped" if reason else "pending", metadata=metadata,
-                    now=now, preserve_terminal=True,
-                )
+                if row["todo_status"] is None:
+                    if reason or fingerprint in fingerprints:
+                        continue
+                    metadata = {"kind": source, key: value, "auto_title": title}
+                    await _save(
+                        conn, session_id=row["session_id"], source=source, key=key, value=value,
+                        title=title, status="pending", metadata=metadata, now=now,
+                        preserve_terminal=True,
+                    )
+                    retention = max((now - params[0]).total_seconds() * 2, 86400)
+                    retained = {k: v for k, v in fingerprints.items()
+                                if isinstance(v, (int, float)) and v >= now.timestamp() - retention}
+                    retained[fingerprint] = now.timestamp()
+                    await conn.execute(
+                        "INSERT INTO system_memory(category,key,value) VALUES('instruction_todo_sync',$1,$2::jsonb) "
+                        "ON CONFLICT(category,key) DO UPDATE SET value=excluded.value,updated_at=NOW()",
+                        source, json.dumps(retained),
+                    )
+                else:
+                    current = await conn.fetchrow(
+                        "SELECT * FROM chat_todo_items WHERE session_id=$1 AND source=$2 "
+                        "AND metadata->>$3=$4 ORDER BY created_at LIMIT 1 FOR UPDATE",
+                        row["session_id"], source, key, value,
+                    )
+                    if not current or current["status"] not in ("pending", "in_progress"):
+                        continue
+                    metadata = current["metadata"]
+                    if isinstance(metadata, str):
+                        metadata = json.loads(metadata)
+                    metadata = dict(metadata or {})
+                    manual = metadata.get("auto_title") != current["title"]
+                    if manual:
+                        title = current["title"]
+                    else:
+                        metadata["auto_title"] = title
+                    status = "skipped" if reason else current["status"]
+                    if reason:
+                        metadata["reason"] = reason
+                    if title == current["title"] and status == current["status"]:
+                        continue
+                    await _save(
+                        conn, session_id=row["session_id"], source=source, key=key, value=value,
+                        title=title, status=status, metadata=metadata, now=now, preserve_terminal=True,
+                    )
+            if row["todo_status"] is None:
+                fingerprints = retained
             counts["saved"] += 1
         except Exception:  # noqa: BLE001 - 행별 저장점으로 복구하고 본문이 섞일 수 있는 예외는 기록하지 않는다.
             counts["errors"] += 1
@@ -146,10 +198,13 @@ async def _run_cycle(conn, flags, now, cutoff):
     counts = {"saved": 0, "errors": 0}
     instruction = flags.get("instruction_todos")
     if instruction is None or instruction["enabled"]:
-        await _sync_source(
-            conn, _INSTRUCTIONS, (cutoff,), source="ceo_instruction", key="instruction_message_id",
-            describe=_instruction, now=now, counts=counts,
-        )
+        sessions = None if instruction is None else _row_sessions((instruction["scope"] or "").strip())
+        if sessions is None or sessions:
+            allowed = None if sessions is None else sorted(sessions)
+            await _sync_source(
+                conn, _INSTRUCTIONS, (cutoff, allowed), source="ceo_instruction", key="instruction_message_id",
+                describe=_instruction, now=now, counts=counts,
+            )
     relay = flags.get("relay_followup_todos")
     if relay and relay["enabled"]:
         sessions = _row_sessions((relay["scope"] or "").strip())
