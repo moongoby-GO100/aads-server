@@ -4021,7 +4021,6 @@ _AUTH_EXEMPT_PREFIXES = (
     "/docs",
     "/openapi.json",
     "/redoc",
-    "/mcp",
     "/api/v1/pc-agent",
     "/api/v1/review",
     "/api/v1/kakao-bot/msgbot/webhook",
