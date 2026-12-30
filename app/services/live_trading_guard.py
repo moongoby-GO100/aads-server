@@ -17,7 +17,7 @@ AGENTS.md 에 이렇게 적혀 있다 — "에이전트는 자기가 쓴 규칙�
 
 ## 무엇을 막나
 
-도구가 **실매매 동작을 바꾸는 경로**를 건드릴 때만 막는다. 조사·분석·
+실매매 동작 변경과 비밀 경로 변경을 검사한다. 조사·분석·
 백테스트·읽기는 그대로 돈다 — 담당들이 일을 못 하면 하네스가 무의미하다.
 
     막음:  live_trading/ · order_executor · card_service · risk
@@ -43,6 +43,9 @@ from typing import Any, Dict, NamedTuple, Optional
 from zoneinfo import ZoneInfo
 
 import structlog
+
+from app.services import secret_write_gate
+from app.services.secret_write_gate import secret_write_required
 
 logger = structlog.get_logger(__name__)
 
@@ -83,6 +86,9 @@ _WRITE_TOOLS = {
 # 다루는 승인 결정 모듈도 포함한다.
 APPROVAL_PROTECTED_PATHS = frozenset({
     "app/services/live_trading_guard.py",
+    "app/services/secret_write_gate.py",
+    "scripts/run_secret_op.py",
+    "scripts/secret_ops/",
     "app/services/next_step_proposals.py",
     "app/services/approval_profiles.py",
     "app/services/db_write_sql_guard.py",
@@ -106,7 +112,19 @@ def is_approval_protected_path(blob: str) -> bool:
     """텍스트가 승인 게이트/승인 카드 처리 코드 경로를 대상으로 하는가."""
     normalized = (blob or "").replace("\\", "/").lower()
     return any(path in normalized for path in APPROVAL_PROTECTED_PATHS)
+
+
 _COMMAND_TOOLS = {"run_remote_command", "pc_execute", "execute_sandbox", "device_command"}
+
+_SECRET_REASON = "비밀 경로 변경은 대표님 직접 승인 필요"
+is_secret_path = secret_write_gate.is_secret_path
+
+
+def _secret_binding(session_id: str, tool_name: str, tool_input: dict[str, Any]) -> str:
+    # 원문 전체를 묶는다. 공백, 400자 이후의 차이, 프로젝트 변경도 새 승인 대상이다.
+    fields = [session_id, tool_name, tool_input.get("project"), tool_input.get("command")]
+    return hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode("utf-8")).hexdigest()
+
 
 _LIVE_DEPLOY_CMD = re.compile(
     r"(?:^|[\s/])deploy-go100\.sh\s+(?:deploy|bluegreen|bootstrap|queue-release|rollback)\b",
@@ -312,6 +330,9 @@ def _only_readonly_commands(masked: str) -> bool:
             continue
         head = words[0]
         if head == "git":
+            # 공백이 있는 인용부도 마스킹 뒤에는 공백 없는 Q 문자열이다.
+            if words[1:2] == ["ls-remote"] and re.search(r"""['"]""", segment):
+                return False
             if not _git_segment_is_readonly(words):
                 return False
             emits = emits or words[1] == "rev-parse"
@@ -451,6 +472,9 @@ def _approval_path_read_only(cmd: str) -> bool:
                 if not targets or not all(_is_scratch_path(t) for t in targets):
                     return False
             elif head == "git":
+                # shlex.split은 원격 실행 인자의 따옴표를 제거한다. 가리기 전에 확인한다.
+                if words[1:2] == ["ls-remote"] and re.search(r"""['"]""", cmd[start:end]):
+                    return False
                 if not _git_segment_is_readonly(words):
                     return False
             elif head in _AWK_CMDS:
@@ -895,6 +919,9 @@ async def _isolated_paths_confirmed(project: str, targets: frozenset[str], workt
 def _classify(
     tool_name: str, tool_input: dict[str, Any], now: datetime | None = None,
 ) -> _Classification:
+    # 실매매 기능 스위치와 완화 예외는 비밀 경로에 적용하지 않는다.
+    if secret_write_required(tool_name, tool_input):
+        return _Classification((TIER_APPROVE, "critical", _SECRET_REASON))
     original = _Classification(_classify_legacy(tool_name, tool_input))
     if not _ENABLED or not approval_relax_enabled():
         return original
@@ -1073,6 +1100,17 @@ async def request_approval(
     text = _text_of(tool_input)
     summary = text[:400]
     work_key = _work_key(session_id, tool_name, summary)
+    secret = secret_write_required(tool_name, tool_input)
+    if secret:
+        op = secret_write_gate.operation(tool_name, tool_input)
+        if not op or not session_id or scheduled_scope is not None:
+            return None
+        project = _approval_project(tool_name, tool_input)
+        if not secret_write_gate.valid_project(project):
+            return None
+        summary = secret_write_gate.card_summary(op, project)
+        risk_level, tier, gate_source = "critical", TIER_APPROVE, "live_trading"
+        work_key = "secret:" + _secret_binding(session_id, tool_name, tool_input)
     if scheduled_scope is not None:
         # 요약 400자 절단과 무관하게 명령 전문·프로젝트·예약 조건을 묶는다.
         binding = json.dumps(scheduled_scope, sort_keys=True, ensure_ascii=False)
@@ -1080,6 +1118,8 @@ async def request_approval(
             f"{session_id}:{tool_name}:{binding}".encode("utf-8")
         ).hexdigest()
     try:
+        if secret and not secret_write_gate.registered_hosts(op):
+            return None
         pool = get_pool()
         # `decision` 은 NOT NULL 이고 기본값이 'pending' 이다. NULL 로 찾으면
         # 영원히 안 맞는다 — 2026-09-14 첫 구현에서 그래서 대기 목록이
@@ -1137,19 +1177,20 @@ async def request_approval(
             RETURNING id::text
             """,
             tid, work_key, tool_name,
-            f"[{label}] {reason}\n{summary}", session_id or "unknown",
+            summary if secret else f"[{label}] {reason}\n{summary}", session_id or "unknown",
             # 대상 지문을 요청 시점에 박아 둔다. 승인 시점에 다시 계산하면
             # 그때는 tool_input 이 없어 무엇을 허락하는지 알 수 없다.
             json.dumps({
                 "scope": "single_call",
-                "target": _target_key(tool_input),
+                "target": work_key if secret else _target_key(tool_input),
                 # 프로젝트 범위 승인이 나중에 이 값을 본다. 승인 시점에는
                 # tool_input 이 없어 다시 계산할 수 없다 — 대상 지문과 같은 이유다.
                 "project": _approval_project(tool_name, tool_input),
                 # 요청 시점 파일 내용 지문. mission/session/project 범위가
                 # 소비 시점에 이 값과 비교해, 그 사이 파일이 바뀌면 재승인을
                 # 요구한다 (_file_fingerprint 참고).
-                "file_fp": _file_fingerprint(tool_input),
+                "file_fp": "" if secret else _file_fingerprint(tool_input),
+                **({"policy_class_reason": "credentials"} if secret else {}),
                 "policy_manual_kinds": (
                     ["approval_gate_change"] if is_approval_protected_path(_code_relevant_text(text)) else []
                 ),
@@ -1162,14 +1203,14 @@ async def request_approval(
             gate_source, tier,
             bubble_id,
         )
-        if tier == TIER_APPROVE and session_id:
+        if tier == TIER_APPROVE and session_id and not secret:
             from app.services.session_auto_approve_policy import try_apply_policy
 
             async with pool.acquire() as conn:
                 await try_apply_policy(conn, request_id, tid, session_id)
         return request_id
     except Exception as exc:
-        logger.warning("live_trading_gate_request_failed", error=str(exc))
+        logger.warning("live_trading_gate_request_failed", error=type(exc).__name__)
         return None
 
 
@@ -1264,7 +1305,7 @@ async def goal_policy_allows(
     목표가 끝나거나 담당이 떨어지면 설정도 같이 끝난다 — 따로 회수하지
     않아도 된다.
     """
-    if not session_id:
+    if not session_id or secret_write_required(tool_name, tool_input):
         return None
     from app.core.db_pool import get_pool
 
@@ -1371,6 +1412,61 @@ async def goal_policy_allows(
     return cand.goal_id
 
 
+async def _consume_secret_approval(
+    tool_name: str, tool_input: dict[str, Any], session_id: str,
+) -> bool:
+    """사람이 누른 단건 카드만 소비한다. 동일 카드의 동시 사용은 행 잠금으로 직렬화된다."""
+    from app.core.db_pool import get_pool
+    from app.services.approval_card_execution import approver_context
+
+    op = secret_write_gate.operation(tool_name, tool_input)
+    if (not session_id or not op or not secret_write_gate.valid_project(_approval_project(tool_name, tool_input))
+            or not secret_write_gate.registered_hosts(op)):
+        return False
+    work_key = "secret:" + _secret_binding(session_id, tool_name, tool_input)
+    async with get_pool().acquire() as conn, conn.transaction():
+        row = await conn.fetchrow(
+            """
+            SELECT a.id, a.tenant_id, a.decided_by
+            FROM agent_permission_requests a
+            JOIN chat_sessions s ON s.id::text = a.requested_by AND s.tenant_id = a.tenant_id
+            WHERE a.work_key = $1 AND a.requested_by = $2 AND a.action_type = $3
+              AND a.gate_source = 'live_trading' AND a.tier = 'approve'
+              AND a.risk_level = 'critical' AND a.decision = 'approved'
+              AND a.expires_at > now() AND a.max_executions = 1
+              AND a.approval_scope->>'scope' = 'single'
+              AND a.approval_scope->>'target' = $1
+              AND a.approval_scope->'used' = '0'::jsonb
+              AND NOT (a.approval_scope ?| ARRAY['policy_review', 'manager_session_id', 'goal_id', 'schedule_guard'])
+              AND a.decided_by <> '' AND a.decided_by NOT LIKE '%:%'
+            ORDER BY a.decided_at DESC LIMIT 1 FOR UPDATE OF a
+            """,
+            work_key, session_id, tool_name,
+        )
+        if not row:
+            return False
+        # 결정 API는 사용자 id를 남긴다. 실제 활성 사람 계정과 소속을 다시 확인한다.
+        principal = await approver_context(
+            conn, row["tenant_id"], row["decided_by"], policy_approval=True, lock=True,
+        )
+        user = principal["user"]
+        if principal["membership"]["role"] != "owner" or not (user["is_admin"] or user["user_role"] == "ceo"):
+            return False
+        return bool(await conn.fetchval(
+            """
+            UPDATE agent_permission_requests
+               SET approval_scope = approval_scope || jsonb_build_object(
+                   'used', 1, 'last_used_by', $2::text, 'last_used_at', now(),
+                   'last_used_target', $3::text, 'last_used_tool', $4::text),
+                   updated_at = now()
+             WHERE id = $1 AND approval_scope->'used' = '0'::jsonb
+               AND expires_at > clock_timestamp()
+            RETURNING id
+            """,
+            row["id"], session_id, work_key, tool_name,
+        ))
+
+
 async def is_approved(tool_name: str, tool_input: Dict[str, Any], session_id: str = "",
                       risk_level: str = "", *, approval_request_id: str = "",
                       scheduled_scope: Optional[Dict[str, Any]] = None) -> bool:
@@ -1408,6 +1504,10 @@ async def is_approved(tool_name: str, tool_input: Dict[str, Any], session_id: st
     잘못 통과시키는 쪽보다 낫다.
     """
     from app.core.db_pool import get_pool
+
+    if secret_write_required(tool_name, tool_input):
+        # 예약 검사나 일반 승인 조회는 이 카드를 소비할 권한이 없다.
+        return False
 
     if scheduled_scope is not None:
         # 예약 전체 기간 승인은 일반 호출/넓은 범위 승인과 섞거나 횟수를 소비하지 않는다.
@@ -1564,6 +1664,36 @@ async def check(tool_name: str, tool_input: Dict[str, Any]) -> Optional[str]:
             session_id=session_id, tenant_id=tenant_id, risk_level=risk_level,
         )
         return None
+
+    if secret_write_required(tool_name, tool_input):
+        request = tool_input.copy()
+        op = secret_write_gate.operation(tool_name, request)
+        blocked = json.dumps({
+            "error": "secret_write_blocked", "blocked": True, "message": secret_write_gate.USAGE,
+        }, ensure_ascii=False)
+        if not op:
+            return blocked
+        try:
+            # ToolExecutor의 실행 직전 검사에서만 단건을 소비하고 명령을 교체한다.
+            if await _consume_secret_approval(tool_name, request, session_id):
+                if tool_input != request:
+                    return blocked
+                tool_input["command"] = secret_write_gate.host_command(op)
+                return None
+            request_id = await request_approval(
+                tool_name, request, reason, session_id=session_id, tenant_id=tenant_id,
+                risk_level="critical",
+            )
+        except Exception as exc:  # noqa: BLE001 — DB·권한 확인 실패 시 실행 금지
+            logger.warning("secret_gate_failed", error=type(exc).__name__)
+            return blocked
+        if not request_id:
+            return blocked
+        return json.dumps({
+            "error": "live_trading_approval_required", "blocked": True, "reason": _SECRET_REASON,
+            "request_id": request_id,
+            "message": "스크립트와 대상을 확인하고 대표님 직접 승인을 기다리세요.",
+        }, ensure_ascii=False)
 
     if await is_approved(tool_name, tool_input, session_id, risk_level):
         logger.info("live_trading_gate_approved_pass tool=%s session=%s",

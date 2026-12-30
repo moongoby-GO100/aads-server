@@ -5,10 +5,9 @@ Langfuse span 기록, 세션 종료 시 메모리 자동 저장.
 """
 from __future__ import annotations
 
-import json
 import logging
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -62,10 +61,21 @@ _SENSITIVE_WRITE_PATHS: List[str] = [
     ".netrc",
 ]
 
+
+def _blocked_write_path(path: str) -> bool:
+    from app.services.secret_write_gate import is_secret_path
+
+    # 기존 시스템 파일과 secrets 디렉터리는 파일 도구에서 계속 차단한다.
+    return is_secret_path(path) or any(
+        sensitive in path for sensitive in _SENSITIVE_WRITE_PATHS if sensitive.startswith("/etc/")
+    ) or "secrets" in path.split("/")
+
+
 # ─── 고위험 작업 승인 정책 ───────────────────────────────────────────────────
 
 _HIGH_RISK_ACTION_APPROVAL_POLICY = {
     "approval_required": {
+        "secret_write": "대상 경로와 항목 이름을 적은 대표님 직접 승인 1건으로 새 항목만 추가",
         "git_push": "git push는 CEO 명시 승인 또는 Pipeline Runner 승인 이후에만 실행",
         "deploy": "배포/재시작/컨테이너 전환은 CEO 명시 승인 또는 승인된 배포 단계에서만 실행",
         "ssh": "SSH 원격 실행은 대상/영향 범위가 명확한 CEO 요청이 있을 때만 실행",
@@ -77,7 +87,6 @@ _HIGH_RISK_ACTION_APPROVAL_POLICY = {
         "destructive_delete": "루트/상위 경로 파괴 삭제는 차단",
         "destructive_sql": "DROP/TRUNCATE 등 파괴 SQL은 차단",
         "shutdown": "shutdown/reboot/halt 계열은 차단",
-        "secret_write": "시크릿 경로 쓰기는 차단",
     },
 }
 
@@ -91,6 +100,10 @@ _APPROVAL_REQUIRED_COMMAND_PATTERNS: List[tuple[str, tuple[str, ...]]] = [
 
 
 def _detect_approval_required_action(tool_name: str, tool_input: dict[str, Any]) -> tuple[str, str] | None:
+    from app.services.secret_write_gate import secret_write_required
+
+    if secret_write_required(tool_name, tool_input):
+        return "secret_write", ""
     command = ""
     if isinstance(tool_input, dict):
         command = str(tool_input.get("command", "") or tool_input.get("cmd", "") or "").strip()
@@ -127,10 +140,27 @@ async def pre_tool_use_hook(
     else:
         # SDK PermissionRequestHookInput / PreToolUseHookInput
         tool_obj = getattr(hook_input, "tool", None)
-        tool_name = getattr(tool_obj, "name", "") if tool_obj else ""
-        tool_input = getattr(tool_obj, "input", {}) if tool_obj else {}
-        if not tool_input:
-            tool_input = {}
+        tool_name = getattr(hook_input, "tool_name", "") or getattr(tool_obj, "name", "")
+        tool_input = getattr(hook_input, "tool_input", None) or getattr(tool_obj, "input", {}) or {}
+
+    # SDK의 MCP 도구는 ToolExecutor에서 승인 카드를 소비한다. 네이티브 Bash는
+    # 그 경로를 거치지 않으므로 훅에서 자동 허용하지 않는다.
+    secret_tool = tool_name
+    for prefix in ("mcp__aads-tools__", "mcp__aads__"):
+        if tool_name.startswith(prefix):
+            secret_tool = tool_name.removeprefix(prefix)
+            break
+    if secret_tool in {"Bash", "run_remote_command", "pc_execute", "execute_sandbox",
+                       "device_command", "git_remote_add"}:
+        try:
+            from app.services import secret_write_gate
+
+            if secret_write_gate.secret_write_required(secret_tool, tool_input):
+                if secret_write_gate.operation(secret_tool, tool_input):
+                    return _pre_tool_decision("allow")
+                return _pre_tool_decision("deny", secret_write_gate.USAGE)
+        except Exception:  # noqa: BLE001 — 검사 불가 시 네이티브 실행을 막는다.
+            return _pre_tool_decision("deny", "비밀 경로 검사 실패")
 
     # ── Bash 위험 명령 차단 ─────────────────────────────────────────────────
     if tool_name == "Bash":
@@ -148,28 +178,12 @@ async def pre_tool_use_hook(
             policy = _HIGH_RISK_ACTION_APPROVAL_POLICY["approval_required"].get(category, "고위험 작업은 승인 필요")
             logger.warning(f"pre_tool_use: approval_required_but_allowed_by_context | {policy}: {preview[:120]}")
 
-    # ── Write/Edit 민감 경로 차단 ───────────────────────────────────────────
-    if tool_name in ("Write", "Edit"):
-        file_path = ""
-        if isinstance(tool_input, dict):
-            file_path = tool_input.get("file_path", "") or tool_input.get("path", "") or ""
-        for sensitive in _SENSITIVE_WRITE_PATHS:
-            if sensitive in file_path:
-                reason = f"민감 경로 Write 차단: {file_path}"
-                logger.warning(f"pre_tool_use: {reason}")
-                return _pre_tool_decision("deny", reason)
-
-    # ── write_remote_file / patch_remote_file 민감 경로 차단 ─────────────
-    if tool_name in ("write_remote_file", "patch_remote_file"):
-        file_path = ""
-        if isinstance(tool_input, dict):
-            file_path = tool_input.get("file_path", "") or tool_input.get("path", "") or ""
-        for sensitive in _SENSITIVE_WRITE_PATHS:
-            if sensitive in file_path:
-                reason = f"원격 민감 경로 쓰기 차단: {file_path}"
-                logger.warning(f"pre_tool_use: {reason}")
-                return _pre_tool_decision("deny", reason)
-        logger.info(f"pre_tool_use: Yellow 도구 자동 승인 | tool={tool_name} path={file_path}")
+    # 두 경로 키가 함께 넘어와도 하나만 검사해서 우회되지 않게 한다.
+    if secret_tool in {"Write", "Edit", "write_remote_file", "patch_remote_file"} and (
+        not isinstance(tool_input, dict)
+        or any(_blocked_write_path(str(tool_input.get(key) or "")) for key in ("file_path", "path"))
+    ):
+        return _pre_tool_decision("deny", "민감 경로 쓰기 차단")
 
     # ── run_remote_command 위험 명령 차단 ─────────────────────────────────
     if tool_name == "run_remote_command":
