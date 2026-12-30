@@ -1,7 +1,7 @@
 [Unit]
 Description=AADS Claude lease push 타이머 (10분 주기)
-# accessToken 수명은 약 2시간이다. 10분 주기면 원격은 항상 최소 1시간 50분 이상 남은
-# 출입증을 들고 있다. 주기를 늘리면 만료된 lease 로 러너가 78 폴백하는 구간이 생긴다.
+# accessToken 수명은 실측 약 8시간이다. 10분 주기는 변경 감시를 보완하는 안전망이며,
+# 갱신 직후 전송이 늦어지면 원격 러너가 사용 가능한 lease 없이 대기할 수 있다.
 
 [Timer]
 OnBootSec=2min

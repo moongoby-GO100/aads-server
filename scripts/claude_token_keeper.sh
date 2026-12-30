@@ -94,6 +94,39 @@ mkdir -p "$ALERT_STATE_DIR" 2>/dev/null || true
 
 _state_read() { local v; v="$(cat "$1" 2>/dev/null)"; [[ "$v" =~ ^[0-9]+$ ]] && printf '%s' "$v" || printf '0'; }
 
+check_login_expiry() {
+    local slot="$1" cred="$2" info expiry kst now last state
+    if ! info="$(python3 - "$cred" <<'PY' 2>/dev/null
+import datetime, json, sys
+try:
+    with open(sys.argv[1]) as f:
+        data = json.load(f)
+    value = (data.get('claudeAiOauth') or data).get('refreshTokenExpiresAt')
+    if type(value) is not int or value <= 0:
+        raise ValueError('invalid expiry')
+    dt = datetime.datetime.fromtimestamp(value / 1000, datetime.timezone(datetime.timedelta(hours=9)))
+    print(value, dt.strftime('%Y-%m-%d %H:%M:%S KST'))
+except Exception:
+    sys.exit(1)
+PY
+    )"; then
+        log "slot${slot}: 로그인 유효기간 판독 실패 — 알림 생략"
+        return 0
+    fi
+    expiry="${info%% *}"; kst="${info#* }"
+    now="$(date +%s)" || return 0
+    [ $((expiry / 1000 - now)) -le 259200 ] || return 0
+    state="${ALERT_STATE_DIR}/slot${slot}.login-expiry-${expiry}.alerted"
+    last="$(_state_read "$state")"
+    if [ "$last" -gt 0 ] && [ $((now - last)) -lt 43200 ]; then
+        return 0
+    fi
+    if send_alert "⚠️ Claude slot${slot} 재로그인 필요 예정 — 로그인 유효기간 ${kst}"; then
+        printf '%s' "$now" > "$state" 2>/dev/null || log "ERROR: slot${slot} 로그인 알림 상태 기록 실패"
+    fi
+    return 0
+}
+
 refresh_failed() {
     local slot="$1" msg="$2" n last now
     n=$(( $(_state_read "${ALERT_STATE_DIR}/slot${slot}.fails") + 1 ))
@@ -338,6 +371,11 @@ for slot in $CLAUDE_SLOTS; do
     # 이 락을 같이 쓴다.
     lock="${home}/.claude/.credentials.lock"
     [ -f "$cred" ] || { log "slot${slot}: 자격증명 없음 — 건너뜀"; [ -z "$LOGIN_SYNC" ] || sync_failed=1; continue; }
+
+    # 로그인 동기화는 비활성 슬롯을 처리하지만, 만료 알림은 활성 슬롯만 보낸다.
+    if ! slot_inactive "$slot"; then
+        check_login_expiry "$slot" "$cred" || log "slot${slot}: 로그인 유효기간 검사 실패 — 갱신 계속"
+    fi
 
     left="$(remaining_min "$cred")"
     if [[ ! "$left" =~ ^-?[0-9]+$ ]]; then

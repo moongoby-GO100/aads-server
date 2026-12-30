@@ -1,0 +1,15 @@
+[Unit]
+Description=AADS Claude lease push — 슬롯 자격증명 변경 감시
+# 짧은 시간에 여러 슬롯이 갱신되어도 시작 횟수 제한으로 감시가 중단되지 않게 한다.
+StartLimitIntervalSec=0
+
+[Path]
+PathChanged=/root/.claude-relay-slots/slot1/.claude/.credentials.json
+PathChanged=/root/.claude-relay-slots/slot2/.claude/.credentials.json
+PathChanged=/root/.claude-relay-slots/slot3/.claude/.credentials.json
+PathChanged=/root/.claude-relay-slots/slot4/.claude/.credentials.json
+PathChanged=/root/.claude-relay-slots/slot5/.claude/.credentials.json
+Unit=aads-claude-lease-push.service
+
+[Install]
+WantedBy=multi-user.target
