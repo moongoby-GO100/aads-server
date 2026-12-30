@@ -191,19 +191,22 @@ async def get_provider_key_records(provider: str, *, include_rate_limited: bool 
     return records
 
 
-async def mark_key_rate_limited(key_name: str, seconds: int = 300):
+async def mark_key_rate_limited(key_name: str, seconds: int = 300, *, keep_longer: bool = False):
     """rate_limited_until = NOW() + seconds 업데이트."""
     pool = get_pool()
     async with pool.acquire() as conn:
         await conn.execute(
             """
             UPDATE llm_api_keys
-            SET rate_limited_until = NOW() + ($2::int * INTERVAL '1 second'),
+            SET rate_limited_until = CASE WHEN $3::bool THEN
+                GREATEST(COALESCE(rate_limited_until, NOW()), NOW() + ($2::int * INTERVAL '1 second'))
+                ELSE NOW() + ($2::int * INTERVAL '1 second') END,
                 updated_at = NOW()
             WHERE key_name = $1
             """,
             key_name,
             max(1, seconds),
+            keep_longer,
         )
     invalidate_key_cache(key_name)
     try:

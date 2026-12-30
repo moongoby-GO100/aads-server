@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import uuid
 from contextlib import aclosing
@@ -21,6 +22,9 @@ from app.services import model_selector as ms
 from app.services import subscription_quota as quota
 
 _log = logging.getLogger(__name__)
+# Longer than the 15-minute patrol interval when no reset is known.
+_PATROL_LIMIT_FALLBACK_SECS = 1200
+
 _BACKENDS = {"anthropic": "claude_cli_relay", "codex": "codex_cli", "antigravity": "antigravity_cli"}
 _PERMANENT = {"model_not_found", "unsupported_model", "alias_missing", "model_unavailable"}
 _LIMITS = {"quota_exhausted", "provider_rate_limited", "threshold_exceeded", "exhausted"}
@@ -284,6 +288,39 @@ async def _dispatch(provider, model, ref, prompt, messages, tools, session, *, o
             await patrol_dispatch.aclose()
 
 
+async def _persist_patrol_limit(kind, ref, project, event):
+    try:
+        limit_type = event.get("rate_limit_type")
+        if kind == "anthropic" and limit_type and limit_type not in {"five_hour", "seven_day"}:
+            _log.warning("patrol_model_specific_limit_not_persisted")
+            return
+        if kind == "anthropic":
+            records = await ms._get_claude_slot_records(project=project)
+            key_name = records.get(ref.removeprefix("anthropic:slot"), {}).get("key_name")
+        else:
+            key_name = ref.removeprefix("codex:")
+        if not key_name:
+            _log.warning("patrol_rate_limit_key_missing provider=%s", kind)
+            return
+        # For Claude, retry_after may be a model-only or non-rejected window reset.
+        # Only account_retry_after is derived from rejected account windows.
+        retry_field = "account_retry_after" if kind == "anthropic" else "retry_after"
+        try:
+            retry = float(event.get(retry_field))
+            if not math.isfinite(retry) or retry <= 0:
+                raise ValueError
+            seconds = math.ceil(retry)
+        except (TypeError, ValueError, OverflowError):
+            seconds = ms._parse_quota_reset_seconds(str(event.get("content") or ""))
+            if seconds == ms._COOLDOWN_SECS or seconds <= 0:
+                seconds = _PATROL_LIMIT_FALLBACK_SECS
+        if kind == "anthropic" and not limit_type:
+            seconds = min(seconds, _PATROL_LIMIT_FALLBACK_SECS)
+        await ms._mark_key_rate_limited(key_name, seconds=seconds, keep_longer=True)
+    except Exception as exc:  # noqa: BLE001 - do not affect the patrol response or log error contents
+        _log.warning("patrol_rate_limit_write_failed error=%s", type(exc).__name__)
+
+
 async def stream_patrol(model, provider, prompt, messages, tools, session, *, pinned, contract=None):
     reasons = []
     try:
@@ -403,6 +440,8 @@ async def stream_patrol(model, provider, prompt, messages, tools, session, *, pi
                             break
                         if etype in {"error", "interrupted"} or event.get("terminal"):
                             code = _error_code(event)
+                            if code == "quota_exhausted" and not event.get("before_send") and kind in {"anthropic", "codex"}:
+                                await _persist_patrol_limit(kind, ref, project, event)
                             stopped = bool(event.get("terminal") or etype == "interrupted")
                             if event.get("before_send") and not activity:
                                 outcome = "cancelled"

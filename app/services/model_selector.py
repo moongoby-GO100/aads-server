@@ -4056,6 +4056,28 @@ def _consume_patrol_tool_request(event, dispatch, client) -> bool:
     return True
 
 
+def _account_limit_wait(info: Dict[str, Any], now_ts: float) -> Optional[float]:
+    """거부된 계정 창(five_hour·seven_day)이 풀릴 때까지의 초. 모델 전용 창은 보지 않는다."""
+    resets = [info.get("resetsAt")]
+    windows = info.get("unifiedWindows")
+    for name in ("five_hour", "seven_day"):
+        window = windows.get(name) if isinstance(windows, dict) else None
+        if not isinstance(window, dict):
+            continue
+        try:
+            if float(window.get("utilization") or 0) >= 1:
+                resets.append(window.get("resetsAt"))
+        except (TypeError, ValueError):
+            continue
+    waits = []
+    for value in resets:
+        try:
+            waits.append(float(value) - now_ts)
+        except (TypeError, ValueError):
+            continue
+    return max((wait for wait in waits if 0 < wait < float("inf")), default=None)
+
+
 async def _stream_cli_relay_once(
     model: str,
     system_prompt: str,
@@ -4357,6 +4379,13 @@ async def _stream_cli_relay_once(
                         _wait: Optional[float] = None
                         _now_ts = _time_mod.time()
                         _rl = _last_rate_limit_info if isinstance(_last_rate_limit_info, dict) else {}
+                        if _rl.get("status") == "rejected" and isinstance(_rl.get("rateLimitType"), str) and _rl["rateLimitType"]:
+                            _err_evt["rate_limit_type"] = _rl["rateLimitType"]
+                            # 계정 전체 제한 시간은 계정 창에서만 구한다(모델 전용 창 제외).
+                            if _rl["rateLimitType"] in ("five_hour", "seven_day"):
+                                _acct_wait = _account_limit_wait(_rl, _now_ts)
+                                if _acct_wait is not None:
+                                    _err_evt["account_retry_after"] = round(_acct_wait, 1)
                         # 창 resetsAt 은 항상 미래라서, 소진(utilization>=1)된 창만 쓴다.
                         _cands = [_rl.get("resetsAt")]
                         _wins = _rl.get("unifiedWindows")
