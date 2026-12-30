@@ -1353,6 +1353,9 @@ async def lifespan(app: FastAPI):
         from app.services.expired_approval_todos import sync_expired_approval_todos
         scheduler.add_job(sync_expired_approval_todos, "interval", minutes=5,
                           id="expired_approval_todos", max_instances=1, coalesce=True)
+        from app.services.instruction_todo_sync import sync_instruction_todos
+        scheduler.add_job(sync_instruction_todos, "interval", seconds=60,
+                          id="instruction_todo_sync", max_instances=1, coalesce=True)
         from app.services.todo_nudge import run_todo_nudge_cycle
         scheduler.add_job(run_todo_nudge_cycle, "interval", minutes=30, id="todo_nudge", max_instances=1, coalesce=True)
         from app.services.stuck_work_patrol import run_stuck_work_patrol_cycle

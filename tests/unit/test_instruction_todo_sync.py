@@ -6,6 +6,7 @@ import sqlite3
 from collections import Counter
 from contextlib import asynccontextmanager, closing
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -526,6 +527,17 @@ async def test_nudge_and_patrol_sql_excludes_both_sources(store, monkeypatch):
         patrol = await conn.fetch(stuck_work_patrol._TODOS, NOW)
     assert [t["title"] for t in nudges] == ["일반 업무"]
     assert [t["title"] for t in patrol] == ["일반 업무"]
+
+
+def test_active_scheduler_registration():
+    main = (Path(__file__).resolve().parents[2] / "app/main.py").read_text()
+    job = "scheduler.add_job(sync_instruction_todos"
+    assert main.count(job) == 1
+    assert main.index("scheduler.add_job = _add_active_only_job") < main.index('id="expired_approval_todos"')
+    assert main.index('id="expired_approval_todos"') < main.index(job)
+    registration = main[main.index(job):].split(")", 1)[0]
+    assert '"interval", seconds=60' in registration
+    assert "max_instances=1, coalesce=True" in registration
 
 
 @pytest.mark.asyncio
