@@ -37,6 +37,9 @@ class FakeDB:
         self.goal = {"title": "목표A", "project": "AADS", "owner_session_id": LEAD_SESSION}
         self.sessions = {LEAD_SESSION}
         self.links: list[datetime] = []
+        self.linked_jobs: list[dict] = []
+        self.job_instructions: dict[str, str] = {}
+        self.fail_lookup = False
         self.alerts: list[str] = []
         self.queue: dict[str, dict] = {}
         self.fail_sent_update = 0
@@ -53,6 +56,7 @@ class FakeDB:
             "target_session_id": None,
             "created_at": datetime(2026, 11, 6, tzinfo=UTC) + timedelta(seconds=next(self.tick)),
         }
+        row["updated_at"] = row["created_at"]
         row.update(extra)
         self.requests.append(row)
         return row
@@ -116,25 +120,36 @@ class _Conn:
         if "FROM alert_history" in q:
             return 1 if a[0] in db.alerts else None
         if "FROM goal_task_links" in q:
-            return 1 if any(t > a[2] for t in db.links) else None
+            return 1 if any(t > a[2] for t in db.links) or any(
+                job["created_at"] > a[2] for job in db.linked_jobs
+            ) else None
         if q.lstrip().startswith("UPDATE"):
             return self._update(q, a, returning=True)
         raise AssertionError(q)
 
     async def fetchrow(self, q, *a):
         db = self.db
+        if "SELECT instruction FROM pipeline_jobs" in q:
+            assert a[1] == TENANT
+            instruction = db.job_instructions.get(a[0])
+            return {"instruction": instruction} if instruction is not None else None
         assert "FOR UPDATE OF r" in q, q
         r = db.find(a[0])
         if not r or r["status"] != "sent":
             return None
         m = db.milestones.get(r["milestone_id"])
         return {"id": r["id"], "tenant_id": r["tenant_id"], "milestone_id": r["milestone_id"],
-                "baseline_at": r["first_attempt_at"] or r["sent_at"],
+                "lineage": r["lineage"], "baseline_at": r["first_attempt_at"] or r["sent_at"],
                 "status_at_request": r["milestone_status_at_request"],
                 "current_status": m["status"] if m else None}
 
     async def fetch(self, q, *a):
         db = self.db
+        if "FROM goal_task_links l" in q:
+            assert a == (MILESTONE_ID, TENANT)
+            if db.fail_lookup:
+                raise RuntimeError("successor lookup failed")
+            return db.linked_jobs
         if "r.kind = $1" in q:
             rows = sorted((r for r in db.requests if r["kind"] == a[0] and r["status"] == "pending"),
                           key=lambda r: r["created_at"])[:20]
@@ -158,8 +173,9 @@ class _Conn:
 
             def base(r):
                 return r["first_attempt_at"] or r["sent_at"]
+            order = (lambda r: (r["updated_at"], base(r), r["id"])) if "ORDER BY updated_at" in q else base
             rows = sorted((r for r in db.requests if r["kind"] == "lead" and r["status"] == "sent"
-                           and base(r) < cutoff), key=base)[:20]
+                           and base(r) < cutoff), key=order)[:20]
             return [{"id": r["id"]} for r in rows]
         raise AssertionError(q)
 
@@ -210,13 +226,13 @@ class _Conn:
                 r.update(status="undeliverable", resolution="no_lead_session")
                 return r["id"]
             return None
-        if "status = 'resolved', resolution = $2" in flat:
-            if r and r["status"] == "pending":
-                r.update(status="resolved", resolution=a[1])
-            return None
-        if "'lead_acted'" in flat:
+        if "SET updated_at = NOW()" in flat and "status = 'sent'" in flat:
             if r and r["status"] == "sent":
-                r.update(status="resolved", resolution="lead_acted")
+                r["updated_at"] = datetime.now(UTC)
+            return None
+        if "status = 'resolved', resolution = $2" in flat:
+            if r and f"AND status = '{r['status']}'" in flat:
+                r.update(status="resolved", resolution=a[1])
             return None
         if "'escalated'" in flat:
             if r and r["status"] == "sent":
@@ -277,6 +293,8 @@ class _RecordConn(FakeConn):
         super().__init__()
         self.executions = {"job-x": 2}
         self.table, self.fail_insert, self.rows = table, fail_insert, {}
+        self.linked_jobs = []
+        self.fail_lookup = False
         self.depth, self.aborted = 0, False
 
     def _snapshot(self):
@@ -326,6 +344,11 @@ class _RecordConn(FakeConn):
 
     async def fetch(self, q, *a):
         self._check_alive()
+        if "FROM goal_task_links l" in q:
+            if self.fail_lookup:
+                self.aborted = True
+                raise RuntimeError("successor lookup failed")
+            return self.linked_jobs
         return await super().fetch(q, *a)
 
     async def fetchval(self, q, *a):
@@ -364,6 +387,36 @@ def test_exhaustion_records_exactly_one_lead_row_and_never_delivers(monkeypatch)
     second = _ensure(conn)
     assert second["why"] == "retry_exhausted" and second["triage_request"] == "exists"
     assert len(conn.rows) == 1
+
+
+@pytest.mark.parametrize("status,phase,kind", [
+    ("queued", "queued", "active"),
+    ("done", "release_certified", "completed"),
+])
+def test_lineage_successor_skips_recording_until_failed(status, phase, kind, monkeypatch, caplog):
+    _forbid_delivery(monkeypatch)
+    conn = _RecordConn()
+    conn.job_instructions["runner-11111111"] = "RETRY_OF_LINK: job-x"
+    job = {"job_id": "runner-22222222", "instruction": "REWORK_OF: runner-11111111",
+           "status": status, "phase": phase, "project": "AADS"}
+    conn.linked_jobs.append(job)
+    with caplog.at_level("INFO", logger=triage.__name__):
+        assert _ensure(conn)["triage_request"] == f"skipped_successor_{kind}"
+    assert f"skipped_successor_{kind}" in caplog.text and conn.rows == {}
+    if kind == "active":
+        job.update(status="error", phase="failed")
+        assert _ensure(conn)["triage_request"] == "recorded"
+        assert len(conn.rows) == 1
+
+
+def test_record_lookup_error_rolls_back_savepoint_and_can_retry(caplog):
+    conn = _RecordConn()
+    conn.fail_lookup = True
+    assert _ensure(conn)["triage_request"] == "error"
+    assert conn.rows == {} and not conn.aborted and conn.dispatch_note
+    assert "goal_retry_exhaust_record_failed" in caplog.text
+    conn.fail_lookup = False
+    assert _ensure(conn)["triage_request"] == "recorded"
 
 
 def test_completed_milestone_is_not_recorded():
@@ -509,12 +562,87 @@ def test_closed_milestone_is_resolved_without_delivery(db):
 
 # ── 7·8: 무응답 판정 ──────────────────────────────────────────────────────────
 
+def _sent_with_queued_successor(db):
+    row = db.add(lineage="runner-e05a15fc")
+    _sweep()
+    _age_sent(db)
+    db.job_instructions.update({
+        "runner-11111111": "RETRY_OF_LINK: runner-e05a15fc",
+        "runner-22222222": "AUTO_REWORK_OF: runner-11111111",
+    })
+    job = {
+        "job_id": "runner-ddfb097f", "instruction": "REWORK_OF: runner-22222222",
+        "status": "queued", "phase": "queued", "project": "AADS",
+        "created_at": row["first_attempt_at"] - timedelta(minutes=1),
+    }
+    db.linked_jobs.append(job)
+    return row, job
+
+
+@pytest.mark.parametrize("terminal", ["cancelled", "failed"])
+def test_three_hop_successor_linked_before_send_defers_until_terminal(db, terminal):
+    row, job = _sent_with_queued_successor(db)
+    baseline = row["first_attempt_at"], row["sent_at"]
+    _sweep()
+    assert row["status"] == "sent" and row["resolution"] is None
+    assert db.of("ceo") == [] and db.alerts == []
+    assert (row["first_attempt_at"], row["sent_at"]) == baseline
+
+    job.update(status=terminal, phase=terminal)
+    _sweep()
+    assert row["status"] == "escalated" and row["resolution"] == "lead_no_response"
+    _sweep()
+    assert len(db.of("ceo")) == len(db.alerts) == 1
+
+
+def test_completed_successor_resolves_with_distinct_reason(db):
+    row, job = _sent_with_queued_successor(db)
+    _sweep()
+    job.update(status="done", phase="release_certified")
+    _sweep()
+    assert row["status"] == "resolved" and row["resolution"] == "successor_completed"
+    assert db.of("ceo") == []
+
+
+def test_lookup_failure_defers_without_closing_and_retries(db, caplog):
+    row = db.add()
+    _sweep()
+    _age_sent(db)
+    db.fail_lookup = True
+    stats = _sweep()
+    assert stats["lookup_failed"] == stats["deferred"] == 1
+    assert row["status"] == "sent" and row["resolution"] is None and db.of("ceo") == []
+    assert "goal_retry_exhaust_successor_lookup_failed" in caplog.text
+    db.fail_lookup = False
+    _sweep()
+    assert row["status"] == "escalated" and len(db.of("ceo")) == 1
+
+
+def test_twenty_deferred_requests_leave_room_for_next_request(db):
+    baseline = datetime.now(UTC) - timedelta(hours=2)
+    for i in range(20):
+        lineage = f"runner-{i:08x}"
+        db.add(status="sent", lineage=lineage, first_attempt_at=baseline, sent_at=baseline)
+        db.linked_jobs.append({
+            "job_id": f"runner-{i + 100:08x}", "instruction": f"RETRY_OF_LINK: {lineage}",
+            "status": "queued", "phase": "queued", "project": "AADS",
+            "created_at": baseline - timedelta(minutes=1),
+        })
+    last = db.add(status="sent", lineage="unrelated", first_attempt_at=baseline, sent_at=baseline)
+    _sweep()
+    assert len(db.of("lead", "sent")) == 21 and db.of("ceo") == []
+    _sweep()
+    assert last["status"] == "escalated" and len(db.of("lead", "sent")) == 20
+    assert len(db.of("ceo")) == 1
+
+
 def test_new_task_link_after_send_resolves_the_request(db):
     row = db.add()
     _sweep()
     _age_sent(db)
     db.links.append(row["sent_at"] + timedelta(minutes=5))
-    _sweep()
+    db.fail_lookup = True  # 발송 후 연결은 계보 조회 없이 기존 응답 규칙으로 처리한다.
+    assert _sweep()["lookup_failed"] == 0
     assert row["status"] == "resolved" and row["resolution"] == "lead_acted"
     assert db.of("ceo") == []
 
