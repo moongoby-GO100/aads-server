@@ -395,7 +395,7 @@ def test_concurrent_sync_rejected(setup):
 def test_manifest_matches_supplied_list():
     repo = Path(__file__).resolve().parents[2]
     entries = sync.parse_manifest(repo / 'scripts/host_runtime_manifest.txt', '/host')
-    assert len(entries) == 38
+    assert len(entries) == 39
     assert sum(group == 'managed' for _, _, group in entries) == 7
     assert sum(group == 'agy' for _, _, group in entries) == 5
 

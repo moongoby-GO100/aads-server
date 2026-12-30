@@ -16,6 +16,7 @@ app/core/claude_slots.py|/root/aads/runtime/agy-usage|account_login.py import|ag
 scripts/account_login.py|repo|aads-antigravity-identity.service|none
 scripts/claude-lease-push.sh|repo|aads-claude-lease-push.service|none
 scripts/slot_lease_push.sh|repo|aads-claude-lease-push.service|none
+scripts/claude_lease_push_service.sh|repo|aads-claude-lease-push.service|none
 scripts/claude_token_keeper.sh|repo|root crontab|none
 scripts/aag_go100_refresh.sh|repo|root crontab|none
 scripts/active_slot_watchdog.sh|repo|root crontab|none
