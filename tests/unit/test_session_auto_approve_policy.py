@@ -953,8 +953,12 @@ def test_high_next_step_requires_explicit_category(tool, reason, category, mode)
 @pytest.mark.parametrize('hours,max_count', [(1, 50), (None, None)])
 def test_high_next_step_unknown_stays_pending_with_allow_all(tool, reason, risk, hours, max_count):
     db = DB()
-    grant = run(policy.put_policy(db, TENANT, SESSION, 'ceo', enabled=True, hours=hours, max_count=max_count,
+    grant = run(policy.put_policy(db, TENANT, SESSION, 'ceo', enabled=True, hours=1, max_count=50,
                                   excluded_categories=[], allow_all=True))
+    if hours is None and max_count is None:
+        # Pre-existing unlimited grants still enforce the same execution checks.
+        db.db.execute('UPDATE session_auto_approve_policies SET expires_at=NULL, max_count=NULL WHERE id=?',
+                      (grant['id'],))
     scope = {'policy_tool': 'deploy_safe', 'policy_tool_raw': tool}
     if reason is not None:
         scope['policy_class_reason'] = reason
@@ -1355,14 +1359,35 @@ def test_manual_disable_creates_no_card():
     assert db.db.execute('SELECT count(*) FROM chat_messages').fetchone()[0] == 0
 
 
+def test_delete_serializes_with_stale_put():
+    db = DB()
+    old_id = db.grant()
+
+    async def race():
+        async with db.transaction():
+            revoked = await policy.delete_policy(db, TENANT, SESSION)
+            stale = asyncio.create_task(policy.put_policy(
+                db, TENANT, SESSION, 'ceo', enabled=True, hours=1, max_count=20,
+                excluded_categories=[], allowed_opt_in=['production_deploy'], expected_policy_id=old_id,
+            ))
+            await asyncio.sleep(0)
+            assert not stale.done()
+        with pytest.raises(HTTPException) as exc:
+            await stale
+        assert exc.value.status_code == 409
+        assert db.grant_state(revoked['id'])['enabled'] == 0
+
+    run(race())
+
+
 def test_sweep_disables_spent_once_and_preserves_other_policies():
     db = DB()
     expired = db.grant(expires=NOW-1)
     spent = db.grant(session=OTHER_SESSION, used=20)
     live_session, manual_session = str(uuid4()), str(uuid4())
     live = db.grant(session=live_session)
-    manual = db.grant(session=manual_session, expires=NOW-1)
-    run(policy.delete_policy(db, TENANT, manual_session))
+    db.grant(session=manual_session, expires=NOW-1)
+    manual = run(policy.delete_policy(db, TENANT, manual_session))['id']
 
     run(policy.sweep_spent_policies(db))
     assert db.grant_state(expired)['disabled_reason'] == 'expired'
@@ -1411,6 +1436,28 @@ def test_renew_and_already_enabled(monkeypatch):
     response = client.request('POST', url)
     assert response.json()['result'] == 'already_enabled'
     assert response.json()['policy']['id'] == first_id
+
+
+@pytest.mark.parametrize('expires,max_count', [(None, 20), (NOW + 3600, None), (None, None)])
+@pytest.mark.parametrize('marker', [policy._ALLOW_ANY_MARKER, 'opt_in:manual:credentials', 'production_deploy'])
+def test_renew_rejects_legacy_unbounded_sensitive_policy(monkeypatch, expires, max_count, marker):
+    db = DB()
+    exclusions = set(policy.SELECTABLE_CATEGORIES) | {policy.OPT_IN_V2_MARKER}
+    if marker == 'production_deploy':
+        exclusions.remove(marker)
+    else:
+        exclusions.add(marker)
+    pid = db.grant(expires=expires, max_count=max_count, excluded=sorted(exclusions))
+    client = api_client(monkeypatch, db, {'auth_type': 'human_session', 'user_id': 'ceo', 'is_admin': True})
+    url = f'/api/v1/chat/sessions/{SESSION}/auto-approve-policy'
+    before = db.grant_state(pid)
+    assert client.get(url).json()['enabled']
+    assert client.request('POST', url + '/renew').json()['result'] == 'already_enabled'
+    assert db.grant_state(pid) == before
+    revoked = client.delete(url).json()
+    assert revoked['enabled'] is False
+    assert client.request('POST', url + '/renew').status_code == 422
+    assert client.get(url).json() == revoked
 
 
 def test_renew_rejects_agent(monkeypatch):

@@ -318,7 +318,7 @@ def _renew_payload(row):
         "excluded_categories": [x for x in exclusions if x in SELECTABLE_CATEGORIES or x == "read_only"],
         "allowed_opt_in": allowed, "allow_all": len(allowed) == len(SELECTABLE_CATEGORIES),
         "allow_any": _ALLOW_ANY_MARKER in exclusions,
-        "allowed_always_manual": [x for x in _ALWAYS_MANUAL_CATEGORIES if _MANUAL_MARKER_PREFIX + x in exclusions],
+        "allowed_always_manual": _allowed_always_manual(exclusions),
     }
 
 
@@ -805,6 +805,26 @@ def _selectable_allowed_categories(exclusions):
     return [category for category in SELECTABLE_CATEGORIES if category not in effective_exclusions]
 
 
+def _allowed_always_manual(exclusions):
+    return [key for key in _ALWAYS_MANUAL_CATEGORIES if _MANUAL_MARKER_PREFIX + key in exclusions]
+
+
+def _validate_policy_limits(exclusions, *, hours, max_count):
+    if hours is not None and max_count is not None:
+        return
+    if (
+        _ALLOW_ANY_MARKER in exclusions
+        or _allowed_always_manual(exclusions)
+        or any(SELECTABLE_CATEGORIES[key][1] == "high" for key in _selectable_allowed_categories(exclusions))
+    ):
+        from fastapi import HTTPException
+
+        raise HTTPException(
+            status_code=422,
+            detail="Sensitive permissions require both a time limit and an approval count limit",
+        )
+
+
 async def read_active_policies(conn, recipients):
     """Read the active grant scopes for the given (tenant_id, session_id) pairs."""
     tenant_ids, session_ids = zip(*recipients)
@@ -833,6 +853,7 @@ async def read_policy(conn, tenant_id, session_id):
     allowed = _selectable_allowed_categories(exclusions)
     enabled, remaining, seconds = _policy_status(row, datetime.now(timezone.utc))
     result.update(
+        policy_id=str(row["id"]) if row else None,
         enabled=enabled,
         unlimited=remaining is None,
         unlimited_time=seconds is None,
@@ -848,19 +869,49 @@ async def read_policy(conn, tenant_id, session_id):
         allowed_categories=allowed,
         allow_all=len(allowed) == len(SELECTABLE_CATEGORIES),
         supports_allow_any=True,
-        supports_unlimited_extended=True,
+        supports_unlimited_extended=False,
         allow_any=_ALLOW_ANY_MARKER in exclusions,
         always_manual_categories=[{"key": key, "label": label} for key, label in _ALWAYS_MANUAL_CATEGORIES.items()],
-        allowed_always_manual=[key for key in _ALWAYS_MANUAL_CATEGORIES if _MANUAL_MARKER_PREFIX + key in exclusions],
+        allowed_always_manual=_allowed_always_manual(exclusions),
         recent_auto_approvals=[dict(item) for item in recent],
     )
     return result
 
 
+_POLICY_ADVISORY_LOCK_PREFIX = "session_auto_approve_policy:"
+_UNSET = object()
+
+
+def _normalize_lock_uuid(value) -> str:
+    try:
+        return str(UUID(str(value)))
+    except (ValueError, TypeError, AttributeError):
+        return str(value).strip().lower()
+
+
+def _policy_lock_key(tenant_id, session_id) -> str:
+    return f"{_POLICY_ADVISORY_LOCK_PREFIX}{_normalize_lock_uuid(tenant_id)}:{_normalize_lock_uuid(session_id)}"
+
+
+async def _lock_session_policy_key(conn, tenant_id, session_id) -> None:
+    """Serialize policy creation, renewal, deletion, and bulk operations per (tenant_id, session_id)."""
+    try:
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+            _policy_lock_key(tenant_id, session_id),
+        )
+    except Exception as exc:
+        if type(exc).__module__.startswith("sqlite3") and "no such function" in str(exc):
+            return
+        raise
+
+
 async def put_policy(conn, tenant_id, session_id, user_id, *, enabled, hours, max_count,
                      excluded_categories, allowed_opt_in=(), allow_all=False,
-                     allow_any=False, allowed_always_manual=()):
-    # The unique session row serializes renewal against count reservations.
+                     allow_any=False, allowed_always_manual=(), expected_policy_id=_UNSET):
+    from fastapi import HTTPException
+
+    # The unique session row + per-(tenant,session) advisory lock serialize renewal against count reservations.
     selectable = set(SELECTABLE_CATEGORIES)
     exclusions = set(excluded_categories)
     if allow_all:
@@ -876,6 +927,21 @@ async def put_policy(conn, tenant_id, session_id, user_id, *, enabled, hours, ma
     exclusions.update(_MANUAL_MARKER_PREFIX + key for key in allowed_always_manual)
     exclusions = sorted(exclusions | {OPT_IN_V2_MARKER})
     async with conn.transaction():
+        await _lock_session_policy_key(conn, tenant_id, session_id)
+        if expected_policy_id is not _UNSET:
+            existing = await conn.fetchrow(
+                "SELECT id FROM session_auto_approve_policies WHERE tenant_id=$1::uuid AND session_id=$2::uuid FOR UPDATE",
+                tenant_id, session_id,
+            )
+            current_id = str(existing["id"]) if existing else None
+            expected_id = str(expected_policy_id) if expected_policy_id is not None else None
+            if current_id != expected_id:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Policy state changed concurrently; refresh and retry",
+                )
+        if enabled:
+            _validate_policy_limits(exclusions, hours=hours, max_count=max_count)
         await conn.execute(
             """INSERT INTO session_auto_approve_policies
                (tenant_id, session_id, enabled, expires_at, max_count, created_by,
@@ -916,12 +982,14 @@ async def apply_policy_to_pending(conn, tenant_id, session_id, grant):
 
 
 async def delete_policy(conn, tenant_id, session_id):
-    await conn.execute(
-        """UPDATE session_auto_approve_policies
-           SET enabled=false, disabled_at=now(), disabled_reason='manual'
-           WHERE tenant_id=$1::uuid AND session_id=$2::uuid""", tenant_id, session_id,
-    )
-    return await read_policy(conn, tenant_id, session_id)
+    async with conn.transaction():
+        await _lock_session_policy_key(conn, tenant_id, session_id)
+        await conn.execute(
+            """UPDATE session_auto_approve_policies
+               SET id=gen_random_uuid(), enabled=false, disabled_at=now(), disabled_reason='manual'
+               WHERE tenant_id=$1::uuid AND session_id=$2::uuid""", tenant_id, session_id,
+        )
+        return await read_policy(conn, tenant_id, session_id)
 
 
 async def reaction_reason(conn, session_id, message, *, next_step_reason=None):

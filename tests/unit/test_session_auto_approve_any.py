@@ -38,6 +38,14 @@ def grant(db, *, hours=1, max_count=20, **options):
     ))
 
 
+def legacy_grant(db, *, hours, max_count, **options):
+    """Seed a stored grant from before both limits became mandatory."""
+    active = grant(db, **options)
+    db.db.execute('UPDATE session_auto_approve_policies SET expires_at=?, max_count=? WHERE id=?',
+                  (None if hours is None else active['expires_at'].timestamp(), max_count, active['id']))
+    return active
+
+
 def next_step(*, risk='high', **scope):
     return {'action': 'next_step', 'gate': 'next_step', 'risk': risk, 'scope': scope}
 
@@ -147,8 +155,8 @@ def test_legacy_categories_use_only_legacy_policy(monkeypatch, category, fields)
 def test_allow_any_preserves_execution_checks_and_keeps_legacy_gate_cards_pending(fields):
     db = DB()
     card = db.card(**fields)
-    for limits in ({}, {'hours': None, 'max_count': None}):
-        grant(db, allow_all=True, allow_any=True, allowed_always_manual=MANUAL_KEYS, **limits)
+    for limits in ({'hours': 1, 'max_count': 20}, {'hours': None, 'max_count': None}):
+        legacy_grant(db, allow_all=True, allow_any=True, allowed_always_manual=MANUAL_KEYS, **limits)
         assert run(policy.apply_policy(db, card, TENANT, SESSION)) is None
         assert db.state(card)['decision'] == 'pending'
 
@@ -237,16 +245,20 @@ MANUAL_CARDS = {
 
 
 @pytest.mark.parametrize('option', EXTENDED_OPTIONS)
-@pytest.mark.parametrize('limits', NULL_LIMITS)
-def test_unlimited_extended_put_get_apply_and_revoke(monkeypatch, option, limits):
+@pytest.mark.parametrize('limits', [{'hours': 1, 'max_count': 20}, *NULL_LIMITS])
+def test_extended_put_get_apply_and_revoke(monkeypatch, option, limits):
     db = DB()
     client = api_client(monkeypatch, db, HUMAN)
     response = client.put(URL, json={**option, **limits})
+    if None in limits.values():
+        assert response.status_code == 422
+        assert client.get(URL).json()['policy_id'] is None
+        return
     assert response.status_code == 200, response.text
     manual = option.get('allowed_always_manual', [])
     allow_any, allow_all = option.get('allow_any', False), option.get('allow_all', False)
     for result in (response.json(), client.get(URL).json()):
-        assert result['enabled'] and result['supports_unlimited_extended']
+        assert result['enabled'] and not result['supports_unlimited_extended']
         assert result['unlimited_time'] is (limits['hours'] is None)
         assert result['unlimited'] is (limits['max_count'] is None)
         assert result['max_count'] == limits['max_count']
@@ -278,19 +290,24 @@ def test_unlimited_extended_put_get_apply_and_revoke(monkeypatch, option, limits
     late = db.card(**MANUAL_CARDS[manual[0]] if manual else next_step())
     assert run(policy.apply_policy(db, late, TENANT, SESSION)) is None
     assert db.state(late)['decision'] == 'pending'
-    stored = db.grant_state(policy_id)
+    assert revoked['policy_id'] != policy_id
+    stored = db.grant_state(revoked['policy_id'])
     assert stored['created_by'] == 'ceo' and stored['used_count'] == sum(expected.values())
 
 
-@pytest.mark.parametrize('limits', NULL_LIMITS)
-def test_unlimited_extended_renew_keeps_the_same_choices(monkeypatch, limits):
+@pytest.mark.parametrize('limits', [{'hours': 1, 'max_count': 20}, *NULL_LIMITS])
+def test_extended_renew_keeps_the_same_choices(monkeypatch, limits):
     db = DB()
     client = api_client(monkeypatch, db, HUMAN)
-    first = client.put(URL, json={'allow_any': True, 'allowed_always_manual': ['credentials'], **limits}).json()
+    first = legacy_grant(db, allow_any=True, allowed_always_manual=['credentials'], **limits)
     assert client.request('POST', URL + '/renew').json()['result'] == 'already_enabled'
-    client.delete(URL)
+    revoked = client.delete(URL).json()
 
     response = client.request('POST', URL + '/renew')
+    if None in limits.values():
+        assert response.status_code == 422
+        assert client.get(URL).json() == revoked
+        return
     assert response.status_code == 200, response.text
     assert response.json()['result'] == 'renewed'
     renewed = response.json()['policy']
@@ -302,9 +319,9 @@ def test_unlimited_extended_renew_keeps_the_same_choices(monkeypatch, limits):
     assert renewed['allowed_categories'] == []
 
 
-def test_unlimited_extended_count_has_no_hundred_card_cap():
+def test_legacy_unlimited_extended_count_has_no_hundred_card_cap():
     db = DB()
-    active = grant(db, hours=None, max_count=None, allow_any=True)
+    active = legacy_grant(db, hours=None, max_count=None, allow_any=True)
     for _ in range(101):
         assert run(policy.apply_policy(db, db.card(**next_step()), TENANT, SESSION))['decision'] == 'approved'
     run(policy.disable_spent(db, TENANT, SESSION))
@@ -318,7 +335,7 @@ def test_unlimited_extended_count_has_no_hundred_card_cap():
 ])
 def test_extended_finite_side_still_stops(limits, spend, reason):
     db = DB()
-    active = grant(db, allow_any=True, allowed_always_manual=['critical_risk'], **limits)
+    active = legacy_grant(db, allow_any=True, allowed_always_manual=['critical_risk'], **limits)
     db.db.execute(f'UPDATE session_auto_approve_policies SET {spend} WHERE id=?', (active['id'],))
     for fields in (next_step(), {'risk': 'critical'}):
         card = db.card(**fields)
@@ -375,10 +392,10 @@ def test_get_put_contract_and_legacy_request(monkeypatch):
             'opt_in:v2', 'opt_in:any', 'opt_in:manual:critical_risk', 'opt_in:manual:credentials',
         }
 
-    old = client.put(URL, json={'hours': None, 'max_count': None, 'allowed_opt_in': ['external_send']})
+    old = client.put(URL, json={'hours': 1, 'max_count': 20, 'allowed_opt_in': ['external_send']})
     assert old.status_code == 200, old.text
     old_grant = old.json()
-    assert old_grant['unlimited'] and old_grant['unlimited_time']
+    assert not old_grant['unlimited'] and not old_grant['unlimited_time']
     assert not old_grant['allow_any'] and old_grant['allowed_always_manual'] == []
     assert not old_grant['allow_all'] and old_grant['allowed_categories'] == ['external_send']
     assert old_grant['selectable_categories'] == initial['selectable_categories']

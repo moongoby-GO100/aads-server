@@ -77,7 +77,9 @@ from app.models.chat import (
 )
 from app.services import chat_service as svc
 from app.services import chat_interrupt_lifecycle as _ilc
+from app.services.approval_delegation import DelegationMutationIn
 from app.services.client_env import client_env_json, normalize_client_env
+from app.services.session_auto_approve_bulk import BulkAutoApprovePoliciesIn
 
 router = APIRouter()
 logger = structlog.get_logger(__name__)
@@ -1167,6 +1169,7 @@ class SessionAutoApprovePolicyIn(BaseModel):
     enabled: bool = True
     hours: Optional[Literal[1, 8, 24]] = 1
     max_count: Optional[Literal[20, 50, 100]] = 20
+    expected_policy_id: Optional[UUID] = None
     excluded_categories: List[Literal[
         "production_deploy", "db_write", "live_trading", "cost_over_5", "external_send", "read_only",
         "runner_push_only", "doc_draft", "goal_work_registration", "goal_state_verified",
@@ -1231,10 +1234,13 @@ async def put_session_auto_approve_policy(
 
     require_human_owner(context["user"])
     await _auto_approve_session(session_id, context)
+    payload = req.model_dump(exclude={"expected_policy_id"})
+    if "expected_policy_id" in req.model_fields_set:
+        payload["expected_policy_id"] = req.expected_policy_id
     async with get_pool().acquire() as conn:
         tenant_id = _tenant_id(context)
         grant = await put_policy(
-            conn, tenant_id, session_id, _user_id(context), **req.model_dump(),
+            conn, tenant_id, session_id, _user_id(context), **payload,
         )
         return await apply_policy_to_pending(conn, tenant_id, session_id, grant) if req.enabled else grant
 
@@ -1245,7 +1251,8 @@ async def renew_session_auto_approve_policy(
 ):
     from app.core.db_pool import get_pool
     from app.services.session_auto_approve_policy import (
-        _renew_payload, apply_policy_to_pending, put_policy, read_policy, require_human_owner,
+        _lock_session_policy_key, _renew_payload, apply_policy_to_pending, put_policy,
+        read_policy, require_human_owner,
     )
 
     require_human_owner(context["user"])
@@ -1253,6 +1260,7 @@ async def renew_session_auto_approve_policy(
     tenant_id = _tenant_id(context)
     async with get_pool().acquire() as conn:
         async with conn.transaction():
+            await _lock_session_policy_key(conn, tenant_id, session_id)
             await read_policy(conn, tenant_id, session_id)
             row = await conn.fetchrow(
                 "SELECT * FROM session_auto_approve_policies WHERE tenant_id=$1::uuid AND session_id=$2::uuid FOR UPDATE",
@@ -1263,7 +1271,9 @@ async def renew_session_auto_approve_policy(
             if row["enabled"]:
                 return {"result": "already_enabled", "policy": await read_policy(conn, tenant_id, session_id)}
             req = SessionAutoApprovePolicyIn(**_renew_payload(row))
-            grant = await put_policy(conn, tenant_id, session_id, _user_id(context), **req.model_dump())
+            grant = await put_policy(
+                conn, tenant_id, session_id, _user_id(context), **req.model_dump(exclude={"expected_policy_id"}),
+            )
         grant = await apply_policy_to_pending(conn, tenant_id, session_id, grant)
         return {"result": "renewed", "policy": grant}
 
@@ -1278,6 +1288,74 @@ async def delete_session_auto_approve_policy(
     await _auto_approve_session(session_id, context)
     async with get_pool().acquire() as conn:
         return await delete_policy(conn, _tenant_id(context), session_id)
+
+
+@router.get("/chat/auto-approve-policies", tags=["chat-session"])
+async def list_chat_auto_approve_policies(
+    scope: Literal["work", "term", "test"] = "work",
+    limit: int = Query(100, ge=1, le=500),
+    after: Optional[UUID] = None,
+    context: TenantContext = Depends(require_tenant_admin),
+):
+    from app.core.db_pool import get_pool
+    from app.services.session_auto_approve_bulk import list_auto_approve_policies
+    from app.services.session_auto_approve_policy import require_human_owner
+
+    require_human_owner(context["user"])
+    async with get_pool().acquire() as conn:
+        return await list_auto_approve_policies(
+            conn,
+            _tenant_id(context),
+            scope=scope,
+            limit=limit,
+            after=after,
+        )
+
+
+@router.post("/chat/auto-approve-policies/bulk", tags=["chat-session"])
+async def bulk_update_chat_auto_approve_policies(
+    req: BulkAutoApprovePoliciesIn,
+    context: TenantContext = Depends(require_tenant_admin),
+):
+    from app.core.db_pool import get_pool
+    from app.services.session_auto_approve_bulk import bulk_update_auto_approve_policies
+    from app.services.session_auto_approve_policy import require_human_owner
+
+    require_human_owner(context["user"])
+    async with get_pool().acquire() as conn:
+        return await bulk_update_auto_approve_policies(
+            conn,
+            _tenant_id(context),
+            _user_id(context),
+            req,
+        )
+
+
+@router.get("/chat/auto-approve-delegations", tags=["chat-session"])
+async def get_chat_auto_approve_delegations(
+    context: TenantContext = Depends(require_tenant_admin),
+):
+    from app.core.db_pool import get_pool
+    from app.services.approval_delegation import list_delegations
+    from app.services.session_auto_approve_policy import require_human_owner
+
+    require_human_owner(context["user"])
+    async with get_pool().acquire() as conn:
+        return await list_delegations(conn, _tenant_id(context))
+
+
+@router.post("/chat/auto-approve-delegations", tags=["chat-session"])
+async def post_chat_auto_approve_delegations(
+    req: DelegationMutationIn,
+    context: TenantContext = Depends(require_tenant_admin),
+):
+    from app.core.db_pool import get_pool
+    from app.services.approval_delegation import mutate_delegations
+    from app.services.session_auto_approve_policy import require_human_owner
+
+    require_human_owner(context["user"])
+    async with get_pool().acquire() as conn:
+        return await mutate_delegations(conn, _tenant_id(context), _user_id(context), req)
 
 
 class SessionWorkPatrolIn(BaseModel):
