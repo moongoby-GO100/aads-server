@@ -2874,6 +2874,32 @@ verify_only_error_detail() {
     printf '%s' "${out:0:500}"
 }
 
+runner_codex_git_notice() {
+    [[ "${1:-}" == codex:* ]] || return 0
+    cat <<'NOTICE'
+   [Codex Git 안내] 이 작업 폴더의 .git은 읽기 전용입니다. git cherry-pick --no-commit, git checkout <커밋> -- <파일>, git apply --index, git apply --3way처럼 인덱스를 쓰는 명령은 index.lock 오류로 실패합니다.
+   지시서가 이런 명령으로 이전 커밋을 가져오라고 해도 그것만으로 중단하지 않는다. 같은 변경을 대체 방법으로 적용하는 것은 지시 위반이 아닙니다.
+   작업 폴더 최상위에서 git diff --binary <sha>^ <sha> | git apply 를 실행하세요. 일부 파일만 적용하려면 git diff 명령 끝에 -- <경로>를 붙이세요.
+   하위 폴더에서 실행하면 rc=0이어도 아무것도 적용되지 않습니다. 적용 뒤 git status --short -uall에 변경 파일이 0개면 성공이 아니라 실패로 보고 최상위에서 다시 실행하세요.
+   추가 편집을 하기 전에 원래 커밋과 같은지 비교하세요. 최상위에서 git diff --binary <sha>^ <sha> | git apply --reverse --check 가 rc=0이고, git status --short -uall의 파일 목록이 git diff --name-only <sha>^ <sha> 와 같아야 합니다. 일부 파일만 적용했으면 두 git diff 명령에 같은 -- <경로>를 붙이세요. 비교 결과를 RESULT에 적으세요.
+   충돌(rc=1)이면 git show <sha>:<경로>를 읽고 필요한 변경만 직접 편집하세요. 지시서가 직접 재작성을 금지했으면 충돌 파일과 오류를 적고 중단하세요.
+   커밋 객체가 없을 때의 중단 조건과 지시서의 파일 범위는 그대로 지키세요.
+NOTICE
+}
+
+# 기존 사유가 있으면 보존하고, 마지막으로 실행한 워커의 출력만 판정한다.
+# 근거는 둘 다 필요하다: 명령 기록(stderr)에 git 이 낸 index.lock 오류 줄이 있고, 최종 보고도 그것을 원인으로 든다.
+# 보고문의 단어만으로 판정하면 정상적인 변경 없음과 섞인다.
+runner_no_changes_reason() {
+    local model="${1:-}" output_file="${2:-}" err_file="${3:-}" reason="${4:-}"
+    if [[ -z "$reason" && "$model" == codex:* && -f "$output_file" && -f "$err_file" ]] \
+        && grep -qE "^fatal: Unable to create '.*/index\.lock': Read-only file system" "$err_file" \
+        && grep -qiE 'index\.lock|read-only|읽기 전용' "$output_file"; then
+        reason="git_index_readonly"
+    fi
+    printf '%s' "$reason"
+}
+
 # 호환용: 항목 수 N 만 출력한다.
 verify_only_count_commands() {
     local n _rest
@@ -8607,11 +8633,14 @@ run_job() {
         fi
 
         # H7: 빌드/배포 가드 v2.1 — Claude Code가 직접 배포하지 않도록 방지
+        local codex_git_notice
+        codex_git_notice=$(runner_codex_git_notice "$current_model")
         safe_instruction="[필수 규칙 — 반드시 준수]
 1. 코드 수정을 수행하세요. 파일 생성/수정/삭제와 함께, 아래 2번 차단목록에 없는 읽기·검증 명령(pytest, ruff, python3 -m compileall, scripts/dup_guard.py, bash scripts/run_unit_tests.sh, cat/grep/sed 조회)은 실행해도 됩니다. 지시서가 요구한 검증은 반드시 실제로 실행하고 그 결과를 RESULT에 적으세요.
    러너 사전 검증 명령은 지시서의 '## 검증 명령' 또는 '## 검증' 절에만 쓴다(절 밖 백틱 명령은 추출·실행하지 않는다).
    codex 샌드박스에서 run_unit_tests.sh가 exit 2(unavailable)이면 실패로 적지 말고 RESULT에 샌드박스 안 docker 불가 — 러너 본체 게이트에 위임이라고 적으세요.
-2. 다음 명령은 절대 실행하지 마세요:
+${codex_git_notice:+${codex_git_notice}
+}2. 다음 명령은 절대 실행하지 마세요:
    - git add, git commit, git push, git worktree, git reset, git checkout
    - docker build, docker compose, docker restart
    - npm run build, npm start, next build
@@ -9404,7 +9433,13 @@ $(printf '%s\n' "$_dirty_status" | head -20)
                     no_change_reason="no_changes: ${out_first}"
                 fi
             fi
-            if [[ "$_vo" == 1 ]]; then no_change_reason="$(verify_only_error_detail "${_vo_detail:-no_changes: verify_only_unverified}" "$_vo_reason")"; fi
+            if [[ "$_vo" == 1 ]]; then
+                no_change_reason="$(verify_only_error_detail "${_vo_detail:-no_changes: verify_only_unverified}" "$(runner_no_changes_reason "$current_model" "$output_file" "$err_file" "$_vo_reason")")"
+            else
+                local _git_no_changes_reason
+                _git_no_changes_reason=$(runner_no_changes_reason "$current_model" "$output_file" "$err_file" "")
+                [[ -z "$_git_no_changes_reason" ]] || no_change_reason=$(verify_only_error_detail "$no_change_reason" "$_git_no_changes_reason")
+            fi
             db_update "UPDATE pipeline_jobs SET status='cancelled', phase='no_changes',
                        error_detail=$(sql_escape "$no_change_reason"),
                        result_output=$(sql_escape "$output"),
