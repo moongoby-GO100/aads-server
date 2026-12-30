@@ -251,6 +251,42 @@ async def find_valid_successor(conn, tenant_id: str, milestone_id: str, failed_t
     return completed
 
 
+async def find_lineage_successor(conn, tenant_id: str, milestone_id: str, lineage: str) -> dict | None:
+    """소진 요청과 같은 마일스톤의 활성 링크 중 계보 후속을 찾는다. 조회 오류는 호출자에게 전달한다."""
+    rows = await conn.fetch(
+        """SELECT p.job_id, p.status, p.phase, p.project, p.instruction
+           FROM goal_task_links l
+           JOIN pipeline_jobs p ON p.job_id = l.task_id AND p.tenant_id = l.tenant_id
+           WHERE l.milestone_id = $1::uuid AND l.tenant_id = $2::uuid
+             AND l.task_type = 'pipeline_job' AND l.link_state = 'active'
+           ORDER BY p.created_at DESC""",
+        milestone_id, tenant_id,
+    )
+    completed = None
+    for row in rows:
+        job_id = row["job_id"]
+        if job_id == lineage:
+            continue
+        state = normalize_job_state_for_project(row["status"], row["phase"], row["project"])
+        if state == "failed" or (state == "completed" and completed):
+            continue
+        markers = parse_supersede_markers(row["instruction"])
+        if not markers:
+            continue
+        # 직접 표식이 첫 단계다. 승계 처리의 기존 탐색 한도는 그대로 둔다.
+        ancestors = await _rework_ancestors(conn, tenant_id, markers, max_hops=_LINEAGE_MAX_HOPS - 1)
+        parents = {parent for parent, _ in markers + ancestors}
+        if lineage not in parents or job_id in parents:
+            continue
+        if state == "completed":
+            completed = {"job_id": job_id, "kind": "completed"}
+        elif str(row["status"] or "").lower() not in _TERMINAL_JOB_STATUSES or release_gate_withheld(
+            row["status"], row["phase"], row["project"],
+        ):
+            return {"job_id": job_id, "kind": "active"}
+    return completed
+
+
 _CASCADE_EXEMPT_STATUSES = {"rejected", "rejected_done", "cancelled"}
 _CASCADE_EXEMPT_PHASES = {"blocked_dependency", "rejected_done"}
 _DEPLOY_FALSE_POSITIVE_MARKERS = ("deploy_gate_blocked", "deploy_deferred_intraday")
@@ -880,7 +916,9 @@ async def mark_explicit_retry_supersession(conn, milestone_id: str) -> int:
     return count
 
 
-async def _rework_ancestors(conn, tenant_id: str, markers: list[tuple[str, str]]) -> list[tuple[str, str]]:
+async def _rework_ancestors(
+    conn, tenant_id: str, markers: list[tuple[str, str]], *, max_hops: int = _LINEAGE_MAX_HOPS,
+) -> list[tuple[str, str]]:
     """재작업 사슬을 거슬러 올라가며 선행 실패 job 을 모은다 (marker 는 ``chain_<종류>``).
 
     재작업 1라운드가 다시 실패해 2라운드가 완료되면, 2라운드 지시는 1라운드만 가리킨다.
@@ -890,7 +928,7 @@ async def _rework_ancestors(conn, tenant_id: str, markers: list[tuple[str, str]]
     seen = {failed_id for failed_id, _ in markers}
     frontier = [failed_id for failed_id, _ in markers]
     found: list[tuple[str, str]] = []
-    for _ in range(_LINEAGE_MAX_HOPS):
+    for _ in range(max_hops):
         next_frontier: list[str] = []
         for job_id in frontier:
             row = await conn.fetchrow(

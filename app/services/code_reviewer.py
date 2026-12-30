@@ -3026,15 +3026,25 @@ async def review_code_diff(
 
         # 판정
         if score >= 0.7:
-            verdict = "APPROVE"
+            score_verdict = "APPROVE"
         elif score >= 0.4:
-            verdict = "REQUEST_CHANGES"
+            score_verdict = "REQUEST_CHANGES"
         else:
-            verdict = "FLAG"
+            score_verdict = "FLAG"
+
+        model_verdict = str(details["verdict"]).upper()
+        severity = {"APPROVE": 0, "REQUEST_CHANGES": 1, "FLAG": 2}
+        verdict = max((model_verdict, score_verdict), key=severity.__getitem__)
+        if model_verdict != score_verdict:
+            details["model_verdict"] = model_verdict
+            details["score_verdict"] = score_verdict
 
         flag_category = details.get("flag_category")
         failure_stage = details.get("failure_stage")
         needs_retry = bool(details.get("needs_retry", False))
+        if verdict == "APPROVE":
+            needs_retry = False
+            details["needs_retry"] = False
         if verdict == "FLAG" and not flag_category:
             flag_category = "CODE_QUALITY"
         if verdict == "FLAG" and not failure_stage:

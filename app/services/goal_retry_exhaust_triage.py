@@ -48,12 +48,20 @@ async def record_exhaustion_request(
     milestone_status: str | None, executions: int,
 ) -> str:
     """소진 분기의 기존 트랜잭션 안에서 부른다. 발송은 하지 않고, 실패해도 바깥을 깨지 않는다."""
+    from app.services.goal_failure_retry import find_lineage_successor
+
     if milestone_status == "completed":
         return "skipped_completed"
     try:
         async with conn.transaction():  # savepoint — 실패가 바깥 트랜잭션을 aborted 로 만들지 않는다
             if not await _table_exists(conn):
                 return "skipped_no_table"
+            successor = await find_lineage_successor(conn, tenant_id, milestone_id, lineage)
+            if successor:
+                result = f"skipped_successor_{successor['kind']}"
+                logger.info("goal_retry_exhaust_%s milestone=%s lineage=%s successor=%s",
+                            result, milestone_id, lineage, successor["job_id"])
+                return result
             inserted = await conn.fetchval(
                 f"""INSERT INTO {_TABLE}
                         (tenant_id, goal_id, milestone_id, lineage, kind,
@@ -234,11 +242,13 @@ async def _send_one_lead(pool, row: Any, stats: dict) -> None:
 # ── ③ 무응답 판정 ─────────────────────────────────────────────────────────────
 
 async def _judge_one_sent(pool, row_id: str, stats: dict) -> None:
+    from app.services.goal_failure_retry import find_lineage_successor
+
     async with pool.acquire() as conn:
         async with conn.transaction():
             req = await conn.fetchrow(
                 f"""SELECT r.id::text AS id, r.tenant_id::text AS tenant_id,
-                           r.milestone_id::text AS milestone_id,
+                           r.milestone_id::text AS milestone_id, r.lineage,
                            COALESCE(r.first_attempt_at, r.sent_at) AS baseline_at,
                            r.milestone_status_at_request AS status_at_request,
                            m.status AS current_status
@@ -259,12 +269,37 @@ async def _judge_one_sent(pool, row_id: str, stats: dict) -> None:
                     req["milestone_id"], req["tenant_id"], req["baseline_at"],
                 ))
             if responded:
+                resolution = "lead_acted"
+            else:
+                try:
+                    # 조회 실패 시 savepoint만 되돌려 행 잠금을 유지한 채 다음 회차로 넘긴다.
+                    async with conn.transaction():
+                        successor = await find_lineage_successor(
+                            conn, req["tenant_id"], req["milestone_id"], req["lineage"],
+                        )
+                except Exception as exc:  # noqa: BLE001 — 조회 오류는 무응답으로 판정하지 않는다.
+                    logger.warning("goal_retry_exhaust_successor_lookup_failed id=%s error=%s",
+                                   row_id[:8], str(exc)[:200])
+                    stats["lookup_failed"] += 1
+                    kind = "lookup_failed"
+                else:
+                    kind = successor["kind"] if successor else None
+                if kind in ("active", "lookup_failed"):
+                    await conn.execute(
+                        f"""UPDATE {_TABLE} SET updated_at = NOW()
+                            WHERE id = $1::uuid AND status = 'sent'""",
+                        row_id,
+                    )
+                    stats["deferred"] += 1
+                    return
+                resolution = "successor_completed" if kind == "completed" else None
+            if resolution:
                 await conn.execute(
                     f"""UPDATE {_TABLE}
-                        SET status = 'resolved', resolution = 'lead_acted',
+                        SET status = 'resolved', resolution = $2,
                             resolved_at = NOW(), updated_at = NOW()
                         WHERE id = $1::uuid AND status = 'sent'""",
-                    row_id,
+                    row_id, resolution,
                 )
                 stats["resolved"] += 1
                 return
@@ -359,6 +394,7 @@ async def sweep_exhaust_requests() -> dict:
         if not await _table_exists(conn):
             return {"skipped": "no_table"}
     stats = {"sent": 0, "closed": 0, "no_lead": 0, "send_failed": 0,
+             "deferred": 0, "lookup_failed": 0,
              "resolved": 0, "escalated": 0, "ceo_sent": 0, "ceo_failed": 0}
 
     async def _rows(kind: str) -> list:
@@ -384,7 +420,7 @@ async def sweep_exhaust_requests() -> dict:
                 f"""SELECT id::text AS id FROM {_TABLE}
                     WHERE kind = 'lead' AND status = 'sent'
                       AND COALESCE(first_attempt_at, sent_at) < NOW() - make_interval(mins => $1::int)
-                    ORDER BY COALESCE(first_attempt_at, sent_at) LIMIT {_BATCH}""",
+                    ORDER BY updated_at, COALESCE(first_attempt_at, sent_at), id LIMIT {_BATCH}""",
                 _lead_wait_minutes(),
             )]
         for row_id in sent_ids:
