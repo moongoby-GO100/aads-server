@@ -106,7 +106,7 @@ def _option_inputs(command: str, args: list[str]) -> set[int]:
         index = 1
         file_option = "--env-file"
         attached = "--env-file="
-        takes_value = {"--name", "--user", "-u", "--volume", "-v", "--network", "-e", "--env", "-f"}
+        takes_value = {"--name", "--user", "-u", "--volume", "-v", "--network", "-e", "--env", "-f", "-p", "--project-name"}
     elif command in {"ssh", "scp", "sftp", "rsync"}:
         index = 0
         file_option = "-i"
@@ -270,6 +270,66 @@ def _segment_writes(
         has_program = any(arg.startswith(("-e", "-f", "--expression", "--file")) for arg in args)
         operands = _skip_options(args, {"-e", "--expression", "-f", "--file"})
         return any(map(target, operands if has_program else operands[1:]))
+    if command in {"perl", "ruby"}:
+        inplace = any(re.fullmatch(r"-[pnl]*i(?:\.[\w.-]+)?", arg) for arg in args)
+        if inplace and any(map(target, _skip_options(args, {"-e", "-f"}))):
+            return True
+        return has_secret and _uncertain_write(" ".join(args))
+    if command == "awk":
+        program = _skip_options(args, {"-F", "-v"})
+        return bool(program and re.search(r">\s*['\"]?[^\s;]+", program[0]) and is_secret_path(program[0]))
+    if command in {"curl", "wget"}:
+        short, long = ("-o", "--output") if command == "curl" else ("-O", "--output-document")
+        for index, arg in enumerate(args):
+            if arg in {short, long}:
+                if index + 1 < len(args) and target(args[index + 1]):
+                    return True
+            elif arg.startswith(long + "=") and target(arg[len(long) + 1:]):
+                return True
+            elif arg.startswith("-") and not arg.startswith("--") and short[1] in arg[1:]:
+                value = arg.split(short[1], 1)[1]
+                if not value and index + 1 < len(args):
+                    value = args[index + 1]
+                if value != "-" and target(value):
+                    return True
+        return False
+    if command == "tar":
+        extract = False
+        index = 0
+        while index < len(args):
+            arg = args[index]
+            if arg in {"-C", "--directory", "-f", "--file"}:
+                index += 2
+                continue
+            if arg in {"--extract", "--get"} or (
+                (arg.startswith("-") and not arg.startswith("--") or index == 0)
+                and "x" in arg.lstrip("-")
+            ):
+                extract = True
+                break
+            index += 1
+        if not extract:
+            return False
+        for index, arg in enumerate(args):
+            if arg in {"-C", "--directory"} and index + 1 < len(args) and target(args[index + 1]):
+                return True
+            if arg.startswith("--directory=") and target(arg.partition("=")[2]):
+                return True
+        return False
+    if command == "find":
+        if "-delete" in args and any(map(target, args)):
+            return True
+        for index, arg in enumerate(args):
+            if arg == "-exec" and any(map(target, args[:index])):
+                inner = [".env" if word == "{}" else word for word in args[index + 1:] if word != "+"]
+                if inner and _segment_writes(inner, True, depth + 1, secret_cwd, runtime_file):
+                    return True
+        return False
+    if command == "ssh-keygen":
+        if any(arg in {"-l", "-y", "-F"} for arg in args):
+            return False
+        return any(arg == "-f" and index + 1 < len(args) and target(args[index + 1])
+                   for index, arg in enumerate(args))
     if command == "dd":
         return any(arg.startswith("of=") and target(arg[3:]) for arg in args)
     if command in {"openssl", "keytool"}:
@@ -287,10 +347,13 @@ def _segment_writes(
         return False
     if command == "git":
         sub = _skip_options(args, {"-C", "-c", "--git-dir", "--work-tree"})
-        if sub[:1] in (["add"], ["commit"]):
+        if sub[:1] in (["add"], ["commit"], ["checkout"], ["restore"]):
             return any(map(target, _skip_options(sub[1:], {"-m", "--message", "-F", "--file", "--author"})))
         return False
     if command == "docker":
+        if args[:1] == ["cp"]:
+            operands = [arg for arg in args[1:] if not arg.startswith("-")]
+            return bool(operands and target(operands[-1]))
         for index, word in enumerate(args):
             if word in {"-v", "--volume", "--mount"} or word.startswith(("--volume=", "--mount=")):
                 mount = word.partition("=")[2] or (args[index + 1] if index + 1 < len(args) else "")
@@ -307,9 +370,42 @@ def _segment_writes(
     return False
 
 
+def _strip_shell_comments(text: str) -> str:
+    quote = ""
+    escaped = False
+    word_start = True
+    result = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if not quote and not escaped and char == "#" and word_start:
+            end = text.find("\n", index)
+            if end < 0:
+                break
+            index = end
+            continue
+        result.append(char)
+        if escaped:
+            escaped = False
+        elif char == "\\" and quote != "'":
+            escaped = True
+            word_start = False
+        elif quote:
+            if char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+            word_start = False
+        else:
+            word_start = char.isspace() or char in _PUNCTUATION
+        index += 1
+    return "".join(result)
+
+
 def _shell_writes(
     text: str, depth: int = 0, inherited: bool = False, secret_cwd: bool = False, runtime_file: bool = False,
 ) -> bool:
+    text = _strip_shell_comments(text)
     if _RESERVED.match(text) or ("run_secret_op.py" in text and "--path" in text):
         return True
     has_secret = inherited or is_secret_path(text)
@@ -338,6 +434,18 @@ def _shell_writes(
     if not has_secret and not runtime_file and "run_secret_op" not in text and "scripts/secret_ops/" not in text:
         return False
     words = []
+    # Exclude only unpiped, explicitly read-only segments from dynamic redirects.
+    relevant = []
+    segment = []
+    for token in tokens + [";"]:
+        if token and all(char in _PUNCTUATION for char in token):
+            if not (segment and segment[0] in {".", "source", "stat"} and "|" not in token):
+                relevant.extend(segment)
+                relevant.append(token)
+            segment = []
+        else:
+            segment.append(token)
+    redirect_secret = inherited or _has_secret(relevant, runtime_file)
     index = 0
     while index < len(tokens):
         token = tokens[index]
@@ -348,7 +456,7 @@ def _shell_writes(
             dest = tokens[index]
             index += 1
             dup_fd = token == ">&" and (dest.isdigit() or dest == "-")
-            if ">" in token and not dup_fd and _write_target(dest, has_secret, secret_cwd, runtime_file):
+            if ">" in token and not dup_fd and _write_target(dest, redirect_secret, secret_cwd, runtime_file):
                 return True
             if words and words[-1].isdigit():
                 words.pop()

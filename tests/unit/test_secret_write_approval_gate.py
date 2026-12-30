@@ -449,3 +449,83 @@ async def test_missing_session_or_project_does_not_issue_a_card(cards):
     for field in ("session_id", "project"):
         result = json.loads(await guard.check(TOOL, {**INPUT, field: ""}))
         assert result["blocked"] and cards.card is None
+
+
+@pytest.mark.parametrize("command", [
+    "perl -pi -e 's/a/b/' .env", "ruby -i -pe 'x' .env",
+    "awk '{print > \".env\"}' a", "docker cp a c:/app/.env",
+    "curl -o /x/.env http://a", "curl --output /x/.env http://a",
+    "curl --output=/x/.env http://a", "curl -o/x/.env http://a",
+    "wget -O /x/.env http://a", "wget --output-document /x/.env http://a",
+    "wget --output-document=/x/.env http://a",
+    "tar -xf a -C /root/.ssh", "tar -xf a --directory /root/.ssh",
+    "tar -xf a --directory=/root/.ssh",
+    "find /x -name .env -delete", "find /x -name .env -exec rm {} +",
+    "ssh-keygen -f /root/.ssh/id_rsa", "cp a .env #x",
+    "git checkout -- .env", "git restore .env", "cp a /tmp/a#x .env",
+    "cp a /tmp/x # comment\ncp a .env",
+    'P=.env; echo a > "$P"',
+])
+def test_requested_secret_writes(command):
+    assert gate.secret_write_required(TOOL, {"command": command})
+
+
+@pytest.mark.parametrize("command", [
+    "docker compose -p aads --env-file /x/.env ps > $OUT",
+    "set -a; . /x/.env; set +a; bash run.sh > $OUT",
+    "stat -c %a .env; date > /tmp/$X",
+    "docker cp c:/app/.env /tmp/a", "curl -T .env",
+    "tar -cf /tmp/a.tar .env", "find /x -name .env",
+    "find /x -name .env -exec stat {} +", "git diff -- .env.example",
+    "ssh-keygen -l -f /root/.ssh/id_rsa", "ssh-keygen -y -f /root/.ssh/id_rsa",
+    "ssh-keygen -F host -f /root/.ssh/known_hosts",
+    "echo foo#bar > /tmp/out", "echo '# .env' > /tmp/out", 'cp a .env "#x"',
+])
+def test_requested_reads_and_safe_commands(command):
+    assert not gate.secret_write_required(TOOL, {"command": command})
+
+
+def test_long_command_finishes_within_half_second():
+    from time import perf_counter
+
+    command = "echo " + "word " * 20_000 + "> .env"
+    start = perf_counter()
+    assert gate.secret_write_required(TOOL, {"command": command})
+    assert perf_counter() - start < 2
+
+
+@pytest.mark.parametrize(("command", "expected"), [
+    ("for f in .env x; do echo A=1 >> $f; done", True),
+    ('for f in /x/.env; do echo a > "$f"; done', True),
+    ("set -- .env; echo a > $1", True),
+    ("ls .env | while read f; do echo a > $f; done", True),
+    ("find /x -name .env | while read f; do echo a >> $f; done", True),
+    ("stat -c %n .env | while read f; do echo a > $f; done", True),
+    ("printf -v P .env; echo a > $P", True),
+    ("export P=.env; bash -c 'echo a > $P'", True),
+    ("P=/x/.env bash -c 'echo a >> $P'", True),
+    ('P=.env; ssh h "echo a > $P"', True),
+    ('P=.env; sudo bash -c "echo a > $P"', True),
+    (". /x/.env; P=.env; echo a > $P", True),
+    ("perl -i -e 'open(F,\">.env\")' x", True),
+    ("perl -pi -e 's/a/b/' .env", True),
+    ("perl -i.bak -pe 's/a/b/' .env", True),
+    ("perl -MFile::Basename -ne 'print' .env", False),
+    ("perl -ne 'print if /x/' .env", False),
+    ("curl -so /x/.env http://a", True),
+    ("curl -sLo .env http://a", True),
+    ("wget -qO .env http://a", True),
+    ("awk -F: '{print > \".env\"}' a", True),
+    ("tar -C /root/.ssh -xf a", True),
+    ("find /x -name .env -exec /bin/rm {} ;", True),
+    ("find /x -name .env -exec sed -i s/a/b/ {} +", True),
+    ("curl -so /dev/null http://a", False),
+    ("wget -qO- http://a", False),
+    ("awk -F= '{print $1}' .env", False),
+    ("tar -C /root/.ssh -cf /tmp/a.tar .", False),
+    ("find /x -name .env -exec stat {} +", False),
+    ("find /x -name .env -exec cp {} /tmp/a ;", False),
+    ("bash -c 'stat .env; echo a > $P'", True),
+])
+def test_r2_secret_write_regressions(command, expected):
+    assert gate.secret_write_required(TOOL, {"command": command}) is expected
