@@ -1,6 +1,10 @@
 """Git 작업트리에서 관련 단위 시험을 골라 검수 전에 실행한다."""
+import fcntl
+import shlex
 import subprocess
 import sys
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -132,7 +136,8 @@ def test_related_tests_are_sorted_and_capped(repo, limit):
     sorted_files = [changed, FOO_TEST, full_match, *sorted(test_files)]
     omitted = len(sorted_files) - expected_limit
     assert result.returncode == 0
-    assert calls == [["-m", "pytest", "-q", *sorted_files[:expected_limit]]]
+    selected = sorted_files[:expected_limit]
+    assert calls == [["-m", "pytest", "-q", changed], ["-m", "pytest", "-q", *selected[1:]]]
     assert f'EVENT:self_verify_related_limit:{{"omitted_count":{omitted}}}' in result.stdout
 
 
@@ -187,7 +192,7 @@ def test_diff_combines_committed_staged_and_untracked_changes(repo, use_start_sh
     result, calls = repo.gate(base=base if use_start_sha else "")
 
     assert result.returncode == 0
-    assert calls == [["-m", "pytest", "-q", changed_test, FOO_TEST, path_test]]
+    assert calls == [["-m", "pytest", "-q", changed_test], ["-m", "pytest", "-q", FOO_TEST, path_test]]
 
 
 @pytest.mark.parametrize("deleted", ["app/foo.py", FOO_TEST])
@@ -240,3 +245,118 @@ def test_unavailable_interpreter_and_failure_feedback_tail(repo, tmp_path, missi
         assert "test-line-10" not in result.stdout
         assert "test-line-11" in result.stdout
         assert "test-line-30" in result.stdout
+
+
+def test_module_priority_and_common_stem(repo):
+    repo.write("app/main.py", "VALUE = 1\n")
+    paths = [f"tests/unit/test_a_path_{i:02}.py" for i in range(10)]
+    modules = [f"tests/unit/test_z_module_{i:02}.py" for i in range(10)]
+    for path in paths:
+        repo.write(path, "# app/main.py\n")
+    for path in modules:
+        repo.write(path, "# app.main\n")
+    repo.write("tests/unit/test_stem_only.py", "# main\n")
+    repo.write("tests/unit/test_import.py", "from app import main\n")
+    repo.write("tests/unit/test_extra.py", "# app.main_extra\n")
+    base = repo.snapshot("app/main.py", *paths, *modules, "tests/unit/test_stem_only.py", "tests/unit/test_import.py", "tests/unit/test_extra.py")
+    repo.git("update-ref", "refs/remotes/origin/main", base)
+    repo.write("app/main.py", "VALUE = 2\n")
+    result, calls = repo.gate()
+    assert result.returncode == 0
+    assert calls == [["-m", "pytest", "-q", "tests/unit/test_import.py", *modules[:9]]]
+    assert "test_stem_only" not in result.stdout
+    assert "test_extra" not in result.stdout
+
+
+def test_normal_stem_still_selected(repo):
+    path = "tests/unit/test_stem.py"
+    repo.write(path, "# foo\n")
+    base = repo.snapshot(path)
+    repo.git("update-ref", "refs/remotes/origin/main", base)
+    repo.write("app/foo.py", "VALUE = 2\n")
+    result, calls = repo.gate()
+    assert result.returncode == 0
+    assert calls[0][-2:] == [FOO_TEST, path]
+
+
+@pytest.mark.parametrize(("output", "success"), [
+    ("tests/unit/test_foo.py .... [ 50%]", True),
+    ("tests/unit/test_foo.py ..F. [ 50%]", False),
+    ("no progress", False),
+    ("tests/unit/test_foo.py .... [ 50%]\ntests/unit/test_bar.py ..F", False),
+    ("tests/unit/test_foo.py .... [ 50%]\nERROR broken", False),
+])
+def test_reference_timeout_classification(repo, tmp_path, output, success):
+    repo.write("app/foo.py", "VALUE = 2\n")
+    stub = tmp_path / "timeout-python"
+    stub.write_text(f"#!/bin/bash\nprintf '%s\\n' {shlex.quote(output)}\nexit 124\n")
+    stub.chmod(0o755)
+    result, _ = repo.gate(PIPELINE_SELF_VERIFY_PYTHON=str(stub))
+    assert result.returncode == (0 if success else 1), result.stdout
+    if success:
+        assert "RAN:0 BAD:1" in result.stdout
+        assert "EVENT:self_verify_timeout_inconclusive:" in result.stdout
+        assert "관련 시험 시간 초과 — 완료되지 않음, 그때까지 실패 0건" in result.stdout
+        assert "DB:" in result.stdout and FOO_TEST in result.stdout
+    else:
+        assert "FAIL:self_verify_failed:" in result.stdout
+        assert "시간 초과" in result.stdout
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_changed_test_and_explicit_timeout_fail(repo, tmp_path, changed):
+    repo.write(FOO_TEST, "def test_changed(): pass\n")
+    stub = tmp_path / "timeout-python"
+    stub.write_text("#!/bin/bash\necho 'tests/unit/test_foo.py .... [ 50%]'\nexit 124\n")
+    stub.chmod(0o755)
+    instruction = "" if changed else f"## 검증\npytest -q {FOO_TEST}"
+    result, _ = repo.gate(instruction, PIPELINE_SELF_VERIFY_PYTHON=str(stub))
+    assert result.returncode == 1
+    assert "시간 초과" in result.stdout
+    assert "self_verify_timeout_inconclusive" not in result.stdout
+
+
+def test_combined_budget_and_file_limit(repo, tmp_path):
+    repo.write("app/foo.py", "VALUE = 2\n")
+    changed = "tests/unit/test_changed.py"
+    repo.write(changed, "def test_changed(): pass\n")
+    extra = "tests/unit/test_more.py"
+    repo.write(extra, "# app.foo\n")
+    base = repo.snapshot(extra)
+    repo.git("update-ref", "refs/remotes/origin/main", base)
+    stub = tmp_path / "slow-python"
+    stub.write_text('#!/bin/bash\nprintf "%s\\n" "$*" >> "$CALLS"\nif [[ "$*" == *test_changed.py* ]]; then sleep 1; else echo "tests/unit/test_foo.py .... [ 50%]"; sleep 4; fi\nexit 0\n')
+    stub.chmod(0o755)
+    start = time.monotonic()
+    result, calls = repo.gate(PIPELINE_SELF_VERIFY_PYTHON=str(stub), PIPELINE_SELF_VERIFY_TIMEOUT_SEC="4", PIPELINE_SELF_VERIFY_RELATED_MAX="2")
+    elapsed = time.monotonic() - start
+    assert result.returncode == 0, result.stdout
+    assert len(calls) == 2
+    assert changed in calls[0][0]
+    assert FOO_TEST in calls[1][0]
+    assert elapsed < 6
+    assert "EVENT:self_verify_timeout_inconclusive:" in result.stdout
+    assert extra not in result.stdout
+
+
+def test_related_budget_excludes_lock_wait(repo, tmp_path):
+    lane = tmp_path / "lane"
+    lane.mkdir()
+    repo.write("app/foo.py", "VALUE = 2\n")
+    changed = "tests/unit/test_changed.py"
+    repo.write(changed, "def test_changed(): pass\n")
+    stub = tmp_path / "quick-python"
+    stub.write_text('#!/bin/bash\nprintf "%s\\n" "$*" >> "$CALLS"\nexit 0\n')
+    stub.chmod(0o755)
+    with (lane / "slot-0").open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        timer = threading.Timer(4, lambda: fcntl.flock(held, fcntl.LOCK_UN))
+        timer.start()
+        try:
+            result, calls = repo.gate(PIPELINE_SELF_VERIFY_PYTHON=str(stub), PIPELINE_SELF_VERIFY_TIMEOUT_SEC="2",
+                                      PIPELINE_SELF_VERIFY_LOCK_WAIT_SEC="10")
+        finally:
+            timer.join()
+    assert result.returncode == 0, result.stdout
+    assert len(calls) == 2
+    assert "RAN:2 BAD:0" in result.stdout

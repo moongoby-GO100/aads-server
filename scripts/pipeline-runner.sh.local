@@ -6308,7 +6308,7 @@ self_verify_related_tests() {
     git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
     [[ -n "$base" ]] || base=$(resolve_job_base_sha "$dir")
     python3 -c '
-import os, subprocess, sys
+import os, re, subprocess, sys
 from pathlib import Path
 
 os.chdir(sys.argv[1])
@@ -6338,8 +6338,10 @@ changed.update(paths(subprocess.check_output([
     "git", "ls-files", "--others", "--exclude-standard", "-z", "--", *scopes,
 ])))
 changed_tests = set()
-full_patterns = set()
+path_patterns = set()
+modules = set()
 stems = set()
+common_stems = {"main", "__init__"}
 for name in changed:
     path = Path(name)
     if path.suffix != ".py" or not path.is_file():
@@ -6347,18 +6349,35 @@ for name in changed:
     if name.startswith("tests/unit/") and path.name.startswith("test_"):
         changed_tests.add(name)
     elif name.startswith("app/"):
-        full_patterns.update((name, ".".join(path.with_suffix("").parts)))
-        stems.add(path.stem)
+        path_patterns.add(name)
+        modules.add(".".join(path.with_suffix("").parts))
+        if path.stem not in common_stems:
+            stems.add(path.stem)
 
 tests = set()
-if full_patterns:
+if modules:
     tests = {str(path) for path in Path("tests/unit").glob("test_*.py") if path.is_file()}
 tests.difference_update(changed_tests)
-full_matches = matching_tests(full_patterns, tests)
-stem_matches = matching_tests(stems, tests - full_matches)
-
-# Preserve changed tests and precise references under the file limit.
-for group in (changed_tests, full_matches, stem_matches):
+module_patterns = []
+for module in modules:
+    parent, leaf = module.rsplit(".", 1)
+    module_patterns.append(re.compile(r"(?<![\w.])" + re.escape(module) + r"(?!\w)"))
+    module_patterns.append(re.compile(r"\bfrom\s+" + re.escape(parent) + r"\s+import\s*\(?\s*(?:\w+(?:\s+as\s+\w+)?\s*,\s*)*" + re.escape(leaf) + r"\b"))
+module_matches = set()
+for name in tests:
+    content = Path(name).read_text(encoding="utf-8", errors="replace")
+    if any(pattern.search(content) for pattern in module_patterns):
+        module_matches.add(name)
+path_matches = matching_tests(path_patterns, tests - module_matches)
+stem_matches = matching_tests(stems, tests - module_matches - path_matches)
+changed_file = os.environ.get("SELF_VERIFY_CHANGED_FILE")
+if changed_file:
+    with open(changed_file, "wb") as output:
+        for name in sorted(changed_tests):
+            if Path(name).resolve() not in excluded:
+                output.write(os.fsencode(name) + b"\0")
+groups = (changed_tests, module_matches, path_matches, stem_matches)
+for group in groups:
     for name in sorted(group):
         if Path(name).resolve() not in excluded:
             sys.stdout.buffer.write(os.fsencode(name) + b"\0")
@@ -6385,7 +6404,8 @@ pre_review_self_verify() {
     local related_max="${PIPELINE_SELF_VERIFY_RELATED_MAX:-10}" no_section=0 related_attempted=0 related_out related_label output_tail tail_lines
     [[ "$related_max" =~ ^[0-9]{1,6}$ ]] || related_max=10
     related_max=$((10#$related_max))
-    local -a argv=() targets=() covered_tests=() related=()
+    local -a argv=() targets=() covered_tests=() related=() changed_related=() selected_related=()
+    local related_phase=0 related_left="$secs" related_changed=0 run_secs="$secs" item changed_item is_changed
     while IFS=$'\t' read -r kind cmd; do
         [[ -n "$kind" ]] || continue
         if [[ "$kind" == trimmed_prose ]]; then
@@ -6414,28 +6434,58 @@ pre_review_self_verify() {
         tail_lines=80
         if [[ "$kind" == related_tests ]]; then
             (( related_max > 0 )) || continue
-            related_out=$(mktemp)
-            if ! self_verify_related_tests "$dir" "$base" "${covered_tests[@]}" >"$related_out"; then
-                rm -f "$related_out"
-                record_runner_event "$jid" "self_verify_related_discovery_unavailable" || true
+            related_phase=$((related_phase + 1))
+            if (( related_phase == 1 )); then
+                related_out=$(mktemp)
+                # 탐색이 일찍 끝나도(비 Git 폴더 등) 아래에서 읽을 파일은 항상 있어야 한다.
+                : >"${related_out}.changed"
+                if ! SELF_VERIFY_CHANGED_FILE="${related_out}.changed" self_verify_related_tests "$dir" "$base" "${covered_tests[@]}" >"$related_out"; then
+                    rm -f "$related_out" "${related_out}.changed"
+                    record_runner_event "$jid" "self_verify_related_discovery_unavailable" || true
+                    SELF_VERIFY_BAD=1
+                    summary+="[Runner self-verify] related tests unavailable: 시험 탐색 실패; AI 검수 진행"$'\n'
+                    related_phase=2
+                    continue
+                fi
+                mapfile -d '' -t related < "$related_out"
+                mapfile -d '' -t changed_related < "${related_out}.changed"
+                rm -f "$related_out" "${related_out}.changed"
+                if (( ${#related[@]} > related_max )); then
+                    metadata="{\"omitted_count\":$(( ${#related[@]} - related_max ))}"
+                    record_runner_event "$jid" "self_verify_related_limit" "" "" "" "" "" "" "$metadata" || true
+                fi
+                selected_related=("${related[@]:0:related_max}")
+            fi
+            related=()
+            related_changed=0
+            (( related_phase == 1 )) && related_changed=1
+            for item in "${selected_related[@]}"; do
+                is_changed=0
+                for changed_item in "${changed_related[@]}"; do
+                    [[ "$item" == "$changed_item" ]] && is_changed=1 && break
+                done
+                if (( is_changed == related_changed )); then related+=("$item"); fi
+            done
+            (( ${#related[@]} > 0 )) || continue
+            related_attempted=1
+            # 두 묶음이 나눠 쓰는 실행 예산. 잠금 대기는 빼고 실제 실행 시간만 차감한다.
+            run_secs=$related_left
+            if (( run_secs <= 0 )); then
+                feedback="관련 시험 시간 초과 — 완료되지 않음, 그때까지 실패 0건: ${related[*]}"
+                record_runner_event "$jid" "self_verify_timeout_inconclusive" || true
                 SELF_VERIFY_BAD=1
-                summary+="[Runner self-verify] related tests unavailable: 시험 탐색 실패; AI 검수 진행"$'\n'
+                summary+="[Runner self-verify] $feedback"$'\n'
+                db_update "UPDATE pipeline_jobs SET review_feedback=COALESCE(review_feedback,'') || E'\n' || $(sql_escape "$feedback"), updated_at=NOW() WHERE job_id=$(sql_escape "$jid");"
                 continue
             fi
-            mapfile -d '' -t related < "$related_out"
-            rm -f "$related_out"
-            (( ${#related[@]} > 0 )) || continue
-            if (( ${#related[@]} > related_max )); then
-                metadata="{\"omitted_count\":$(( ${#related[@]} - related_max ))}"
-                record_runner_event "$jid" "self_verify_related_limit" "" "" "" "" "" "" "$metadata" || true
-            fi
-            argv=(pytest -q "${related[@]:0:related_max}")
+            argv=(pytest -q "${related[@]}")
             printf -v cmd '%q ' "${argv[@]}"
             cmd="${cmd% }"
             related_label="related tests: "
             tail_lines=20
             related_attempted=1
         else
+            run_secs="$secs"
             (( count < 3 )) || continue
             mapfile -d '' -t argv < <(python3 -c 'import shlex,sys; sys.stdout.buffer.write(b"".join(x.encode()+b"\0" for x in shlex.split(sys.argv[1])))' "$cmd")
             glob_meta=$(mktemp)
@@ -6573,14 +6623,14 @@ except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
                 : >"$dir_ready"
                 exec 200>>"$lane/slot-0" || exit 125
                 flock -w "$lock_try" 200 || exit 125
-                : >"$acquired"
+                printf '%s' "$SECONDS" >"$acquired"
                 export AADS_HEAVY_HELD=slot-0
                 if (( is_tsc )) && { [[ "${argv[0]}" == npx ]] || (( ! has_project )); } && [[ ! -x "$binary" ]]; then
                     echo "TypeScript compiler unavailable"
                     exit 127
                 fi
                 if (( is_pytest )); then
-                    self_verify_run_pytest "$secs" "$out" "$executor_file" "${run_argv[@]}"
+                    self_verify_run_pytest "$run_secs" "$out" "$executor_file" "${run_argv[@]}"
                 else
                     timeout "$secs" "${run_argv[@]}" </dev/null
                 fi
@@ -6631,9 +6681,22 @@ except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
                 interp="$executor (시스템 python)"
             fi
         fi
+        if [[ "$kind" == related_tests ]]; then
+            related_left=$(( related_left - (SECONDS - $(<"$acquired")) ))
+        fi
         rm -f "$acquired" "$executor_file"
         output_tail=$(tail -n "$tail_lines" "$out")
         verdict=$(self_verify_classify "$classify_cmd" "$rc" "$(cat "$out")" "$kind")
+        if [[ "$kind" == related_tests && "$related_changed" == 0 && "$rc" == 124 ]] && python3 -c '
+import re, sys
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+text = re.sub(r"\x1b\[[0-9;]*m", "", text)
+progress = re.findall(r"(?m)^(?:.*?\.py(?:::\S+)?\s+)?([.sxfEXF]+)(?:\s+\[\s*\d+%\])?\s*$", text)
+failed = re.search(r"(?m)^.*\b(?:FAILED|ERROR)\b.*$", text)
+sys.exit(0 if progress and not failed and not any(re.search(r"[FE]", row) for row in progress) else 1)
+' "$out"; then
+            verdict=timeout_inconclusive
+        fi
         feedback="[Runner self-verify] $related_label$cmd rc=$rc interpreter=$interp$cwd_suffix"$'\n'"$output_tail"
         rm -f "$out"
         summary+="[Runner self-verify] $related_label$cmd rc=$rc interpreter=$interp$cwd_suffix"
@@ -6645,7 +6708,14 @@ except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
             summary+="$glob_summary"
             feedback+=$'\n'"$glob_summary"
         fi
+        if [[ "$verdict" == timeout_inconclusive ]]; then
+            line="관련 시험 시간 초과 — 완료되지 않음, 그때까지 실패 0건: ${related[*]}"
+            summary+="[Runner self-verify] $line"$'\n'
+            feedback+=$'\n'"$line"
+            db_update "UPDATE pipeline_jobs SET review_feedback=COALESCE(review_feedback,'') || E'\n' || $(sql_escape "$feedback"), updated_at=NOW() WHERE job_id=$(sql_escape "$jid");"
+        fi
         if [[ "$verdict" == fail ]]; then
+            if [[ "$rc" == 124 ]]; then output_tail="시간 초과 — $output_tail"; feedback+=$'\n'"시간 초과"; fi
             feedback+=$'\n''수정 재호출 생략: 워커 실행은 run_job 내부의 모델/토큰/재시도 장부에 결합되어 독립 재호출 함수가 없음.'
             summary+="[Runner self-verify] 수정 재호출 생략: 워커 실행은 run_job 내부의 모델/토큰/재시도 장부에 결합되어 독립 재호출 함수가 없음."$'\n'
             SELF_VERIFY_PREFIX="$summary"
@@ -6671,7 +6741,7 @@ except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
         done
     done < <(
         printf '%s\n' "$inst" | self_verify_extract "$dir"
-        printf 'related_tests\n'
+        printf 'related_tests\nrelated_tests\n'
     )
     if (( unsafe_count > 0 )); then
         metadata=$(python3 -c 'import json,sys; print(json.dumps({"count":int(sys.argv[1]), "examples":sys.argv[2].splitlines()[:3]}))' "$unsafe_count" "$unsafe_examples")

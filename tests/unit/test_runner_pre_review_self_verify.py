@@ -321,6 +321,10 @@ job_id=job; session_id=session; worktree_dir="$DIR"; project=test; pre_exec_sha=
 parallel_group=''; git_diff=$'diff --git a/a b/a\n+addition'; review_diff_prefix="$DIFF_PREFIX"
 get_job_status() { echo running; }
 job_diff_changed_files() { echo a; }
+# 검수 요청 직전의 소유권 재확인(a5349925): 방금 기록한 요청 ID 를 DB 가 그대로 돌려준다.
+review_owner_epoch=1; review_owner_sql="AND runner_claim_epoch=1"
+db_exec() { printf '%s' "$review_request_id"; }
+log() { echo "LOG:$*" >&2; }
 ''' + section + r'''
 [[ "$output" == "$original" ]]
 printf 'BODY:%s\n' "$review_body"
