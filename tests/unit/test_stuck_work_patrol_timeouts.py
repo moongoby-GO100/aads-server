@@ -97,7 +97,8 @@ async def test_nudge_query_cancellation_excludes_only_at_risk_sessions(conn, del
     assert logs[-1]["skipped_stages"] == ["nudge_sessions", "todos"]
 
 
-async def test_history_cancel_rolls_back_savepoint_and_holds_all_sends(conn, delivery, monkeypatch):
+@pytest.mark.parametrize("error", [TimeoutError(), QueryCanceledError("statement timeout")])
+async def test_history_cancel_rolls_back_savepoint_and_holds_all_sends(conn, delivery, monkeypatch, error):
     conn.rows[patrol._DEPLOYS] = [item("deploy", status="blocked")]
     conn.rows[patrol._DOCUMENTS] = [item("document", verdict="pass")]
     notify = AsyncMock()
@@ -108,24 +109,91 @@ async def test_history_cancel_rolls_back_savepoint_and_holds_all_sends(conn, del
     async def cancel(sql, *args):
         if sql == patrol._HISTORY:
             depths.append(conn.transaction_depth)
-            raise QueryCanceledError("statement timeout")
+            raise error
         return await fetch(sql, *args)
 
     monkeypatch.setattr(conn, "fetch", cancel)
     with capture_logs() as logs:
         assert await patrol.run_stuck_work_patrol_cycle() == 0
-    assert depths == [2]
+    assert depths == [2, 2]
     assert not conn.messages and not patrol._send_tasks
     delivery.assert_not_awaited()
     notify.assert_not_awaited()
-    failure, cycle = logs
+    failure, cycle = logs[-2:]
     assert failure["event"] == "stuck_work_patrol_history_lookup_failed"
-    assert failure["error_type"] == "QueryCanceledError"
+    assert failure["error_type"] == type(error).__name__
     assert failure["elapsed_ms"] >= 0
     assert cycle["event"] == "stuck_work_patrol_cycle"
     assert cycle["scheduled"] == 0
     assert "history" in cycle["skipped_stages"]
     assert cycle["stage_ms"]["history"] == failure["elapsed_ms"]
+
+
+async def test_history_materializes_time_status_before_body_filter():
+    sql = patrol._HISTORY
+    candidates = sql.split("deferred_candidates AS MATERIALIZED (", 1)[1].split("), deferred AS", 1)[0]
+    deferred = sql.split("), deferred AS", 1)[1].split("), notices AS", 1)[0]
+    assert "system_message" in candidates and "LIKE" not in candidates
+    assert "COALESCE(q.completed_at, q.created_at)" in candidates
+    assert "q.status IN ('pending', 'claimed')" in candidates
+    assert "system_message LIKE" in deferred and "JOIN chat_sessions" in deferred
+    assert "s.tenant_id = ANY($3::uuid[])" in deferred
+
+
+@pytest.mark.parametrize("error", [TimeoutError(), QueryCanceledError("statement timeout")])
+@pytest.mark.parametrize("already_sent", [False, True])
+async def test_history_timeout_retry_succeeds_with_lock_and_report(conn, delivery, monkeypatch, error, already_sent):
+    row = item("deploy", status="blocked")
+    conn.rows[patrol._DEPLOYS] = [row]
+    conn.rows[patrol._DOCUMENTS] = [item("document", verdict="pass")]
+    notify = AsyncMock()
+    monkeypatch.setattr(patrol.ohvis_alert, "notify", notify)
+    if already_sent:
+        conn.record_history([patrol._message_keys(row)], datetime.now(UTC))
+    fetch = conn.fetch
+    depths = []
+
+    async def flaky(sql, *args):
+        if sql == patrol._HISTORY:
+            depths.append(conn.transaction_depth)
+            if len(depths) == 1:
+                raise error
+        return await fetch(sql, *args)
+
+    monkeypatch.setattr(conn, "fetch", flaky)
+    with capture_logs() as logs:
+        assert await patrol.run_stuck_work_patrol_cycle() == (0 if already_sent else 1)
+    await asyncio.gather(*patrol._send_tasks.values())
+    assert depths == [2, 2]
+    assert patrol._LOCK in conn.sql
+    assert len(conn.messages) == (0 if already_sent else 1)
+    notify.assert_awaited_once()
+    assert "근거 document" in notify.await_args.args[1]
+    cycle = logs[-1]
+    assert "history" not in cycle["skipped_stages"]
+    assert "human_report" not in cycle["skipped_stages"]
+    assert cycle["history_retried"] is True
+
+
+@pytest.mark.parametrize("error,cycle_seconds", [(RuntimeError("failed"), 30), (TimeoutError(), 0.5)])
+async def test_history_no_retry_for_other_error_or_insufficient_time(conn, delivery, monkeypatch, error, cycle_seconds):
+    conn.rows[patrol._DEPLOYS] = [item("deploy", status="blocked")]
+    monkeypatch.setattr(patrol, "_CYCLE_SECONDS", cycle_seconds)
+    fetch = conn.fetch
+    attempts = []
+
+    async def fail(sql, *args):
+        if sql == patrol._HISTORY:
+            attempts.append(conn.transaction_depth)
+            raise error
+        return await fetch(sql, *args)
+
+    monkeypatch.setattr(conn, "fetch", fail)
+    with capture_logs() as logs:
+        assert await patrol.run_stuck_work_patrol_cycle() == 0
+    assert attempts == [2]
+    assert not conn.messages and not patrol._send_tasks
+    assert logs[-1]["event"] == "stuck_work_patrol_cycle"
 
 
 @pytest.mark.parametrize("session_id", [SESSION, str(UUID(int=21))])

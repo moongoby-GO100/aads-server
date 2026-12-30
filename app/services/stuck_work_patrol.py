@@ -15,6 +15,7 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import structlog
+from asyncpg import QueryCanceledError
 
 from app.core.db_pool import get_pool
 from app.core.feature_flags import get_flag
@@ -50,6 +51,8 @@ _send_tasks: dict[str, asyncio.Task] = {}
 class _CycleStats:
     stage_ms: dict[str, int] = field(default_factory=dict)
     skipped: set[str] = field(default_factory=set)
+    deadline: float | None = None
+    history_retried: bool = False
 
     @asynccontextmanager
     async def stage(self, name, *, timeout=None):
@@ -333,15 +336,19 @@ WITH messages AS MATERIALIZED (
        AND m.created_at >= $2::timestamptz - interval '2 days'
        AND m.role = 'user' AND m.intent IN ('system_trigger', 'auto_reaction')
        AND m.content LIKE '%[멈춘 일] %' AND m.content LIKE '%순찰 키 %'
-), deferred AS MATERIALIZED (
+), deferred_candidates AS MATERIALIZED (
+    -- 시간·상태 후보를 먼저 확정해 오래된 행의 TOAST 본문 평가를 피한다.
+    SELECT q.session_id, q.status, q.created_at, q.completed_at, q.system_message
+      FROM chat_deferred_reactions q
+     WHERE (COALESCE(q.completed_at, q.created_at) >= $2::timestamptz - interval '2 days'
+            OR q.status IN ('pending', 'claimed'))
+), deferred AS (
     SELECT s.tenant_id, q.created_at, q.system_message,
            CASE WHEN q.status IN ('pending', 'claimed') THEN $2::timestamptz
                 ELSE COALESCE(q.completed_at, q.created_at) END AS wake_at
-      FROM chat_deferred_reactions q
+      FROM deferred_candidates q
       JOIN chat_sessions s ON s.id = q.session_id
      WHERE s.tenant_id = ANY($3::uuid[])
-       AND (COALESCE(q.completed_at, q.created_at) >= $2::timestamptz - interval '2 days'
-            OR q.status IN ('pending', 'claimed'))
        AND q.system_message LIKE '[멈춘 일] %' AND q.system_message LIKE '%순찰 키 %'
 ), notices AS (
     SELECT m.tenant_id, k.key[1] AS item_key, k.key[2] AS fingerprint,
@@ -768,17 +775,26 @@ async def _prepare(conn, rows, now, *, limit, nudge_sessions, stats=None):
         return [], len(skipped_disabled)
 
     keys = [_message_keys(row) for row, _ in enabled]
-    try:
-        async with stats.query(conn, "history"):
-            records = await conn.fetch(
-                _HISTORY, [item_key for item_key, _ in keys], now,
-                list({row["tenant_id"] for row, _ in enabled}),
-            )
-            history = {(record["tenant_id"], record["item_key"]): record for record in records}
-    except Exception as exc:  # noqa: BLE001 - 이력 확인 실패 시 모든 발송을 보류한다.
-        logger.warning("stuck_work_patrol_history_lookup_failed", error_type=type(exc).__name__,
-                       error=str(exc) or type(exc).__name__, elapsed_ms=stats.stage_ms["history"])
-        return [], len(skipped_disabled)
+    for attempt in range(2):
+        try:
+            async with stats.query(conn, "history"):
+                records = await conn.fetch(
+                    _HISTORY, [item_key for item_key, _ in keys], now,
+                    list({row["tenant_id"] for row, _ in enabled}),
+                )
+                history = {(record["tenant_id"], record["item_key"]): record for record in records}
+            stats.skipped.discard("history")
+            break
+        except Exception as exc:  # noqa: BLE001 - 이력 확인 실패 시 모든 발송을 보류한다.
+            remaining = (float("inf") if stats.deadline is None
+                         else stats.deadline - asyncio.get_running_loop().time())
+            if (attempt == 0 and isinstance(exc, (TimeoutError, QueryCanceledError))
+                    and remaining > _QUERY_SECONDS + _OUTCOME_SECONDS):
+                stats.history_retried = True
+                continue
+            logger.warning("stuck_work_patrol_history_lookup_failed", error_type=type(exc).__name__,
+                           error=str(exc) or type(exc).__name__, elapsed_ms=stats.stage_ms["history"])
+            return [], len(skipped_disabled)
 
     bundles = {}
     selected = set()
@@ -898,7 +914,7 @@ async def _send(notice, *, allowed_categories):
 
 
 async def run_stuck_work_patrol_cycle() -> int:
-    stats = _CycleStats()
+    stats = _CycleStats(deadline=asyncio.get_running_loop().time() + _CYCLE_SECONDS)
     try:
         active_policies = {}
         async with asyncio.timeout(_CYCLE_SECONDS):
@@ -959,10 +975,12 @@ async def run_stuck_work_patrol_cycle() -> int:
         logger.info("stuck_work_patrol_cycle", detected=len(rows), scheduled=sent, skipped_disabled=skipped_disabled,
                     act_mode=act_mode, report_mode=sent - act_mode,
                     bundled_items=sum(len(notice.evidence) for notice in notices),
-                    stage_ms=stats.stage_ms, skipped_stages=sorted(stats.skipped))
+                    stage_ms=stats.stage_ms, skipped_stages=sorted(stats.skipped),
+                    history_retried=stats.history_retried)
         return sent
     except Exception as exc:
         logger.exception("stuck_work_patrol_cycle_failed", error_type=type(exc).__name__,
                          error_message=str(exc), traceback=traceback.format_exc(),
-                         stage_ms=stats.stage_ms, skipped_stages=sorted(stats.skipped))
+                         stage_ms=stats.stage_ms, skipped_stages=sorted(stats.skipped),
+                         history_retried=stats.history_retried)
         return 0
