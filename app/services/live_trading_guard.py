@@ -91,6 +91,10 @@ APPROVAL_PROTECTED_PATHS = frozenset({
     "scripts/secret_ops/",
     "app/services/next_step_proposals.py",
     "app/services/approval_profiles.py",
+    "app/services/approval_card_manager.py",
+    "app/services/approval_card_execution.py",
+    "app/services/changeset_card_decision.py",
+    "app/services/session_auto_approve_policy.py",
     "app/services/db_write_sql_guard.py",
     "app/routers/goals.py",  # approval-policy API
     "app/api/ceo_chat.py",
@@ -1558,7 +1562,7 @@ async def is_approved(tool_name: str, tool_input: Dict[str, Any], session_id: st
         pool = get_pool()
         row = await pool.fetchrow(
             """
-            SELECT id::text AS id, max_executions,
+            SELECT id::text AS id, tenant_id, decided_by, max_executions,
                    COALESCE((approval_scope->>'used')::int, 0) AS used,
                    COALESCE(approval_scope->>'scope', 'single') AS scope
             FROM agent_permission_requests
@@ -1607,8 +1611,7 @@ async def is_approved(tool_name: str, tool_input: Dict[str, Any], session_id: st
             )
             return False
         # 횟수와 사용 주체를 한 번의 UPDATE로 함께 기록한다.
-        await pool.execute(
-            """
+        usage_sql = """
             UPDATE agent_permission_requests
                SET approval_scope = approval_scope || jsonb_build_object(
                    'used', COALESCE((approval_scope->>'used')::int, 0) + 1,
@@ -1628,9 +1631,28 @@ async def is_approved(tool_name: str, tool_input: Dict[str, Any], session_id: st
                        ) recent
                    )), updated_at = now()
              WHERE id = $1::uuid
-            """,
-            row["id"], session_id, target_key, tool_name,
-        )
+            """
+        usage_args = (row["id"], session_id, target_key, tool_name)
+        if str(row.get("decided_by") or "").startswith("manager:"):
+            from app.services.approval_card_manager import recheck_managed_execution
+
+            async with pool.acquire() as conn, conn.transaction():
+                await recheck_managed_execution(
+                    conn, row["tenant_id"], row["id"], lock=True, expected_decider=row["decided_by"],
+                )
+                # Concurrent callers may both see an unused card before taking the lock.
+                used = await conn.fetchval(
+                    usage_sql + """ AND requested_by=$2 AND action_type=$4 AND work_key=$5
+                        AND approval_scope->>'scope'='single' AND approval_scope->>'target'=$3
+                        AND approval_scope->>'file_fp'=$6
+                        AND COALESCE((approval_scope->>'used')::int, 0)=0
+                        AND expires_at > clock_timestamp() RETURNING 1""",
+                    *usage_args, work_key, file_fp,
+                )
+                if not used:
+                    return False
+        else:
+            await pool.execute(usage_sql, *usage_args)
         logger.info("approval_used id=%s scope=%s session=%s tool=%s target=%s used=%s/%s",
                     row["id"], row["scope"], session_id, tool_name, target_key,
                     int(row["used"]) + 1, row["max_executions"] or 1)

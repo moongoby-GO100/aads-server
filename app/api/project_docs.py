@@ -2184,12 +2184,12 @@ async def finish_card_decision(
             from app.services import doc_auto_resolve
 
             if managed:
-                from app.services.approval_card_manager import manager_authority
+                from app.services.approval_card_manager import recheck_managed_execution
 
                 async with manager_conn.transaction():
-                    await manager_authority(
-                        manager_conn, tenant_id, json.loads(row["scope_json"])["manager_session_id"],
-                        policy_id=row["decided_by"].removeprefix("manager:"), lock=True,
+                    await recheck_managed_execution(
+                        manager_conn, tenant_id, request_id, lock=True, expected_decider=row["decided_by"],
+                        manager_session_id=json.loads(row["scope_json"])["manager_session_id"],
                     )
                     outcome = await doc_auto_resolve.on_card_approved(
                         manager_conn, tenant_id, row["action_summary"], managed=True,

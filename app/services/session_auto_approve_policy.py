@@ -260,8 +260,128 @@ def _manual_kinds(card, scope):
     return [kind for kind in _ALWAYS_MANUAL_CATEGORIES if kind in kinds]
 
 
+def human_only_reason(card, scope):
+    """Recognize the gate's secret binding even when the input was redacted."""
+    action = card.get("action_type")
+    names = (action, card.get("gate_source"), scope.get("policy_tool_raw"), scope.get("policy_tool"),
+             scope.get("exec_tool"), scope.get("policy_class_reason"))
+    if "vault_credential_input" in names:
+        return "vault_credential_input"
+    if "save_browser_credential" in names or any(
+        isinstance(value, str) and value.startswith("secret:") for value in (card.get("work_key"), scope.get("target"))
+    ):
+        return "secret_write_requires_ceo"
+    from app.services.secret_write_gate import secret_write_required
+
+    for key, tool in (("tool_input", scope.get("policy_tool_raw") or scope.get("policy_tool") or action),
+                      ("exec_input", scope.get("exec_tool"))):
+        inputs = scope.get(key)
+        if isinstance(tool, str) and isinstance(inputs, dict) and secret_write_required(tool, inputs):
+            return "secret_write_requires_ceo"
+    return None
+
+
+def manager_permissions(card, scope, *, goal=None):
+    """Collect every applicable permission, including overlaps on high-risk cards.
+
+    The automatic policy classifier deliberately treats high risk as unknown.
+    A manager must still check the known action and every stored manual kind.
+    """
+    from app.services.next_step_proposals import approval_class
+
+    action, gate = card["action_type"], card["gate_source"]
+    tool = scope.get("policy_tool_raw") or scope.get("policy_tool") or action
+    reason = scope.get("policy_class_reason", "")
+    kinds = set(_manual_kinds(card, scope))
+    kinds.update(scope.get("policy_manual_kinds") or [])
+    classified = set(_card_categories({**card, "risk_level": "medium"}))
+    categories = classified - {"unknown", "read_only"}
+    for name in (action, gate, tool, reason):
+        if not name:
+            continue
+        category = CATEGORY_ACTIONS.get(name, name)
+        if category in DEFAULT_EXCLUSIONS:
+            categories.add(category)
+        if "credential" in name or name.startswith("vault_") or name == "secret_change":
+            kinds.add("credentials")
+        if name in ("approval_gate", "approval_gate_change", "approve_work_recipe_registration"):
+            kinds.add("approval_gate_change")
+        if name in ("delete", "force_push") or name.startswith(("delete_", "remove_")) or name.endswith(
+            ("_delete", "_remove")
+        ):
+            kinds.add("destructive_delete")
+        if name == "live_trading_order":
+            kinds.add(name)
+    if "live_trading" in categories:
+        categories.remove("live_trading")
+        kinds.add("live_trading_order")
+
+    if action in ("payment", "refund"):
+        categories.add("cost_over_5")
+    _manager_reason_permissions(reason, kinds, categories)
+    unknown = not (kinds or categories or goal or "read_only" in classified or "doc_auto_resolve" in scope)
+    # A displayed summary may add restrictions but never grant a known category.
+    _, code = approval_class({
+        "tool": tool, "detail": card["action_summary"], "tool_input": scope.get("tool_input"),
+        "risk": "medium",
+    })
+    _manager_reason_permissions(code, kinds, categories)
+    if Decimal(str(scope.get("estimated_cost_usd", 0))) > 5:
+        categories.add("cost_over_5")
+    if goal:
+        factors = set(goal.get("risk_factors") or ())
+        if goal.get("environment") == "production" or factors & {"production_deploy", "routing_cutover"}:
+            categories.add("production_deploy")
+        if factors & {"database_schema", "bulk_data_change"}:
+            categories.add("db_write")
+        if "financial" in factors:
+            categories.add("cost_over_5")
+        if "secret" in factors:
+            kinds.add("credentials")
+        if "security_policy" in factors:
+            kinds.add("approval_gate_change")
+        if "destructive" in factors:
+            kinds.add("destructive_delete")
+    return kinds, categories, unknown
+
+
+def _manager_reason_permissions(code, kinds, categories):
+    if code in ("destructive_delete", "force_push", "destructive_or_db_write"):
+        kinds.add("destructive_delete")
+    if code in ("approval_gate", "approval_gate_change"):
+        kinds.add("approval_gate_change")
+    if code == "credentials":
+        kinds.add("credentials")
+    if code.startswith("live_trading:"):
+        kinds.add("live_trading_order")
+    if code in ("db_write", "destructive_or_db_write"):
+        categories.add("db_write")
+    if code == "deploy_restart" and "runner_push_only" not in categories:
+        categories.add("production_deploy")
+    if code == "cost_payment":
+        categories.add("cost_over_5")
+
+
+def manager_permission_block(exclusions, kinds, categories, *, unknown):
+    """Return the first missing opt-in or the category that is still excluded."""
+    for kind in _ALWAYS_MANUAL_CATEGORIES:
+        marker = _MANUAL_MARKER_PREFIX + kind
+        if kind in kinds and marker not in exclusions:
+            return marker
+    if blocked := categories & _effective_exclusions(exclusions):
+        return min(blocked)
+    if unknown and _ALLOW_ANY_MARKER not in exclusions:
+        return _ALLOW_ANY_MARKER
+    return None
+
+
 def _policy_decision(card, exclusions, categories):
     """Return the representative category and the opt-ins that authorized it."""
+    # A secure input requires the human submission. Workflow cards require
+    # the route decision and the aggregate state transition in one transaction.
+    scope = _approval_scope(card)
+    if scope is None or card.get("gate_source") == "goal_workflow" or human_only_reason(card, scope):
+        return None, []
     category = categories[0]
     risk = card.get("risk_level")
     if category != "unknown":
@@ -271,8 +391,7 @@ def _policy_decision(card, exclusions, categories):
             return None, []
         return category, []
 
-    scope = _approval_scope(card)
-    if card.get("tier") != "approve" or risk not in ("low", "medium", "high", "critical") or scope is None:
+    if card.get("tier") != "approve" or risk not in ("low", "medium", "high", "critical"):
         return None, []
     reason = scope.get("policy_class_reason")
     stored_kinds = scope.get("policy_manual_kinds")

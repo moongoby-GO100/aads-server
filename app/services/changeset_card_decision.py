@@ -1,17 +1,54 @@
-"""Bridge human permission-card decisions to their exact workflow route.
+"""Bridge permission-card decisions to their exact workflow route.
 
-The caller owns the transaction. Card updates are committed separately so a
-workflow authorization failure never erases the human's card decision.
+Human decisions sync after the card commits. Managers sync inside the card transaction.
 """
 from __future__ import annotations
 
 import json
 import uuid
-
-import structlog
 from typing import Any
 
-from app.services.goal_workflow_approval import _error, append_event, decide_change_set
+import structlog
+
+from app.services.goal_workflow_approval import _error, _row_dict, append_event, decide_change_set
+
+
+async def managed_route(conn, tenant_id, request_id, *, lock):
+    # Take the change-set lock before the card, matching the workflow tool.
+    row = await conn.fetchrow(
+        """SELECT c.*, r.project AS route_project, r.state AS route_state, r.required_role,
+                  COALESCE(w.title, m.title, g.title) AS target_name
+             FROM work_item_change_sets c
+             JOIN work_item_change_set_approval_routes r
+               ON r.tenant_id=c.tenant_id AND r.change_set_id=c.id
+             LEFT JOIN work_items w ON c.target_type IN ('epic','story','task')
+               AND w.tenant_id=c.tenant_id AND w.project=c.project AND w.id=c.target_id
+             LEFT JOIN milestones m ON c.target_type='milestone'
+               AND m.tenant_id=c.tenant_id AND m.project=c.project AND m.id=c.target_id
+             LEFT JOIN goals g ON c.target_type='goal'
+               AND g.tenant_id=c.tenant_id AND g.project=c.project AND g.id=c.target_id
+            WHERE r.tenant_id=$1::uuid AND r.approval_request_id=$2::uuid"""
+        + (" FOR UPDATE OF c" if lock else ""), tenant_id, request_id,
+    )
+    return _row_dict(row) if row else None
+
+
+def managed_route_block(card, scope, goal, *, executing=False):
+    role = scope.get("required_role")
+    if role == "independent_reviewer" or (goal and goal["required_role"] == "independent_reviewer"):
+        return "independent_reviewer: 배정된 검수 세션에서 work_item_change_set_decide로 결정하세요"
+    if not goal or role not in ("ceo", "project_lead") or role != goal["required_role"]:
+        return "approval_route_not_eligible"
+    state = "approved" if executing else "pending"
+    if (goal["state"] != state or goal["route_state"] != state
+            or goal["route_project"] != goal["project"] or not scope.get("project")
+            or goal["project"] != scope.get("project")
+            or str(goal["requested_by"]) != str(card["requested_by"])
+            or goal["action"] != card["action_type"] or goal["risk_tier"].lower() != card["risk_level"]
+            or str(goal["id"]) != scope.get("change_set_id")
+            or any(goal[k] != scope.get(k) for k in ("target_type", "target_id", "base_version", "patch_hash"))):
+        return "approval_route_mismatch"
+    return None
 
 
 async def card_route(conn: Any, *, tenant_id: str, request_id: str):
@@ -26,6 +63,7 @@ async def card_route(conn: Any, *, tenant_id: str, request_id: str):
 async def sync_card_decision(
     conn: Any, *, tenant_id: str, request_id: str, decision: str,
     actor: Any, user_id: str, reason: str, actor_error: str | None = None,
+    delegated_by_policy: str | None = None,
 ) -> dict:
     route = await card_route(conn, tenant_id=tenant_id, request_id=request_id)
     if not route:
@@ -41,15 +79,33 @@ async def sync_card_decision(
     if not route:
         raise _error(409, "approval_route_not_found")
     card = await conn.fetchrow(
-        """SELECT decision, expires_at > now() AS unexpired FROM agent_permission_requests
+        """SELECT decision, expires_at > now() AS unexpired, decided_by, approval_scope FROM agent_permission_requests
             WHERE tenant_id=$1::uuid AND id=$2::uuid""", tenant_id, request_id,
     )
     if not card or card["decision"] != decision or (decision == "approved" and not card["unexpired"]):
         raise _error(409, "approval_card_not_eligible")
-    audit = json.dumps({"decider_user_id": user_id, "requester_session_id": str(route["requested_by"]),
-                        "reason": reason, "actor_error": actor_error,
-                        "actor_session_id": actor.session_id if actor else None,
-                        "prior_state": change_set["state"], "prior_route_state": route["state"]}, ensure_ascii=False)
+    evidence = {"decider_user_id": user_id, "requester_session_id": str(route["requested_by"]),
+                "reason": reason, "actor_error": actor_error, "actor_session_id": actor.session_id if actor else None,
+                "prior_state": change_set["state"], "prior_route_state": route["state"]}
+    if delegated_by_policy:
+        from app.services.session_auto_approve_policy import _approval_scope
+
+        scope = _approval_scope(card)
+        if (not actor or actor.tenant_id != tenant_id or actor.user_id != user_id
+                or card["decided_by"] != f"manager:{delegated_by_policy}"
+                or scope.get("manager_session_id") != actor.session_id
+                or scope.get("required_role") != route["required_role"]
+                or str(route["change_set_id"]) != scope.get("change_set_id")
+                or route["required_role"] not in ("ceo", "project_lead")
+                or route["state"] != "pending" or change_set["state"] != "pending"):
+            raise _error(409, "approval_route_not_eligible")
+        evidence.update(delegated_by_policy=True, policy_id=delegated_by_policy, manager_session_id=actor.session_id)
+        return await decide_change_set(
+            conn, tenant_id=tenant_id, change_set_id=str(route["change_set_id"]), actor=actor,
+            approve=decision == "approved", reason=json.dumps(evidence, ensure_ascii=False),
+            approval_request_id=request_id, delegated_by_policy=delegated_by_policy,
+        )
+    audit = json.dumps(evidence, ensure_ascii=False)
     if decision == "rejected":
         if change_set["state"] not in {"pending", "approved", "rejected"}:
             error = "change_set_already_executed" if change_set["state"] == "executed" else "change_set_already_terminal"

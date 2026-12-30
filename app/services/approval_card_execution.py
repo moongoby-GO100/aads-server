@@ -149,15 +149,14 @@ current_direct_execution: ContextVar[DirectExecution | None] = ContextVar(
 async def _execution_context(conn, card: DirectExecution, *, lock: bool = False) -> dict:
     """Reconstruct the approver from the live tenant membership and user rows."""
     if card.decided_by.startswith("manager:"):
-        from app.services.approval_card_manager import manager_authority
+        from app.services.approval_card_manager import recheck_managed_execution
 
         # The last reservation may have spent the entire budget. Check the
         # exact grant that funded it, including at the effect/receipt lock.
-        _, context = await manager_authority(
-            conn, card.tenant_id, card.manager_session_id, lock=lock,
-            policy_id=card.decided_by.removeprefix("manager:"),
+        return await recheck_managed_execution(
+            conn, card.tenant_id, card.card_id, lock=lock, manager_session_id=card.manager_session_id,
+            expected_decider=card.decided_by, direct=card,
         )
-        return context
     policy_approval = card.decided_by.startswith("policy:")
     user_id = card.decided_by
     if policy_approval:

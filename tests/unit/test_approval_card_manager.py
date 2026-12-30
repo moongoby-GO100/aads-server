@@ -36,7 +36,30 @@ class ManagerDB(DB):
         self.db.create_function("btrim", 1, lambda value: value.strip() if value else value)
         self.db.executescript("""
             ALTER TABLE agent_permission_requests ADD COLUMN max_executions int;
+            ALTER TABLE agent_permission_requests ADD COLUMN work_key text;
             ALTER TABLE chat_sessions ADD COLUMN workspace_id text;
+            ALTER TABLE chat_sessions ADD COLUMN role_key text;
+            CREATE TABLE work_item_change_sets (
+                id text, tenant_id text, project text, target_type text, target_id text, action text,
+                base_version int, patch text, patch_hash text, rationale text, expected_effect text, rollback_plan text,
+                risk_tier text, state text, requested_by text, decided_by text, decided_at real, updated_at real,
+                environment text, risk_factors text
+            );
+            CREATE TABLE work_item_change_set_approval_routes (
+                id text, tenant_id text, project text, change_set_id text, required_role text,
+                approval_request_id text, state text, decided_at real
+            );
+            CREATE TABLE work_item_change_set_approval_decisions (
+                tenant_id text, project text, change_set_id text, route_id text, actor_session_id text,
+                decision text, reason text, UNIQUE (tenant_id, route_id, actor_session_id)
+            );
+            CREATE TABLE work_item_events (
+                tenant_id text, project text, aggregate_type text, aggregate_id text, event_type text,
+                actor_session_id text, actor_role_key text, payload text, correlation_id text, causation_id text
+            );
+            CREATE TABLE work_items (id text, tenant_id text, project text, title text);
+            CREATE TABLE milestones (id text, tenant_id text, project text, title text);
+            CREATE TABLE goals (id text, tenant_id text, project text, title text);
             CREATE TABLE chat_workspaces (id text, tenant_id text, project_key text, name text, display_name text);
             CREATE TABLE tenants (id text, kind text, status text, deleted_at text);
             CREATE TABLE tenant_memberships (id text, tenant_id text, user_id text, role text, status text, deleted_at text);
@@ -66,6 +89,7 @@ class ManagerDB(DB):
 
     def query(self, sql, args):
         sql = sql.replace(" FOR UPDATE OF p", "").replace(" FOR UPDATE OF a", "")
+        sql = sql.replace(" FOR UPDATE OF c", "").replace("FOR UPDATE LIMIT", "LIMIT")
         sql = sql.replace(" FOR SHARE OF m, u, t", "").replace(" FOR SHARE OF s,w", "")
         sql = sql.replace("approval_scope || $6::jsonb", "json_patch(approval_scope,$6)")
         sql = sql.replace("jsonb_set(approval_scope, '{doc_auto_resolve}', $4::jsonb)",
@@ -75,6 +99,14 @@ class ManagerDB(DB):
         sql = sql.replace("LEAST(", "min(").replace("interval '2 hours'", "7200").replace("::timestamptz", "")
         if "SET decision=$3" in sql:
             args = (*args[:6], args[6].timestamp())
+        if "SET approval_scope = approval_scope || jsonb_build_object(" in sql:
+            sql = sql[:sql.index("SET approval_scope")] + (
+                "SET approval_scope=json_set(approval_scope,'$.used',1) " + sql[sql.index("WHERE id = $1::uuid"):]
+            )
+            sql = sql.replace("::int", "")
+        if "SELECT id::text AS id, tenant_id, decided_by, max_executions" in sql:
+            sql = sql[:sql.index("AND COALESCE(gate_source")] + "AND work_key=$1 LIMIT 1"
+            sql = sql.replace("::int", "")
         return super().query(sql, args)
 
     async def decide(self, card_id=None, decision="approved", reason=REASON):
@@ -228,10 +260,20 @@ async def test_direct_card_preserves_bound_payload_and_dispatches_once(db, monke
     "UPDATE tenant_memberships SET role='member'",
     "UPDATE saas_users SET status='disabled'",
 ])
-async def test_execution_rechecks_original_policy_and_owner_including_last_debit(db, sql):
-    db.db.execute("UPDATE session_auto_approve_policies SET used_count=1")
-    card = execution.DirectExecution(db.card_id, TENANT, OTHER_SESSION, "manager:" + db.policy_id,
+async def test_execution_rechecks_original_policy_and_owner_including_last_debit(db, sql, monkeypatch):
+    # Execution now re-reads the actual approved card as well as its grant.
+    step = next_step_proposals._normalize({
+        "title": "문서 등록", "tool": "canonical_document_register", "tool_input": DOCUMENT,
+    }, 0)
+    metadata = next_step_proposals._card_policy_metadata(step)
+    scope = {**PROJECT, **metadata, **execution.direct_payload(step, metadata)}
+    card_id = db.card(session=OTHER_SESSION, action="next_step", gate="next_step", scope=scope)
+    monkeypatch.setattr(execution, "execute_approved_card", AsyncMock())
+    assert (await db.decide(card_id))["status"] == "approved"
+    card = execution.DirectExecution(card_id, TENANT, OTHER_SESSION, "manager:" + db.policy_id,
                                      "canonical_document_register", "lease", manager_session_id=SESSION)
+    grant = db.grant_state(db.policy_id)
+    assert grant["used_count"] == grant["max_count"] == 1
     assert (await execution._execution_context(db, card))["user"]["user_id"] == "ceo"
     db.db.execute(sql)
     with pytest.raises(HTTPException) as exc:
@@ -241,10 +283,16 @@ async def test_execution_rechecks_original_policy_and_owner_including_last_debit
 
 async def test_revocation_between_decision_and_claim_prevents_dispatch(db, monkeypatch):
     from tests.unit.test_approval_card_execution import CARD
+    from tests.unit.test_approval_card_execution import SESSION as store_session
     from tests.unit.test_approval_card_execution import TENANT as EXEC_TENANT
 
     class Store(ApprovalStore):
         async def fetchrow(self, sql, *args):
+            if "FROM agent_permission_requests a" in sql:
+                row = await db.fetchrow(sql, TENANT, db.card_id)
+                scope = json.loads(row["approval_scope"])
+                row.update(requested_by=store_session, approval_scope={**scope, "exec_tool": self.tool})
+                return row
             if "FROM session_auto_approve_policies" in sql:
                 assert args == (EXEC_TENANT, SESSION, policy.MANAGER_DECIDE_MARKER, db.policy_id)
                 return await db.fetchrow(sql, TENANT, *args[1:])
@@ -255,7 +303,9 @@ async def test_revocation_between_decision_and_claim_prevents_dispatch(db, monke
 
     store = Store()
     store.decided_by = "manager:" + db.policy_id
-    db.db.execute("UPDATE session_auto_approve_policies SET used_count=1, enabled=false")
+    assert (await db.decide())["status"] == "approved"
+    assert db.grant_state(db.policy_id)["used_count"] == 1
+    db.db.execute("UPDATE session_auto_approve_policies SET enabled=false")
     dispatch = AsyncMock()
     monkeypatch.setattr(execution, "get_pool", lambda: store)
     monkeypatch.setattr(execution, "_dispatch", dispatch)

@@ -319,15 +319,17 @@ async def _decision_signing_secret(conn: Any) -> tuple[bytes, str | None]:
 
 
 async def _approval_evidence(
-    conn: Any, *, tenant_id: str, row: Mapping[str, Any],
+    conn: Any, *, tenant_id: str, row: Mapping[str, Any], execution: bool = False,
 ) -> str | None:
     """Evidence hash of a change set whose every route is approved, else None."""
     items = await conn.fetch(
         """SELECT r.id::text AS route_id,r.required_role,r.state,
-                  d.actor_session_id::text AS actor_session_id
+                  d.actor_session_id::text AS actor_session_id, a.decided_by, a.id::text AS request_id
              FROM work_item_change_set_approval_routes r
              LEFT JOIN work_item_change_set_approval_decisions d
                ON d.tenant_id=r.tenant_id AND d.route_id=r.id AND d.decision='approved'
+             LEFT JOIN agent_permission_requests a
+               ON a.tenant_id=r.tenant_id AND a.id=r.approval_request_id
             WHERE r.tenant_id=$1::uuid AND r.change_set_id=$2::uuid
             ORDER BY r.id,d.actor_session_id""",
         tenant_id, row["id"],
@@ -336,6 +338,15 @@ async def _approval_evidence(
         return None
     if row["risk_tier"] == "A3" and "ceo" not in {i["required_role"] for i in items}:
         return None
+    if execution:
+        from app.services.approval_card_manager import recheck_managed_execution
+
+        for item in items:
+            if str(item.get("decided_by") or "").startswith("manager:"):
+                await recheck_managed_execution(
+                    conn, tenant_id, item["request_id"], lock=True,
+                    manager_session_id=item["actor_session_id"],
+                )
     return policy_canonical_hash({
         "change_set_id": str(row["id"]), "target_version": int(row["base_version"]),
         "approvals": [[i["route_id"], i["required_role"], i["actor_session_id"]] for i in items],
@@ -652,6 +663,7 @@ async def decide_change_set(
     conn: Any, *, tenant_id: str, change_set_id: str, actor: ActorScope,
     approve: bool, reason: str, bulk: bool = False,
     approval_request_id: str | None = None, human_card: bool = False,
+    delegated_by_policy: str | None = None,
 ) -> dict[str, Any]:
     """Record a manual decision idempotently without executing inline."""
     row = await conn.fetchrow(
@@ -661,6 +673,8 @@ async def decide_change_set(
     if not row:
         raise _error(404, "change_set_not_found")
     desired = "approved" if approve else "rejected"
+    if delegated_by_policy and (human_card or bulk or not approval_request_id or row["state"] != "pending"):
+        raise _error(409, "approval_route_not_eligible")
     if row["state"] in {"rejected", desired}:
         return _row_dict(row)
     if bulk and row["risk_tier"] == "A3":
@@ -709,7 +723,12 @@ async def decide_change_set(
     ):
         raise _error(403, "self_approval_denied")
     escalation = False
-    if required_role == "ceo":
+    if delegated_by_policy:
+        if required_role not in {"ceo", "project_lead"} or actor.tenant_id != tenant_id:
+            raise _error(403, "approval_route_not_eligible")
+        if not actor.may_access(row["project"]):
+            raise _error(403, "project_scope_denied")
+    elif required_role == "ceo":
         if not is_ceo_approval_actor(actor):
             raise _error(403, "ceo_approval_required")
         # A service principal (internal_admin) may operate any session, so the
@@ -791,12 +810,13 @@ async def decide_change_set(
            decided_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=$1::uuid RETURNING *""",
         change_set_id, aggregate_state, actor.session_id,
     )
-    await conn.execute(
-        """UPDATE agent_permission_requests SET decision=$2,reason=$3,decided_by=$4,
-           decided_at=clock_timestamp(),updated_at=clock_timestamp()
-           WHERE id=$1::uuid AND decision='pending'""",
-        route["approval_request_id"] if route else row["approval_request_id"], desired, reason, actor.session_id,
-    )
+    if not delegated_by_policy:
+        await conn.execute(
+            """UPDATE agent_permission_requests SET decision=$2,reason=$3,decided_by=$4,
+               decided_at=clock_timestamp(),updated_at=clock_timestamp()
+               WHERE id=$1::uuid AND decision='pending'""",
+            route["approval_request_id"] if route else row["approval_request_id"], desired, reason, actor.session_id,
+        )
     await append_event(
         conn, tenant_id=tenant_id, project=row["project"], aggregate_type="change_set",
         aggregate_id=change_set_id, event_type=f"change_set_route_{desired}", actor=actor,
@@ -1084,7 +1104,7 @@ async def execute_change_set(
         raise _error(503, key_problem, _SIGNING_KEY_MESSAGES[key_problem])
     await _bind_tenant(conn, tenant_id)
     await _lock_execution_inputs(conn, tenant_id=tenant_id, row=row)
-    evidence_hash = await _approval_evidence(conn, tenant_id=tenant_id, row=row)
+    evidence_hash = await _approval_evidence(conn, tenant_id=tenant_id, row=row, execution=True)
     snapshot_hash = await _current_snapshot_hash(conn, tenant_id=tenant_id, item_id=str(row["target_id"]))
     decision = await _candidate_decision(
         conn, tenant_id=tenant_id, row=row,
@@ -1261,7 +1281,8 @@ async def create_grant(
     if isinstance(scope_data, str):
         scope_data = json.loads(scope_data)
     approved_by = str(approval["decided_by"] or "")
-    if (not approved_by or approved_by in {requester, str(payload["principal_session_id"])}
+    if (not approved_by or approved_by.startswith("manager:")
+            or approved_by in {requester, str(payload["principal_session_id"])}
             or str(scope_data.get("project", "")).upper() != str(goal["project"]).upper()):
         raise _error(403, "independent_approval_required")
     assignment = await conn.fetchrow(
