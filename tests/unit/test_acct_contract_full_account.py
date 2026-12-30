@@ -2,6 +2,7 @@
 
 파일 모드로만 돈다(운영 DB·알리고 미접촉). 계좌번호는 전부 합성값이다(실제 직원 번호 없음).
 """
+import asyncio
 import importlib.util
 import io
 import json
@@ -10,6 +11,7 @@ import time
 from pathlib import Path
 
 import pytest
+from cryptography.fernet import Fernet
 from fastapi import HTTPException, UploadFile
 
 os.environ.setdefault("JWT_SECRET_KEY", "test-only-secret-key-that-is-at-least-32-bytes-long")
@@ -46,6 +48,7 @@ def _disable_db(coroutine):
 
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
+    monkeypatch.setenv("OBYS_VAULT_KEY", Fernet.generate_key().decode())
     for name in ("OBYS_DATABASE_URL", "YEOLJEONG_FINANCE_DATABASE_URL", "OBYS_CONTRACT_NOTIFY_CHANNELS"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(svc, "DATA_DIR", tmp_path / "data")
@@ -70,6 +73,9 @@ def _payload(**overrides):
         "overtime_terms": "사전 승인 및 법정 가산수당", "leave_terms": "법정 연차유급휴가",
         "insurance_terms": "4대보험 법정 기준 적용", "bank_name": "우리은행", "bank_account_holder": "가입 직원",
     }
+    payload["employee_resident_no"] = (
+        "910101-1234567" if overrides.get("employee_request_id") == "join-other" else "900101-1234567"
+    )
     payload.update(overrides)
     return payload
 
@@ -115,6 +121,7 @@ def test_invalid_number_is_rejected(bad):
     with pytest.raises(HTTPException) as exc:
         svc.save_contract(_payload(bank_account_number=bad), ADMIN)
     assert exc.value.status_code == 400 and "계좌번호" in exc.value.detail
+    assert "주민등록번호" not in exc.value.detail
 
 
 def test_legacy_masked_only_payload_still_masks_raw_digits_and_has_no_number():
@@ -283,7 +290,7 @@ async def _run(script, contracts, docs, number, *, apply, reads=None):
 
 @pytest.mark.asyncio
 async def test_backfill_dry_run_writes_nothing_and_reports_would_fill():
-    draft = _save()
+    draft = await asyncio.to_thread(_save)
     rows = await _run(_script(), _all_contracts(), [_doc()], FULL, apply=False)
     assert rows[0]["action"] == "would_fill" and rows[0]["last4"] == "…0111"
     assert not _stored(draft["id"]).get("bank_account_number")
@@ -291,7 +298,7 @@ async def test_backfill_dry_run_writes_nothing_and_reports_would_fill():
 
 @pytest.mark.asyncio
 async def test_backfill_apply_fills_draft_and_leaves_masked_untouched():
-    draft = _save()
+    draft = await asyncio.to_thread(_save)
     rows = await _run(_script(), _all_contracts(), [_doc()], FULL, apply=True)
     assert rows[0]["action"] == "fill" and not rows[0]["revoked_request"]
     after = _stored(draft["id"])
@@ -300,8 +307,8 @@ async def test_backfill_apply_fills_draft_and_leaves_masked_untouched():
 
 @pytest.mark.asyncio
 async def test_backfill_never_touches_signed_or_other_statuses():
-    signed = _signed()
-    cancelled = {**_stored(_save()["id"]), "status": "cancelled"}
+    signed = await asyncio.to_thread(_signed)
+    cancelled = {**_stored((await asyncio.to_thread(_save))["id"]), "status": "cancelled"}
     svc._write_hr_record("contracts", cancelled, ADMIN)
     reads: list[str] = []
     rows = await _run(_script(), _all_contracts(), [_doc()], FULL, apply=True, reads=reads)
@@ -313,7 +320,7 @@ async def test_backfill_never_touches_signed_or_other_statuses():
 @pytest.mark.asyncio
 async def test_backfill_skips_when_masked_and_number_mismatch():
     for masked in ("1002-***-**9999", "1002-***-*0111"):
-        draft = _save(masked)
+        draft = await asyncio.to_thread(_save, masked)
         rows = await _run(_script(), [_stored(draft["id"])], [_doc()], FULL, apply=True)
         assert rows[0]["reason"] == "mismatch"
         assert not _stored(draft["id"]).get("bank_account_number")
@@ -321,7 +328,7 @@ async def test_backfill_skips_when_masked_and_number_mismatch():
 
 @pytest.mark.asyncio
 async def test_backfill_skips_unreadable_or_no_bankbook():
-    draft = _save()
+    draft = await asyncio.to_thread(_save)
     contract = _stored(draft["id"])
     rows = await _run(_script(), [contract], [_doc()], "", apply=True)
     assert rows[0]["reason"] == "unreadable"
@@ -332,7 +339,7 @@ async def test_backfill_skips_unreadable_or_no_bankbook():
 
 @pytest.mark.asyncio
 async def test_backfill_requested_contract_is_reissued_with_a_new_token():
-    requested = svc.request_contract_signature(_save()["id"], ADMIN)
+    requested = svc.request_contract_signature((await asyncio.to_thread(_save))["id"], ADMIN)
     old_token = requested["sign_token"]
     rows = await _run(_script(), [_stored(requested["id"])], [_doc()], FULL, apply=True)
     assert rows[0]["revoked_request"] is True and rows[0]["reissued"] is True
@@ -343,8 +350,8 @@ async def test_backfill_requested_contract_is_reissued_with_a_new_token():
 
 @pytest.mark.asyncio
 async def test_backfill_reads_each_bankbook_once_and_picks_latest_current_document():
-    _save()
-    _save()
+    await asyncio.to_thread(_save)
+    await asyncio.to_thread(_save)
     reads: list[str] = []
     docs = [_doc("old", uploaded_at="2026-09-01"), _doc("new", uploaded_at="2026-10-05")]
     rows = await _run(_script(), _all_contracts(), docs, FULL, apply=True, reads=reads)
@@ -353,8 +360,8 @@ async def test_backfill_reads_each_bankbook_once_and_picks_latest_current_docume
 
 @pytest.mark.asyncio
 async def test_backfill_skips_contracts_that_already_have_a_number_or_no_masked():
-    has_number = _save(bank_account_number=OTHER_FULL)
-    no_masked = svc.save_contract(_payload(bank_name="", bank_account_holder=""), ADMIN)
+    has_number = await asyncio.to_thread(_save, bank_account_number=OTHER_FULL)
+    no_masked = await asyncio.to_thread(svc.save_contract, _payload(bank_name="", bank_account_holder=""), ADMIN)
     rows = await _run(_script(), [_stored(has_number["id"]), _stored(no_masked["id"])], [_doc()], FULL, apply=True)
     assert [row["reason"] for row in rows] == ["already_has_number", "no_masked"]
 
@@ -527,10 +534,10 @@ def _upload_bankbook(user=ADMIN):
 async def test_bankbook_upload_auto_fills_matching_draft_and_requested_contracts(monkeypatch, caplog):
     monkeypatch.setattr(svc, "_db_available", lambda: False)
     monkeypatch.setattr(bb, "_default_ocr", _scripted_ocr({"text": f"우리은행\n예금주 : 가입 직원\n계좌번호 {FULL}\n", "confidence": 0.9}))
-    draft = _save()
-    requested = svc.request_contract_signature(_save()["id"], ADMIN)
-    signed = _signed()
-    mismatch = _save("1002-***-**9999")
+    draft = await asyncio.to_thread(_save)
+    requested = svc.request_contract_signature((await asyncio.to_thread(_save))["id"], ADMIN)
+    signed = await asyncio.to_thread(_signed)
+    mismatch = await asyncio.to_thread(_save, "1002-***-**9999")
     caplog.set_level("DEBUG")
     document = await _upload_bankbook()
     assert document["extract_status"] == "extracted"
@@ -546,7 +553,7 @@ async def test_bankbook_upload_auto_fills_matching_draft_and_requested_contracts
 async def test_bankbook_upload_with_unreadable_scan_changes_no_contract(monkeypatch):
     monkeypatch.setattr(svc, "_db_available", lambda: False)
     monkeypatch.setattr(bb, "_default_ocr", _scripted_ocr({"text": "", "confidence": 0}))
-    draft = _save()
+    draft = await asyncio.to_thread(_save)
     document = await _upload_bankbook()
     assert document["extract_status"] != "extracted"
     assert not _stored(draft["id"]).get("bank_account_number")
@@ -561,7 +568,7 @@ async def test_autofill_failure_never_breaks_the_upload(monkeypatch):
         raise RuntimeError("db down")
 
     monkeypatch.setattr(svc, "autofill_employee_contract_accounts", boom)
-    _save()
+    await asyncio.to_thread(_save)
     document = await _upload_bankbook()
     assert document["extract_status"] == "extracted"
 
@@ -648,8 +655,8 @@ def test_creation_reference_latest_legacy_document_does_not_mix_old_account():
 @pytest.mark.asyncio
 async def test_creation_reextract_recovers_legacy_without_mutating_requested(monkeypatch):
     monkeypatch.setattr(svc, "_db_available", lambda: False)
-    draft = _save()
-    requested = svc.request_contract_signature(_save()["id"], ADMIN)
+    draft = await asyncio.to_thread(_save)
+    requested = svc.request_contract_signature((await asyncio.to_thread(_save))["id"], ADMIN)
     before = _stored(requested["id"])
     monkeypatch.setattr(bb, "_default_ocr", _scripted_ocr({"text": "", "confidence": 0}))
     document = await _upload_bankbook()
