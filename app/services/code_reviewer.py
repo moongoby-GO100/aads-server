@@ -947,11 +947,17 @@ def _scope_path_matches(path: str, allowed: str) -> bool:
     return len(parts) in positions
 
 
-def _extract_explicit_scope_paths(instruction: str) -> set[str]:
+def _extract_explicit_scope_paths(
+    instruction: str, changed_paths: Optional[list] = None,
+) -> set[str]:
     """Return paths only from a labelled file/path allowlist declaration."""
     paths: set[str] = set()
     in_scope_block = False
     block_has_paths = False
+    space_paths = {
+        _normalize_scope_path(str(path))
+        for path in changed_paths or [] if " " in str(path)
+    }
 
     for line in unicodedata.normalize("NFC", instruction or "").splitlines():
         declaration = _SCOPE_DECLARATION_RE.match(line)
@@ -968,18 +974,37 @@ def _extract_explicit_scope_paths(instruction: str) -> set[str]:
             if re.match(r"^#{1,6}\s", candidate_text):
                 in_scope_block = False
                 continue
+            heading = re.sub(r"^(?:[-*+]\s+|\d+[.)]\s+)", "", candidate_text)
+            heading = heading.lstrip("*").strip()
+            if re.match(r"^(?:(?:수정|변경)\s*금지|(?:forbidden|excluded|do not modify)\b)", heading, re.I):
+                in_scope_block = False
+                continue
         else:
             continue
 
         matches = list(_SCOPE_PATH_RE.finditer(candidate_text))
-        block_has_paths = block_has_paths or bool(matches)
-        if in_scope_block and not declaration and not matches:
+        items = re.sub(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)", "", candidate_text).split(",")
+        whole_paths = set()
+        for item in items:
+            item = re.split(r"\s+(?:\(|—)", item, maxsplit=1)[0].strip().strip("`'\"").strip()
+            # 정규화가 저장소 이름 앞부분을 제거하므로 설명문 안의 절대경로를
+            # 항목 전체로 오인하지 않도록 그 앞에 공백이나 콜론은 허용하지 않는다.
+            normalized = _normalize_scope_path(item)
+            cleaned = item.rstrip(".,:;)").lstrip("./")
+            prefix = cleaned[:-len(normalized)] if normalized and cleaned.endswith(normalized) else ""
+            if any(char.isspace() or char == ":" for char in prefix):
+                continue
+            if normalized in space_paths:
+                whole_paths.add(normalized)
+        block_has_paths = block_has_paths or bool(matches or whole_paths)
+        if in_scope_block and not declaration and not matches and not whole_paths:
             in_scope_block = False
             continue
         for match in matches:
             normalized = _normalize_scope_path(match.group(1))
             if normalized:
                 paths.add(normalized)
+        paths.update(whole_paths)
 
     return paths
 
@@ -2424,11 +2449,11 @@ def _precheck_preservation_gate(
             + ", ".join(symbol_matches[:10])
         )
 
-    allowed_paths = _extract_explicit_scope_paths(instruction)
     changed_paths = _normalize_files_changed(files_changed) or _extract_changed_files(diff)
     for extra_path in extra_changed_files or []:
         if str(extra_path) not in changed_paths:
             changed_paths.append(str(extra_path))
+    allowed_paths = _extract_explicit_scope_paths(instruction, changed_paths)
     if allowed_paths and changed_paths:
         mentioned_paths = {
             _normalize_scope_path(match.group(1))
