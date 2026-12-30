@@ -789,6 +789,7 @@ async def test_account_and_provider_separation():
 async def test_codex_weekly_52_short_window_unconfirmed_holds_normal(isolated_llm_keys_auth):
     clock = _Clock()
     store = InMemoryReservationStore()
+    # A weekly SQL row alone gives no evidence of an explicitly null relay slot.
     db_rows = [
         {
             "key_name": "CODEX_OAUTH_MAIN",
@@ -819,6 +820,7 @@ async def test_codex_weekly_52_short_window_unconfirmed_holds_normal(isolated_ll
     assert res["reason"] == "short_window_unconfirmed"
     assert res["used_pct"] == 52.0
     assert res["account_ref"] == "codex:CODEX_OAUTH_MAIN"
+    assert store.write_count == 0
 
     # Once short-term (5h) window is also confirmed and fresh, normal routing is allowed
     db_rows[0]["five_hour_used_percent"] = 35.0
@@ -2050,6 +2052,40 @@ async def test_codex_db_snapshot_at_original_timestamp_preserved_over_collected_
     )
     assert res["allowed"] is False
     assert res["reason"] == "observation_expired"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "short_pct,reset_in_sec,reason,expected_used",
+    [
+        (75, 7200, "reserved", 75),
+        (85, 7200, "threshold_exceeded", 85),
+        (100, 7200, "exhausted", 100),
+        (100, -30, "reserved", 67),
+    ],
+)
+async def test_codex_null_relay_slot_preserves_unreset_db_usage(
+    isolated_llm_keys_auth, monkeypatch, short_pct, reset_in_sec, reason, expected_used
+):
+    clock = _Clock()
+    key = "CODEX_OAUTH_MAIN"
+    row = _sql_codex_row(key, now=clock.now, used_percent=short_pct, resets_in_sec=reset_in_sec)
+    account = _relay_codex_account(key, now=clock.now, weekly_used=67, swapped=True)
+    account["limits"][0]["secondary"] = {
+        "used_percent": None, "window_minutes": None, "resets_at_epoch": None,
+    }
+    _patch_codex_io(
+        monkeypatch,
+        db_rows=[row],
+        bindings_payload={"bindings": [
+            {"target": f"codex:{key}", "account": key, "bound": True, "needs_login": False}
+        ]},
+        codex_usage_payload={"fetched_at": int(clock.now.timestamp()), "accounts": [account]},
+    )
+    manager = SubscriptionQuotaManager(store=InMemoryReservationStore(), clock=clock)
+    result = await manager.reserve_subscription(provider="codex", model_id="gpt-5.3-codex", request_id="patrol")
+    assert result["reason"] == reason
+    assert result["used_pct"] == expected_used
 
 
 @pytest.mark.asyncio

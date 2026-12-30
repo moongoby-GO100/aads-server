@@ -20,8 +20,10 @@ Design invariants:
   store-error states (after at most one observation refresh).
 - Original-timestamp freshness: AGY > 180s (or stale), others > 300s.
 - Require a fresh post-reset measurement after any window reset.
-- Both weekly and five-hour windows are required; unconfirmed short-term window
-  blocks normal/auto allocation.
+- Antigravity requires both windows. Anthropic and Codex may use weekly usage
+  alone when the same fresh observation explicitly reports a missing five-hour
+  window (including Anthropic zero without a reset). Missing or partial data blocks allocation. An active measured
+  five-hour window still counts until reset.
 - AGY Gemini (including Neon/Helium/Hydrogen aliases and all reasoning effort
   suffixes) shares one pool; AGY ``Claude and GPT`` is excluded until
   authority/quality is proven; external subscriptions remain strictly isolated.
@@ -39,7 +41,7 @@ import math
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Literal, Protocol
@@ -111,6 +113,8 @@ class WindowObservation:
     estimated_after_reset: bool = False
     last_reset_at: datetime | None = None
     explicit_exhausted: bool = False
+    # Set only by the provider adapters, before parsing can turn bad data into None.
+    unreported: bool = False
 
 
 @dataclass(frozen=True)
@@ -133,6 +137,7 @@ class AccountObservation:
     group_models: dict[str, list[str]] = field(default_factory=dict)
     observed_at: datetime | None = None
     source: str = ""
+    previous_short: WindowObservation | None = None
 
 
 @dataclass(frozen=True)
@@ -145,6 +150,7 @@ class _CandidateEvaluation:
     observed_at: datetime | None = None
     # Higher severity block reasons are preferred when summarizing all-failed accounts.
     severity: int = 0
+    weekly_only: bool = False
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -494,6 +500,23 @@ def _llm_keys_helpers():
     return _account_state, _anthropic_slot_map, _binding_account_mismatch
 
 
+def _anthropic_short_unreported(win: dict[str, Any]) -> bool:
+    # The tracker uses 300 minutes and may store an unreported window as zero.
+    return (
+        "used_percent" in win
+        and (
+            win["used_percent"] is None
+            or (_valid_percent(win["used_percent"]) == 0.0 and win.get("last_reset_at") is None)
+        )
+        and ("reset_at" in win or "resets_at" in win)
+        and win.get("reset_at") is None
+        and win.get("resets_at") is None
+        and win.get("resets_at_epoch") is None
+        and win.get("remaining_percent") is None
+        and win.get("window_minutes") in (None, 300)
+    )
+
+
 def adapt_anthropic_observations(
     db_rows: list[dict[str, Any]],
     slot_usage_rows: list[dict[str, Any]],
@@ -550,7 +573,9 @@ def adapt_anthropic_observations(
         account_ref = f"anthropic:{slot_key}" if slot_key else (f"anthropic:{key_name}" if key_name else "")
 
         binding = bindings.get(slot_key) if (bindings is not None and slot_key) else None
-        binding_mismatch = _binding_account_mismatch(row.get("label"), binding)
+        binding_mismatch = bool(binding and binding.get("binding_mismatch")) or _binding_account_mismatch(
+            row.get("label"), binding
+        )
         if binding_mismatch and binding is not None:
             binding = {**binding, "needs_login": True, "reason": "account_mismatch"}
 
@@ -573,6 +598,8 @@ def adapt_anthropic_observations(
             auth_error = "unmapped_anthropic_slot"
         elif bindings is None:
             auth_error = "bindings_unavailable"
+        elif binding and binding.get("bound") is False:
+            auth_error = "account_unbound"
 
         slot_rows = usage_by_slot.get(slot_key or "", []) if not binding_mismatch else []
         windows: list[WindowObservation] = []
@@ -590,7 +617,12 @@ def adapt_anthropic_observations(
                 token_alive = bool(srow["token_alive"]) if token_alive is None else (token_alive and bool(srow["token_alive"]))
             if srow.get("last_resort") and srow.get("enabled") is False:
                 auth_error = auth_error or "last_resort_disabled"
-            sampled_at = _parse_dt(srow.get("sampled_at") or srow.get("fetched_at"))
+            if srow.get("error") or srow.get("ok") is False:
+                auth_error = auth_error or "slot_usage_unavailable"
+            raw_sampled = srow.get("sampled_at", srow.get("fetched_at"))
+            sampled_at = _parse_dt(raw_sampled)
+            if raw_sampled is not None and sampled_at is None:
+                conflict_error = conflict_error or "invalid_anthropic_window"
             if sampled_at is not None:
                 observed_times.append(sampled_at)
 
@@ -604,18 +636,40 @@ def adapt_anthropic_observations(
                 used_pct = _valid_percent(win.get("used_percent"))
                 if used_pct is not None and used_pct >= 100.0:
                     explicit_exhausted = True
+                raw_reset = win.get("resets_at")
+                if raw_reset is None:
+                    raw_reset = win.get("reset_at")
+                reset_at = _parse_dt(raw_reset)
+                last_reset_at = _parse_dt(win.get("last_reset_at"))
+                collected_at = _parse_dt(win["collected_at"]) if "collected_at" in win else sampled_at
+                if (win.get("last_reset_at") is not None and last_reset_at is None) or (
+                    "collected_at" in win and collected_at is None
+                ):
+                    conflict_error = conflict_error or "invalid_anthropic_window"
+                unreported = (
+                    period == "five-hour"
+                    and _anthropic_short_unreported(win)
+                    and collected_at is not None
+                    and (sampled_at is None or collected_at == sampled_at)
+                )
+                if reset_at is None and (raw_reset is not None or period == "five-hour"):
+                    used_pct = None
+                if win.get("window_minutes") is not None and _codex_window_period(win["window_minutes"]) != period:
+                    used_pct = None
                 windows.append(
                     WindowObservation(
                         period=period,
                         used_percent=used_pct,
-                        reset_at=_parse_dt(win.get("resets_at") or win.get("reset_at")),
-                        collected_at=_parse_dt(win.get("collected_at")) or sampled_at,
-                        stale=bool(win.get("stale")),
+                        reset_at=reset_at,
+                        collected_at=collected_at,
+                        stale=bool(srow.get("stale") or win.get("stale")),
+                        disabled=bool(win.get("disabled")),
                         reset_elapsed=bool(win.get("reset_elapsed")),
                         estimated_after_reset=bool(win.get("estimated_after_reset")),
-                        last_reset_at=_parse_dt(win.get("last_reset_at")),
+                        last_reset_at=last_reset_at,
                         explicit_exhausted=bool(win.get("explicit_exhausted"))
                         or (used_pct is not None and used_pct >= 100.0),
+                        unreported=unreported,
                     )
                 )
 
@@ -654,7 +708,7 @@ class _RelayCodexAccountData:
     entry_count: int = 0
 
 
-def _is_valid_codex_window(win: WindowObservation, *, now: datetime) -> bool:
+def _is_valid_subscription_window(win: WindowObservation, *, now: datetime) -> bool:
     if win.collected_at is None or win.collected_at.tzinfo is None:
         return False
     age = (now - win.collected_at).total_seconds()
@@ -679,7 +733,8 @@ def _extract_codex_relay_observations(
     - Match strictly by exact non-empty ``accounts[].key_name``.
     - Use only verified Codex ``limit_id`` buckets (never fall back to ``limits[0]``
       or other-model buckets such as ``codex_bengalfox``).
-    - Classify ``primary``/``secondary`` solely by ``window_minutes`` (300 / 10080).
+    - Classify measured windows by ``window_minutes`` (300 / 10080). Only a
+      fully null companion to a weekly window can mark the five-hour quota unreported.
     - Preserve original ``fetched_at`` epoch and ``resets_at_epoch`` without extending.
     """
     if not isinstance(relay_usage, dict):
@@ -719,19 +774,35 @@ def _extract_codex_relay_observations(
                 continue
             limit_id = raw_limit_id.strip().lower()
             limit_windows = data.windows_by_limit.setdefault(limit_id, {"weekly": [], "five-hour": []})
-            for slot_name in ("primary", "secondary"):
+            for slot_name, other_name in (("primary", "secondary"), ("secondary", "primary")):
                 slot = lim.get(slot_name)
                 if not isinstance(slot, dict) or not slot:
                     continue
                 period = _codex_window_period(slot.get("window_minutes"))
                 used_pct = _valid_percent(slot.get("used_percent"))
+                other = lim.get(other_name)
+                unreported = (
+                    isinstance(other, dict)
+                    and _codex_window_period(other.get("window_minutes")) == "weekly"
+                    and all(
+                        key in slot and slot[key] is None
+                        for key in ("used_percent", "window_minutes", "resets_at_epoch")
+                    )
+                    and slot.get("reset_at") is None
+                    and slot.get("resets_at") is None
+                    and slot.get("remaining_percent") is None
+                )
+                if unreported:
+                    period = "five-hour"
                 raw_reset_epoch = slot.get("resets_at_epoch")
                 if raw_reset_epoch is not None:
                     reset_at = _parse_epoch_dt(raw_reset_epoch)
                     if reset_at is None:
                         data.conflict_error = data.conflict_error or "invalid_reset_timestamp"
                 else:
-                    raw_reset = slot.get("resets_at") or slot.get("reset_at")
+                    raw_reset = slot.get("resets_at")
+                    if raw_reset is None:
+                        raw_reset = slot.get("reset_at")
                     reset_at = _parse_dt(raw_reset)
                     if raw_reset is not None and reset_at is None:
                         data.conflict_error = data.conflict_error or "invalid_reset_timestamp"
@@ -740,16 +811,27 @@ def _extract_codex_relay_observations(
                     if used_pct is not None and used_pct >= 100.0:
                         data.unknown_exhausted_ts.append(acct_fetched_at)
                     continue
-                if used_pct is None:
+                last_reset_at = _parse_dt(slot.get("last_reset_at"))
+                if slot.get("last_reset_at") is not None and last_reset_at is None:
+                    data.conflict_error = data.conflict_error or "invalid_reset_timestamp"
+                if not unreported and (used_pct is None or (period == "five-hour" and reset_at is None)):
                     data.conflict_error = data.conflict_error or "invalid_codex_window"
                     continue
                 window = WindowObservation(
-                        period=period,
-                        used_percent=used_pct,
-                        reset_at=reset_at,
-                        collected_at=acct_fetched_at,
-                        explicit_exhausted=used_pct >= 100.0,
-                    )
+                    period=period,
+                    used_percent=used_pct,
+                    reset_at=reset_at,
+                    collected_at=acct_fetched_at,
+                    stale=bool(
+                        relay_usage.get("stale") or acct.get("stale") or lim.get("stale") or slot.get("stale")
+                    ),
+                    disabled=bool(slot.get("disabled")),
+                    reset_elapsed=bool(slot.get("reset_elapsed")),
+                    estimated_after_reset=bool(slot.get("estimated_after_reset")),
+                    last_reset_at=last_reset_at,
+                    explicit_exhausted=bool(slot.get("explicit_exhausted")) or used_pct == 100.0,
+                    unreported=unreported,
+                )
                 data.windows_by_period[period].append(window)
                 limit_windows[period].append(window)
 
@@ -783,8 +865,18 @@ def _reconcile_codex_period_windows(
     relay_win = relay_list[0]
     t_db = db_win.collected_at
     t_relay = relay_win.collected_at
-    db_valid = _is_valid_codex_window(db_win, now=now)
-    relay_valid = _is_valid_codex_window(relay_win, now=now)
+    if relay_win.unreported:
+        # A null relay slot cannot supersede a measured quota still in effect.
+        if (
+            t_db is not None
+            and t_relay is not None
+            and db_win.reset_at is not None
+            and t_db < db_win.reset_at < t_relay
+        ):
+            return [relay_win]
+        return [db_win]
+    db_valid = _is_valid_subscription_window(db_win, now=now)
+    relay_valid = _is_valid_subscription_window(relay_win, now=now)
 
     if t_db is not None and t_relay is not None:
         if t_relay > t_db and relay_valid:
@@ -970,12 +1062,11 @@ def adapt_codex_observations(
         conflict_error = relay_data.conflict_error if relay_data is not None else None
         if invalid_db_window:
             conflict_error = conflict_error or "invalid_codex_window"
-        if relay_data is not None and relay_data.windows_by_limit:
-            if any(
-                not all(periods[period] for period in REQUIRED_WINDOW_PERIODS)
-                for periods in relay_data.windows_by_limit.values()
-            ):
-                conflict_error = conflict_error or "incomplete_codex_limit"
+        if relay_data is not None and any(
+            not all(periods[period] for period in REQUIRED_WINDOW_PERIODS)
+            for periods in relay_data.windows_by_limit.values()
+        ):
+            conflict_error = conflict_error or "incomplete_codex_limit"
         if relay_data is not None and relay_data.unknown_exhausted_ts:
             unknown_exhausted_ts.extend(relay_data.unknown_exhausted_ts)
 
@@ -1009,7 +1100,7 @@ def adapt_codex_observations(
                 latest_unknown_ts = max(ts for ts in unknown_exhausted_ts if ts is not None)
                 both_newer_and_valid = all(
                     len(reconciled_by_period[p]) == 1
-                    and _is_valid_codex_window(reconciled_by_period[p][0], now=eff_now)
+                    and _is_valid_subscription_window(reconciled_by_period[p][0], now=eff_now)
                     and reconciled_by_period[p][0].collected_at is not None
                     and reconciled_by_period[p][0].collected_at > latest_unknown_ts
                     for p in REQUIRED_WINDOW_PERIODS
@@ -1217,7 +1308,7 @@ class DefaultObservationProvider:
             logger.warning("subscription_quota.anthropic_slot_subscriptions_unavailable: %s", exc)
             slot_subscriptions = {}
 
-        return adapt_anthropic_observations(
+        observations = adapt_anthropic_observations(
             db_rows,
             slot_usage_rows,
             bindings=bindings,
@@ -1225,6 +1316,38 @@ class DefaultObservationProvider:
             slot_subscriptions=slot_subscriptions,
             now=now,
         )
+        # get_slot_usage_all returns only the newest row per slot. On a cold
+        # start an earlier, still active five-hour measurement can be hidden.
+        samples = {
+            obs.account_ref.removeprefix("anthropic:slot"): obs.observed_at
+            for obs in observations
+            if obs.observed_at is not None
+            and 0 <= (now - obs.observed_at).total_seconds() <= DEFAULT_MAX_AGE_SECONDS
+            and any(win.unreported and not win.stale for win in obs.groups.get("claude", []))
+        }
+        if not samples:
+            return observations
+        prior_rows = await pool.fetch(
+            """
+            SELECT DISTINCT ON (account_slot) account_slot, fetched_at,
+                   five_hour_utilization, five_hour_resets_at
+            FROM claude_max_usage_snapshot
+            WHERE account_slot = ANY($1::text[])
+              AND five_hour_utilization IS NOT NULL AND five_hour_resets_at >= $2
+            ORDER BY account_slot, fetched_at DESC
+            """,
+            list(samples), min(samples.values()),
+        )
+        previous = {
+            f"anthropic:slot{row['account_slot']}": WindowObservation(
+                period="five-hour",
+                used_percent=_valid_percent(row["five_hour_utilization"]),
+                collected_at=_parse_dt(row["fetched_at"]),
+                reset_at=_parse_dt(row["five_hour_resets_at"]),
+            )
+            for row in prior_rows
+        }
+        return [replace(obs, previous_short=previous.get(obs.account_ref)) for obs in observations]
 
     async def _fetch_codex(self, *, now: datetime) -> list[AccountObservation]:
         from app.core.db_pool import get_pool
@@ -1924,6 +2047,7 @@ def _evaluate_account_observation(
     group: str,
     priority: str,
     now: datetime,
+    previous_short: WindowObservation | None = None,
 ) -> _CandidateEvaluation:
     """Validate a single account's observation against freshness, reset, auth, and window rules."""
     if not obs.account_ref or not obs.account_ref.strip():
@@ -2020,8 +2144,9 @@ def _evaluate_account_observation(
                         )
         return _CandidateEvaluation(False, "exhausted", obs.account_ref, group, exhausted_pct, severity=90)
 
-    # Second pass: validate both required windows (weekly & five-hour).
+    # Validate freshness and resets before considering a provider-reported absence.
     missing_periods: list[str] = []
+    weekly_only = False
     for period in REQUIRED_WINDOW_PERIODS:
         entries = by_period[period]
         if not entries:
@@ -2051,6 +2176,45 @@ def _evaluate_account_observation(
 
         used = _valid_percent(win.used_percent)
         if used is None:
+            if (
+                period == "five-hour"
+                and provider in {"anthropic", "codex"}
+                and obs.provider == provider
+                and win.unreported
+                and not win.disabled
+                and win.used_percent is None
+                and win.remaining_percent is None
+                and win.reset_at is None
+                and ts == period_ts.get("weekly")
+                and (obs.observed_at is None or ts == obs.observed_at)
+            ):
+                stored = obs.previous_short
+                if stored is not None and (
+                    previous_short is None or (
+                        stored.collected_at is not None and stored.collected_at > previous_short.collected_at
+                    )
+                ):
+                    previous_short = stored
+                if previous_short is None or (
+                    previous_short.reset_at is not None and previous_short.reset_at < ts
+                ):
+                    weekly_only = True
+                    continue
+                # The last measurement is still in effect. Keep its original
+                # timestamp for freshness and settlement, even after cache refresh.
+                prior_ts = previous_short.collected_at
+                if previous_short.reset_at is not None and previous_short.reset_at <= now:
+                    return _CandidateEvaluation(
+                        False, "measurement_required_after_reset", obs.account_ref, group, None, severity=55
+                    )
+                if not _is_valid_subscription_window(previous_short, now=now):
+                    return _CandidateEvaluation(
+                        False, "observation_expired", obs.account_ref, group, None, severity=50
+                    )
+                assert prior_ts is not None and previous_short.used_percent is not None
+                period_used[period] = previous_short.used_percent
+                period_ts[period] = prior_ts
+                continue
             missing_periods.append(period)
             continue
         period_used[period] = used
@@ -2066,7 +2230,7 @@ def _evaluate_account_observation(
             False, f"missing_required_window:{missing_periods[0]}", obs.account_ref, group, known_used, severity=55
         )
 
-    base_used = max(period_used["weekly"], period_used["five-hour"])
+    base_used = max(period_used.values())
     threshold = PRIORITY_THRESHOLDS[priority]
     if base_used >= 100.0:
         return _CandidateEvaluation(False, "exhausted", obs.account_ref, group, base_used, severity=90)
@@ -2079,8 +2243,9 @@ def _evaluate_account_observation(
         account_ref=obs.account_ref,
         group=group,
         used_pct=base_used,
-        observed_at=min(period_ts["weekly"], period_ts["five-hour"]),
+        observed_at=min(period_ts.values()),
         severity=0,
+        weekly_only=weekly_only,
     )
 
 
@@ -2111,12 +2276,37 @@ class SubscriptionQuotaManager:
         self._max_unknown = int(max_unknown_reservations)
         self._cache: dict[str, tuple[datetime, list[AccountObservation]]] = {}
         self._refresh_locks: dict[str, asyncio.Lock] = {}
+        self._short_windows: dict[tuple[str, str], WindowObservation] = {}
 
     def invalidate_cache(self, provider: str | None = None) -> None:
         if provider is None:
             self._cache.clear()
         else:
             self._cache.pop(provider, None)
+
+    def _remember_short_windows(self, observations: list[AccountObservation], *, now: datetime) -> None:
+        """Keep measured short quotas across refreshes until a post-reset sample arrives."""
+        for obs in observations:
+            group = {"anthropic": "claude", "codex": "codex"}.get(obs.provider)
+            if group is None or obs.conflict_error:
+                continue
+            short = [win for win in obs.groups.get(group, []) if win.period == "five-hour"]
+            if len(short) != 1:
+                continue
+            win = short[0]
+            key = (obs.provider, obs.account_ref)
+            previous = self._short_windows.get(key)
+            if (
+                previous and previous.reset_at and win.collected_at
+                and previous.reset_at < win.collected_at <= now
+            ):
+                self._short_windows.pop(key)
+            if (
+                win.reset_at is not None
+                and _is_valid_subscription_window(win, now=now)
+                and (previous is None or win.collected_at > previous.collected_at)
+            ):
+                self._short_windows[key] = win
 
     async def _get_observations(
         self, provider: str, *, now: datetime, force_refresh: bool = False
@@ -2142,6 +2332,7 @@ class SubscriptionQuotaManager:
             except Exception as exc:  # noqa: BLE001 — fail closed on provider fetch error
                 logger.warning("subscription_quota.fetch_failed provider=%s err=%s", provider, exc)
                 obs_list = []
+            self._remember_short_windows(obs_list, now=now)
             self._cache[provider] = (now, obs_list)
             return obs_list, True
 
@@ -2170,7 +2361,10 @@ class SubscriptionQuotaManager:
         eligible: list[_CandidateEvaluation] = []
         rejected: list[_CandidateEvaluation] = []
         for obs in sorted(observations, key=lambda o: (o.priority, o.account_ref)):
-            ev = _evaluate_account_observation(obs, provider=provider, group=group, priority=priority, now=now)
+            ev = _evaluate_account_observation(
+                obs, provider=provider, group=group, priority=priority, now=now,
+                previous_short=self._short_windows.get((provider, obs.account_ref)),
+            )
             if ev.eligible:
                 eligible.append(ev)
             else:
@@ -2294,6 +2488,16 @@ class SubscriptionQuotaManager:
                 )
 
             if store_res.allowed:
+                if candidate.weekly_only and not dry_run and not store_res.reused:
+                    account_ref = candidate.account_ref
+                    if not re.fullmatch(r"anthropic:slot[0-9]+|codex:[a-zA-Z0-9_]+", account_ref):
+                        account_ref = "redacted"
+                    logger.info(
+                        "subscription_quota.weekly_only account=%s provider=%s weekly_pct=%g",
+                        account_ref,
+                        provider,
+                        candidate.used_pct,
+                    )
                 return _result(
                     allowed=True,
                     reason=store_res.reason,
