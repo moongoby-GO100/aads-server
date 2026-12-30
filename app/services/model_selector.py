@@ -284,6 +284,36 @@ def _is_slot_available(slot: str) -> bool:
         return True
     return False
 
+# 모델 전용 한도는 (슬롯, 모델)만 제한한다.
+_MODEL_LIMITS: Dict[tuple, float] = {}
+_MODEL_LIMIT_MAX_SECS = 3600
+
+
+def _is_model_only_limit(event: Dict[str, Any]) -> bool:
+    limit_type = event.get("rate_limit_type")
+    return isinstance(limit_type, str) and limit_type.startswith("seven_day_")
+
+
+def _mark_model_limited(slot: str, model: str, event: Dict[str, Any]) -> None:
+    try:
+        seconds = float(event.get("retry_after"))
+    except (TypeError, ValueError):
+        seconds = float(_parse_quota_reset_seconds(str(event.get("content") or "")))
+    if not 0 < seconds <= _MODEL_LIMIT_MAX_SECS:
+        seconds = _MODEL_LIMIT_MAX_SECS
+    _MODEL_LIMITS[(str(slot), model)] = _time_mod.time() + seconds
+    logger.warning("model_limit_set: slot=%s model=%s type=%s seconds=%d",
+                   slot, model, event.get("rate_limit_type"), seconds)
+
+
+def _is_model_limited(slot: str, model: str) -> bool:
+    key = (str(slot), model)
+    if _time_mod.time() < _MODEL_LIMITS.get(key, 0):
+        return True
+    _MODEL_LIMITS.pop(key, None)
+    return False
+
+
 # Agent SDK OAuth 토큰 — auth_provider 경유 (R-AUTH)
 from app.core.claude_slots import CLAUDE_SLOTS as _CLAUDE_SLOTS  # noqa: E402
 from app.core.auth_provider import (  # noqa: E402
@@ -2920,7 +2950,9 @@ async def call_stream(
                             logger.warning("oauth_slot_busy_skip: slot=%s — 쿨다운·격리 없음", _slot)
                             break
                         _fail_state["hard"] = True
-                        if any(k in _err_msg.lower() for k in ("429", "rate", "limit", "overloaded", "quota")):
+                        if _is_model_only_limit(event):
+                            _mark_model_limited(_slot, _target_model, event)
+                        elif any(k in _err_msg.lower() for k in ("429", "rate", "limit", "overloaded", "quota")):
                             _reset_secs = _parse_quota_reset_seconds(_err_msg)
                             _mark_slot_cooldown(_slot, duration_override=_reset_secs)
                             _slot_key = _slot_records.get(_slot, {}).get("key_name")
@@ -2959,6 +2991,9 @@ async def call_stream(
             for _sl in _smart_slots:
                 _fb_seq.append((_dg, _sl))
 
+        # 후보가 모두 제한된 경우 정확한 안내를 위해 원래 후보를 시도한다.
+        _fb_seq = [(m, s) for m, s in _fb_seq if not _is_model_limited(s, m)] or _fb_seq
+
         for _fi, (_fm, _fs) in enumerate(_fb_seq):
             if _fs in _auth_failed_slots or _fs in _busy_slots:
                 continue
@@ -2987,7 +3022,9 @@ async def call_stream(
                         break
                     _fail_state["hard"] = True
                     # 429/한도/크레딧 오류 → 복구 시간 파싱 후 쿨다운 등록
-                    if any(k in _err_lower for k in ("429", "rate", "limit", "overloaded", "quota")):
+                    if _is_model_only_limit(event):
+                        _mark_model_limited(_fs, _fm, event)
+                    elif any(k in _err_lower for k in ("429", "rate", "limit", "overloaded", "quota")):
                         _reset_secs = _parse_quota_reset_seconds(_err_msg)
                         _mark_slot_cooldown(_fs, duration_override=_reset_secs)
                         _slot_key = _slot_records.get(_fs, {}).get("key_name")

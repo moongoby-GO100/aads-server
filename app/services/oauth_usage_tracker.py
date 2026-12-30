@@ -1124,32 +1124,58 @@ async def fetch_claude_ai_usage(prefer_db: bool = True) -> Optional[Dict[str, An
 
 _ACCOUNT_USAGE_ATTEMPTS: Dict[str, float] = {}
 _ACCOUNT_USAGE_LOCK = asyncio.Lock()
+_SEVEN_DAY_LIMIT_EVIDENCE = """
+                  AND EXISTS (
+                      SELECT 1 FROM claude_max_usage_snapshot s
+                      WHERE s.source = 'cli_rate_limit_event' AND s.account_slot = $3
+                        AND s.fetched_at BETWEEN llm_api_keys.updated_at - INTERVAL '10 minutes'
+                                             AND llm_api_keys.updated_at
+                        AND s.raw_data->>'status' = 'rejected'
+                        AND s.raw_data->>'rateLimitType' = 'seven_day')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM claude_max_usage_snapshot s
+                      WHERE s.source = 'cli_rate_limit_event' AND s.account_slot = $3
+                        AND s.fetched_at >= NOW() - INTERVAL '5 hours'
+                        AND s.raw_data->>'status' = 'rejected'
+                        AND (COALESCE(s.raw_data->>'rateLimitType', '') NOT LIKE 'seven_day%'
+                             OR s.five_hour_utilization >= 100))
+"""
 
 
-async def _clear_recovered_oauth_limit(key_name: str, data: Dict[str, Any], fetched_at: datetime) -> bool:
+async def _clear_recovered_oauth_limit(key_name: str, data: Dict[str, Any], fetched_at: datetime, account_slot: str = "") -> bool:
     """Clear only with fresh, complete evidence newer than the last key mutation.
 
     updated_at is also advanced by mark_key_rate_limited. The atomic UPDATE
     rechecks it after any concurrent 429; unknown timestamps never qualify.
+    If five_hour is unreported, stored CLI events must prove a seven_day
+    rejection before the limit and no recent five_hour or untyped rejection.
     """
     try:
         age = (datetime.now(timezone.utc) - fetched_at).total_seconds()
         if not 0 <= age <= 1800:
             return False
-        for window in ("five_hour", "seven_day"):
+        five = data.get("five_hour")
+        five_reported = isinstance(five, dict) and five.get("utilization") is not None
+        if not five_reported and not account_slot:
+            return False
+        for window in ("five_hour", "seven_day") if five_reported else ("seven_day",):
             value = float(data[window]["utilization"])
             if not 0 <= value < 100:
                 return False
         async with get_pool().acquire() as conn:
-            row = await conn.fetchrow("""
+            query = """
                 UPDATE llm_api_keys
                 SET rate_limited_until = NULL, updated_at = NOW()
                 WHERE key_name = $1 AND provider = 'anthropic' AND is_active = TRUE
                   AND rate_limited_until IS NOT NULL
                   AND updated_at IS NOT NULL AND updated_at < $2
                   AND $2 >= NOW() - INTERVAL '30 minutes' AND $2 <= NOW()
-                RETURNING key_name
-            """, key_name, fetched_at)
+            """
+            args = [key_name, fetched_at]
+            if not five_reported:
+                query += _SEVEN_DAY_LIMIT_EVIDENCE
+                args.append(account_slot)
+            row = await conn.fetchrow(query + " RETURNING key_name", *args)
         if not row:
             return False
         from app.core.llm_key_provider import invalidate_key_cache
@@ -1193,7 +1219,7 @@ async def collect_account_oauth_usage() -> None:
                     continue
                 data = response.json()
                 if await _save_claude_max_snapshot(data, str(slot), fetched_at, raw_data=data):
-                    await _clear_recovered_oauth_limit(key_name, data, fetched_at)
+                    await _clear_recovered_oauth_limit(key_name, data, fetched_at, str(slot))
             except Exception as exc:
                 logger.warning("account_usage_fetch_failed slot=%s type=%s", slot, type(exc).__name__)
 

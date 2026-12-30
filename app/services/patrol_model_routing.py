@@ -378,8 +378,17 @@ async def stream_patrol(model, provider, prompt, messages, tools, session, *, pi
         # A quota failure removes that account for every subsequent model in the pool.
         pool = accounts[kind]
         while pool:
+            # A model-only limit excludes this model on that slot, not the account.
+            usable = {
+                item for item in pool
+                if kind != "anthropic"
+                or not ms._is_model_limited(item.removeprefix("anthropic:slot"), name)
+            }
+            if not usable:
+                record("quota_exhausted")
+                break
             reservation = None
-            activity = stopped = False
+            activity = stopped = model_limited = False
             outcome = "cancelled"
             code = "relay_error"
             success = None
@@ -391,8 +400,8 @@ async def stream_patrol(model, provider, prompt, messages, tools, session, *, pi
                     result = await quota.reserve_subscription(
                         provider=kind,
                         model_id=name,
-                        request_id=f"patrol:{turn}:{kind}:{name}:{len(pool)}",
-                        allowed_accounts=frozenset(pool),
+                        request_id=f"patrol:{turn}:{kind}:{name}:{len(usable)}",
+                        allowed_accounts=frozenset(usable),
                     )
                     if not result["allowed"]:
                         record(result["reason"])
@@ -402,7 +411,7 @@ async def stream_patrol(model, provider, prompt, messages, tools, session, *, pi
                     ref = result["account_ref"]
                     if (
                         not reservation
-                        or ref not in pool
+                        or ref not in usable
                         or result["group"] != quota.resolve_model_group(kind, name)[0]
                     ):
                         record("account_mismatch")
@@ -439,9 +448,14 @@ async def stream_patrol(model, provider, prompt, messages, tools, session, *, pi
                             success, outcome = event, "consumed"
                             break
                         if etype in {"error", "interrupted"} or event.get("terminal"):
-                            code = _error_code(event)
+                            code = ("quota_exhausted" if kind == "anthropic" and ms._is_model_only_limit(event)
+                                    else _error_code(event))
                             if code == "quota_exhausted" and not event.get("before_send") and kind in {"anthropic", "codex"}:
-                                await _persist_patrol_limit(kind, ref, project, event)
+                                if kind == "anthropic" and ms._is_model_only_limit(event):
+                                    ms._mark_model_limited(ref.removeprefix("anthropic:slot"), name, event)
+                                    model_limited = True
+                                else:
+                                    await _persist_patrol_limit(kind, ref, project, event)
                             stopped = bool(event.get("terminal") or etype == "interrupted")
                             if event.get("before_send") and not activity:
                                 outcome = "cancelled"
@@ -468,6 +482,10 @@ async def stream_patrol(model, provider, prompt, messages, tools, session, *, pi
             if activity or stopped:
                 yield _failure(reasons, stopped=True)
                 return
+            if model_limited:
+                if usable - {ref}:
+                    continue
+                break
             if kind == "codex" and code == "account_unavailable":
                 pool.clear()
                 break
