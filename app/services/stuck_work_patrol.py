@@ -382,17 +382,24 @@ WITH notices AS (
        AND j.instruction ~* ('(^|[^[:alnum:]_])' || $5::text || '([^[:alnum:]_]|$)')
        AND j.created_at >= (SELECT min(created_at) FROM notices)
      ORDER BY j.created_at DESC, j.job_id DESC LIMIT 1
-), approval AS (
-    SELECT a.decision FROM agent_permission_requests a
-      JOIN chat_turn_executions e ON a.source_message_id IN (e.user_message_id, e.assistant_message_id)
-      JOIN notices n ON n.id = e.user_message_id
+), turns AS MATERIALIZED (
+    SELECT e.user_message_id, e.assistant_message_id, e.status, n.created_at
+      FROM chat_turn_executions e JOIN notices n ON n.id = e.user_message_id
+     WHERE e.session_id = $3::uuid
+), approval_candidates AS MATERIALIZED (
+    -- 세션의 메시지와 테넌트로 후보를 확정한 뒤 본문 정규식을 평가한다.
+    SELECT a.decision, a.action_summary, a.approval_scope, a.created_at, a.id
+      FROM agent_permission_requests a
+      JOIN turns t ON a.source_message_id IN (t.user_message_id, t.assistant_message_id)
      WHERE a.tenant_id = $1::uuid
-       AND concat_ws(' ', a.action_summary, a.approval_scope::text)
+), approval AS (
+    SELECT a.decision FROM approval_candidates a
+     WHERE concat_ws(' ', a.action_summary, a.approval_scope::text)
            ~* ('(^|[^[:alnum:]_])' || $5::text || '([^[:alnum:]_]|$)')
      ORDER BY a.created_at DESC, a.id DESC LIMIT 1
 ), turn_state AS (
-    SELECT e.status FROM chat_turn_executions e JOIN notices n ON n.id = e.user_message_id
-     ORDER BY n.created_at DESC LIMIT 1
+    SELECT t.status FROM turns t
+     ORDER BY t.created_at DESC LIMIT 1
 )
 SELECT (SELECT row_to_json(jobs) FROM jobs) AS job,
        (SELECT row_to_json(approval) FROM approval) AS approval,

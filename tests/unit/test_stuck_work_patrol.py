@@ -1197,3 +1197,18 @@ def test_outcome_sql_types_and_history_windows():
     assert "j.chat_session_id = ($3::uuid)::text" in patrol._OUTCOME
     for query in (patrol._HISTORY, patrol._OUTCOME):
         assert re.search(r"m\.created_at\s*>=\s*\$\d::timestamptz\s*-\s*interval '2 days'", query)
+
+
+def test_outcome_materializes_session_turns_and_scoped_approval_candidates():
+    sql = patrol._OUTCOME
+    assert len(re.findall(r"\bchat_turn_executions\b", sql, re.I)) == 1
+    turns = sql.split("turns AS MATERIALIZED (", 1)[1].split("),", 1)[0]
+    assert "JOIN notices n ON n.id = e.user_message_id" in turns
+    assert "e.session_id = $3::uuid" in turns
+    candidates = sql.split("approval_candidates AS MATERIALIZED (", 1)[1].split("),", 1)[0]
+    assert "a.tenant_id = $1::uuid" in candidates
+    assert "a.source_message_id IN (t.user_message_id, t.assistant_message_id)" in candidates
+    assert "~*" not in candidates
+    approval = sql.split("approval AS (", 1)[1].split("), turn_state AS (", 1)[0]
+    assert "FROM approval_candidates a" in approval and "~*" in approval
+    assert "FROM turns" in sql.split("turn_state AS (", 1)[1]

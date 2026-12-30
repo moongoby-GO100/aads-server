@@ -17,6 +17,20 @@ pytest_plugins = ("tests.unit.test_stuck_work_patrol",)
 pytestmark = [pytest.mark.patrol_real, pytest.mark.asyncio]
 
 
+async def test_outcome_budget_exhausted_holds_previous_item_only(conn, monkeypatch):
+    old = item("todo", item_id=str(UUID(int=123)))
+    new = item("todo", item_id=str(UUID(int=124)))
+    conn.record_history([patrol._message_keys(old)], NOW - timedelta(hours=25))
+    monkeypatch.setattr(patrol, "_OUTCOME_SECONDS", 0)
+    stats = patrol._CycleStats()
+    async with conn.transaction():
+        notices, _ = await patrol._prepare(conn, [old, new], NOW, limit=1, nudge_sessions=set(), stats=stats)
+    assert len(notices) == 1 and new["item_id"] in notices[0].message
+    assert old["item_id"] not in notices[0].message
+    assert patrol._OUTCOME not in conn.sql
+    assert "outcomes" in stats.skipped
+
+
 async def test_busy_nudge_lock_skips_only_todos(conn, delivery, monkeypatch):
     now = datetime.now(UTC)
     conn.locks["todo_nudge"] = False
