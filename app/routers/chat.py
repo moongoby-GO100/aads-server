@@ -1341,7 +1341,7 @@ async def get_chat_auto_approve_delegations(
 
     require_human_owner(context["user"])
     async with get_pool().acquire() as conn:
-        return await list_delegations(conn, _tenant_id(context))
+        return await list_delegations(conn, _tenant_id(context), _user_id(context))
 
 
 @router.post("/chat/auto-approve-delegations", tags=["chat-session"])

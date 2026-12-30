@@ -53,6 +53,7 @@ class DelegationDB:
         self.db.row_factory = sqlite3.Row
         self.db.create_function("now", 0, lambda: self.clock_now)
         self.db.create_function("clock_timestamp", 0, lambda: self.clock_now)
+        self.db.create_function("statement_timestamp", 0, lambda: self.clock_now)
         self.db.create_function("gen_random_uuid", 0, lambda: str(uuid4()))
         self.db.create_function("hashtextextended", 2, lambda text, seed: hash((str(text), int(seed))))
         self.db.create_function("pg_advisory_xact_lock", 1, lambda _key: None)
@@ -70,7 +71,8 @@ class DelegationDB:
             CREATE TABLE agent_permission_requests (
                 id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, requested_by TEXT NOT NULL DEFAULT '',
                 action_type TEXT NOT NULL, gate_source TEXT NOT NULL DEFAULT 'general',
-                decision TEXT NOT NULL, decided_by TEXT, expires_at REAL NOT NULL, approval_scope TEXT NOT NULL DEFAULT '{}'
+                decision TEXT NOT NULL, decided_by TEXT, expires_at REAL NOT NULL, approval_scope TEXT NOT NULL DEFAULT '{}',
+                max_executions INT NOT NULL DEFAULT 1
             );
             CREATE TABLE approval_delegation_ledgers (
                 tenant_id TEXT PRIMARY KEY, paused INT NOT NULL DEFAULT 0, version_no INT NOT NULL DEFAULT 0,
@@ -224,8 +226,11 @@ class DelegationDB:
     ) -> str:
         cid = str(uuid4())
         self.db.execute(
-            "INSERT INTO agent_permission_requests VALUES (?,?,'',?,?,?,?,?,?)",
-            (cid, tenant, action_type, gate_source, decision, decided_by, self.clock_now + expires_delta, json.dumps(scope or {"scope": "single", "project": "AADS"})),
+            """INSERT INTO agent_permission_requests
+               (id, tenant_id, action_type, gate_source, decision, decided_by, expires_at, approval_scope)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (cid, tenant, action_type, gate_source, decision, decided_by, self.clock_now + expires_delta,
+             json.dumps(scope if scope is not None else {"scope": "single", "project": "AADS", "used": 0})),
         )
         return cid
 
@@ -329,7 +334,7 @@ def test_auth_ledger_lifecycle_grant_revoke_pause_resume_and_version_fencing(mon
     c = build_delegation_client(monkeypatch, db, HUMAN)
     init = c.get()
     assert init.status_code == 200 and init.json() == {
-        "paused": False, "version": "0", "items": [], "connected_actions": [],
+        "paused": False, "version": "0", "items": [], "connected_actions": [], "approved_secret_changes": [],
     }
 
     # Stale expected_version rejected with 409 before any row exists.
@@ -372,7 +377,7 @@ def test_auth_ledger_lifecycle_grant_revoke_pause_resume_and_version_fencing(mon
 
     r_revoke = c.post({"expected_version": "3", "action": "revoke", "id": item["id"]})
     assert r_revoke.status_code == 200 and r_revoke.json() == {
-        "paused": False, "version": "4", "items": [], "connected_actions": [],
+        "paused": False, "version": "4", "items": [], "connected_actions": [], "approved_secret_changes": [],
     }
 
     # Double revoke -> 409; unknown id -> 404.
@@ -383,12 +388,177 @@ def test_auth_ledger_lifecycle_grant_revoke_pause_resume_and_version_fencing(mon
     assert [a["event_kind"] for a in audits] == ["grant_created", "ledger_paused", "ledger_resumed", "grant_revoked"]
 
 
+def test_secret_candidates_are_private_bounded_and_shared_by_get_and_post(monkeypatch):
+    db = DelegationDB()
+    client = build_delegation_client(monkeypatch, db, HUMAN)
+    single = {"scope": "single", "project": "AADS", "used": 0}
+    first = db.secret_card(scope={
+        **single, "service": "aads-server", "reason": "private-reason", "secret": "private-value",
+        "login_url": "https://private.invalid/", "requested_by": "private-person",
+    })
+    second = db.secret_card(scope={
+        **single, "project": "KIS", "target": "", "mission_key": "", "file_fp": "",
+    }, expires_delta=1800)
+    db.secret_card(tenant=OTHER_TENANT)
+    db.secret_card(decided_by=str(uuid4()))
+    db.secret_card(decided_by="admin")
+    db.secret_card(decided_by="policy:automatic")
+    db.secret_card(decision="rejected")
+    db.secret_card(decision="cancelled")
+    db.secret_card(expires_delta=0)
+    db.secret_card(action_type="read_file", gate_source="general")
+    db.secret_card(action_type="rotate_secret", gate_source="general")
+    db.secret_card(action_type="read_file", gate_source="credentials")
+    db.secret_card(action_type="vault_credential_input", scope={
+        "scope": "single_call", "credential_request_id": str(uuid4()), "used": 1,
+    })
+    for invalid in (
+        {"project": "UNKNOWN"}, {"project": "*"}, {"project": "TERM"}, {"project": None},
+        {"scope": "session"}, {"scope": "project"}, {"used": 1}, {"used": False}, {"used": "0"},
+        {"service": None}, {"service": "ALL"}, {"service": "https://private.invalid/"},
+        {"service": ["aads-server"]}, {"target": {"kind": "document", "id": "private-doc"}},
+        {"target": {"kind": "service", "id": "other"}, "service": "aads-server"},
+        {"cancelled": True}, {"manual_cancel": True}, {"policy_review": {}}, {"session_id": str(uuid4())},
+        {"target": "fingerprint"}, {"file_fp": "fingerprint"}, {"mission_key": "mission"},
+    ):
+        db.secret_card(scope={**single, **invalid})
+    db.secret_card(scope={"scope": "single", "project": "AADS"})
+    db.db.execute("UPDATE agent_permission_requests SET approval_scope='{' WHERE id=?", (db.secret_card(),))
+    db.db.execute("UPDATE agent_permission_requests SET id='bad-id' WHERE id=?", (db.secret_card(),))
+    db.db.execute("UPDATE agent_permission_requests SET max_executions=2 WHERE id=?", (db.secret_card(),))
+    assert client.get().json()["approved_secret_changes"] == []
+    deleg.register_delegation_executor("rotate_secret", "worker")
+    before = db.db.total_changes
+    queries = []
+    db.db.set_trace_callback(queries.append)
+    expected = [{"id": first, "project": "AADS", "service": "aads-server"}, {"id": second, "project": "KIS"}]
+    response = client.get()
+    assert response.status_code == 200 and response.json()["approved_secret_changes"] == expected
+    assert "private" not in response.text and HUMAN["user_id"] not in response.text
+    assert db.db.total_changes == before and not db.advisory_locks
+    assert len([q for q in queries if "agent_permission_requests" in q]) == 1
+    other = build_delegation_client(monkeypatch, db, {**HUMAN, "user_id": str(uuid4())})
+    assert other.get().json()["approved_secret_changes"] == []
+    assert client.post({"action": "pause", "expected_version": "0"}).json()["approved_secret_changes"] == []
+    assert client.get().json()["approved_secret_changes"] == []
+    assert client.post({"action": "resume", "expected_version": "1"}).json()["approved_secret_changes"] == expected
+    for _ in range(101):
+        db.secret_card(expires_delta=7200)
+    assert len(client.get().json()["approved_secret_changes"]) == 100
+
+
+def test_secret_classifier_is_required_but_insufficient_for_listing_and_grant(monkeypatch):
+    db = DelegationDB()
+    client = build_delegation_client(monkeypatch, db, HUMAN)
+    deleg.register_delegation_executor("rotate_secret", "worker")
+    sid = db.session(db.workspace())
+    scope = {"scope": "single", "project": "AADS", "used": 0}
+    valid = db.secret_card()
+    rejected = []
+    for action, gate, marker in (
+        ("rotate_secret", "general", {}),
+        ("read_file", "credentials", {}),
+        ("read_file", "general", {"policy_class_reason": "credentials"}),
+        ("read_file", "general", {"policy_manual_kinds": ["credentials"]}),
+        ("read_file", "general", {"secret_change": True}),
+    ):
+        assert deleg._is_secret_change_card({"action_type": action, "gate_source": gate}, marker)
+        rejected.append(db.secret_card(action_type=action, gate_source=gate, scope={**scope, **marker}))
+    rejected.append(db.secret_card(scope={**scope, "manual_cancel": True}))
+    rejected.append(db.secret_card(scope={**scope, "used": 1}))
+    rejected.append(db.secret_card(decided_by=str(uuid4())))
+    rejected.append(db.secret_card())
+    db.db.execute("UPDATE agent_permission_requests SET max_executions=2 WHERE id=?", (rejected[-1],))
+
+    def grant(card_id):
+        return client.post({
+            "expected_version": "0", "action": "grant",
+            "grant": _valid_grant(sid, actions=["rotate_secret"], secret_change_id=card_id),
+        })
+
+    assert client.get().json()["approved_secret_changes"] == [{"id": valid, "project": "AADS"}]
+    for card_id in rejected:
+        assert grant(card_id).status_code == 422
+    monkeypatch.setattr(deleg, "_is_secret_change_card", lambda card, scope: False)
+    assert client.get().json()["approved_secret_changes"] == []
+    assert grant(valid).status_code == 422
+
+
+@pytest.mark.parametrize("action", ["deploy", "rollback"])
+def test_combined_secret_grant_requires_exact_service_at_every_stage(monkeypatch, action):
+    db = DelegationDB()
+    client = build_delegation_client(monkeypatch, db, HUMAN)
+    deleg.register_delegation_executor("rotate_secret", "worker")
+    sid = db.session(db.workspace())
+    scope = {"scope": "single", "project": "AADS", "used": 0}
+    bound = {**scope, "target": {"kind": "service", "id": "aads-server"}}
+    secret = db.secret_card(scope=bound)
+    grant = _valid_grant(sid, actions=[action, "rotate_secret"], service="aads-server", secret_change_id=secret)
+    request = {"action": "grant", "expected_version": "0", "grant": grant}
+    for invalid in ({"service": None}, {"service": "other"}, {"secret_change_id": db.secret_card()}):
+        assert client.post({**request, "grant": {**grant, **invalid}}).status_code == 422
+    response = client.post(request)
+    assert response.status_code == 200
+    assert {"id": secret, "project": "AADS", "service": "aads-server"} in response.json()["approved_secret_changes"]
+    args = {
+        "tenant_id": TENANT, "idempotency_key": "k", "project": "AADS", "session_id": sid,
+        "action": "rotate_secret", "executor": "worker", "service": "aads-server", "secret_change_id": secret,
+    }
+    for service in (None, "other"):
+        assert run(deleg.reserve_delegation(db, **{**args, "service": service}))["code"] == "service_out_of_scope"
+    db.db.execute("UPDATE agent_permission_requests SET approval_scope=? WHERE id=?", (json.dumps(scope), secret))
+    assert run(deleg.reserve_delegation(db, **args))["code"] == "secret_change_unapproved"
+    db.db.execute("UPDATE agent_permission_requests SET approval_scope=? WHERE id=?", (json.dumps(bound), secret))
+    assert run(deleg.reserve_delegation(db, **args))["status"] == "reserved"
+    assert client.post({**request, "expected_version": "1"}).status_code == 422
+    db.db.execute("UPDATE agent_permission_requests SET approval_scope=? WHERE id=?", (json.dumps(scope), secret))
+    assert run(_retry_or_consume(db, args, False))["code"] == "secret_change_unapproved"
+    run(_assert_released(db, args, "secret_change_unapproved"))
+
+
+def test_secret_candidate_is_rechecked_on_grant_reserve_and_consume(monkeypatch):
+    db = DelegationDB()
+    client = build_delegation_client(monkeypatch, db, HUMAN)
+    deleg.register_delegation_executor("rotate_secret", "worker")
+    sid = db.session(db.workspace())
+    scope = {"scope": "single", "project": "AADS", "used": 0, "service": "aads-server"}
+    secret = db.secret_card(scope=scope)
+    candidate = {"id": secret, "project": "AADS", "service": "aads-server"}
+    assert client.get().json()["approved_secret_changes"] == [candidate]
+    grant = _valid_grant(sid, actions=["rotate_secret"], secret_change_id=secret, service="aads-server")
+    request = {"action": "grant", "expected_version": "0", "grant": grant}
+    for wrong in (None, "other"):
+        assert client.post({**request, "grant": {**grant, "service": wrong}}).status_code == 422
+    assert client.post({**request, "grant": {**grant, "session_ids": [
+        db.session(db.workspace(project_key="CEO")),
+    ]}}).status_code == 422
+    db.db.execute("UPDATE agent_permission_requests SET decision='rejected' WHERE id=?", (secret,))
+    assert client.post(request).status_code == 422
+    db.db.execute("UPDATE agent_permission_requests SET decision='approved' WHERE id=?", (secret,))
+    assert client.post(request).json()["approved_secret_changes"] == [candidate]
+    args = {
+        "tenant_id": TENANT, "idempotency_key": "k", "project": "AADS", "session_id": sid,
+        "action": "rotate_secret", "executor": "worker", "service": "aads-server", "secret_change_id": secret,
+    }
+    changed = json.dumps({**scope, "service": "other"})
+    db.db.execute("UPDATE agent_permission_requests SET approval_scope=? WHERE id=?", (changed, secret))
+    assert run(deleg.reserve_delegation(db, **args))["code"] == "secret_change_unapproved"
+    db.db.execute("UPDATE agent_permission_requests SET approval_scope=? WHERE id=?", (json.dumps(scope), secret))
+    assert run(deleg.reserve_delegation(db, **args))["status"] == "reserved"
+    assert client.get().json()["approved_secret_changes"] == []
+    db.db.execute("UPDATE agent_permission_requests SET approval_scope=? WHERE id=?", (changed, secret))
+    assert run(_retry_or_consume(db, args, False))["code"] == "secret_change_unapproved"
+    assert client.get().json()["approved_secret_changes"] == [{**candidate, "service": "other"}]
+    run(_assert_released(db, args, "secret_change_unapproved"))
+
+
 def test_strict_grant_validation_self_escalation_ban_and_secret_change_preapproval(monkeypatch):
     db = DelegationDB()
     ws_aads = db.workspace(project_key="AADS")
     ws_kis = db.workspace(project_key="KIS")
     ws_term = db.workspace(project_key="TERM")
     s_aads = db.session(ws_aads)
+    s_ceo = db.session(db.workspace(project_key="CEO"))
     s_kis = db.session(ws_kis)
     s_term = db.session(ws_term)
     s_other = db.session(db.workspace(tenant=OTHER_TENANT, project_key="AADS"), tenant=OTHER_TENANT)
@@ -406,6 +576,7 @@ def test_strict_grant_validation_self_escalation_ban_and_secret_change_preapprov
         _valid_grant(s_aads, session_ids=[]),
         _valid_grant(s_aads, session_ids=[s_aads, s_aads]),
         _valid_grant(s_aads, session_ids=[s_kis]),
+        _valid_grant(s_ceo, project="AADS"),
         _valid_grant(s_aads, session_ids=[s_other]),
         _valid_grant(s_aads, goal_id=g_kis),
         _valid_grant(s_aads, goal_id=g_cancelled),
@@ -455,7 +626,7 @@ def test_strict_grant_validation_self_escalation_ban_and_secret_change_preapprov
         res = c.post({"expected_version": "0", "action": "grant", "grant": _valid_grant(s_aads, actions=["rotate_secret"], secret_change_id=rejected_secret_id)})
         assert res.status_code == 422
 
-    c_approved = db.secret_card(action_type="rotate_secret", decided_by="ceo-human", scope={"scope": "single", "project": "AADS"})
+    c_approved = db.secret_card(action_type="rotate_secret", decided_by="ceo-human")
     ok = c.post({"expected_version": "0", "action": "grant", "grant": _valid_grant(s_aads, actions=["rotate_secret"], secret_change_id=c_approved, max_count=1)})
     assert ok.status_code == 200 and ok.json()["items"][0]["secret_change_id"] == c_approved
 
@@ -465,7 +636,9 @@ def test_executor_revalidation_general_policy_isolation_idempotency_exhaustion_a
     ws = db.workspace(project_key="AADS")
     s1, s2 = db.session(ws), db.session(ws)
     g1, g2 = db.goal(project="AADS"), db.goal(project="AADS")
-    sec_ok = db.secret_card(action_type="credentials", decided_by="ceo-human", scope={"scope": "single", "project": "AADS"})
+    sec_ok = db.secret_card(action_type="credentials", decided_by="ceo-human", scope={
+        "scope": "single", "project": "AADS", "used": 0, "service": "aads-server",
+    })
     c = build_delegation_client(monkeypatch, db, HUMAN)
 
     # Even with an active unlimited general session auto-approve policy, sensitive execution MUST be denied without delegation!
@@ -577,7 +750,7 @@ def test_executor_revalidation_general_policy_isolation_idempotency_exhaustion_a
     db.db.execute("UPDATE agent_permission_requests SET expires_at = ? WHERE id = ?", (db.clock_now - 1, sec_ok))
     sec_revoked = run(deleg.reserve_delegation(
         db, tenant_id=TENANT, idempotency_key="idem-sec", project="AADS", session_id=s1,
-        action="rotate_secret", executor="secret_rotator", goal_id=g1, secret_change_id=sec_ok,
+        action="rotate_secret", executor="secret_rotator", goal_id=g1, secret_change_id=sec_ok, service="aads-server",
     ))
     assert sec_revoked["ok"] is False and sec_revoked["code"] == "secret_change_unapproved"
 
@@ -640,7 +813,8 @@ async def _single_reference(conn, tenant, session, secret, *, version=0, expires
     )
 
 
-def test_single_reference_blocks_other_keys_and_grants_without_changing_card():
+@pytest.mark.parametrize("end_grant", ["revoke", "expire"])
+def test_single_reference_blocks_other_keys_and_grants_without_changing_card(end_grant):
     db = DelegationDB()
     ws = db.workspace()
     secret = db.secret_card(action_type="rotate_secret", scope={"scope": "single", "project": "AADS", "used": 0})
@@ -650,6 +824,7 @@ def test_single_reference_blocks_other_keys_and_grants_without_changing_card():
     first = run(deleg.reserve_delegation(db, **args))
     assert first["status"] == "reserved" and not first["idempotent_replay"]
     for status in ("reserved", "consumed"):
+        assert run(deleg.list_delegations(db, TENANT, HUMAN["user_id"]))["approved_secret_changes"] == []
         replay = run(_retry_or_consume(db, args, True))
         assert replay["status"] == status and replay["idempotent_replay"]
         assert replay["reservation_id"] == first["reservation_id"]
@@ -672,8 +847,21 @@ def test_single_reference_blocks_other_keys_and_grants_without_changing_card():
     audit = db.audit_rows()
     assert [r["event_kind"] for r in audit].count("reservation_consumed") == 1
     assert [r["reason_code"] for r in audit].count("single_reference_reuse") == 4
-    revoke = deleg.DelegationMutationIn(expected_version="2", action="revoke", id=first["grant_id"])
-    run(deleg.mutate_delegations(db, TENANT, HUMAN["user_id"], revoke))
+    if end_grant == "revoke":
+        revoke = deleg.DelegationMutationIn(expected_version="2", action="revoke", id=first["grant_id"])
+        state = run(deleg.mutate_delegations(db, TENANT, HUMAN["user_id"], revoke))
+    else:
+        db.db.execute("UPDATE approval_delegation_grants SET expires_at=? WHERE id=?",
+                      (db.clock_now, first["grant_id"]))
+        state = run(deleg.list_delegations(db, TENANT, HUMAN["user_id"]))
+    assert state["approved_secret_changes"] == []
+    stale = deleg.DelegationMutationIn(
+        expected_version=state["version"], action="grant",
+        grant=_valid_grant(other["session_id"], actions=["rotate_secret"], secret_change_id=secret),
+    )
+    with pytest.raises(HTTPException) as denied:
+        run(deleg.mutate_delegations(db, TENANT, HUMAN["user_id"], stale))
+    assert denied.value.status_code == 422
     assert run(deleg.reserve_delegation(db, **{**other, "idempotency_key": "new"}))["code"] == "single_reference_reuse"
     assert run(_retry_or_consume(db, args, False))["idempotent_replay"]
 
@@ -698,6 +886,10 @@ def test_single_reference_refund_and_revalidation(change, reason):
         for replay in (False, True):
             result = run(deleg.release_delegation(db, tenant_id=TENANT, idempotency_key="k", executor="worker"))
             assert result["status"] == "released" and result["idempotent_replay"] == replay
+        # Releasing a reservation refunds the slot. The card itself is still approved.
+        assert run(deleg.list_delegations(db, TENANT, HUMAN["user_id"]))["approved_secret_changes"] == [
+            {"id": secret, "project": "AADS"},
+        ]
     elif change == "revoke":
         revoke = deleg.DelegationMutationIn(expected_version="2", action="revoke", id=first["grant_id"])
         run(deleg.mutate_delegations(db, TENANT, HUMAN["user_id"], revoke))
@@ -880,18 +1072,22 @@ async def _pg_single_reference(c1, c2):
         await c1.execute("INSERT INTO chat_sessions VALUES ($1, $2, $3, 'S2')", other_session, tenant, ws)
         await c1.execute(
             """INSERT INTO agent_permission_requests
+               (id, tenant_id, action_type, gate_source, decision, decided_by, expires_at, approval_scope)
                VALUES ($1, $2, 'rotate_secret', 'secret_change', 'approved', $3,
                        clock_timestamp() + interval '1 hour', '{"scope":"single","project":"AADS","used":0}')""",
             secret, tenant, HUMAN["user_id"],
         )
         expires = datetime.now(UTC) + timedelta(hours=1)
         args = await _single_reference(c1, tenant, session, secret, expires_at=expires)
+        state = await deleg.list_delegations(c1, tenant, HUMAN["user_id"])
+        assert state["approved_secret_changes"] == [{"id": str(secret), "project": "AADS"}]
         other = await _single_reference(c1, tenant, other_session, secret, version=1, expires_at=expires)
         other["idempotency_key"] = "other"
         card = await c1.fetchrow("SELECT * FROM agent_permission_requests WHERE id=$1", secret)
         async with c1.transaction():
             first = await deleg.reserve_delegation(c1, **args)
             assert first["status"] == "reserved"
+            assert (await deleg.list_delegations(c1, tenant, HUMAN["user_id"]))["approved_secret_changes"] == []
             if change == "consume":
                 pending = asyncio.create_task(deleg.reserve_delegation(c2, **other))
                 await _pg_wait_for_blocker(c1, c2, pending)
@@ -1033,7 +1229,8 @@ def test_isolated_pg_migration_idempotency_concurrency_and_check_constraints(mon
                 CREATE TABLE agent_permission_requests (
                     id uuid PRIMARY KEY, tenant_id uuid NOT NULL, action_type text NOT NULL,
                     gate_source text NOT NULL, decision text NOT NULL, decided_by text,
-                    expires_at timestamptz NOT NULL, approval_scope jsonb NOT NULL DEFAULT '{}'::jsonb
+                    expires_at timestamptz NOT NULL, approval_scope jsonb NOT NULL DEFAULT '{}'::jsonb,
+                    max_executions int NOT NULL DEFAULT 1
                 );
                 """
             )

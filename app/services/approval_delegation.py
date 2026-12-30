@@ -287,8 +287,8 @@ class DelegationGrantIn(BaseModel):
         needs_service = bool(action_set & {"deploy", "rollback"})
         if needs_service and self.service is None:
             raise ValueError("service is required when deploy or rollback is delegated")
-        if not needs_service and self.service is not None:
-            raise ValueError("service is only valid when deploy or rollback is delegated")
+        if not needs_service and self.service is not None and "rotate_secret" not in action_set:
+            raise ValueError("service is only valid for deploy, rollback, or a service-bound secret change")
 
         needs_secret_change = "rotate_secret" in action_set
         if needs_secret_change and self.secret_change_id is None:
@@ -385,7 +385,7 @@ def _parse_scope_dict(raw: Any) -> dict[str, Any]:
         try:
             parsed = json.loads(raw)
             return parsed if isinstance(parsed, dict) else {}
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             return {}
     return {}
 
@@ -403,11 +403,76 @@ def _is_secret_change_card(card: dict[str, Any], scope: dict[str, Any]) -> bool:
     return scope.get("secret_change") is True
 
 
+def _approved_secret_change(
+    card: dict[str, Any], tenant_id: Any, owner: str, now: datetime,
+) -> dict[str, str] | None:
+    """Project a single human decision onto the only fields safe to return to the UI."""
+    scope = _parse_scope_dict(card["approval_scope"])
+    if (
+        not _is_secret_change_card(card, scope)
+        or card["decision"] != "approved" or card["max_executions"] != 1
+        or card["action_type"] not in _SECRET_CHANGE_ACTIONS
+        or card["gate_source"] not in _SECRET_CHANGE_GATES
+    ):
+        return None
+    decided_by = card["decided_by"]
+    if (
+        not decided_by or decided_by != owner or decided_by != decided_by.strip()
+        or decided_by.lower() in {"admin", "ceo", "unknown"}
+        or ":" in decided_by or decided_by.lower().startswith(_NON_HUMAN_DECIDER_PREFIXES)
+        or decided_by.lower().endswith("@aads.internal") or decided_by == str(tenant_id)
+    ):
+        return None
+    expires_at = _to_utc_datetime(card["expires_at"])
+    if expires_at is None or expires_at <= now:
+        return None
+    raw_project = scope.get("project")
+    project = _normalize_project_key(raw_project)
+    if (
+        scope.get("scope") != "single" or project not in _KNOWN_PROJECTS
+        or not _PROJECT_RE.fullmatch(raw_project.upper()) or raw_project != raw_project.strip()
+        or type(scope.get("used")) is not int or scope["used"] != 0
+        or scope.get("mission_key", "") != "" or scope.get("file_fp", "") != ""
+        or any(key in scope for key in (
+            "session_id", "goal_id", "policy_review", "approval_execution",
+            "cancelled", "canceled", "cancelled_at", "canceled_at", "revoked_at", "manual_cancel",
+            "approval_receipt", "credential_request_id", "target_credential_id", "target_id",
+        ))
+    ):
+        return None
+    # A fingerprint or an unrelated target cannot be interpreted as a service.
+    service = scope.get("service")
+    target = scope.get("target", "")
+    if target != "":
+        if not isinstance(target, dict) or target.keys() != {"kind", "id"} or target["kind"] != "service":
+            return None
+        if "service" in scope and target["id"] != service:
+            return None
+        service = target["id"]
+    if ("service" in scope or target != "") and (
+        not isinstance(service, str) or not _SERVICE_RE.fullmatch(service)
+        or service.lower() in _FORBIDDEN_WILDCARDS
+    ):
+        return None
+    try:
+        card_id = _parse_uuid_str(card["id"], "secret_change_id")
+    except ValueError:
+        return None
+    if card_id != card["id"]:
+        return None
+    result = {"id": card_id, "project": project}
+    if service is not None:
+        result["service"] = service
+    return result
+
+
 async def _verify_approved_secret_change(
     conn: Any, tenant_id: Any, project_key: str, secret_change_id: str, grant_owner: str,
+    service: str | None,
 ) -> bool:
     row = await conn.fetchrow(
-        """SELECT id::text AS id, action_type, gate_source, decision, decided_by, expires_at, approval_scope
+        """SELECT id::text AS id, action_type, gate_source, decision, decided_by, expires_at,
+                  max_executions, approval_scope
              FROM agent_permission_requests
             WHERE id = $1::uuid AND tenant_id = $2::uuid
             FOR SHARE""",
@@ -416,34 +481,37 @@ async def _verify_approved_secret_change(
     )
     if not row:
         return False
-    card = dict(row)
-    if str(card.get("decision") or "") != "approved":
-        return False
-    expires_at = _to_utc_datetime(card.get("expires_at"))
     # Read the clock after the card lock, which may have waited for a concurrent decision.
     now = _to_utc_datetime(await conn.fetchval("SELECT clock_timestamp()"))
-    if expires_at is None or now is None or expires_at <= now:
+    if now is None:
         return False
-    decided_by = str(card.get("decided_by") or "").strip()
-    if (
-        not decided_by or ":" in decided_by or decided_by.lower().startswith(_NON_HUMAN_DECIDER_PREFIXES)
-        or decided_by.lower().endswith("@aads.internal") or decided_by == str(tenant_id)
-    ):
-        return False
-    # The human grant owner is authenticated by the router. Other approvers must
-    # have a user identity, never a fallback label or a service principal.
-    if decided_by not in {grant_owner, "admin"}:
-        try:
-            UUID(decided_by)
-        except ValueError:
-            return False
-    scope = _parse_scope_dict(card.get("approval_scope"))
-    if (
-        scope.get("scope") != "single" or _normalize_project_key(scope.get("project")) != project_key
-        or scope.get("used", 0) != 0
-    ):
-        return False
-    return _is_secret_change_card(card, scope)
+    ref = _approved_secret_change(dict(row), tenant_id, grant_owner, now)
+    return ref is not None and ref["project"] == project_key and ref.get("service") == service
+
+
+async def _list_approved_secret_changes(conn: Any, tenant_id: Any, owner: str) -> list[dict[str, str]]:
+    rows = await conn.fetch(
+        """SELECT c.id::text AS id, c.action_type, c.gate_source, c.decision, c.decided_by,
+                  c.expires_at, c.max_executions, c.approval_scope, statement_timestamp() AS server_now
+             FROM agent_permission_requests c
+            WHERE c.tenant_id = $1::uuid AND c.decision = 'approved' AND c.decided_by = $2
+              AND c.expires_at > statement_timestamp() AND c.max_executions = 1
+              AND c.action_type = ANY($3::text[]) AND c.gate_source = ANY($4::text[])
+              AND NOT EXISTS (
+                  SELECT 1 FROM approval_delegation_reservations r
+                   WHERE r.tenant_id = c.tenant_id AND r.secret_change_id = c.id
+                     AND r.status IN ('reserved', 'consumed')
+              )
+            ORDER BY c.expires_at DESC, c.id DESC
+            LIMIT 100""",
+        tenant_id, owner, sorted(_SECRET_CHANGE_ACTIONS), sorted(_SECRET_CHANGE_GATES),
+    )
+    refs = []
+    for row in rows:
+        ref = _approved_secret_change(dict(row), tenant_id, owner, row["server_now"])
+        if ref is not None:
+            refs.append(ref)
+    return refs
 
 
 async def _write_audit(
@@ -494,7 +562,7 @@ async def _write_audit(
     )
 
 
-async def _read_ledger_state(conn: Any, tenant_id: Any) -> dict[str, Any]:
+async def _read_ledger_state(conn: Any, tenant_id: Any, owner: str | None) -> dict[str, Any]:
     ledger = await conn.fetchrow(
         "SELECT paused, version_no FROM approval_delegation_ledgers WHERE tenant_id = $1::uuid",
         tenant_id,
@@ -513,17 +581,22 @@ async def _read_ledger_state(conn: Any, tenant_id: Any) -> dict[str, Any]:
             ORDER BY created_at DESC, id DESC""",
         tenant_id,
     )
+    connected = get_connected_delegation_actions()
+    refs = []
+    if owner and not paused and "rotate_secret" in connected:
+        refs = await _list_approved_secret_changes(conn, tenant_id, owner)
     return {
         "paused": paused,
         "version": version,
-        "connected_actions": get_connected_delegation_actions(),
+        "connected_actions": connected,
+        "approved_secret_changes": refs,
         "items": [_serialize_grant_row(dict(r)) for r in rows],
     }
 
 
-async def list_delegations(conn: Any, tenant_id: Any) -> dict[str, Any]:
+async def list_delegations(conn: Any, tenant_id: Any, user_id: str | None = None) -> dict[str, Any]:
     """Return the tenant's emergency pause flag, DB-pinned version, and active bounded grants."""
-    return await _read_ledger_state(conn, tenant_id)
+    return await _read_ledger_state(conn, tenant_id, user_id)
 
 
 async def _upsert_ledger_version(
@@ -606,7 +679,7 @@ async def mutate_delegations(
                 actor=actor,
                 details={"previous_paused": current_paused, "paused": new_paused},
             )
-            return await _read_ledger_state(conn, tenant_id)
+            return await _read_ledger_state(conn, tenant_id, actor)
 
         if req.action == "revoke":
             assert req.id is not None
@@ -661,7 +734,7 @@ async def mutate_delegations(
                     "released_reservations": int(target_grant["reserved_count"] or 0),
                 },
             )
-            return await _read_ledger_state(conn, tenant_id)
+            return await _read_ledger_state(conn, tenant_id, actor)
 
         assert req.action == "grant" and req.grant is not None
         grant_in = req.grant
@@ -725,8 +798,11 @@ async def mutate_delegations(
                     detail="goal_id must reference an active goal belonging to the grant project",
                 )
 
-        if grant_in.secret_change_id is not None and not await _verify_approved_secret_change(
-            conn, tenant_id, grant_in.project, grant_in.secret_change_id, actor,
+        if grant_in.secret_change_id is not None and (
+            await _reference_claim(conn, tenant_id, grant_in.secret_change_id)
+            or not await _verify_approved_secret_change(
+                conn, tenant_id, grant_in.project, grant_in.secret_change_id, actor, grant_in.service,
+            )
         ):
             raise HTTPException(
                 status_code=422,
@@ -788,7 +864,7 @@ async def mutate_delegations(
                 "max_count": grant_in.max_count,
             },
         )
-        return await _read_ledger_state(conn, tenant_id)
+        return await _read_ledger_state(conn, tenant_id, actor)
 
 
 def _denied(code: str, **extra: Any) -> dict[str, Any]:
@@ -934,7 +1010,9 @@ def _grant_mismatch_reason(
         return "goal_out_of_scope"
 
     grant_service = str(grant["service"]) if grant.get("service") is not None else None
-    if params["action"] in {"deploy", "rollback"} and (grant_service is None or params["service"] != grant_service):
+    if params["action"] in {"deploy", "rollback", "rotate_secret"} and params["service"] != grant_service:
+        return "service_out_of_scope"
+    if params["action"] in {"deploy", "rollback"} and grant_service is None:
         return "service_out_of_scope"
     if grant_service is not None and params["service"] not in (None, grant_service):
         return "service_out_of_scope"
@@ -1010,7 +1088,7 @@ async def _verify_action_binding(
     conn: Any, tenant_id: Any, params: dict[str, Any], grant: dict[str, Any],
 ) -> str | None:
     if params["secret_change_id"] is not None and not await _verify_approved_secret_change(
-        conn, tenant_id, params["project"], params["secret_change_id"], grant["created_by"],
+        conn, tenant_id, params["project"], params["secret_change_id"], grant["created_by"], params["service"],
     ):
         return "secret_change_unapproved"
     if _CONNECTED_EXECUTORS.get(params["action"]) != params["executor"]:
@@ -1108,7 +1186,9 @@ async def _check_new_reference(
         return None
     if claim["status"] == "consumed":
         return "single_reference_reuse"
-    if not await _verify_approved_secret_change(conn, tenant_id, claim["project_key"], reference, claim["grant_owner"]):
+    if not await _verify_approved_secret_change(
+        conn, tenant_id, claim["project_key"], reference, claim["grant_owner"], claim["service"],
+    ):
         await _abort_reservation(
             conn, tenant_id, dict(claim), ledger, actor, "secret_change_unapproved", "reserve_aborted",
         )
