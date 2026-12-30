@@ -457,6 +457,7 @@ async def test_on_fill_swallows_errors_and_records_slot(monkeypatch):
 
 async def test_browser_tools_do_not_echo_value_and_trigger_submit_hook(monkeypatch, db, vault):
     from app.api import ceo_chat_tools as tools
+    from app.services import browser_observation_safety as safety
 
     page = _Page(attrs={
         "#u": {"type": "email", "name": "email"},
@@ -466,7 +467,18 @@ async def test_browser_tools_do_not_echo_value_and_trigger_submit_hook(monkeypat
     async def _fill(selector, value, timeout=None):
         return None
 
+    clicks = []
+    submits = []
+    real_on_submit = als.on_submit
+
+    async def _on_submit(*args, **kwargs):
+        submits.append((args, kwargs))
+        return await real_on_submit(*args, **kwargs)
+
+    monkeypatch.setattr(als, "on_submit", _on_submit)
+
     async def _click(selector, timeout=None):
+        clicks.append(selector)
         page.url = f"{ORIGIN}/dashboard"
 
     page.fill = _fill
@@ -490,6 +502,9 @@ async def test_browser_tools_do_not_echo_value_and_trigger_submit_hook(monkeypat
             return _Item()
 
     async def _evaluate(_script, *_a):
+        if _script == safety._ACCOUNT_STATE_JS:
+            assert _a == (USER,)
+            return {"login": True, "mismatch": False, "account": True, "authenticated": False}
         return {"href": page.url, "textLen": 1, "textHash": 1, "stateHash": 1, "dialogs": 0}
 
     page.locator = lambda _selector: _Locator()
@@ -506,26 +521,59 @@ async def test_browser_tools_do_not_echo_value_and_trigger_submit_hook(monkeypat
 
     r1 = await tools.tool_browser_fill("#u", USER, tenant_id=TENANT, browser_work_key=SESSION)
     r2 = await tools.tool_browser_fill("#p", SECRET, tenant_id=TENANT, browser_work_key=SESSION)
+    assert "[ERROR]" not in r1 and "[ERROR]" not in r2
     _assert_no_secret(r1)
     _assert_no_secret(r2)
+    assert als.has_pending_slot(TENANT, SESSION, ORIGIN)
     r3 = await tools.tool_browser_click("#submit", tenant_id=TENANT, browser_work_key=SESSION)
-    assert "승인 카드" in r3
+    assert r3 == "[ERROR] vault_account_state_unverified"
     _assert_no_secret(r3)
+    assert clicks == [] and submits == [] and db.pending == {}
+
+    # Synthetic test binding exercises the real guard; it is not account creation.
+    safety.remember_credential(page, {"username": USER, "password": SECRET, "work_key": SESSION},
+                               SESSION, tenant_id=TENANT, session_id=SESSION, lane="server")
+    r4 = await tools.tool_browser_click("#submit", tenant_id=TENANT, browser_work_key=SESSION)
+    assert "승인 카드" in r4
+    _assert_no_secret(r4)
+    assert clicks == ["#submit"] and len(submits) == 1
     assert len([c for c in db.calls if "INSERT INTO agent_permission_requests" in c[0]]) == 1
+    assert len(db.pending) == 1
+    _assert_no_secret(db.pending)
 
 
 async def test_non_submit_key_does_not_trigger(monkeypatch, db, vault):
     from app.api import ceo_chat_tools as tools
+    from app.services import browser_observation_safety as safety
 
     page = _Page(attrs={"#p": {"type": "password"}, "#u": {"type": "email"}})
+    keys = []
+    submits = []
+    real_on_submit = als.on_submit
+
+    async def _on_submit(*args, **kwargs):
+        submits.append((args, kwargs))
+        return await real_on_submit(*args, **kwargs)
+
+    monkeypatch.setattr(als, "on_submit", _on_submit)
 
     async def _noop(*a, **kw):
         return None
 
+    async def _press(key):
+        keys.append(key)
+        if key == "Enter":
+            page.url = f"{ORIGIN}/dashboard"
+
+    async def _evaluate(script, *args):
+        assert script == safety._ACCOUNT_STATE_JS and args == (USER,)
+        return {"login": True, "mismatch": False, "account": True, "authenticated": False}
+
     page.fill = _noop
+    page.evaluate = _evaluate
 
     class _Kb:
-        press = staticmethod(_noop)
+        press = staticmethod(_press)
 
     page.keyboard = _Kb()
 
@@ -537,13 +585,31 @@ async def test_non_submit_key_does_not_trigger(monkeypatch, db, vault):
 
     monkeypatch.setattr(tools, "_acquire_pw_context", acquire)
     _login_result(monkeypatch, True)
-    await tools.tool_browser_fill("#u", USER, tenant_id=TENANT, browser_work_key=SESSION)
-    await tools.tool_browser_fill("#p", SECRET, tenant_id=TENANT, browser_work_key=SESSION)
+    r1 = await tools.tool_browser_fill("#u", USER, tenant_id=TENANT, browser_work_key=SESSION)
+    r2 = await tools.tool_browser_fill("#p", SECRET, tenant_id=TENANT, browser_work_key=SESSION)
+    assert "[ERROR]" not in r1 and "[ERROR]" not in r2
+    _assert_no_secret(r1)
+    _assert_no_secret(r2)
+    assert als.has_pending_slot(TENANT, SESSION, ORIGIN)
     out = await tools.tool_browser_press_key("Tab", tenant_id=TENANT, browser_work_key=SESSION)
-    assert "승인 카드" not in out and db.calls == []
+    assert "[ERROR]" not in out and "승인 카드" not in out
+    _assert_no_secret(out)
+    assert keys == ["Tab"] and submits == [] and db.pending == {}
+    out = await tools.tool_browser_press_key("Enter", tenant_id=TENANT, browser_work_key=SESSION)
+    assert out == "[ERROR] vault_account_state_unverified"
+    _assert_no_secret(out)
+    assert keys == ["Tab"] and submits == [] and db.pending == {}
+
+    # Synthetic test binding exercises the real guard; it is not account creation.
+    safety.remember_credential(page, {"username": USER, "password": SECRET, "work_key": SESSION},
+                               SESSION, tenant_id=TENANT, session_id=SESSION, lane="server")
     out = await tools.tool_browser_press_key("Enter", tenant_id=TENANT, browser_work_key=SESSION)
     assert "승인 카드" in out
     _assert_no_secret(out)
+    assert keys == ["Tab", "Enter"] and len(submits) == 1
+    assert len([c for c in db.calls if "INSERT INTO agent_permission_requests" in c[0]]) == 1
+    assert len(db.pending) == 1
+    _assert_no_secret(db.pending)
 
 
 def test_mask_username():
