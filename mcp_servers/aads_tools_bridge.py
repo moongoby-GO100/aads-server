@@ -18,6 +18,7 @@ import logging
 import os
 import sys
 from pathlib import Path
+from uuid import UUID
 
 import anyio
 from mcp.server import Server
@@ -155,6 +156,7 @@ _DB_TOOLS = {
 }
 _RELAY_EXECUTION_ID = str(os.environ.get("AADS_EXECUTION_ID", "") or "").strip()
 _TURN_LEASE_TOOLS = frozenset({"work_item_change_set_execute"})
+_MANAGED_CARD_TOOLS = frozenset({"managed_cards_list", "managed_card_decide"})
 _MCP_DB_TOOL_DEADLINE_SECONDS = float(os.getenv("AADS_MCP_DB_TOOL_DEADLINE_SECONDS", "28"))
 
 
@@ -308,11 +310,24 @@ async def _call_tool_unguarded(name: str, params: dict) -> str:
     # 1순위: ToolExecutor (dispatch 이름으로 실행)
     token = None
     relay_token = None
+    tenant_token = None
     try:
-        from app.services.tool_executor import ToolExecutor, current_chat_session_id, current_relay_execution_id
+        from app.services.tool_executor import ToolExecutor, current_chat_session_id, current_relay_execution_id, current_tenant_id
 
         if session_id:
             token = current_chat_session_id.set(session_id)
+        if dispatch_name in _MANAGED_CARD_TOOLS:
+            # Ignore inherited and caller-supplied tenant context at this boundary.
+            tenant_token = current_tenant_id.set("")
+            try:
+                UUID(session_id)
+                from app.services.tenant_usage_limits import resolve_tenant_id_for_session
+
+                tenant_id = await resolve_tenant_id_for_session(session_id)
+                if tenant_id:
+                    current_tenant_id.set(tenant_id)
+            except Exception:
+                logger.warning("managed card tenant lookup failed: %s", dispatch_name)
         if dispatch_name in _TURN_LEASE_TOOLS:
             relay_token = current_relay_execution_id.set(_RELAY_EXECUTION_ID)
         executor = ToolExecutor()
@@ -327,6 +342,8 @@ async def _call_tool_unguarded(name: str, params: dict) -> str:
     except Exception as e1:
         logger.debug(f"ToolExecutor error for {dispatch_name} (mcp: {name}): {e1}")
     finally:
+        if tenant_token is not None:
+            current_tenant_id.reset(tenant_token)
         if relay_token is not None:
             current_relay_execution_id.reset(relay_token)
         if token is not None:
@@ -334,6 +351,9 @@ async def _call_tool_unguarded(name: str, params: dict) -> str:
                 current_chat_session_id.reset(token)
             except Exception:
                 pass
+
+    if dispatch_name in _MANAGED_CARD_TOOLS:
+        return json.dumps({"error": "managed_card_executor_unavailable", "blocked": True})
 
     if dispatch_name in _TURN_LEASE_TOOLS:
         logger.warning("lease-protected tool executor unavailable: %s", dispatch_name)
