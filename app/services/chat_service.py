@@ -438,6 +438,9 @@ async def _claim_execution_lease(
                 )
                 AND newer_user.content NOT LIKE '[시스템]%%'
                 AND newer_user.content NOT LIKE '[추가 지시%%'
+                AND NOT (COALESCE(newer_user.intent, '') = 'interrupt_applied'
+                         AND newer_user.execution_id = chat_turn_executions.id
+                         AND newer_user.content LIKE '[다른 세션의 긴급 지시 · %')
           )
           AND ($6::boolean OR COALESCE(owner_epoch, 0) < $7::int)
           -- 나이 상한. epoch 상한만으로는 **느린 루프**를 못 잡는다 —
@@ -6006,6 +6009,8 @@ async def _execution_has_newer_user_message(conn, session_id: str, execution_id:
               )
               AND content NOT LIKE '[시스템]%%'
               AND content NOT LIKE '[추가 지시%%'
+              AND NOT (COALESCE(intent, '') = 'interrupt_applied' AND execution_id = te.id
+                       AND content LIKE '[다른 세션의 긴급 지시 · %')
             ORDER BY created_at DESC
             LIMIT 1
         ) latest_user ON TRUE
@@ -17204,7 +17209,9 @@ async def send_message_stream(
 
         # ── LLM 스트림 호출 + 즉시 재시도 (에러 유형별 백오프) ──
         from app.core.interrupt_queue import has_interrupt as _has_interrupt
+        from app.services import session_relay as _session_relay
 
+        _urgent_relay = None
         for _stream_attempt in range(_stream_attempt_count):
             if _user_pinned and _stream_attempt > 0 and _has_interrupt(session_id):
                 break  # 새 지시는 아래 deferred interrupt 처리로 넘긴다.
@@ -17404,7 +17411,19 @@ async def send_message_stream(
                                 logger.info(f"interrupt_after_tool_result session={session_id[:8]}")
                                 _interrupt_stream_break = True
                                 break
+                            if _urgent_relay is None:
+                                _urgent_relay = await _session_relay.consume_urgent_relay(
+                                    session_id, _execution_id_str, _EXECUTION_OWNER_INSTANCE,
+                                    _current_execution_owner_epoch.get(), resolved_tenant_id,
+                                )
+                            if _urgent_relay:
+                                _interrupt_stream_break = True
+                                await events.aclose()
+                                break
                         except Exception:
+                            if _urgent_relay:
+                                logger.warning("urgent_stream_close_failed session=%s", session_id[:8])
+                                break
                             pass
                     elif etype == "retry_progress":
                         yield f"data: {json.dumps({'type': 'retry_progress', 'attempt': event.get('attempt', 0), 'max_attempts': event.get('max_attempts', 0), 'content': event.get('content', '')})}\n\n"
@@ -17732,9 +17751,12 @@ async def send_message_stream(
 
         # 도구 루프가 없는 긴 텍스트 스트림에서는 model_selector 내부 인터럽트 체크 지점이 없다.
         # 이 경우 최종 저장 전에 남은 CEO 추가 지시의 답변을 현재 버블에 이어 쓴다.
-        for _deferred_interrupt_pass in range(2):
-            _deferred_interrupts = await _collect_queued_interrupts(session_id, limit=INTERRUPT_COLLECT_LIMIT)
-            if not _deferred_interrupts:
+        _screen_instructions = []
+        for _deferred_interrupt_pass in range(2 + int(_urgent_relay is not None)):
+            _deferred_interrupts = []
+            if _deferred_interrupt_pass < 2:
+                _deferred_interrupts = await _collect_queued_interrupts(session_id, limit=INTERRUPT_COLLECT_LIMIT)
+            if not _deferred_interrupts and not _urgent_relay:
                 break
 
             _interrupt_text = "\n".join(
@@ -17742,34 +17764,40 @@ async def send_message_stream(
                 for item in _deferred_interrupts
                 if str(item.get("content") or "").strip()
             ).strip()
-            if not _interrupt_text:
+            if _deferred_interrupts and not _interrupt_text:
                 continue
             _intr_env_lines = interrupt_env_lines(_deferred_interrupts)
             if _intr_env_lines:
                 _interrupt_text = f"{_interrupt_text}\n{_intr_env_lines}"
 
-            _attachment_note, _interrupt_image_blocks = await _interrupt_attachments.build_interrupt_attachment_payload(
-                session_id, _deferred_interrupts,
-            )
-            logger.info(
-                "deferred_interrupt_apply session=%s pass=%s count=%s",
-                session_id[:8],
-                _deferred_interrupt_pass + 1,
-                len(_deferred_interrupts),
-            )
             _previous_response = full_response
-            _applied_events = await _interrupt_lifecycle.apply_interrupts(session_id, _deferred_interrupts)
-            _remember_interrupt_reply_boundaries(_prefill_state, _applied_events, _previous_response)
-            for _applied_ev in _applied_events:
-                yield _interrupt_lifecycle.applied_sse(_applied_ev)
+            _applied_events = []
+            if _deferred_interrupts:
+                _attachment_note, _interrupt_image_blocks = await _interrupt_attachments.build_interrupt_attachment_payload(
+                    session_id, _deferred_interrupts,
+                )
+                logger.info(
+                    "deferred_interrupt_apply session=%s pass=%s count=%s",
+                    session_id[:8],
+                    _deferred_interrupt_pass + 1,
+                    len(_deferred_interrupts),
+                )
+                _applied_events = await _interrupt_lifecycle.apply_interrupts(session_id, _deferred_interrupts)
+                _remember_interrupt_reply_boundaries(_prefill_state, _applied_events, _previous_response)
+                for _applied_ev in _applied_events:
+                    yield _interrupt_lifecycle.applied_sse(_applied_ev)
+                if _urgent_relay:
+                    _screen_instructions.append({"role": "user", "content": _interrupt_text})
 
             _interrupt_messages = list(messages)
+            if not _deferred_interrupts:
+                _interrupt_messages.extend(_screen_instructions)
             if _previous_response.strip():
                 _interrupt_messages.append({"role": "assistant", "content": _previous_response.strip()})
             _original_q = content[:500] if content else ""
             _interrupt_messages.append({
                 "role": "user",
-                "content": _interrupt_attachments.attach_images(
+                "content": _urgent_relay[1] if not _deferred_interrupts else _interrupt_attachments.attach_images(
                     (
                         "[CEO 추가 지시]\n"
                         f"[원래 질문: {_original_q}]\n\n"
@@ -17781,9 +17809,14 @@ async def send_message_stream(
                     _interrupt_image_blocks,
                 ),
             })
+            if not _deferred_interrupts:
+                # 빈 응답도 구분할 수 있도록 첫 델타 전에 제목을 남긴다.
+                _heading = _session_relay.urgent_reply_heading(_urgent_relay[0])
+                full_response += _heading
+                yield f"data: {json.dumps({'type': 'delta', 'content': _heading}, ensure_ascii=False)}\n\n"
 
             _interrupt_response = ""
-            _append_started = False
+            _append_started = not _deferred_interrupts
             events = call_stream(
                 intent_result=intent_result,
                 system_prompt=system_prompt,
@@ -17855,6 +17888,8 @@ async def send_message_stream(
                         str(event.get("content") or "")[:120],
                     )
                     break
+            if not _deferred_interrupts:
+                break
 
         # 9.5 Layer ④: Output Validator — 빈 약속 응답 감지 및 재시도 (AADS-188C Phase 3)
         from app.services.output_validator import (
