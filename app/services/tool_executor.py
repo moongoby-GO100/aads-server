@@ -6452,6 +6452,8 @@ class ToolExecutor:
             target=str(inp.get("target") or ""),
             question=str(inp.get("question") or ""),
             context=str(inp.get("context") or ""),
+            urgent=inp.get("urgent") is True,
+            urgent_reason=inp.get("urgent_reason") if isinstance(inp.get("urgent_reason"), str) else "",
         )
 
     async def _run_debate(self, inp: Dict[str, Any]) -> Any:

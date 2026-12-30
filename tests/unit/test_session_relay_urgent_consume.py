@@ -351,7 +351,7 @@ async def test_owner_fence(store, wrong):
     assert await consume() is None and store.row()["status"] == "queued"
 
 
-@pytest.mark.parametrize("condition", ["foreign", "empty", "paused", "expired", "pending", "earlier"])
+@pytest.mark.parametrize("condition", ["foreign", "empty", "paused", "expired"])
 async def test_ineligible(store, condition):
     store.queue(goal=GOAL if condition == "paused" else None, age=21600 if condition == "expired" else 200)
     if condition in ("foreign", "empty"):
@@ -359,12 +359,19 @@ async def test_ineligible(store, condition):
                          (str(uuid4()) if condition == "foreign" else None, ORIGIN))
     if condition == "paused":
         store.db.execute("INSERT INTO goals VALUES (?, ?, now())", (GOAL, TENANT))
-    if condition in ("pending", "earlier"):
-        store.queue(SECOND, error=None, age=300)
-        if condition == "pending":
-            store.db.execute("UPDATE session_relay SET status='pending', origin_session_id=?, "
-                             "target_session_id=? WHERE id=?", (TARGET, ORIGIN, SECOND))
     assert await consume() is None and store.row()["status"] == "queued"
+
+
+@pytest.mark.parametrize("condition", ["pending", "earlier"])
+async def test_preempt_despite_pair_order(store, condition):
+    store.queue()
+    store.queue(SECOND, error=None, age=300)
+    if condition == "pending":
+        store.db.execute("UPDATE session_relay SET status='pending', origin_session_id=?, "
+                         "target_session_id=? WHERE id=?", (TARGET, ORIGIN, SECOND))
+    assert (await consume())[0] == RID
+    assert store.row()["status"] == "pending"
+    assert store.row(SECOND)["status"] == ("pending" if condition == "pending" else "queued")
 
 
 async def test_hop_and_supersession(store, monkeypatch):
