@@ -135,6 +135,13 @@ async def test_fetch_candidates_uses_one_query_with_required_gates(monkeypatch, 
         "NOT (t.source = 'runner_job' AND t.metadata->>'runner_status' = ANY($3::text[]))",
         "NOT EXISTS (SELECT 1 FROM chat_messages m WHERE m.session_id = t.session_id AND m.created_at > $4)",
         "NOT EXISTS (SELECT 1 FROM chat_turn_executions e WHERE e.session_id = t.session_id AND e.status IN ('running','retrying'))",
+        (
+            "NOT EXISTS ( SELECT 1 FROM goals g WHERE ((t.metadata->>'goal_id' IS NOT NULL "
+            "AND g.id::text = t.metadata->>'goal_id') OR (t.source = 'runner_job' "
+            "AND t.metadata->>'runner_job_id' IS NOT NULL AND EXISTS (SELECT 1 FROM goal_task_links l "
+            "WHERE l.goal_id = g.id AND l.task_type = 'pipeline_job' "
+            "AND l.task_id = t.metadata->>'runner_job_id'))) AND g.paused_at IS NOT NULL )"
+        ),
         "ORDER BY t.created_at LIMIT 500",
     ):
         assert gate in normalized

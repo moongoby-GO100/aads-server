@@ -194,7 +194,7 @@ SELECT * FROM activity
  LIMIT 500
 """
 
-_TODOS = r"""
+_TODOS = rf"""
 SELECT 'todo' AS kind, t.id::text AS item_id, s.tenant_id, s.id::text AS session_id,
        w.project_key AS project, t.title, t.metadata, t.updated_at AS stalled_at,
        t.metadata->>'nudge_last_at' AS nudge_last_at, t.status AS evidence_status
@@ -204,6 +204,7 @@ SELECT 'todo' AS kind, t.id::text AS item_id, s.tenant_id, s.id::text AS session
  WHERE t.status IN ('pending', 'in_progress')
    AND t.updated_at <= $1::timestamptz - interval '120 minutes'
    AND (t.metadata->>'priority' IN ('P0', 'P1') OR t.title ~ '\[P[01](/(XS|S|M|L|XL))?\]')
+   {todo_nudge.TODO_GOAL_PAUSE_FILTER}
  ORDER BY CASE WHEN upper(btrim(t.metadata->>'priority')) IN ('P0', 'P1', 'P2', 'P3')
                THEN upper(btrim(t.metadata->>'priority'))
                ELSE substring(t.title FROM '\[(P[0-3])(?:/(?:XS|S|M|L|XL))?\]') END,

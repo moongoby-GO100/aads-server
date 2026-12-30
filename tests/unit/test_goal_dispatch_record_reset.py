@@ -406,6 +406,12 @@ def test_a_rejected_review_traces_the_reset(monkeypatch) -> None:
 
     class _ReviewConn(_Conn):
         async def fetchrow(self, query: str, *_a):
+            if "AS milestone_status" in query:
+                return {
+                    "tenant_id": "tenant", "project": "AADS", "title": "M1",
+                    "milestone_status": "in_progress", "dispatch_note": None,
+                    "session_id": None, "goal_lead_session_id": None,
+                }
             return {
                 "status": "review", "title": "M1", "goal_id": "36da9794",
                 "dispatched_at": "2026-09-18T07:28:44+09:00",

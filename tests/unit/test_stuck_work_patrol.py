@@ -819,6 +819,50 @@ def test_deploy_scan_returns_recent_blocked_runs_without_a_newer_run():
     assert next(row["stalled_at"] for row in results if row["item_id"] == 4) == "2026-12-02 01:00:00"
 
 
+def test_todo_scan_filters_only_paused_goal_links_and_resumes():
+    query = (patrol._TODOS.replace("::text", "").replace("btrim(", "trim(")
+             .replace("$1::timestamptz - interval '120 minutes'", "datetime(:now, '-120 minutes')")
+             .replace("t.title ~ ", "t.title REGEXP ")
+             .replace("substring(t.title FROM ", "priority_tag(t.title, "))
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.create_function("regexp", 2, lambda pattern, title: bool(re.search(pattern, title)))
+        db.create_function("priority_tag", 2, lambda title, pattern: None)
+        db.executescript("""
+            CREATE TABLE chat_sessions (id, tenant_id, workspace_id);
+            CREATE TABLE chat_workspaces (id, tenant_id, project_key);
+            CREATE TABLE chat_todo_items (id, session_id, title, status, source, metadata, updated_at);
+            CREATE TABLE goals (id, paused_at);
+            CREATE TABLE goal_task_links (goal_id, task_type, task_id);
+            INSERT INTO chat_sessions VALUES ('s', 'tenant', 'w');
+            INSERT INTO chat_workspaces VALUES ('w', 'tenant', 'AADS');
+            INSERT INTO goals VALUES ('paused', 'now'), ('active', NULL);
+            INSERT INTO goal_task_links VALUES
+                ('paused', 'pipeline_job', 'job-p'), ('active', 'pipeline_job', 'job-a'),
+                ('paused', 'chat_session', 's');
+        """)
+        cases = [
+            ("paused", "manual", {"goal_id": "paused"}),
+            ("paused-job", "runner_job", {"runner_job_id": "job-p"}),
+            ("active", "manual", {"goal_id": "active"}),
+            ("active-job", "runner_job", {"runner_job_id": "job-a"}),
+            ("unlinked", "manual", {}),
+            ("unknown", "runner_job", {"goal_id": "invalid", "runner_job_id": "unknown"}),
+            ("other-source", "manual", {"runner_job_id": "job-p"}),
+        ]
+        db.executemany("""
+            INSERT INTO chat_todo_items VALUES (?, 's', '작업', 'pending', ?, ?, '2026-12-01')
+        """, [(item_id, source, json.dumps(dict(metadata, priority="P1")))
+              for item_id, source, metadata in cases])
+
+        def selected():
+            return {row[1] for row in db.execute(query, {"now": NOW.isoformat()})}
+
+        assert selected() == {"active", "active-job", "unlinked", "unknown", "other-source"}
+        db.execute("UPDATE goals SET paused_at=NULL WHERE id='paused'")
+        assert selected() == {case[0] for case in cases}
+        assert db.execute("SELECT DISTINCT status FROM chat_todo_items").fetchall() == [("pending",)]
+
+
 @pytest.fixture
 def milestone_scan_db():
     # PostgreSQL 날짜·정규식 문법과 NULL을 건너뛰는 GREATEST를 SQLite에 맞춘다.
