@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
+from cryptography.fernet import Fernet
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
@@ -70,6 +72,7 @@ def db(tmp_path, monkeypatch):
     for name in ("OBYS_DATABASE_URL", "YEOLJEONG_FINANCE_DATABASE_URL", "OBYS_LEGACY_TENANT_IDS", "OBYS_CONTRACT_NOTIFY_CHANNELS"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("OBYS_UPLOAD_ROOT", str(tmp_path / "upload-root"))
+    monkeypatch.setenv("OBYS_VAULT_KEY", Fernet.generate_key().decode())
     monkeypatch.setattr(svc, "DATA_DIR", tmp_path / "data")
     monkeypatch.setattr(svc, "UPLOAD_DIR", tmp_path / "data" / "uploads" / "onboarding")
     state = FakeDb()
@@ -88,6 +91,25 @@ def db(tmp_path, monkeypatch):
                 return True
         rows.append(dict(record))
         return True
+
+    async def fake_save_contract_identity(contract, employee, identity):
+        for row in state.rows.get("employee_join_requests", []):
+            if (
+                row["id"] == employee["id"]
+                and row["tenant_id"] == contract["tenant_id"]
+                and row["business_id"] == contract["business_id"]
+                and row["status"] == "approved"
+                and not row.get("deleted_at")
+            ):
+                if not await fake_upsert_ledger("contracts", contract):
+                    raise HTTPException(409, "계약서 상태가 변경되었습니다")
+                row.update(identity)
+                return True
+        raise HTTPException(409, "계약 대상 직원의 상태가 변경되었습니다")
+
+    @asynccontextmanager
+    async def fake_employee_write_lock(email, *extra_keys):
+        yield
 
     async def fake_business_tenant_matches(business_id, tenant_id):
         if state.mapping_unreadable:
@@ -110,6 +132,8 @@ def db(tmp_path, monkeypatch):
     monkeypatch.setattr(svc, "_run_db", run_db)
     monkeypatch.setattr(svc, "_db_fetch_ledger", fake_fetch_ledger)
     monkeypatch.setattr(svc, "_db_upsert_ledger", fake_upsert_ledger)
+    monkeypatch.setattr(svc, "_db_save_contract_identity", fake_save_contract_identity)
+    monkeypatch.setattr(svc, "_employee_write_lock", fake_employee_write_lock)
     monkeypatch.setattr(svc, "_db_business_tenant_matches", fake_business_tenant_matches)
     monkeypatch.setattr(svc, "_db_business_tenant_id", fake_business_tenant_id)
     monkeypatch.setattr(svc, "_db_business_invite_info", fake_business_invite_info)
@@ -127,6 +151,7 @@ def _employee(row_id: str, tenant_id: str, email: str, business_id: str, branch:
 def _contract_payload(request_id: str, business_id: str, branch: str = "사무실", **extra) -> dict:
     return {
         "employee_request_id": request_id, "business_id": business_id, "branch": branch,
+        "employee_resident_no": "950304-1234567",
         "employer_name": "계약 사용자 상호", "employer_registration_no": "123-45-67890",
         "employer_representative": "대표자", "employer_address": "서울시 사용자 주소 2",
         "contract_type": "regular", "employment_tax_type": "four_insurance",

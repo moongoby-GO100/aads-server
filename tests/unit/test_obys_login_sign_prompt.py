@@ -7,6 +7,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
+from cryptography.fernet import Fernet
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
@@ -39,6 +40,7 @@ def isolated(tmp_path, monkeypatch):
                  "OBYS_CONTRACT_PDF_FONT_PATH", "OBYS_CONTRACT_SIGN_BASE_URL"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("OBYS_UPLOAD_ROOT", str(tmp_path / "upload-root"))
+    monkeypatch.setenv("OBYS_VAULT_KEY", Fernet.generate_key().decode())
     monkeypatch.setattr(svc, "DATA_DIR", tmp_path / "data")
     monkeypatch.setattr(svc, "UPLOAD_DIR", tmp_path / "data" / "uploads" / "onboarding")
     monkeypatch.setattr(svc, "_run_db", _disable_db)
@@ -71,6 +73,7 @@ def _join(join_id, name, email, phone="010-1234-5678"):
 def _contract_payload(**overrides):
     payload = {
         "employee_request_id": "join-mia", "business_id": "biz-mia", "branch": "열정국밥_미아점",
+        "employee_resident_no": "900101-1234567",
         "contract_type": "regular", "employment_tax_type": "four_insurance",
         "start_date": "2026-07-22", "contract_date": "2026-07-22", "wage_type": "monthly",
         "wage": 2800000, "workplace": "열정국밥 미아점", "job_description": "매장 운영",
@@ -112,7 +115,11 @@ def test_pending_list_is_own_requested_alive_only_and_never_exposes_sign_token()
     token = mine["sign_token"]
     svc.save_contract(_contract_payload(start_date="2026-09-01"), ADMIN)  # draft
     other = svc.save_contract(
-        _contract_payload(employee_request_id="join-other", employee_email=OTHER_EMPLOYEE["email"], employee_name="다른 직원"), ADMIN
+        _contract_payload(
+            employee_request_id="join-other", employee_resident_no="900101-2234567",
+            employee_email=OTHER_EMPLOYEE["email"], employee_name="다른 직원",
+        ),
+        ADMIN,
     )
     svc.request_contract_signature(other["id"], ADMIN)
     expired = _requested(start_date="2026-08-01")

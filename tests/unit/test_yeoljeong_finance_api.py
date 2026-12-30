@@ -4,6 +4,7 @@ from io import BytesIO
 from pathlib import Path
 
 import pytest
+from cryptography.fernet import Fernet
 from fastapi import BackgroundTasks, FastAPI, UploadFile
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
@@ -89,6 +90,7 @@ async def test_list_onboarding_documents_passes_business_scope(monkeypatch):
 
 
 def test_employee_signature_http_flow_records_authenticated_audit(tmp_path, monkeypatch):
+    monkeypatch.setenv("OBYS_VAULT_KEY", Fernet.generate_key().decode())
     monkeypatch.setattr(api.svc, "DATA_DIR", tmp_path)
     monkeypatch.setattr(api.svc, "UPLOAD_DIR", tmp_path / "uploads" / "onboarding")
     monkeypatch.setattr(api.svc, "_run_db", _disable_finance_db)
@@ -113,6 +115,7 @@ def test_employee_signature_http_flow_records_authenticated_audit(tmp_path, monk
     }])
     saved = api.svc.save_contract({
         "employee_request_id": "join-mia", "business_id": "biz-mia", "branch": "열정국밥_미아점",
+        "employee_resident_no": "900101-1234567",
         "contract_type": "regular", "employment_tax_type": "four_insurance",
         "start_date": "2026-07-22", "contract_date": "2026-07-22", "wage_type": "monthly",
         "wage": 2800000, "workplace": "열정국밥 미아점", "job_description": "매장 운영",
@@ -166,7 +169,7 @@ def test_contract_preview_is_a4_modal():
     assert 'String(source.status || "draft") !== "draft"' in html
     assert 'fillBlank("employeePhone", "employee_phone", employee.phone || "")' in html
     assert 'fillBlank("employerRegistrationNo", "employer_registration_no", business.registrationNo || "")' in html
-    assert "최신양식 v2026.07.23" in html
+    assert "최신양식 v" not in html
     assert "체결 당시 저장본" in html
 
 
@@ -176,11 +179,10 @@ def test_delivery_integration_normalization_preserves_selected_business_scope():
     normalizer = html.split("function normalizeMiaBusinessLinks(next)", 1)[1].split("function mergeSettings", 1)[0]
 
     assert "branch?.businessId" in normalizer
-    assert "if (!item.branch) item.branch = MIA_BRANCH_NAME;" in normalizer
-    assert "item.branch = MIA_BRANCH_NAME;" not in normalizer.replace(
-        "if (!item.branch) item.branch = MIA_BRANCH_NAME;",
-        "",
-    )
+    assert "if (!businessIds.has(scopedBusinessId)) return;" in normalizer
+    assert "item.branch =" not in normalizer
+    assert "MIA_BRANCH_NAME" not in html
+    assert "MIA_BUSINESS_ID" not in html
 
 
 def test_integration_accounts_use_resolved_auth_token_and_session_first_load():
@@ -427,7 +429,7 @@ def test_contract_editor_uses_safe_classification_and_locks_signed_records():
     assert "function applyEmployeeToForm(form, employee, overwrite = true)" in html
     assert 'employeeAddress: employee.address || ""' in html
     assert 'employeePhone: employee.phone || ""' in html
-    assert "employeeBirthDate: employee.birth_date || employee.birthDate || \"\"" in html
+    assert 'form.dataset.employeeBirthDate = employee.birth_date || employee.birthDate || "";' in html
     assert "서명본 수정·삭제 잠금" in html
     assert 'contractClause("용역 기간 및 장소"' in html
     assert 'contractClause("용역비 및 정산", `${wageLine}.' in html
@@ -437,7 +439,7 @@ def test_execution_contract_has_complete_worker_identity_and_no_editor_notice():
     html_path = Path(__file__).resolve().parents[2] / "app" / "static" / "apps" / "obys" / "index.html"
     html = html_path.read_text(encoding="utf-8")
     for field in (
-        'name="employeeAddress"', 'name="employeePhone"', 'name="employeeBirthDate"',
+        'name="employeeAddress"', 'name="employeePhone"', 'name="employeeResidentNo"',
         'name="employeeNationality"', 'name="minorGuardianName"',
         'name="minorGuardianConsent"', 'name="dailyWorkSchedule"', 'name="bankName"',
         'name="bankAccountHolder"', 'name="bankAccountMasked"',
@@ -447,10 +449,10 @@ def test_execution_contract_has_complete_worker_identity_and_no_editor_notice():
     preview = html.split("function contractPreviewHtml(contract)", 1)[1].split("function updateContractPreview", 1)[0]
     assert 'class="identity-table"' in preview
     assert 'aria-label="계약 당사자 인적사항"' in preview
-    assert "생년월일·국적" in preview
+    assert "주민등록번호·국적" in preview
     assert "급여계좌" in preview
-    assert "입사서류 확인" in preview
-    assert "보건증 유효기한" in preview
+    assert "입사서류 확인" not in preview
+    assert "보건증 유효기한" not in preview
     assert "고용노동부 표준근로계약서의 필수 기재 축" not in preview
     assert "2026 최저임금 자동점검" not in preview
 
@@ -458,11 +460,12 @@ def test_execution_contract_has_complete_worker_identity_and_no_editor_notice():
 def test_employee_signup_collects_contract_autofill_profile():
     html_path = Path(__file__).resolve().parents[2] / "app" / "static" / "apps" / "obys" / "index.html"
     html = html_path.read_text(encoding="utf-8")
-    assert html.count('name="birthDate"') >= 3
+    assert html.count('name="birthDate"') >= 2
+    assert html.count('name="residentNo"') >= 3
     assert html.count('name="address"') >= 3
     assert html.count('name="nationality"') >= 3
     assert "birth_date: birthDate" in html
-    assert "employee_birth_date: next.employeeBirthDate" in html
+    assert "employee_resident_no: next.employeeResidentNo" in html
     assert "applyEmployeeToForm(els.contractForm, selectedApprovedEmployee(employeeRequestId, els.contractForm), false)" in html
     assert 'employerPhone: business.phone || ""' in html
 
@@ -472,11 +475,16 @@ def test_employee_auth_gate_prioritizes_login_but_keeps_employee_signup_availabl
     html = html_path.read_text(encoding="utf-8")
     gate = html.split('<section id="authGate"', 1)[1].split('<section id="appFilters"', 1)[0]
 
-    assert '<h2 id="authGateTitle" class="panel-title">운영관리 로그인</h2>' in gate
-    assert '<form id="gateLoginForm" class="panel-body">' in gate
-    assert '<form id="gateSignupForm" class="panel-body hidden">' in gate
+    assert '<h2 id="authGateTitle" class="panel-title">오비서 로그인</h2>' in gate
+    assert '<form id="gateLoginForm" class="panel-body" method="post" onsubmit="event.preventDefault()">' in gate
+    assert '<form id="gateSignupForm" class="panel-body hidden" method="post" onsubmit="event.preventDefault()">' in gate
     assert '<form id="gateInviteAcceptForm" class="panel-body hidden">' in gate
-    assert '<button id="openSignupFromGateBtn" type="button">직원 회원가입</button>' in gate
+    signup_button = gate.split('<button id="openSignupFromGateBtn"', 1)[1].split("</button>", 1)[0]
+    attributes, label = signup_button.split(">", 1)
+    assert 'type="button"' in attributes
+    assert label.strip() == "직원 회원가입"
+    assert "hidden" not in attributes
+    assert "disabled" not in attributes
     assert "회원가입 후 입사서류 등록" in gate
 
     signup_function = html.split("async function signupToServer(formData)", 1)[1].split(

@@ -9,6 +9,7 @@ from io import BytesIO
 from pathlib import Path
 
 import pytest
+from cryptography.fernet import Fernet
 from fastapi import UploadFile
 from openpyxl import Workbook
 
@@ -58,6 +59,7 @@ def isolate_yeoljeong_storage(tmp_path, monkeypatch):
     monkeypatch.setattr(service, "DATA_DIR", tmp_path)
     monkeypatch.setattr(service, "UPLOAD_DIR", tmp_path / "uploads" / "onboarding")
     monkeypatch.setenv("YEOLJEONG_BANK_AUTO_COLLECT_LOCK_PATH", str(tmp_path / ".bank_auto_collect.lock"))
+    monkeypatch.setenv("OBYS_VAULT_KEY", Fernet.generate_key().decode())
     monkeypatch.setattr(service, "_run_db", disable_db)
 
     # Legacy behavioral tests predate tenant ownership. Keep their fixtures
@@ -201,6 +203,7 @@ def test_normalize_delivery_collection_result_keeps_meaningful_sales():
 def valid_employment_contract(**overrides):
     payload = {
         "employee_request_id": "join-mia", "business_id": "biz-mia", "branch": "열정국밥_미아점",
+        "employee_resident_no": "900101-1234567",
         "contract_type": "regular", "employment_tax_type": "four_insurance",
         "start_date": "2026-07-16", "contract_date": "2026-07-15", "wage_type": "monthly",
         "wage": 2800000, "workplace": "열정국밥 미아점", "job_description": "매장 운영",
@@ -4274,6 +4277,7 @@ def test_save_freelancer_contract_adds_a4_service_template_meta(tmp_path, monkey
     saved = service.save_contract(
         {
             "employee_request_id": "join-mia",
+            "employee_resident_no": "900101-1234567",
             "business_id": "biz-mia",
             "branch": "열정국밥_미아점",
             "contract_type": "freelancer",
@@ -4371,7 +4375,7 @@ def test_contract_selected_employee_autofills_reference_data_but_keeps_edits():
     user = {"email": "owner@example.com", "is_admin": True}
 
     saved = service.save_contract(
-        valid_employment_contract(branch="미아점", workplace=""),
+        valid_employment_contract(branch="미아점", workplace="", employee_resident_no="910203-1234567"),
         user,
     )
 
@@ -4447,6 +4451,7 @@ def test_contract_autofills_privacy_minimised_onboarding_document_profile():
                 "extracted_fields": {
                     "bank_name": "우리은행",
                     "bank_account_holder": "가입 직원",
+                    "bank_account_number": "1002-123-453886",
                     "bank_account_masked": "1002-***-**3886",
                 },
             },
@@ -4465,6 +4470,7 @@ def test_contract_autofills_privacy_minimised_onboarding_document_profile():
         valid_employment_contract(
             employee_address="",
             employee_birth_date="",
+            employee_resident_no="970715-1234567",
             employee_nationality="",
         ),
         {"email": "owner@example.com", "is_admin": True},
@@ -4498,6 +4504,20 @@ def test_contract_requires_complete_worker_identity_for_real_use():
         )
     assert "근로자 주소" in exc.value.detail
     assert "근로자 연락처" in exc.value.detail
+    assert "주민등록번호" not in exc.value.detail
+
+    with pytest.raises(service.HTTPException) as exc:
+        service.save_contract(
+            valid_employment_contract(employee_resident_no=""),
+            {"email": "owner@example.com", "is_admin": True},
+        )
+    assert exc.value.status_code == 400
+    assert "근로자 주민등록번호" in exc.value.detail
+
+    # 저장 시 생년월일은 주민등록번호로 채워지므로 입력값 검증을 직접 호출한다.
+    with pytest.raises(service.HTTPException) as exc:
+        service._validate_contract_payload(valid_employment_contract(employee_birth_date=""))
+    assert exc.value.status_code == 400
     assert "근로자 생년월일" in exc.value.detail
 
 
@@ -4515,12 +4535,17 @@ def test_contract_rejects_unregistered_employer_placeholders():
 def test_minor_contract_requires_guardian_identity_and_written_consent():
     seed_approved_employee()
     with pytest.raises(service.HTTPException) as exc:
-        service.save_contract(valid_employment_contract(employee_birth_date="2010-01-01"), {"email": "owner@example.com", "is_admin": True})
+        service.save_contract(
+            valid_employment_contract(employee_birth_date="2010-01-01", employee_resident_no="100101-3234567"),
+            {"email": "owner@example.com", "is_admin": True},
+        )
     assert "친권자/후견인" in exc.value.detail
+    assert "주민등록번호" not in exc.value.detail
 
     saved = service.save_contract(
         valid_employment_contract(
-            employee_birth_date="2010-01-01", minor_guardian_name="보호자",
+            employee_birth_date="2010-01-01", employee_resident_no="100101-3234567",
+            minor_guardian_name="보호자",
             minor_guardian_phone="010-1111-2222", minor_guardian_consent="confirmed",
         ),
         {"email": "owner@example.com", "is_admin": True},
@@ -4547,6 +4572,7 @@ def test_foreign_worker_contract_requires_residence_fields():
         )
     assert "체류자격" in exc.value.detail
     assert "외국인등록번호" in exc.value.detail
+    assert "주민등록번호" not in exc.value.detail
 
 
 def test_contract_rejects_unconfirmed_wage_and_required_terms():
@@ -4596,6 +4622,7 @@ def test_regular_under_five_contract_rejects_2026_minimum_wage_shortfall():
         )
     assert exc.value.status_code == 400
     assert "최저임금" in exc.value.detail
+    assert "주민등록번호" not in exc.value.detail
 
 
 def test_payroll_keeps_taxable_and_qualified_non_tax_meal_components():

@@ -12,6 +12,7 @@ from io import BytesIO
 from pathlib import Path
 
 import pytest
+from cryptography.fernet import Fernet
 from fastapi import HTTPException
 
 os.environ.setdefault("JWT_SECRET_KEY", "test-only-secret-key-that-is-at-least-32-bytes-long")
@@ -43,6 +44,7 @@ def isolated(tmp_path, monkeypatch):
                  "OBYS_CONTRACT_PDF_FONT_PATH", "OBYS_CONTRACT_SIGN_BASE_URL"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("OBYS_UPLOAD_ROOT", str(tmp_path / "upload-root"))
+    monkeypatch.setenv("OBYS_VAULT_KEY", Fernet.generate_key().decode())
     monkeypatch.setattr(svc, "DATA_DIR", tmp_path / "data")
     monkeypatch.setattr(svc, "UPLOAD_DIR", tmp_path / "data" / "uploads" / "onboarding")
     monkeypatch.setattr(svc, "_run_db", _disable_db)
@@ -69,6 +71,7 @@ def isolated(tmp_path, monkeypatch):
 
 BASE = {
     "employee_request_id": "join-mia", "business_id": "biz-mia", "branch": "열정국밥_미아점",
+    "employee_resident_no": "900101-1234567",
     "contract_date": "2026-11-06", "start_date": "2026-11-01", "workplace": "열정국밥 미아점",
 }
 
