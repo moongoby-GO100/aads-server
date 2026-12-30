@@ -103,7 +103,6 @@ _AUTH_EXEMPT_PREFIXES = (
     "/health",
     "/health/live",
     "/api/v1/health/live",
-    "/api/v1/auth/login",
     "/api/v1/auth/register",
     # 로그인 전 아이디 찾기·비밀번호 재설정 요청(라우터가 IP+대상 기준 빈도 제한을 건다).
     "/api/v1/auth/recovery",
@@ -127,6 +126,8 @@ _AUTH_EXEMPT_PREFIXES = (
 # 접두 일치가 아니라 정확 경로 하나만 면제한다. 같은 라우터의 나머지(start/status/verify/...)는 require_internal_admin.
 _AUTH_EXEMPT_EXACT_PATHS = frozenset(
     {
+        # 로그인은 이 경로 하나만 면제한다.
+        "/api/v1/auth/login",
         "/api/v1/integrations/clobe/oauth/callback",
         # 로그인 진입 주소(새 화면 login.html 로 보내는 리다이렉트만 한다).
         "/login",
