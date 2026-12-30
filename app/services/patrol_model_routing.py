@@ -7,11 +7,13 @@ import logging
 import re
 import uuid
 from contextlib import aclosing
+from decimal import Decimal, InvalidOperation
 
 from app.services import (
     model_registry,
     model_roles,
     oauth_usage_tracker,
+    patrol_guard,
     patrol_owner_dispatch,
     slot_projects,
 )
@@ -22,6 +24,7 @@ _log = logging.getLogger(__name__)
 _BACKENDS = {"anthropic": "claude_cli_relay", "codex": "codex_cli", "antigravity": "antigravity_cli"}
 _PERMANENT = {"model_not_found", "unsupported_model", "alias_missing", "model_unavailable"}
 _LIMITS = {"quota_exhausted", "provider_rate_limited", "threshold_exceeded", "exhausted"}
+_TIERS = {"S": 0, "A": 1, "B": 2, "C": 3}
 
 
 def _failure(reasons, *, stopped=False):
@@ -104,11 +107,56 @@ def _rank(row):
     return (
         not name.endswith("-medium") if row["provider"] == "antigravity" else False,
         version,
-        row.get("output_cost") or 0,
+        _cost(row.get("output_cost")),
     )
 
 
-def _candidates(rows, model, provider, pinned, tools):
+def _cost(value):
+    """An unknown price is never treated as free."""
+    try:
+        cost = Decimal(str(value))
+    except InvalidOperation:
+        return Decimal("Infinity")
+    return cost if cost.is_finite() and cost >= 0 else Decimal("Infinity")
+
+
+def _work_policy():
+    """Use the server-issued patrol scope; notice keywords do not identify the work."""
+    turn = patrol_guard._current.get()
+    if not isinstance(turn, patrol_guard.PatrolTurn) or not turn.notice.projects:
+        return None
+    return "quality" if turn.notice.act else "efficiency"
+
+
+def _policy_pool(pool, peers, policy):
+    """Order rows with known tier and price; rows missing either follow in the existing order."""
+    legacy = sorted(pool, key=_rank)
+    if not policy:
+        return legacy
+    known = {}
+    for row in model_registry.annotate_latest(legacy):
+        tier = _TIERS.get(row.get("tier"))
+        cost = _cost(row.get("input_cost")) + _cost(row.get("output_cost"))
+        if tier is None or not cost.is_finite():
+            continue
+        stale = not row["is_latest"]
+        # Efficiency picks the cheapest current model without dropping below tier A.
+        known[row["model_id"]] = (
+            (tier > _TIERS["A"], stale, cost, tier) if policy == "efficiency" else (tier, stale)
+        )
+    if len(known) < 2:
+        return legacy
+    return sorted(
+        legacy,
+        key=lambda row: (
+            row["model_id"] not in peers,
+            row["model_id"] not in known,
+            known.get(row["model_id"], ()),
+        ),
+    )
+
+
+def _candidates(rows, model, provider, pinned, tools, policy=None):
     """Keep explicit choices exact. Auto tries one verified model per pool before alternatives."""
     pools = {key: [] for key in _BACKENDS}
     first = []
@@ -149,7 +197,7 @@ def _candidates(rows, model, provider, pinned, tools):
         return first if len(first) == 1 else []
     ordered = []
     for kind, pool in pools.items():
-        for index, row in enumerate(sorted(pool, key=_rank)):
+        for index, row in enumerate(_policy_pool(pool, peers, policy)):
             name = row["model_id"]
             ordered.append((index, name not in peers, kind, name))
     return list(dict.fromkeys(first + [(kind, name) for _, _, kind, name in sorted(ordered)]))
@@ -241,7 +289,7 @@ async def stream_patrol(model, provider, prompt, messages, tools, session, *, pi
     try:
         project = await ms._session_project_key(session)
         rows = await ms._list_registered_models(active_only=True)
-        candidates = _candidates(rows, model, provider, pinned, tools)
+        candidates = _candidates(rows, model, provider, pinned, tools, _work_policy())
     except Exception as exc:  # noqa: BLE001 - isolate provider failures, log only the exception class
         _log.warning("patrol_registry_unavailable error=%s", type(exc).__name__)
         yield _failure([{"code": "registry_unavailable"}])
