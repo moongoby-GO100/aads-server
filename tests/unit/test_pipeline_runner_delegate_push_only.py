@@ -55,6 +55,11 @@ def test_disabled_only_sweeps():
     assert claim_sql(SWITCH / "missing") == ""
 
 
+def python_regex(pattern):
+    pattern = pattern.replace("[[:blank:]]", r"[ \t]").replace("[[:space:]]", r"\s")
+    return pattern.replace(r"\y", r"\b").replace("(?n)", "(?m)")
+
+
 def sqlite_claim(sql):
     # PostgreSQL의 시간·배열·정규식 문법만 변환하고 실제 선택 조건과 UPDATE를 실행한다.
     assert "FOR UPDATE SKIP LOCKED" in sql
@@ -65,13 +70,13 @@ def sqlite_claim(sql):
 
     def regex(match):
         value, op, pattern = match.groups()
-        pattern = pattern.replace("[[:blank:]]", r"[ \t]").replace("[[:space:]]", r"\s")
-        pattern = pattern.replace(r"\y", r"\b").replace("(?n)", "(?m)")
+        pattern = python_regex(pattern)
         prefix = "NOT " if op == "!~*" else ""
         flags = "(?i)" if op == "!~*" else ""
         return f"{prefix}regexp('{flags}{pattern}', {value})"
 
-    return re.sub(r"(header\(p.instruction\)|p.instruction) (!~\*|~) '([^']+)'", regex, sql)
+    value = r"header\(p.instruction\)|regexp_replace\(p.instruction, '[^']+', '', 'g'\)|p.instruction"
+    return re.sub(rf"({value}) (!~\*|~) '([^']+)'", regex, sql)
 
 
 @pytest.mark.parametrize("header", ["PUSH_ONLY:true", "  DEPLOY_POLICY : push_only\r"])
@@ -94,6 +99,9 @@ def test_claim_only_new_local_push_only_approvals(header):
         *(header + "\n" + conflict for conflict in (
             "DEPLOY_ONLY: true", "DEPLOY_POLICY:release", "BUILD_REQUIRED:true",
             "DEPLOY:true", "RESTART:yes", "GO100_RELEASE_SCOPE:full", "PUSH_ONLY:false",
+            "GO100_RELEASE_TRADING_UNITS: all", "GO100_RELEASE_TRADING_UNITS: NONE",
+            "GO100_RELEASE_TRADING_UNITS: none\nGO100_RELEASE_TRADING_UNITS: card119",
+            "GO100_RELEASE_TRADING_UNITS: none\nGO100_RELEASE_SCOPE: full",
         )),
     ]):
         rows.append((f"excluded{index}", instruction, enabled_at + 1, "GO100", "local", "approved"))
@@ -108,6 +116,9 @@ def test_claim_only_new_local_push_only_approvals(header):
     ("DEPLOY_POLICY: push_only\nPUSH_ONLY: false (사유: 배포)", False),
     ("PUSH_ONLY: true (미완성\nDEPLOY_POLICY: deploy (배포)", False),
     ("DEPLOY_POLICY: push_only (주석) extra", False),
+    ("PUSH_ONLY: true\nGO100_RELEASE_TRADING_UNITS: none", True),
+    ("GO100_RELEASE_TRADING_UNITS: none \r\nPUSH_ONLY: true", True),
+    ("GO100_RELEASE_TRADING_UNITS: none", False),
 ])
 def test_commented_directives(instruction, claimed):
     row = ("job", instruction, SWITCH.stat().st_mtime + 1, "GO100", "local", "approved")
@@ -118,6 +129,7 @@ def claim_rows(sql, rows):
     with sqlite3.connect(":memory:") as db:
         db.create_function("header", 1, lambda text: "\n".join(text.split("\n")[:20]))
         db.create_function("regexp", 2, lambda pattern, text: bool(re.search(pattern, text)))
+        db.create_function("regexp_replace", 4, lambda text, pattern, new, _: re.sub(python_regex(pattern), new, text))
         db.execute("CREATE TABLE pipeline_jobs (job_id, instruction, approved_at, project, "
                    "runner_host, status, phase, chat_session_id, updated_at)")
         db.executemany("INSERT INTO pipeline_jobs VALUES (?,?,?,?,?,?,'awaiting_approval','s',?)",

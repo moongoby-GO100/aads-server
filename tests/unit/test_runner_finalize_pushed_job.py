@@ -64,6 +64,10 @@ def repos(tmp_path, monkeypatch):
 
 def _evaluate(sql: str, instruction: str) -> bool:
     """CONDITIONS 의 PostgreSQL 정규식을 Python 으로 옮겨 판정한다."""
+    if sql.startswith("regexp_replace("):
+        instruction = re.sub(
+            r"^[ \t]*GO100_RELEASE_TRADING_UNITS: none[ \t]*\r?$", "", instruction, flags=re.M
+        )
     pattern = re.search(r"(!~\*|~) '(.*)'\)?$", sql)
     operator, regex = pattern.group(1), pattern.group(2)
     for old, new in (("[[:blank:]]", r"[ \t]"), ("[[:space:]]", r"\s"), (r"\y", r"\b"), ("(?n)", "(?m)")):
@@ -202,6 +206,24 @@ def test_conflicting_declaration(repos, monkeypatch, line):
     assert db.writes == 0
 
 
+@pytest.mark.parametrize("declaration, allowed", [
+    ("GO100_RELEASE_TRADING_UNITS: none\n", True),
+    (" \tGO100_RELEASE_TRADING_UNITS: none \t\r\nGO100_RELEASE_TRADING_UNITS: none\n", True),
+    *[(f"GO100_RELEASE_TRADING_UNITS: {value}\n", False)
+      for value in ("all", "card119", "", "non", "NONE", '"none"', "none extra")],
+    ("GO100_RELEASE_TRADING_UNITS: none\nGO100_RELEASE_TRADING_UNITS: all\n", False),
+    ("GO100_RELEASE_TRADING_UNITS: none\nGO100_RELEASE_SCOPE: none\n", False),
+    ("go100_release_trading_units: none\n", False),
+    ("GO100_RELEASE_TRADING_UNITS: none\rX\n", False),
+])
+def test_go100_none_declarations(declaration, allowed):
+    assert _evaluate(tool.RELEASE_SCOPE_SQL, GOOD + declaration) is allowed
+
+
+def test_go100_none_still_needs_push_only():
+    assert not _evaluate(tool.PUSH_ONLY_HEADER_SQL, "GO100_RELEASE_TRADING_UNITS: none\n")
+
+
 # ── 원격 확인 ────────────────────────────────────────────────────────────
 def test_remote_lookup_failure(repos, monkeypatch):
     db = FakeDB(repos["sha"])
@@ -213,7 +235,7 @@ def test_remote_lookup_failure(repos, monkeypatch):
 
 def test_sha_not_in_remote_main_even_if_local_tracking_ref_says_so(repos, monkeypatch):
     _git(repos["work"], "update-ref", "refs/remotes/origin/main", repos["unpushed"])
-    db = FakeDB(repos["unpushed"])
+    db = FakeDB(repos["unpushed"], GOOD + "GO100_RELEASE_TRADING_UNITS: none\n")
     _install(monkeypatch, db)
     argv = _argv(repos, "--apply", **{"--approved-sha": repos["unpushed"]})
     assert tool.main(argv) == tool.EXIT_REPO

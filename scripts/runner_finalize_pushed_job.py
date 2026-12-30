@@ -36,7 +36,7 @@ PUSH_ONLY_HEADER_SQL = (
     + PUSH_ONLY_VALUE_END_SQL + "'"
 )
 DEPLOY_REQUEST_SQL = r"p.instruction !~* '(^|\n)[[:blank:]]*(DEPLOY|BUILD|RESTART)(_ONLY|_REQUIRED)?[[:blank:]]*:[[:blank:]]*(true|yes|on|1)\y'"
-RELEASE_SCOPE_SQL = r"p.instruction !~* '(^|\n)[[:blank:]]*(GO100_RELEASE_SCOPE|GO100_RELEASE_TRADING_UNITS)[[:blank:]]*:'"
+RELEASE_SCOPE_SQL = r"regexp_replace(p.instruction, '(?n)^[[:blank:]]*GO100_RELEASE_TRADING_UNITS: none[[:blank:]]*\r?$', '', 'g') !~* '(^|\n)[[:blank:]]*(GO100_RELEASE_SCOPE|GO100_RELEASE_TRADING_UNITS)[[:blank:]]*:'"
 PUSH_ONLY_CONFLICT_SQL = (
     r"p.instruction !~* '(?n)^[[:blank:]]*PUSH_ONLY[[:blank:]]*:(?![[:blank:]]*true"
     + PUSH_ONLY_VALUE_END_SQL + ")'"
@@ -61,7 +61,7 @@ CONDITIONS = (
     ("push_only", f"({PUSH_ONLY_HEADER_SQL})", "지시서 앞 20줄에 push 전용 선언이 없음"),
     ("not_deploy_only", f"NOT ({DEPLOY_ONLY_HEADER_SQL})", "DEPLOY_ONLY 선언이 있음"),
     ("no_deploy_request", DEPLOY_REQUEST_SQL, "배포·빌드·재시작 요구 선언이 있음"),
-    ("no_release_scope", RELEASE_SCOPE_SQL, "GO100 릴리스 범위 선언이 있음"),
+    ("no_release_scope", RELEASE_SCOPE_SQL, "GO100 릴리스 범위 또는 허용되지 않은 매매 유닛 선언이 있음"),
     ("no_push_only_conflict", PUSH_ONLY_CONFLICT_SQL, "PUSH_ONLY 값이 true 가 아닌 선언이 있음"),
     ("no_policy_conflict", POLICY_CONFLICT_SQL, "DEPLOY_POLICY/RELEASE_POLICY 가 push_only 가 아닌 선언이 있음"),
 )

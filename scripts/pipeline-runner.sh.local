@@ -7765,7 +7765,7 @@ claim_approved_job() {
                     AND EXTRACT(EPOCH FROM p.approved_at) > $enabled_at
                     AND ($PUSH_ONLY_HEADER_SQL) AND NOT ($DEPLOY_ONLY_HEADER_SQL)
                     AND p.instruction !~* '(^|\\n)[[:blank:]]*(DEPLOY|BUILD|RESTART)(_ONLY|_REQUIRED)?[[:blank:]]*:[[:blank:]]*(true|yes|on|1)\\y'
-                    AND p.instruction !~* '(^|\\n)[[:blank:]]*(GO100_RELEASE_SCOPE|GO100_RELEASE_TRADING_UNITS)[[:blank:]]*:'
+                    AND regexp_replace(p.instruction, '(?n)^[[:blank:]]*GO100_RELEASE_TRADING_UNITS: none[[:blank:]]*\\r?$', '', 'g') !~* '(^|\\n)[[:blank:]]*(GO100_RELEASE_SCOPE|GO100_RELEASE_TRADING_UNITS)[[:blank:]]*:'
                     AND p.instruction !~* '(?n)^[[:blank:]]*PUSH_ONLY[[:blank:]]*:(?![[:blank:]]*true$PUSH_ONLY_VALUE_END_SQL)'
                     AND p.instruction !~* '(?n)^[[:blank:]]*(DEPLOY|RELEASE)_POLICY[[:blank:]]*:(?![[:blank:]]*push_only$PUSH_ONLY_VALUE_END_SQL)'"
     fi

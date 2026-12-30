@@ -5,6 +5,7 @@ RUNNER_FINALIZE_TEST_DATABASE_URL (DB 이름이 _test 로 끝나는 일회용 �
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -39,6 +40,29 @@ CREATE TABLE code_reviews (
     job_id TEXT, verdict TEXT, score NUMERIC, flag_category TEXT, needs_retry BOOLEAN,
     created_at TIMESTAMPTZ DEFAULT NOW());
 """
+
+
+@pytest.mark.parametrize("instruction, allowed", [
+    (GOOD + "GO100_RELEASE_TRADING_UNITS: none\n", True),
+    (GOOD + " \tGO100_RELEASE_TRADING_UNITS: none \t\r\nGO100_RELEASE_TRADING_UNITS: none\n", True),
+    *[(GOOD + f"GO100_RELEASE_TRADING_UNITS: {value}\n", False)
+      for value in ("all", "card119", "", "non", "NONE", '"none"', "none extra")],
+    (GOOD + "GO100_RELEASE_TRADING_UNITS: none\nGO100_RELEASE_TRADING_UNITS: all\n", False),
+    (GOOD + "GO100_RELEASE_TRADING_UNITS: none\nGO100_RELEASE_SCOPE: none\n", False),
+    ("GO100_RELEASE_TRADING_UNITS: none\n", False),
+    (GOOD + "go100_release_trading_units: none\n", False),
+    (GOOD + "GO100_RELEASE_TRADING_UNITS: none\rX\n", False),
+])
+def test_go100_eligibility_postgres(instruction, allowed):
+    parts = _admin_url()
+    env = _pg_env(parts, parts.path.lstrip("/"))
+    spec = importlib.util.spec_from_file_location("finalizer_sql", TOOL)
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    condition = " AND ".join(f"({sql})" for _, sql, _ in tool.CONDITIONS)
+    result = _psql(env, f"SELECT ({condition}) FROM (SELECT :'instruction'::text AS instruction) p;",
+                   "-v", f"instruction={instruction}")
+    assert result == ("t" if allowed else "f")
 
 
 def _admin_url():
@@ -187,7 +211,7 @@ def test_dry_run_changes_nothing(world):
 
 
 def test_apply_records_once_and_leaves_other_jobs_and_remote_refs(world):
-    world.add_job()
+    world.add_job(instruction=GOOD + "GO100_RELEASE_TRADING_UNITS: none\n")
     world.add_job(job_id=OTHER)
     other, refs = _job(world, OTHER), world.refs()
     remote_main = _git(world.bare, "rev-parse", "main")
@@ -249,7 +273,7 @@ def test_mismatch_changes_nothing(world, tmp_path, case, code):
     elif case == "done_other_phase":
         world.add_job(status="done", phase="done")
     elif case == "not_in_remote_main":
-        world.add_job(sha=world.unpushed)
+        world.add_job(sha=world.unpushed, instruction=GOOD + "GO100_RELEASE_TRADING_UNITS: none\n")
         kwargs["sha"] = world.unpushed
     elif case != "missing_row":
         world.add_job()
