@@ -1006,29 +1006,82 @@ async def _find_active_file_conflict(
             }
     if inverted_conflict:
         return inverted_conflict
-    # Cross-session: chat-direct dirty 파일 충돌 확인
-    ledger_rows = await conn.fetch(
-        """
-        SELECT session_id, file_path, source_tool, owner, task_id, updated_at
-        FROM chat_workspace_change_ledger
-        WHERE project = $1 AND status = 'dirty'
-          AND updated_at > NOW() - INTERVAL '24 hours'
-        """,
-        project,
-    )
-    for lrow in ledger_rows:
-        ledger_file = lrow["file_path"]
-        if ledger_file in target_files:
-            return {
-                "job_id": f"chat-direct:{lrow['session_id'][:8]}",
-                "status": "chat_direct_dirty",
-                "phase": "editing",
-                "overlap": [ledger_file],
-                "source": "chat_workspace_change_ledger",
-                "owner": lrow["owner"],
-                "task_id": lrow["task_id"],
-            }
     return None
+
+
+def _ledger_scope_path(repo: str, file_path: str) -> str:
+    """Normalize a ledger path using its explicit repository, never path heuristics."""
+    value = (file_path or "").strip().replace("\\", "/")
+    if not value:
+        return ""
+    for prefix in ("/root/aads/aads-server/", "/root/aads/aads-dashboard/", "/app/"):
+        if value.startswith(prefix):
+            value = value[len(prefix):]
+            break
+    if value.startswith("/"):
+        return ""
+    directory = value.endswith("/")
+    normalized = _normalize_target_file_path(value)
+    if not normalized or not normalized.partition(":")[2]:
+        return ""
+    if repo in ("aads-server", "aads-dashboard"):
+        # Normalize the relative path without allowing the normalizer's repo inference
+        # (e.g. src/ or package.json) to override the ledger's repo.
+        rel = posixpath.normpath(re.sub(r"^\./+", "", value))
+        if rel == ".." or rel.startswith("../"):
+            return ""
+        for prefix in ("aads-server/", "aads-dashboard/"):
+            if rel.startswith(prefix):
+                rel = rel[len(prefix):]
+                break
+        normalized = f"{'server' if repo == 'aads-server' else 'dashboard'}:{rel}"
+    return normalized + ("/" if directory and not normalized.endswith("/") else "")
+
+
+async def _find_chat_direct_overlaps(conn, *, project: str, target_files: set[str], session_id: str = "") -> list[dict]:
+    if not target_files:
+        return []
+    rows = await conn.fetch(
+        """SELECT session_id, repo, file_path, owner, task_id, last_modified_at
+           FROM chat_workspace_change_ledger
+           WHERE project = $1 AND status = 'dirty'
+             AND last_modified_at > NOW() - INTERVAL '24 hours'
+           ORDER BY last_modified_at DESC""", project,
+    )
+    overlaps = []
+    for row in rows:
+        row_session = str(row["session_id"])
+        if session_id and row_session == str(session_id):
+            continue
+        path = _ledger_scope_path(row["repo"], row["file_path"])
+        overlap = _scope_overlap(target_files, {path}) if path else []
+        if overlap:
+            overlaps.append({"session_id": row_session, "repo": row["repo"],
+                             "file_path": row["file_path"], "overlap": overlap,
+                             "owner": row["owner"], "task_id": row["task_id"],
+                             "last_modified_at": row["last_modified_at"]})
+    return overlaps
+
+
+async def _safe_chat_direct_overlaps(conn, *, project: str, target_files: set[str], session_id: str) -> list[dict]:
+    if not target_files:
+        return []
+    try:
+        async with conn.transaction():
+            return await _find_chat_direct_overlaps(
+                conn, project=project, target_files=target_files, session_id=session_id,
+            )
+    except Exception as exc:
+        logger.warning("pipeline_runner.chat_direct_overlap_lookup_failed", project=project, error=str(exc))
+        return []
+
+
+def _chat_direct_warning(overlaps: list[dict]) -> str:
+    lines = [f"[Runner Guard] 채팅 세션이 직접 고치는 중인 파일과 겹침: {', '.join(item['overlap'])} (세션 {item['session_id'][:8]})"
+             for item in overlaps[:5]]
+    if len(overlaps) > 5:
+        lines.append(f"[Runner Guard] 채팅 직접 수정 겹침 추가 {len(overlaps) - 5}건")
+    return "\n".join(lines)
 
 
 async def _resolve_milestone_order(
@@ -1513,13 +1566,14 @@ class JobSubmitResponse(BaseModel):
     work_item_binding: Optional[dict] = Field(
         None, description="목표에 연결된 제출의 업무 카드 연결 결과(bound/source/reason/candidates)")
     instruction_warning: Optional[dict[str, str]] = None
+    chat_direct_overlaps: Optional[list[dict]] = None
 
     @model_serializer(mode="wrap")
     def _omit_empty_canonical_gate(self, handler):
         # 데코레이터를 건드리지 않고 기존 응답 shape 를 유지한다: 경고가 없으면 키 자체를 뺀다.
         data = handler(self)
         for key in ("job_id", "canonical_gate", "work_item_binding", "reused", "blocked", "reason",
-                    "evidence_job_ids", "instruction_warning"):
+                    "evidence_job_ids", "instruction_warning", "chat_direct_overlaps"):
             if data.get(key) is None:
                 data.pop(key, None)
         return data
@@ -2868,6 +2922,10 @@ async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
                     instruction_hash,
                     tenant_id,
                 )
+                chat_direct_overlaps = await _safe_chat_direct_overlaps(
+                    conn, project=req.project, target_files=target_files, session_id=session_id,
+                )
+                chat_warning = _chat_direct_warning(chat_direct_overlaps)
                 if failed:
                     retry_instruction = with_rdoc_block(gated_instruction, failed["job_id"]) if _design_handoff else None
                     if instruction_warning:
@@ -2883,6 +2941,8 @@ async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
                         tenant_id,
                         retry_instruction,
                     )
+                    if chat_warning:
+                        await conn.execute("UPDATE pipeline_jobs SET review_feedback = COALESCE(review_feedback, '') || $3 WHERE job_id = $1 AND tenant_id = $2::uuid", failed["job_id"], tenant_id, "\n" + chat_warning)
                     await _store_runner_effort(conn, failed["job_id"], req.reasoning_effort, session_id, req.instruction, tenant_id)
                     await conn.execute("SELECT pg_notify('pipeline_new_job', $1)", failed["job_id"])
                     if card:
@@ -2892,6 +2952,7 @@ async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
                         status="retrying",
                         message=f"이전 실패 작업을 재시도합니다: {failed['job_id']}",
                         instruction_warning=instruction_warning,
+                        chat_direct_overlaps=chat_direct_overlaps or None,
                     )
                 locked = await check_project_lock(conn, req.project, parallel_group=req.parallel_group, tenant_id=tenant_id)
                 worker_model, worker_model_reason = _normalize_worker_model_override(
@@ -3030,7 +3091,7 @@ async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
                     VALUES ($1, $2, $3, $4, $5, 'queued', 'queued', $6, $7, $8,
                             $9, $10, $11, $12::text,
                             $13::text,
-                            CASE WHEN $13::text = '' THEN '[]'::jsonb ELSE jsonb_build_array(jsonb_build_object(
+                            CASE WHEN $15::text = '' THEN '[]'::jsonb ELSE jsonb_build_array(jsonb_build_object(
                               'ts', NOW()::text,
                               'event', 'file_conflict_auto_dependency',
                               'depends_on', $12::text
@@ -3043,8 +3104,8 @@ async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
                     session_id, req.max_cycles, model, size,
                     worker_model or None, worker_model_reason or None,
                     req.parallel_group or None, effective_depends_on,
-                    auto_dependency_reason,
-                    tenant_id,
+                    "\n".join(filter(None, (auto_dependency_reason, chat_warning))),
+                    tenant_id, auto_dependency_reason,
                 )
                 await _store_runner_effort(conn, job_id, req.reasoning_effort, session_id, req.instruction, tenant_id)
                 await record_resubmit_override(conn, job_id, override_reason)
@@ -3130,7 +3191,8 @@ async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
         )
     gate = merge_spec_warning(gate, spec_warning)
     return JobSubmitResponse(job_id=job_id, status="queued", message=msg, canonical_gate=gate,
-                             work_item_binding=work_item_binding, instruction_warning=instruction_warning)
+                             work_item_binding=work_item_binding, instruction_warning=instruction_warning,
+                             chat_direct_overlaps=chat_direct_overlaps or None)
 
 
 # ── 끝난 작업은 큐 테이블에 남지 않는다 (AADS-RUNNER-ARCHIVE-VISIBILITY) ──
@@ -5601,6 +5663,10 @@ async def submit_batch(
                         instruction_hash,
                         tenant_id,
                     )
+                    chat_direct_overlaps = await _safe_chat_direct_overlaps(
+                        conn, project=req.project, target_files=item_target_files, session_id=req.session_id,
+                    )
+                    chat_warning = _chat_direct_warning(chat_direct_overlaps)
                     if failed:
                         warning = instruction_warnings[item.key]
                         await conn.execute(
@@ -5611,6 +5677,8 @@ async def submit_batch(
                             tenant_id,
                             _with_worktree_archive_guidance(failed["instruction"], warning) if warning else None,
                         )
+                        if chat_warning:
+                            await conn.execute("UPDATE pipeline_jobs SET review_feedback = COALESCE(review_feedback, '') || $3 WHERE job_id = $1 AND tenant_id = $2::uuid", failed["job_id"], tenant_id, "\n" + chat_warning)
                         key_to_job_id[item.key] = failed["job_id"]
                         await _store_runner_effort(conn, failed["job_id"], item.reasoning_effort, req.session_id, item.instruction, tenant_id)
                         await conn.execute("SELECT pg_notify('pipeline_new_job', $1)", failed["job_id"])
@@ -5621,6 +5689,8 @@ async def submit_batch(
                             "depends_on": depends_on,
                             "retrying": True,
                         })
+                        if chat_direct_overlaps:
+                            results[-1]["chat_direct_overlaps"] = chat_direct_overlaps
                         continue
 
                     if not depends_on:
@@ -5685,7 +5755,7 @@ async def submit_batch(
                         VALUES ($1, $2, $3, $4, $5, 'queued', 'queued', $6, $7, $8,
                                 $9, $10, $11, $12::text,
                                 $13::text,
-                                CASE WHEN $13::text = '' THEN '[]'::jsonb ELSE jsonb_build_array(jsonb_build_object(
+                                CASE WHEN $15::text = '' THEN '[]'::jsonb ELSE jsonb_build_array(jsonb_build_object(
                                   'ts', NOW()::text,
                                   'event', 'file_conflict_auto_dependency',
                                   'depends_on', $12::text
@@ -5699,8 +5769,8 @@ async def submit_batch(
                         instruction_hash,
                         req.session_id, req.max_cycles, model, size,
                         worker_model or None, worker_model_reason or None, pg, depends_on,
-                        auto_dependency_reason,
-                        tenant_id,
+                        "\n".join(filter(None, (auto_dependency_reason, chat_warning))),
+                        tenant_id, auto_dependency_reason,
                     )
                     await _store_runner_effort(conn, job_id, item.reasoning_effort, req.session_id, item.instruction, tenant_id)
                     await record_resubmit_override(conn, job_id, override_reasons[item.key])
@@ -5719,6 +5789,8 @@ async def submit_batch(
                         "target_files": sorted(item_target_files),
                         "write_scope": "explicit" if item_scope.explicit else "legacy",
                     })
+                    if chat_direct_overlaps:
+                        results[-1]["chat_direct_overlaps"] = chat_direct_overlaps
                     pending_links.append((item, results[-1]))
 
     except HTTPException:
