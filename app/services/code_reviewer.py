@@ -494,6 +494,139 @@ class ReviewVerdict:
     pending_diff_size: int | None = None
 
 
+_PUSH_PROOF_KEY = "push_review_proof"
+_PUSH_PROOF_SCHEMA = "push_review_proof.v1"
+
+
+def _discard_model_proof(value: object, depth: int = 0) -> None:
+    """Remove reserved keys from untrusted feedback within the persisted depth."""
+    if depth >= _REVIEW_FEEDBACK_MAX_DEPTH:
+        return
+    if isinstance(value, dict):
+        value.pop(_PUSH_PROOF_KEY, None)
+        for item in value.values():
+            _discard_model_proof(item, depth + 1)
+    elif isinstance(value, list):
+        for item in value:
+            _discard_model_proof(item, depth + 1)
+
+
+def _clean_approval(details: dict) -> bool:
+    return (
+        details.get("verdict") == "APPROVE"
+        and details.get("needs_retry") is False
+        and details.get("issues") == []
+        and details.get("issues_structured", []) == []
+        and details.get("model_verdict", "APPROVE") == "APPROVE"
+        and details.get("score_verdict", "APPROVE") == "APPROVE"
+        and details.get("flag_category") is None
+        and details.get("failure_stage") is None
+        and not any(key.startswith("preservation_") for key in details)
+    )
+
+
+def _review_strings_unchanged(value: object) -> bool:
+    """Check decoded keys and values without the feedback depth or length caps."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, str) and _sanitize_review_text(item, limit=len(item) + 1) != item:
+            return False
+    return True
+
+
+def _strict_review_approval(raw: str) -> bool:
+    """Check the entire response independently of the recovery parser and verdict normalization."""
+    def unique_object(pairs: list[tuple[str, object]]) -> dict:
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate JSON key")
+        if _PUSH_PROOF_KEY in obj:
+            raise ValueError("reserved proof key")
+        return obj
+
+    try:
+        details = json.loads(raw, object_pairs_hook=unique_object)
+        # Reject NaN, Infinity and exponent overflow even in unused fields.
+        # Re-encoding escapes whitespace again. Check the actual strings before
+        # validation can replace fields such as spec_delta.
+        decoded = json.dumps(details, ensure_ascii=False, allow_nan=False)
+        decoded.encode("utf-8")
+        if not _review_strings_unchanged(details):
+            return False
+    except (ValueError, RecursionError):
+        return False
+    if any(_sanitize_review_text(text, limit=len(text)) != text for text in (raw, decoded)):
+        return False
+    return (
+        _validate_review_details(details) is not None
+        and "attempt_evidence" not in details
+        and _clean_approval(details)
+    )
+
+
+def _attach_push_review_proof(
+    verdict: ReviewVerdict,
+    *,
+    raw_response: object,
+    project: str,
+    job_id: str,
+    diff: str,
+    instruction: str,
+) -> None:
+    """Bind a verified response to the actual prompt diff and full input instruction.
+
+    The v1 binding hashes a compact UTF-8 JSON array in the order below.
+    Consumers must independently check the review, request and attempt against
+    their trusted records before recomputing the digest.
+    """
+    feedback = verdict.feedback
+    attempts = feedback.get("attempt_evidence")
+    if (
+        verdict.verdict != "APPROVE" or verdict.issues or verdict.needs_retry is not False
+        or verdict.flag_category is not None or verdict.failure_stage is not None
+        or not 0.7 <= verdict.score <= 1.0 or not _clean_approval(feedback)
+        or not isinstance(attempts, list) or len(attempts) != 1
+        or not isinstance(attempts[0], dict) or not isinstance(raw_response, str)
+        or not project or not job_id or not diff or not instruction or not verdict.model_used
+    ):
+        return
+    attempt = attempts[0]
+    text = raw_response.strip()
+    response_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    if (
+        attempt.get("outcome") != "valid" or attempt.get("path") != "async"
+        or attempt.get("stage") != "model_parse" or attempt.get("response_shape") != "str"
+        or type(attempt.get("attempt_no")) is not int or attempt["attempt_no"] != 1
+        or attempt.get("model") != verdict.model_used
+        or type(attempt.get("response_chars")) is not int or attempt["response_chars"] != len(text)
+        or attempt.get("response_sha256") != response_hash
+        or not _strict_review_approval(raw_response)
+        or attempt.get("raw_preview") != text[:_REVIEW_EVIDENCE_PREVIEW_CHARS]
+        or _sanitize_review_feedback(feedback) != feedback
+    ):
+        return
+    diff_hash = hashlib.sha256(diff.encode("utf-8")).hexdigest()
+    instruction_hash = hashlib.sha256(instruction.encode("utf-8")).hexdigest()
+    binding = [
+        _PUSH_PROOF_SCHEMA, project, job_id, diff_hash, instruction_hash,
+        verdict.model_used, attempt["attempt_no"], len(text), response_hash,
+    ]
+    attempt[_PUSH_PROOF_KEY] = {
+        "schema": _PUSH_PROOF_SCHEMA,
+        "diff_sha256": diff_hash,
+        "instruction_sha256": instruction_hash,
+        "binding_sha256": hashlib.sha256(
+            json.dumps(binding, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest(),
+    }
+
+
 _PRESERVATION_LINE_GATE_NOTE = (
     " (이 게이트는 diff 줄 수만 보며 보고서 내용은 판정하지 않습니다. "
     "삭제가 작업 목적이면 재작업이 아니라 CEO 판정이 필요합니다)"
@@ -2892,7 +3025,17 @@ async def review_code_diff(
                     )
                 continue
 
-            details = _validate_review_details(_parse_review_json(result_text))
+            parsed = _parse_review_json(result_text)
+            if review_path == "async" and len(attempt_evidence) == 1:
+                # A raw preview can expose a value behind escaped whitespace.
+                # Withhold it when the decoded text requires redaction.
+                try:
+                    preview_safe = _review_strings_unchanged(parsed)
+                except Exception:
+                    preview_safe = False
+                if not preview_safe:
+                    attempt_evidence[-1]["raw_preview"] = "[REDACTED]"
+            details = _validate_review_details(parsed)
             if details is not None:
                 attempt_evidence[-1]["outcome"] = "valid"
                 attempt_evidence[-1]["measurement_label"] = "review.model.valid"
@@ -3082,6 +3225,7 @@ async def review_code_diff(
         # A successful fallback is evidence too: retain every preceding
         # timeout/error and the final valid model in the durable code_reviews
         # record so later review_hold recovery can make an informed exclusion.
+        _discard_model_proof(details)
         details["attempt_evidence"] = attempt_evidence
         try:
             from app.services.spec_drift import apply_spec_review
@@ -3129,7 +3273,33 @@ async def review_code_diff(
             verdict_obj.pending_diff_size = len(diff)
             if retry_requested or len(attempt_evidence) != 1:
                 verdict_obj.needs_retry = True
-        else:
+        # Only the final, sanitized attempt can receive this optional evidence.
+        # Keep proof failures isolated from the existing verdict and retry path.
+        if (
+            review_path == "async" and len(attempt_evidence) == 1
+            and not was_truncated and not preservation_exemption
+            and truncated_diff == llm_source == diff
+            and (original_diff_chars is None or original_diff_chars == len(llm_source))
+            and len(instruction) <= _REVIEW_INSTRUCTION_HEAD_CHARS
+        ):
+            try:
+                if (
+                    verdict_obj.feedback.get("attempt_evidence") == attempt_evidence
+                    and verdict_obj.model_used == used_model
+                    and not re.search(
+                        r"(?m)^# \[(?:TRUNCATED|stat-only|untracked-fallback|withheld)\]|\[DIFF TRUNCATED\]",
+                        llm_source,
+                    )
+                    and all(_section_is_complete(section) for section in _DIFF_SECTION_RE.split(llm_source))
+                ):
+                    _attach_push_review_proof(
+                        verdict_obj, raw_response=raw_response, project=project, job_id=job_id,
+                        diff=truncated_diff, instruction=instruction,
+                    )
+            except Exception:
+                # Invalid JSON, encoding or evidence cannot qualify for a proof.
+                pass
+        if not defer_save:
             await _save_review_result(
                 job_id=job_id,
                 project=project,
