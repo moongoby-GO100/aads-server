@@ -24,6 +24,7 @@ resume 자동 재시도가 시간당 1,256회까지 간 것이 같은 종류의 
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import AsyncExitStack, asynccontextmanager
 import os
 import re
@@ -769,6 +770,7 @@ async def _run_relay(relay_id: str, target_session_id: str, prompt: str,
     pool = get_pool()
     answer = ""
     execution_id = ""
+    deferred = False
     _active_relays.add(relay_id)
     try:
         if await _relay_paused(goal_id, relay_id):
@@ -790,19 +792,49 @@ async def _run_relay(relay_id: str, target_session_id: str, prompt: str,
             # 집었더니 **이 질문과 무관한 중단 안내문**이 회신으로 갔다.
             # 무관한 답을 전달하는 것은 답이 없는 것보다 나쁘다 — 물어본
             # 담당이 그걸 근거로 판단한다.
-            if not execution_id and isinstance(chunk, str) and '"execution_id"' in chunk:
+            if isinstance(chunk, str) and (not execution_id or not deferred):
                 try:
-                    import json as _json
-
-                    _d = _json.loads(chunk[chunk.index("{"): chunk.rstrip().rindex("}") + 1])
-                    execution_id = str(_d.get("execution_id") or "")
-                except Exception:
-                    pass
-                if execution_id:
+                    event = json.loads(chunk[chunk.index("{"): chunk.rstrip().rindex("}") + 1])
+                    if isinstance(event, dict):
+                        deferred = deferred or event.get("type") == "deferred"
+                        new_execution_id = str(event.get("execution_id") or "") if not execution_id else ""
+                    else:
+                        new_execution_id = ""
+                except (ValueError, TypeError):
+                    new_execution_id = ""
+                if new_execution_id:
+                    execution_id = new_execution_id
                     # 스트림이 끝나기 전에 남긴다. 컷오버로 이 태스크가 사라져도 회수가 이 id 로 답을 찾는다.
                     await _record_target_execution(pool, relay_id, execution_id)
 
         if not execution_id:
+            if deferred:
+                try:
+                    async with pool.acquire() as conn:
+                        async with conn.transaction():
+                            cancelled = await conn.execute(
+                                "UPDATE chat_deferred_reactions SET status='cancelled', "
+                                "completed_at=NOW(), updated_at=NOW(), error_message='relay_requeued' "
+                                "WHERE session_id=$1::uuid AND status='pending' "
+                                "AND strpos(system_message, $2) > 0",
+                                target_session_id, f"(relay_id={relay_id})",
+                            )
+                            count = int(str(cancelled).split()[-1])
+                            if count:
+                                if count != 1:
+                                    raise RuntimeError("multiple deferred rows")
+                                queued = await conn.execute(
+                                    "UPDATE session_relay SET status='queued' "
+                                    "WHERE id=$1::uuid AND status='pending' "
+                                    "AND pending_reply IS NULL AND target_execution_id IS NULL",
+                                    relay_id,
+                                )
+                                if str(queued).split()[-1] != "1":
+                                    raise RuntimeError("relay requeue conflict")
+                except Exception as exc:
+                    logger.warning("session_relay_deferred_requeue_failed relay=%s error=%s",
+                                   relay_id[:8], type(exc).__name__)
+                return
             raise RuntimeError("대상 세션의 실행 id 를 잡지 못했다 — 답을 특정할 수 없다")
 
         row = await pool.fetchrow(
@@ -1137,11 +1169,14 @@ async def ask(origin_session_id: str, target: str, question: str,
             origin_session_id, tgt.get("role_key") or "", question, context, relay_id,
         )
 
-        await conn.execute(
-            "INSERT INTO session_relay (id, origin_session_id, target_session_id, hop, question, status, goal_id) "
-            "VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, 'pending', $6::uuid)",
-            relay_id, origin_session_id, tgt["id"], hop, question[:QUESTION_LIMIT], goal_id,
-        )
+        columns = "id, origin_session_id, target_session_id, hop, question, status, goal_id"
+        values = "$1::uuid, $2::uuid, $3::uuid, $4, $5, 'pending', $6::uuid"
+        args = [relay_id, origin_session_id, tgt["id"], hop, question[:QUESTION_LIMIT], goal_id]
+        if await _has_relay_context(conn):
+            columns += ", context"
+            values += ", $7"
+            args.append((context or "")[:CONTEXT_LIMIT])
+        await conn.execute(f"INSERT INTO session_relay ({columns}) VALUES ({values})", *args)
 
     task = asyncio.create_task(
         _run_relay(relay_id, tgt["id"], prompt, origin_session_id, question, goal_id)
