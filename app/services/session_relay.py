@@ -1339,24 +1339,27 @@ async def _reconcile_relay(pool: Any, relay: Dict[str, Any]) -> str:
     return "answered"
 
 
-_reply_cursor: tuple[Any, str] | None = None
+_reply_cursors: dict[bool, tuple[Any, str] | None] = {False: None, True: None}
+_reply_expired_first = False
 _REPLY_MIN_CHARS = 96
 _REPLY_END_TAG = re.compile(r"\(relay_id=([0-9a-fA-F-]{36})\)\s*$")
 _REPLY_HEADER = re.compile(r"^\s*📨\s+\*\*.*?의\s+답이\s+도착했습니다\*\*", re.DOTALL)
 
 
-async def _pending_replies(pool: Any) -> list:
-    """보류 건만 매번 읽어 뒤의 회신이 굶지 않도록 다음 페이지부터 재개한다."""
+async def _pending_replies(pool: Any, expired: bool) -> list:
+    """배달 창 안팎을 각각 순환하며 오래된 회신부터 읽는다."""
     sql = (
         "SELECT id::text AS id, origin_session_id::text AS origin, "
         "goal_id::text AS goal_id, pending_reply, created_at FROM session_relay "
         "WHERE status='pending' AND pending_reply IS NOT NULL "
     )
     # 같은 발신 세션의 연속 후보를 건너뛰어도 다른 세션까지 볼 수 있게 넓게 읽는다.
-    args = [_ORPHAN_BATCH]
-    if _reply_cursor:
-        sql += "AND (created_at, id) > ($2::timestamptz, $3::uuid) "
-        args.extend(_reply_cursor)
+    sql += ("AND created_at < now() - ($2::int * interval '1 hour') " if expired else
+            "AND created_at >= now() - ($2::int * interval '1 hour') ")
+    args = [_ORPHAN_BATCH, _ORPHAN_MAX_AGE_HOURS]
+    if _reply_cursors[expired]:
+        sql += "AND (created_at, id) > ($3::timestamptz, $4::uuid) "
+        args.extend(_reply_cursors[expired])
     return await pool.fetch(sql + "ORDER BY created_at, id LIMIT $1", *args)
 
 
@@ -1471,32 +1474,53 @@ async def _recover_reply(conn: Any, relay_id: str, origin: str, reply: str) -> s
 
 
 async def _reconcile_pending_replies(pool: Any, used_origins: set[str]) -> dict[str, int]:
-    global _reply_cursor
+    global _reply_expired_first
     counts = {"closed": 0, "delivered": 0, "expired": 0, "held": 0, "blocked": 0, "deferred": 0}
-    rows = await _pending_replies(pool)
-    _reply_cursor = None
-    for index, row in enumerate(rows):
-        rid = row["id"]
-        origin = row["origin"]
-        outcome = "held"
-        if origin not in used_origins and len(used_origins) < _RELAY_QUEUE_BATCH:
-            try:
-                outcome = await _start_reply(rid, origin, row["pending_reply"], row["goal_id"],
-                                             recovery=True)
-            except Exception as exc:
-                logger.warning("session_relay_reply_recovery_error relay=%s error=%s",
-                               rid[:8], type(exc).__name__)
-            used_origins.add(origin)
-        elif index and _reply_cursor is None:
-            # 다음 주기는 상한으로 건너뛴 첫 후보부터 시작한다.
-            previous = rows[index - 1]
-            _reply_cursor = (previous["created_at"], previous["id"])
-        counts[outcome] += 1
-        logger.info("session_relay_reply_recovery relay=%s outcome=%s", rid[:8], outcome)
+    groups = {expired: await _pending_replies(pool, expired) for expired in (False, True)}
+    # 끝에 도달한 순환은 같은 주기에서 처음부터 다시 읽는다.
+    for expired in (False, True):
+        if not groups[expired] and _reply_cursors[expired] is not None:
+            _reply_cursors[expired] = None
+            groups[expired] = await _pending_replies(pool, expired)
+    remaining = max(0, _RELAY_QUEUE_BATCH - len(used_origins))
+    first = _reply_expired_first
+    order = (first, not first)
+    positions = {False: 0, True: 0}
+    frozen = {False: False, True: False}
+    expired_processed = False
+    while any(positions[group] < len(groups[group]) for group in order):
+        for group in order:
+            index = positions[group]
+            if index >= len(groups[group]):
+                continue
+            row = groups[group][index]
+            positions[group] += 1
+            rid = row["id"]
+            origin = row["origin"]
+            outcome = "held"
+            if origin not in used_origins and len(used_origins) < _RELAY_QUEUE_BATCH:
+                try:
+                    outcome = await _start_reply(rid, origin, row["pending_reply"], row["goal_id"],
+                                                 recovery=True)
+                except Exception as exc:
+                    logger.warning("session_relay_reply_recovery_error relay=%s error=%s",
+                                   rid[:8], type(exc).__name__)
+                used_origins.add(origin)
+                expired_processed |= group
+                if not frozen[group]:
+                    _reply_cursors[group] = (row["created_at"], row["id"])
+            else:
+                # 건너뛴 첫 후보를 다음 주기에 다시 본다.
+                frozen[group] = True
+            counts[outcome] += 1
+            logger.info("session_relay_reply_recovery relay=%s outcome=%s", rid[:8], outcome)
+    for group in order:
+        if not frozen[group] and len(groups[group]) < _ORPHAN_BATCH:
+            _reply_cursors[group] = None
+    if remaining and groups[False] and groups[True]:
+        _reply_expired_first = not expired_processed
     if any(counts.values()):
         logger.info("session_relay_reply_recovery_summary", **counts)
-    if len(rows) == _ORPHAN_BATCH and _reply_cursor is None:
-        _reply_cursor = (rows[-1]["created_at"], rows[-1]["id"])
     return counts
 
 

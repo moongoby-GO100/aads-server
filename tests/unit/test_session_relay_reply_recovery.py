@@ -126,7 +126,8 @@ def store(monkeypatch):
     monkeypatch.setattr(relay, "_running", set())
     monkeypatch.setattr(relay, "_active_relays", set())
     monkeypatch.setattr(relay, "_recovering_origins", set())
-    monkeypatch.setattr(relay, "_reply_cursor", None)
+    monkeypatch.setattr(relay, "_reply_cursors", {False: None, True: None})
+    monkeypatch.setattr(relay, "_reply_expired_first", False)
     monkeypatch.setattr(chat_service, "_is_local_active_api_slot", lambda: True)
     monkeypatch.setattr(chat_service, "_resolve_auto_reaction_model_override", AsyncMock(return_value=None))
     monkeypatch.setattr(session_mission, "is_mission_flag_on", AsyncMock(return_value=False))
@@ -252,6 +253,52 @@ async def test_one_per_origin_and_total_cap(store, monkeypatch):
     assert len({sid for sid, _ in store.deliveries}) == 2
     await sweep()
     assert len(store.deliveries) == 4
+
+
+async def test_recent_reply_precedes_large_expired_backlog(store):
+    for age in range(22000, 22200):
+        store.add(age=age, origin=str(uuid.uuid4()))
+    recent = store.add(age=600, origin=str(uuid.uuid4()))
+    await sweep()
+    assert store.row(recent)["status"] == "answered"
+
+
+async def test_held_recent_replies_and_expired_cleanup_make_progress(store):
+    held = [store.add(age=1000 - i, origin=str(uuid.uuid4())) for i in range(5)]
+    for rid in held:
+        row = store.row(rid)
+        store.db.execute("INSERT INTO chat_deferred_reactions VALUES (?, ?, 'claimed', ?)",
+                         (row["origin_session_id"], row["pending_reply"], NOW))
+    recent = store.add(age=600, origin=str(uuid.uuid4()))
+    expired = [store.add(age=22000 + i, origin=str(uuid.uuid4())) for i in range(5)]
+    for _ in range(5):
+        store.add(age=300, origin=str(uuid.uuid4()))
+        await sweep()
+    assert store.row(recent)["status"] == "answered"
+    assert all(store.row(rid)["status"] == "pending" for rid in held)
+    assert all(store.row(rid)["error"] == "reply_expired_undelivered" for rid in expired)
+
+
+async def test_single_slot_alternates_between_recent_and_expired(store, monkeypatch):
+    monkeypatch.setattr(relay, "_RELAY_QUEUE_BATCH", 1)
+    recent = store.add(age=600, origin=str(uuid.uuid4()))
+    expired = store.add(age=22000, origin=str(uuid.uuid4()))
+    await sweep()
+    assert store.row(recent)["status"] == "answered"
+    store.add(age=500, origin=str(uuid.uuid4()))
+    await sweep()
+    assert store.row(expired)["error"] == "reply_expired_undelivered"
+
+
+async def test_held_recent_does_not_starve_expired_same_origin(store):
+    held = store.add(age=600)
+    store.defer(held, "claimed")
+    expired = store.add(age=22000)
+    await sweep()
+    assert store.row(expired)["status"] == "pending"
+    await sweep()
+    assert store.row(expired)["error"] == "reply_expired_undelivered"
+    assert store.row(held)["status"] == "pending"
 
 
 @pytest.mark.parametrize("arrived", [False, True])
