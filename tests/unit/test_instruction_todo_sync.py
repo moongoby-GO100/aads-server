@@ -100,7 +100,7 @@ class Store:
         self.calls = Counter()
         self.db.executescript("""
             CREATE TABLE system_memory (category, key, value, updated_at, UNIQUE(category, key));
-            CREATE TABLE feature_flags (flag_key PRIMARY KEY, enabled, scope);
+            CREATE TABLE feature_flags (flag_key PRIMARY KEY, enabled, scope CHECK(length(scope) <= 20));
             CREATE TABLE chat_workspaces (id, tenant_id, project_key);
             CREATE TABLE chat_sessions (id PRIMARY KEY, tenant_id, title, role_key, workspace_id);
             CREATE TABLE chat_messages (id PRIMARY KEY, session_id, tenant_id, role, intent,
@@ -165,6 +165,7 @@ class Store:
 def store(monkeypatch):
     monkeypatch.delenv("AADS_INSTRUCTION_TODO_LOOKBACK_HOURS", raising=False)
     db = Store()
+    db.flag("instruction_todos")
     monkeypatch.setattr(sync, "get_pool", lambda: db)
     yield db
     db.db.close()
@@ -421,9 +422,9 @@ async def test_flags_and_origin_scope(store):
     store.flag(RELAY_FLAG, scope="unknown")
     await sync.sync_instruction_todos()
     assert store.items() == []
-    store.flag(RELAY_FLAG, scope=f"session:{ORIGIN}, {OTHER}")
+    store.flag(RELAY_FLAG, scope=f"session:{ORIGIN[:8]}")
     await sync.sync_instruction_todos()
-    assert {t["session_id"] for t in store.items()} == {ORIGIN, OTHER}
+    assert {t["session_id"] for t in store.items()} == {ORIGIN}
     store.flag(RELAY_FLAG, False)
     store.flag("instruction_todos")
     store.db.execute("UPDATE session_relay SET status='answered'")

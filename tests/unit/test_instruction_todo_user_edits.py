@@ -156,11 +156,13 @@ async def test_history_retention_and_privacy(store):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('scope,expected', [(None, 2), ('global', 2), ('session', 1), ('unknown', 0)])
+@pytest.mark.parametrize('scope,expected', [(None, 0), ('global', 2), ('session', 1), ('unknown', 0)])
 async def test_instruction_scope(store, scope, expected):
     from tests.unit.test_instruction_todo_sync import ORIGIN, OTHER
-    if scope is not None:
-        store.flag('instruction_todos', scope=f'session:{ORIGIN}' if scope == 'session' else scope)
+    if scope is None:
+        store.db.execute("DELETE FROM feature_flags WHERE flag_key='instruction_todos'")
+    else:
+        store.flag('instruction_todos', scope=f'session:{ORIGIN[:8]}' if scope == 'session' else scope)
     store.instruction(session=ORIGIN)
     store.instruction(session=OTHER)
     await sync.sync_instruction_todos()

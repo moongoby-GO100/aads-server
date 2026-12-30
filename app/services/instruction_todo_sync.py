@@ -7,6 +7,7 @@ import logging
 import os
 import re
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 from app.core.db_pool import get_pool
 from app.services.chat_todo_service import _PRIORITY_TAG
@@ -194,26 +195,53 @@ async def _sync_source(conn, sql, params, *, source, key, describe, now, counts)
             logger.warning("instruction_todo_row_failed id=%s", value[:8])
 
 
+async def _scope_sessions(conn, scope, *, source, counts):
+    sessions = _row_sessions((scope or "").strip())
+    if sessions is None:
+        return None
+    resolved = set()
+    for session in sorted(sessions):
+        if len(session) < 8 or not re.fullmatch(r"[0-9a-fA-F-]+", session):
+            logger.warning("instruction_todo_scope_discarded source=%s session=%s", source, session[:8])
+            continue
+        try:
+            full_id = str(UUID(session)) if len(session) == 36 else None
+        except ValueError:
+            full_id = None
+        if full_id:
+            resolved.add(full_id)
+            continue
+        try:
+            async with conn.transaction():
+                matches = await conn.fetch(
+                    "SELECT id::text AS id FROM chat_sessions WHERE lower(id::text) LIKE $1 || '%' LIMIT 2",
+                    session.lower(),
+                )
+        except Exception:  # noqa: BLE001 - 실패한 원본만 이번 주기에서 제외한다.
+            counts["errors"] += 1
+            logger.warning("instruction_todo_scope_lookup_failed source=%s", source)
+            return set()
+        if len(matches) == 1:
+            resolved.add(str(matches[0]["id"]))
+        else:
+            logger.warning("instruction_todo_scope_discarded source=%s session=%s", source, session[:8])
+    return resolved
+
+
 async def _run_cycle(conn, flags, now, cutoff):
     counts = {"saved": 0, "errors": 0}
-    instruction = flags.get("instruction_todos")
-    if instruction is None or instruction["enabled"]:
-        sessions = None if instruction is None else _row_sessions((instruction["scope"] or "").strip())
+    for flag, sql, source, key, describe in (
+        ("instruction_todos", _INSTRUCTIONS, "ceo_instruction", "instruction_message_id", _instruction),
+        ("relay_followup_todos", _RELAYS, "relay_followup", "relay_id", _relay),
+    ):
+        row = flags.get(flag)
+        if not row or not row["enabled"]:
+            continue
+        sessions = await _scope_sessions(conn, row["scope"], source=source, counts=counts)
         if sessions is None or sessions:
             allowed = None if sessions is None else sorted(sessions)
-            await _sync_source(
-                conn, _INSTRUCTIONS, (cutoff, allowed), source="ceo_instruction", key="instruction_message_id",
-                describe=_instruction, now=now, counts=counts,
-            )
-    relay = flags.get("relay_followup_todos")
-    if relay and relay["enabled"]:
-        sessions = _row_sessions((relay["scope"] or "").strip())
-        if sessions is None or sessions:
-            allowed = None if sessions is None else sorted(sessions)
-            await _sync_source(
-                conn, _RELAYS, (cutoff, allowed), source="relay_followup", key="relay_id",
-                describe=_relay, now=now, counts=counts,
-            )
+            await _sync_source(conn, sql, (cutoff, allowed), source=source, key=key,
+                               describe=describe, now=now, counts=counts)
     return counts
 
 
