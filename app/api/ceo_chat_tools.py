@@ -6990,7 +6990,11 @@ async def _bind_work_item_job(params: Dict[str, Any], chat_session_id: str) -> s
 async def execute_tool(name: str, params: Dict[str, Any], dsn: str, chat_session_id: str = "") -> str:
     """도구 이름과 파라미터로 실제 실행."""
     params = dict(params or {})
-    from app.services import patrol_guard, plan_mode_guard
+    from app.services import patrol_guard, plan_mode_guard, session_role_guard
+    identity = await session_role_guard.bound_identity(str(chat_session_id or "").strip())
+    _role_block = await session_role_guard.check(name, params, identity=identity)
+    if _role_block:
+        return _role_block
     _plan_block = plan_mode_guard.check(name, params)
     if _plan_block:
         return _plan_block
@@ -7008,6 +7012,14 @@ async def execute_tool(name: str, params: Dict[str, Any], dsn: str, chat_session
             return patrol_guard.blocked(name, "patrol_target_not_owned")
         with patrol_guard.bind_resolved(patrol):
             return await ToolExecutor().execute(name, params)
+    # 레거시 모델 경로에는 이관·카드 핸들러가 없다. 실제 턴에 바인딩된 경우에만
+    # 기존 실행기의 권한 검사로 보낸다. 인자에서 카드 관리자 문맥을 만들지 않는다.
+    if name in session_role_guard.COORDINATION_TOOLS and session_role_guard.is_supervisor(
+        *session_role_guard.current_identity()
+    ):
+        from app.services.tool_executor import ToolExecutor
+
+        return await ToolExecutor().execute(name, params)
     if not str(params.get("tenant_id") or "").strip():
         try:
             from app.services.tool_executor import resolve_bound_tenant_id

@@ -188,6 +188,8 @@ current_chat_session_id: contextvars.ContextVar[str] = contextvars.ContextVar(
 current_tenant_id: contextvars.ContextVar[str] = contextvars.ContextVar(
     "current_tenant_id", default=""
 )
+# 세션 ID를 잃어도 채팅 턴의 출처를 판별할 수 있도록 별도 표식을 둔다.
+current_chat_turn: contextvars.ContextVar[bool] = contextvars.ContextVar("current_chat_turn", default=False)
 
 
 # The bridge supplies the launching turn ID; DB lease checks remain authoritative.
@@ -243,9 +245,14 @@ def _kst_iso(value: Any) -> Optional[str]:
 
 def _resolve_bound_chat_session_id(explicit_session_id: Any = "") -> str:
     """Resolve the chat session bound to the current request."""
-    session_id = str(current_chat_session_id.get("") or explicit_session_id or "").strip()
+    from app.services import session_role_guard
+
+    session_id = str(current_chat_session_id.get("") or explicit_session_id
+                     or session_role_guard.environment_session_id() or "").strip()
     if session_id:
         return session_id
+    if session_role_guard.in_chat_turn():
+        return ""
     try:
         from app.services.agent_sdk_service import get_active_chat_session_id
 
@@ -990,7 +997,10 @@ class ToolExecutor:
                 if "tenant_id" in tool_input:
                     return json.dumps({"error": "unexpected_input", "blocked": True})
             # 계획만 모드: 프로젝트 포괄 승인·자동 승인보다 먼저 판정한다.
-            from app.services import plan_mode_guard
+            from app.services import plan_mode_guard, session_role_guard
+            _role_block = await session_role_guard.check(tool_name, tool_input)
+            if _role_block:
+                return _role_block
             _plan_block = plan_mode_guard.check(tool_name, tool_input)
             if _plan_block:
                 return _plan_block
@@ -1240,7 +1250,10 @@ class ToolExecutor:
 
     async def _dispatch(self, tool_name: str, tool_input: Dict[str, Any]) -> Any:
         """도구 이름 → 실제 함수 매핑."""
-        from app.services import plan_mode_guard
+        from app.services import plan_mode_guard, session_role_guard
+        _role_block = await session_role_guard.check(tool_name, tool_input)
+        if _role_block:
+            return _role_block
         _plan_block = plan_mode_guard.check(tool_name, tool_input)
         if _plan_block:
             return _plan_block
@@ -6575,6 +6588,11 @@ class ToolExecutor:
 
     async def _pipeline_runner_submit_db_fallback(self, payload: Dict[str, Any], reason: str) -> Any:
         """Fallback when the internal Pipeline Runner HTTP API is unavailable."""
+        from app.services import session_role_guard
+
+        blocked = await session_role_guard.check("pipeline_runner_submit", payload)
+        if blocked:
+            return json.loads(blocked)
         from contextlib import nullcontext
         import hashlib
         import uuid
@@ -6592,7 +6610,7 @@ class ToolExecutor:
         _validate_reasoning_effort(payload.get("reasoning_effort"))
         project = payload.get("project", "AADS")
         instruction = payload.get("instruction", "")
-        session_id = payload.get("session_id", "")
+        session_id = _resolve_bound_chat_session_id(payload.get("session_id", ""))
         if not instruction or not session_id:
             return {"error": "DB fallback requires instruction and session_id", "fallback_reason": reason}
         if not payload.get("_mockup_gate_checked"):
@@ -6750,10 +6768,14 @@ class ToolExecutor:
         }
 
     async def _pipeline_runner_submit_batch_db_fallback(self, payload: Dict[str, Any], reason: str) -> Any:
-        from app.services import runner_repeat_guard
+        from app.services import runner_repeat_guard, session_role_guard
+
+        blocked = await session_role_guard.check("pipeline_runner_submit_batch", payload)
+        if blocked:
+            return json.loads(blocked)
 
         project = payload.get("project", "AADS")
-        session_id = payload.get("session_id", "")
+        session_id = _resolve_bound_chat_session_id(payload.get("session_id", ""))
         parallel_group = payload.get("parallel_group", "")
         max_cycles = int(payload.get("max_cycles", 3))
         key_to_job_id: Dict[str, str] = {}
@@ -6817,8 +6839,12 @@ class ToolExecutor:
 
     async def _pipeline_runner_submit(self, inp: Dict[str, Any]) -> Any:
         """Pipeline Runner로 작업 제출."""
+        from app.services import session_role_guard
         from app.services.approval_card_execution import current_direct_execution
 
+        blocked = await session_role_guard.check("pipeline_runner_submit", inp)
+        if blocked:
+            return json.loads(blocked)
         card = current_direct_execution.get()
         if card and card.tool == "pipeline_runner_submit":
             from app.api.pipeline_runner import JobSubmitRequest, submit_runner_job
@@ -6827,7 +6853,7 @@ class ToolExecutor:
             return (await submit_runner_job(request, card.context)).model_dump()
         # 1순위: 현재 채팅 ContextVar
         # 2순위: 도구 호출 시 명시적으로 전달된 session_id (외부 직접 호출 fallback)
-        # 3순위: Agent SDK active chat binding (SDK callback 경로 보강)
+        # 3순위: 채팅 표식 없는 기존 호출에서만 SDK 활성 세션을 보조로 사용
         # 다른 채팅창 오보고 방지를 위해 프로젝트 최근 활성 세션 fallback은 금지한다.
         _session_id = _resolve_bound_chat_session_id(inp.get("session_id", ""))
         if not _session_id:
@@ -6867,6 +6893,11 @@ class ToolExecutor:
 
     async def _pipeline_runner_submit_batch(self, inp: Dict[str, Any]) -> Any:
         """Pipeline Runner 배치 제출 — 여러 작업을 병렬 실행."""
+        from app.services import session_role_guard
+
+        blocked = await session_role_guard.check("pipeline_runner_submit_batch", inp)
+        if blocked:
+            return json.loads(blocked)
         _session_id = _resolve_bound_chat_session_id(inp.get("session_id", ""))
         if not _session_id:
             return {"error": "현재 채팅 세션 컨텍스트를 찾지 못했습니다. 같은 채팅창에서 다시 요청해 주세요."}

@@ -24,6 +24,7 @@ from app.core.anthropic_client import get_client
 from app.core.db_pool import get_pool
 from app.services import patrol_guard as _patrol_guard
 from app.services import plan_mode_guard as _plan_mode_guard
+from app.services import session_role_guard as _session_role_guard
 from app.services import chat_interrupt_lifecycle as _interrupt_lifecycle
 from app.services.client_env import (
     client_env_json,
@@ -8278,7 +8279,7 @@ async def with_background_completion(
             ),
             model_override=model,
             messages=[{"role": "user", "content": last_user + _continue_prompt}],
-            tools=ToolRegistry().get_tools("all"),
+            tools=_session_role_guard.filter_offered_tools(ToolRegistry().get_tools("all")),
             system_prompt=f"워크스페이스: {workspace or 'CEO'}. 이전 응답이 중단되어 이어서 생성합니다.",
             session_id=session_id,
         ):
@@ -8292,6 +8293,7 @@ async def with_background_completion(
         await _mr.ensure_loaded()  # 루프 비차단 선적재(동기 role_* 조회 전)
         nonlocal _client_gone, _client_gone_since, _token_idx
         _my_task = _heartbeat_asyncio.current_task()
+        _retry_session_token = _retry_tenant_token = _retry_turn_token = None
 
         async def _send_long_turn_notice() -> None:
             nonlocal _token_idx
@@ -8425,6 +8427,13 @@ async def with_background_completion(
                 )
             )
             if _is_retryable and not state.get("user_pinned"):
+                # 원본 generator가 해제한 문맥을 모델 폴백에도 복원한다.
+                from app.services.tool_executor import current_chat_session_id, current_chat_turn, current_tenant_id
+
+                _retry_turn_token = current_chat_turn.set(True)
+                _retry_identity = await _session_role_guard.identity_for_session(session_id)
+                _retry_session_token = current_chat_session_id.set(session_id)
+                _retry_tenant_token = current_tenant_id.set(_retry_identity.tenant_id or "")
                 # Regeneration rebuilds the prompt from history without the inline injections.
                 state.pop("interrupt_reply_boundaries", None)
                 state.pop("initial_interrupt_ids", None)
@@ -8691,6 +8700,11 @@ async def with_background_completion(
                     except Exception as _rl_err:
                         logger.warning(f"rate_limit_preserve_failed session={session_id[:8]}: {_rl_err}")
         finally:
+            if _retry_tenant_token is not None:
+                _safe_reset_context_var(current_tenant_id, _retry_tenant_token)
+                _safe_reset_context_var(current_chat_session_id, _retry_session_token)
+            if _retry_turn_token is not None:
+                _safe_reset_context_var(current_chat_turn, _retry_turn_token)
             # heartbeat 태스크 정지 신호 (producer 완료 시 heartbeat 불필요)
             _hb_stop.set()
             try:
@@ -9729,10 +9743,12 @@ async def _resume_single_stream(
             raise ResumeFencedOut(f"resume_lease_lost_while_{stage}")
 
     _resume_plan_token: Any = None
+    _resume_tenant_token = None
+    _resume_session_token = _resume_turn_token = None
     _resume_patrol_token = _patrol_guard.bind_resume()
     _pinned_exhaustion_notice = ""
     try:
-        _current_execution_id.set(execution_id)
+        _resume_execution_token = _current_execution_id.set(execution_id)
         _current_execution_owner_epoch.set(owner_epoch)
         _current_stream_event_id.set(None)
         # 재개 턴도 세션에 묶는다. 이 줄이 없어서 이어받은 턴의 도구가
@@ -9740,11 +9756,14 @@ async def _resume_single_stream(
         # 정상 경로는 스트림 진입 때 세우지만 재개는 새 태스크라 contextvar 가 빈다.
         from app.services.tool_executor import (
             current_chat_session_id as _resume_bound_session,
+            current_chat_turn as _resume_turn,
+            current_tenant_id as _resume_bound_tenant,
         )
 
         from app.core.memory_recall import begin_fact_recall_turn
         begin_fact_recall_turn()
-        _resume_bound_session.set(session_id)
+        _resume_turn_token = _resume_turn.set(True)
+        _resume_session_token = _resume_bound_session.set(session_id)
         # 계획만 모드 턴은 재개되어도 계획만 모드다. 저장값이 plan 일 때만 되살린다
         # (fast/quality 재개의 기존 동작은 바꾸지 않는다).
         _resume_response_mode = await _load_execution_response_mode(execution_id)
@@ -10002,10 +10021,14 @@ async def _resume_single_stream(
             # workspace에서 base_prompt 조회
             async with pool.acquire() as conn:
                 sp_row = await conn.fetchrow("""
-                    SELECT w.system_prompt FROM chat_workspaces w
+                    SELECT w.system_prompt, s.tenant_id::text AS tenant_id FROM chat_workspaces w
                     JOIN chat_sessions s ON s.workspace_id = w.id
                     WHERE s.id = $1
                 """, sid)
+            if _session_role_guard.candidate(session_id):
+                _resume_tenant_token = _resume_bound_tenant.set(
+                    (sp_row.get("tenant_id") if sp_row else None) or ""
+                )
             base_prompt = (sp_row["system_prompt"] if sp_row and sp_row["system_prompt"] else "")
 
             try:
@@ -10258,6 +10281,7 @@ async def _resume_single_stream(
             tools_for_api = ToolRegistry().get_tools("all")
             if _resume_response_mode == _RESPONSE_MODE_PLAN:
                 tools_for_api = _plan_mode_guard.filter_offered_tools(tools_for_api)
+            tools_for_api = _session_role_guard.filter_offered_tools(tools_for_api)
 
             # 4-A. Redis Stream에 완성된 응답이 있는지 먼저 확인 (LLM 재호출 불필요할 수 있음)
             redis_content, redis_complete = await _redis_stream.reconstruct_from_stream(_stream_id)
@@ -10800,6 +10824,13 @@ async def _resume_single_stream(
     finally:
         if _resume_plan_token is not None:
             _plan_mode_guard.reset_response_mode(_resume_plan_token)
+        if _resume_tenant_token is not None:
+            _safe_reset_context_var(_resume_bound_tenant, _resume_tenant_token)
+        if _resume_session_token is not None:
+            _safe_reset_context_var(_resume_bound_session, _resume_session_token)
+        if _resume_turn_token is not None:
+            _safe_reset_context_var(_resume_turn, _resume_turn_token)
+        _safe_reset_context_var(_current_execution_id, _resume_execution_token)
         _patrol_guard.reset_turn(_resume_patrol_token)
         _resume_lease_stop.set()
         if _resume_lease_task is not None:
@@ -15296,16 +15327,24 @@ async def send_message_stream(
     # 모든 모드에서 명시적으로 설정한다 — 같은 Context 에 남은 이전 턴의 plan 값이 새 턴에 새지 않게 한다.
     _plan_mode_token = _plan_mode_guard.set_response_mode(response_mode)
     _patrol_token = _patrol_guard.bind_turn(content, intent_override, session_id)
+    _role_turn_token = _session_token = _tenant_token = _execution_token = None
 
     try:
         from app.services.tool_executor import current_chat_session_id, current_tenant_id, resolve_bound_tenant_id
+        from app.services.tool_executor import current_chat_turn
+        _role_turn_token = current_chat_turn.set(True)
         from app.core.memory_recall import begin_fact_recall_turn
         begin_fact_recall_turn()
-        current_chat_session_id.set(session_id)
-        resolved_tenant_id = tenant_id or await resolve_bound_tenant_id(explicit_session_id=session_id)
+        _session_token = current_chat_session_id.set(session_id)
+        if not tenant_id and _session_role_guard.candidate(session_id):
+            # 자동 반응 등 다른 턴에서 상속받은 테넌트로 대상 세션을 판정하지 않는다.
+            resolved_tenant_id = (await _session_role_guard.lookup_identity(session_id)).tenant_id
+        else:
+            resolved_tenant_id = tenant_id or await resolve_bound_tenant_id(explicit_session_id=session_id)
+        _tenant_token = current_tenant_id.set(resolved_tenant_id or "")
+        _supervisor = _session_role_guard.restricted(resolved_tenant_id, session_id, chat_turn=True)
         tenant_scope: Optional[Dict[str, Any]] = None
         if resolved_tenant_id:
-            current_tenant_id.set(resolved_tenant_id)
             try:
                 async with get_pool().acquire() as _tenant_conn:
                     _tenant_row = await _tenant_conn.fetchrow(
@@ -15805,7 +15844,7 @@ async def send_message_stream(
                     )
                 except Exception as _recovered_err:
                     logger.warning("interrupt_recovered_state_failed session=%s error=%s", sid_short, str(_recovered_err)[:160])
-            _current_execution_id.set(_execution_id_str)
+            _execution_token = _current_execution_id.set(_execution_id_str)
             _current_execution_owner_epoch.set(
                 _execution_owner_epochs.get(str(_execution_id_str))
             )
@@ -15959,7 +15998,8 @@ async def send_message_stream(
             system_prompt = (
                 system_prompt
                 + _response_mode_prompt_block(response_mode)
-                + ("" if response_mode == _RESPONSE_MODE_PLAN else _runner_fast_path_prompt_block())
+                + ("\n\n" + _session_role_guard.BLOCK_MESSAGE if _supervisor else
+                   "" if response_mode == _RESPONSE_MODE_PLAN else _runner_fast_path_prompt_block())
             )
             # 첫 응답 타임아웃을 컨텍스트 크기에 맞추기 위해 기록한다.
             # 큰 세션은 모델이 프롬프트를 읽는 데만 오래 걸린다 — 고정 90초로는
@@ -16221,6 +16261,10 @@ async def send_message_stream(
                     _loop_resp = ""
                     if response_mode == _RESPONSE_MODE_PLAN and _loop_intent != "loop_status":
                         _loop_resp = _plan_mode_guard.PLAN_MODE_BLOCK_MESSAGE
+                    elif _loop_intent != "loop_status" and await _session_role_guard.check(
+                        _loop_intent, {"content": persisted_user_content},
+                    ):
+                        _loop_resp = _session_role_guard.BLOCK_MESSAGE
                     elif _loop_intent == "loop_start_confirm":
                         from app.services.loop_chat_handler import handle_loop_start_confirm
                         _lr = await handle_loop_start_confirm(persisted_user_content, session_id, intent_result.model if intent_result else None)
@@ -16755,8 +16799,16 @@ async def send_message_stream(
                     tools=len(_codex_tools),
                 )
 
+        # ask_session은 지연 로드 도구라 기본 인텐트 목록에 빠져 있다.
+        if _supervisor and tools_for_api and response_mode != _RESPONSE_MODE_PLAN:
+            _relay_names = _session_role_guard.RELAY_TOOLS.difference(t["name"] for t in tools_for_api)
+            if _relay_names:
+                tools_for_api = tools_for_api + [
+                    t for t in _registry.get_tools("all") if t["name"] in _relay_names
+                ]
         if response_mode == _RESPONSE_MODE_PLAN:
             tools_for_api = _plan_mode_guard.filter_offered_tools(tools_for_api)
+        tools_for_api = _session_role_guard.filter_offered_tools(tools_for_api)
 
         # 8.5a. AADS-188C: Agent SDK 실시간 자율 실행 (execute/code_modify 인텐트)
         # CEO 명시적 직접 실행 지시 시에만 Agent SDK, 그 외는 Runner 위임
@@ -16775,6 +16827,7 @@ async def send_message_stream(
             and intent in _RUNNER_DELEGATION_INTENTS
             and any(t in content for t in _DIRECT_EXECUTION_TRIGGERS)
             and not _turn_contract.user_pinned
+            and not _supervisor
         ):
             logger.info(f"[DIRECT_EXECUTION] session={sid_short} intent={intent} trigger_matched=True")
             # resume 지원: Phase A에서 프리페치한 세션 설정 사용 (#19)
@@ -16999,6 +17052,7 @@ async def send_message_stream(
         # 8.5b. execute/code_modify 인텐트 중 직접 실행 조건 미충족 → Runner 위임
         if (
             response_mode != _RESPONSE_MODE_PLAN
+            and not _supervisor
             and intent in _RUNNER_DELEGATION_INTENTS
             and not any(t in content for t in _DIRECT_EXECUTION_TRIGGERS)
         ):
@@ -17108,6 +17162,7 @@ async def send_message_stream(
         })
         if (
             response_mode != _RESPONSE_MODE_PLAN
+            and not _supervisor
             and intent in _AUTONOMOUS_INTENTS
             and intent_result.use_tools
             and tools_for_api
@@ -18816,6 +18871,13 @@ async def send_message_stream(
         _safe_reset_context_var(_current_todo_context, _todo_context_token_mid, label=f"todo_mid:{session_id[:8]}")
         _safe_reset_context_var(_current_todo_context, _todo_context_token, label=f"todo_init:{session_id[:8]}")
         _plan_mode_guard.reset_response_mode(_plan_mode_token)
+        if _tenant_token is not None:
+            _safe_reset_context_var(current_tenant_id, _tenant_token)
+        if _session_token is not None:
+            _safe_reset_context_var(current_chat_session_id, _session_token)
+        if _role_turn_token is not None:
+            _safe_reset_context_var(current_chat_turn, _role_turn_token)
+        _safe_reset_context_var(_current_execution_id, _execution_token)
         _patrol_guard.reset_turn(_patrol_token)
         # `set_streaming` 은 함수 중간(≈11234행)에서 import 한다. 그 전에
         # 예외가 나면 이 finally 가 `UnboundLocalError: set_streaming` 을

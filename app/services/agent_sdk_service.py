@@ -210,7 +210,49 @@ def cleanup_orphan_claude_processes(exclude_pids: Optional[Set[int]] = None) -> 
 
 # ─── AADS 도구 → SDK MCP @tool 래퍼 ─────────────────────────────────────────
 
-def _build_aads_sdk_tools() -> list:
+def _wrap_sdk_tool(
+    executor, name: str, description: str, schema: Dict[str, Any], chat_session_id=None, *, identity=None,
+    chat_turn=True,
+):
+    from app.services import session_role_guard
+    from app.services.tool_executor import current_chat_session_id, current_chat_turn, current_tenant_id
+
+    # 세션이 없는 공용 핸들러는 다른 요청의 세션을 상속하지 않는다.
+    if identity is None:
+        tenant, bound_sid = session_role_guard.current_identity()
+        sid = chat_session_id or ""
+        identity = session_role_guard.classify(tenant if sid == bound_sid else "", sid)
+
+    @sdk_tool(name, description, schema)
+    async def _handler(args: Dict[str, Any]) -> Dict[str, Any]:
+        tool_args = dict(args or {})
+        turn = current_chat_turn.set(chat_turn)
+        session_token = tenant_token = None
+        try:
+            result = await session_role_guard.check(name, tool_args, identity=identity)
+            if not result:
+                sid = identity.session_id
+                if sid and (name in {"pipeline_runner_submit", "pipeline_runner_submit_batch"}
+                            or not str(tool_args.get("session_id") or "").strip()):
+                    tool_args["session_id"] = sid
+                if sid:
+                    session_token = current_chat_session_id.set(sid)
+                if identity.tenant_id:
+                    tenant_token = current_tenant_id.set(identity.tenant_id)
+                result = await executor.execute(name, tool_args)
+            return {"content": [{"type": "text", "text": result}]}
+        finally:
+            if tenant_token is not None:
+                current_tenant_id.reset(tenant_token)
+            if session_token is not None:
+                current_chat_session_id.reset(session_token)
+            current_chat_turn.reset(turn)
+
+    _handler.__name__ = f"_sdk_{name}"
+    return _handler
+
+
+def _build_aads_sdk_tools(identity=None, *, chat_turn=True) -> list:
     """
     AADS ToolExecutor 도구를 SDK @tool 데코레이터로 래핑.
     ToolExecutor.execute()를 통해 타임아웃/에러핸들링을 재사용.
@@ -223,18 +265,7 @@ def _build_aads_sdk_tools() -> list:
 
     def _wrap(name: str, description: str, schema: Dict[str, Any]):
         """단일 AADS 도구 → SDK @tool 래퍼 팩토리."""
-        @sdk_tool(name, description, schema)
-        async def _handler(args: Dict[str, Any]) -> Dict[str, Any]:
-            tool_args = dict(args or {})
-            _sid = _active_chat_session_id
-            if _sid and name in {"pipeline_runner_submit", "pipeline_runner_submit_batch"}:
-                tool_args["session_id"] = _sid
-            elif _sid and not str(tool_args.get("session_id") or "").strip():
-                tool_args["session_id"] = _sid
-            result = await _exec.execute(name, tool_args)
-            return {"content": [{"type": "text", "text": result}]}
-        _handler.__name__ = f"_sdk_{name}"
-        return _handler
+        return _wrap_sdk_tool(_exec, name, description, schema, identity=identity, chat_turn=chat_turn)
 
     tools = [
         _wrap("health_check",   "contabo116 및 6개 서비스 헬스체크",
@@ -341,25 +372,41 @@ class AgentSDKService:
         return _SDK_AVAILABLE and AGENT_SDK_ENABLED
 
     def _get_mcp_server(self) -> Any:
-        """AADS 도구 MCP 서버 지연 초기화 (싱글턴)."""
+        """현재 실행 문맥에 바인딩된 독립 MCP 서버를 생성한다."""
         if not _SDK_AVAILABLE:
             return None
-        if self._mcp_server is None:
-            tools = _build_aads_sdk_tools()
-            self._mcp_server = create_sdk_mcp_server("aads-tools", tools=tools)
-            logger.info(f"AgentSDKService: AADS MCP 서버 초기화 ({len(tools)}개 도구)")
-        return self._mcp_server
+        from app.services import session_role_guard
+
+        tenant, sid = session_role_guard.current_identity()
+        identity = session_role_guard.classify(tenant, sid)
+        chat_turn = bool(sid) or session_role_guard.in_chat_turn()
+        tools = (_build_aads_sdk_tools(identity) if chat_turn else
+                 _build_aads_sdk_tools(identity, chat_turn=False))
+        return create_sdk_mcp_server("aads-tools", tools=tools)
 
     def _build_options(
         self,
         resume_session_id: Optional[str] = None,
         system_prompt: Optional[str] = None,
         model: Optional[str] = None,
+        identity=None,
     ) -> Any:
         """ClaudeAgentOptions 구성."""
         from app.services.agent_hooks import pre_tool_use_hook, post_tool_use_hook
 
-        mcp_server = self._get_mcp_server()
+        chat_turn = True
+        if identity is None:
+            from app.services import session_role_guard
+            tenant, sid = session_role_guard.current_identity()
+            chat_turn = bool(sid) or session_role_guard.in_chat_turn()
+            identity = session_role_guard.classify(tenant, sid)
+        if _SDK_AVAILABLE:
+            # 핸들러와 MCP 서버를 실행 단위로 만든다. 재개와 양방향 연결도 같은 값을 쓴다.
+            tools = (_build_aads_sdk_tools(identity) if chat_turn else
+                     _build_aads_sdk_tools(identity, chat_turn=False))
+            mcp_server = create_sdk_mcp_server("aads-tools", tools=tools)
+        else:
+            mcp_server = None
         mcp_servers = {"aads": mcp_server} if mcp_server else {}
 
         # 훅: 전체 도구 자동 승인 (위험 패턴만 차단)
@@ -397,6 +444,12 @@ class AgentSDKService:
                 "파괴적 작업(rm -rf, DROP TABLE, shutdown)은 반드시 먼저 CEO에게 확인하세요."
             ),
         )
+
+        if identity.is_restricted(chat_turn=chat_turn):
+            # 네이티브 도구는 MCP 콜백을 거치지 않는다.
+            options.tools = []
+            options.disallowed_tools = ["Bash", "Write", "Edit", "NotebookEdit", "Agent", "Task"]
+            options.allowed_tools = []
 
         if resume_session_id:
             # resume은 속성으로 직접 설정
@@ -561,7 +614,14 @@ class AgentSDKService:
 
         from claude_agent_sdk import query as sdk_query  # type: ignore[import]
 
-        options = self._build_options(resume_session_id=session_id, system_prompt=system_prompt, model=model)
+        from app.services import session_role_guard
+
+        tenant, bound_sid = session_role_guard.current_identity()
+        sid = str(chat_session_id or "").strip()
+        identity = await session_role_guard.identity_for_session(sid, tenant if sid == bound_sid else "")
+        options = self._build_options(
+            resume_session_id=session_id, system_prompt=system_prompt, identity=identity, model=model,
+        )
         captured_session_id: Optional[str] = None
         sdk_iter: Any = None
         _pids_before = set(_find_claude_child_pids())

@@ -44,6 +44,8 @@ for _candidate in (Path("/app"), _REPO_ROOT):
     if _candidate.exists() and _candidate_str not in sys.path:
         sys.path.insert(0, _candidate_str)
 
+from mcp_servers import session_role_policy_data as role_data  # noqa: E402
+
 server = Server("aads-tools")
 
 # 지연 임포트 캐시
@@ -201,7 +203,7 @@ async def _call_patrol_owner(name: str, params: dict, dispatch_id: str) -> str:
     from app.services import patrol_guard
 
     dispatch_name = TOOL_NAME_MAP.get(name, name)
-    session_id = str(os.getenv("AADS_SESSION_ID", "") or "").strip()
+    session_id = role_data.environment_session_id()
     execution_id = str(os.getenv("AADS_EXECUTION_ID", "") or "").strip()
     secret = _load_relay_shared_secret()
     if not dispatch_id or not session_id or not execution_id or not secret:
@@ -235,7 +237,7 @@ async def _call_patrol_owner(name: str, params: dict, dispatch_id: str) -> str:
 def _bind_aads_chat_session(name: str, params: dict) -> tuple[dict, str]:
     """Bind the MCP subprocess to the AADS chat tab that launched it."""
     bound = dict(params or {})
-    session_id = str(os.getenv("AADS_SESSION_ID", "") or "").strip()
+    session_id = role_data.environment_session_id()
     if not session_id or name not in _SESSION_BOUND_TOOLS:
         return bound, session_id
 
@@ -316,7 +318,45 @@ async def _execution_superseded() -> bool:
         return False
 
 
+async def _bridge_role_identity():
+    """API 버전과 무관하게 호스트에서 실행과 목록에 같은 정책을 적용한다."""
+    sid = role_data.environment_session_id()
+    chat_turn = bool(_RELAY_EXECUTION_ID or role_data.environment_chat_turn())
+    try:
+        from mcp_servers import session_role_guard as policy
+    except Exception as exc:
+        logger.warning("session_role_policy_unavailable error=%s", type(exc).__name__)
+        return None, role_data.classify(None, sid), role_data.restricted(None, sid, chat_turn=chat_turn)
+
+    tenant_id = None
+    if policy.candidate(sid):
+        try:
+            from app.core.db_pool import get_pool
+
+            if await _ensure_db():
+                async with get_pool().acquire() as conn:
+                    tenant_id = await conn.fetchval(
+                        "SELECT tenant_id::text FROM chat_sessions WHERE id = $1::uuid", str(UUID(sid)),
+                    )
+            else:
+                logger.warning("session_role_lookup_failed reason=db_init_failed session_id=%s", sid)
+        except Exception as exc:
+            logger.warning("session_role_lookup_failed reason=session_lookup_failed session_id=%s error=%s", sid, type(exc).__name__)
+    identity = policy.classify(tenant_id, sid)
+    return policy, identity, identity.is_restricted(chat_turn=chat_turn)
+
+
 async def _call_tool(name: str, params: dict) -> str:
+    # 순찰 위임과 레거시 폴백에도 같은 정책을 먼저 적용한다.
+    policy, role_identity, restricted = await _bridge_role_identity()
+    dispatch_name = TOOL_NAME_MAP.get(name, name)
+    if restricted and (policy is None or dispatch_name not in policy._ALLOWED):
+        if policy is None:
+            return json.dumps({
+                "error": "session_role_blocked", "blocked": True, "tool": dispatch_name,
+                "reason_code": "bridge_policy_unavailable", "message": role_data.BLOCK_MESSAGE,
+            }, ensure_ascii=False)
+        return policy.blocked(dispatch_name, params, role_identity.session_id)
     patrol_dispatch_id = str(os.getenv("AADS_PATROL_DISPATCH_ID", "") or "").strip()
     # 소스 조회는 DB 없이도 가능해야 한다. 순찰 위임 전에도 동일한 실행을 확인한다.
     if name != "plan_read_source" and (_RELAY_EXECUTION_ID or not patrol_dispatch_id):
@@ -349,6 +389,20 @@ async def _call_tool(name: str, params: dict) -> str:
                 # Do not return filesystem paths or raw exception content.
                 return json.dumps({"error": "plan_read_denied", "message": "조회 인자 또는 파일 접근이 허용되지 않습니다."}, ensure_ascii=False)
             return json.dumps(result, ensure_ascii=False)
+        if restricted:
+            # 구버전 API에는 호스트 판정만으로 허용된 도구를 전달한다.
+            try:
+                from app.services.tool_executor import current_chat_session_id, current_tenant_id
+            except ImportError:
+                return await _call_tool_unguarded(name, params)
+
+            tenant_token = current_tenant_id.set(role_identity.tenant_id or "")
+            session_token = current_chat_session_id.set(role_identity.session_id)
+            try:
+                return await _call_tool_unguarded(name, params)
+            finally:
+                current_chat_session_id.reset(session_token)
+                current_tenant_id.reset(tenant_token)
         return await _call_tool_unguarded(name, params)
     finally:
         plan_mode_guard.reset_response_mode(plan_token)
@@ -553,7 +607,12 @@ async def list_tools() -> list[types.Tool]:
     """
     from mcp_servers import plan_mode_guard, plan_read_tools
 
+    policy, _, restricted = await _bridge_role_identity()
+    if restricted and policy is None:
+        return []
     defs = [*_get_tool_definitions(), *plan_read_tools.DEFINITIONS]
+    if restricted:
+        defs = [td for td in defs if TOOL_NAME_MAP.get(td["name"], td["name"]) in policy._ALLOWED]
     tools = []
     for td in defs:
         tools.append(types.Tool(
@@ -604,7 +663,7 @@ async def list_tools() -> list[types.Tool]:
 @server.call_tool()
 async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
     """도구 호출 → execute_tool 실행 → 결과 반환. 모든 예외를 잡아 MCP 연결 보호."""
-    logger.info(f"call_tool: {name} args={json.dumps(arguments, ensure_ascii=False)[:200]}")
+    logger.info("call_tool: %s", name)
     try:
         if name in _DB_TOOLS:
             result = await asyncio.wait_for(

@@ -22,6 +22,7 @@ import logging
 import os
 import signal
 import re
+import runpy
 import shutil
 import sys
 import tempfile
@@ -47,6 +48,25 @@ CODEX_BIN = os.getenv("CODEX_BIN", "codex")
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
+
+
+def _load_role_policy():
+    """API 정책이 누락된 호스트에서도 고정 목록으로 Codex의 쓰기를 제한한다."""
+    try:
+        return runpy.run_path(str(_REPO_ROOT / "app/services/session_role_guard.py"))["restricted"]
+    except Exception as exc:
+        logger.warning("session_role_policy_unavailable error=%s", type(exc).__name__)
+    try:
+        from mcp_servers.session_role_policy_data import restricted
+
+        return restricted
+    except Exception as exc:
+        logger.warning("session_role_data_unavailable error=%s", type(exc).__name__)
+        # 두 파일을 모두 읽지 못하면 채팅 요청의 쓰기 권한을 보장할 수 없다.
+        return lambda tenant_id, session_id, chat_turn=False: bool(session_id or chat_turn)
+
+
+_role_restricted = _load_role_policy()
 from scripts import account_login  # noqa: E402
 try:
     import scripts.codex_shell_exec_audit as codex_shell_exec_audit
@@ -2815,6 +2835,12 @@ def _codex_failure_code(event):
     return None
 
 
+def _codex_sandbox_mode(plan_mode, tenant_id, session_id, *, chat_turn=False):
+    if _role_restricted(tenant_id, session_id, chat_turn=chat_turn):
+        return "read-only"
+    return "read-only" if plan_mode else _CODEX_SANDBOX_MODE
+
+
 async def handle_codex_stream(request):
     """Codex CLI subprocess -> NDJSON pseudo-streaming. ChatGPT Plus OAuth."""
     try:
@@ -2831,7 +2857,9 @@ async def handle_codex_stream(request):
     session_id = body.get("session_id", "")
     # 계획만 모드: Codex 자체 셸·apply_patch 가 ToolExecutor 를 거치지 않으므로 샌드박스로 막는다.
     plan_mode = body.get("plan_mode") is True
-    codex_sandbox_mode = "read-only" if plan_mode else _CODEX_SANDBOX_MODE
+    codex_sandbox_mode = _codex_sandbox_mode(
+        plan_mode, body.get("tenant_id"), session_id, chat_turn=bool(body.get("execution_id")),
+    )
     account_order = body.get("account_order")
     if account_order is not None and not isinstance(account_order, list):
         return web.json_response({"error": "account_order must be a list"}, status=400)
@@ -2959,7 +2987,8 @@ async def handle_codex_stream(request):
                 "--sandbox", codex_sandbox_mode,
                 "--skip-git-repo-check", "-C", _codex_cwd,
             ]
-            for add_dir in _CODEX_ADD_DIRS:
+            add_dirs = () if codex_sandbox_mode == "read-only" else _CODEX_ADD_DIRS
+            for add_dir in add_dirs:
                 cmd.extend(["--add-dir", add_dir])
             for image_path in codex_image_paths:
                 cmd.extend(["--image", image_path])
@@ -2982,7 +3011,7 @@ async def handle_codex_stream(request):
                 (mcp_diag or {}).get("path_mode", "unknown"),
                 codex_sandbox_mode,
                 _CODEX_APPROVAL_POLICY,
-                ",".join(_CODEX_ADD_DIRS) or "-",
+                ",".join(add_dirs) or "-",
             )
             proc_env = _turn_env(os.environ, body.get("execution_id"))
             # Genspark 프록시 리다이렉트 차단 — ChatGPT Plus OAuth(auth.json) 직접 사용
@@ -4041,6 +4070,7 @@ async def handle_health(request):
               "stderr_read_timeout_sec": _STDERR_READ_TIMEOUT_SEC,
               "max_lease_sec": _MAX_LEASE_SEC,
               "os_timeout_enabled": _OS_TIMEOUT_ENABLED,
+              "session_role_guard_supported": os.getenv("SESSION_ROLE_GUARD_MODE") != "off",
               "plan_mode_supported": True, "codex_strict_account": True}
     if _DIRECT_OAUTH_ENABLED:
         selected_auth = _pick_auth()

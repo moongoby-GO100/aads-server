@@ -2325,6 +2325,13 @@ async def call_stream(
     await _mr.ensure_loaded()  # 루프 비차단 선적재(동기 role_* 조회 전)
     global _anthropic, _LITELLM_API_KEY, LITELLM_API_KEY
 
+    # 모델별 릴레이와 SDK 브리지에 동일한 서버 세션을 전달한다.
+    from app.services import session_role_guard
+
+    _, bound_session = session_role_guard.current_identity()
+    if bound_session:
+        session_id = bound_session
+
     # 본인 키가 없는 가입 사용자는 여기서 멈춘다. 아래 라우팅은 전부 회사 계정을 쓴다.
     _byok_ctx = await _byok_owner_context(session_id)
     if not _byok_ctx["exempt"] and not _byok_ctx["providers"]:
@@ -5375,8 +5382,17 @@ async def _stream_codex_relay_once(
         req_body["strict_account"] = True
     if image_attachments:
         req_body["image_attachments"] = image_attachments
-    from app.services import plan_mode_guard as _plan_mode_guard
+    from app.services import plan_mode_guard as _plan_mode_guard, session_role_guard
 
+    # 호스트 릴레이는 DB에 접근하지 않는다. 인증된 릴레이 요청에 서버 문맥만 싣는다.
+    role = await session_role_guard.bound_identity(session_id)
+    _supervisor = role.is_restricted(chat_turn=session_role_guard.in_chat_turn())
+    if _supervisor and not role.session_id:
+        yield {"type": "error", "before_send": True, "content": session_role_guard.BLOCK_MESSAGE}
+        return
+    req_body["session_id"] = role.session_id
+    if _supervisor:
+        req_body["tenant_id"] = role.tenant_id or ""
     _plan_mode = _plan_mode_guard.plan_mode_active()
     if _plan_mode:
         req_body["plan_mode"] = True
@@ -5420,6 +5436,9 @@ async def _stream_codex_relay_once(
                     return
                 if reserved_account is not None and hc.json().get("codex_strict_account") is not True:
                     yield {"type": "error", "before_send": True, "error_code": "account_unavailable"}
+                    return
+                if _supervisor and hc.json().get("session_role_guard_supported") is not True:
+                    yield {"type": "error", "before_send": True, "content": "Codex Relay lacks supervisor read-only support"}
                     return
                 if _plan_mode:
                     # plan_mode 를 모르는 옛 릴레이는 플래그를 무시하고 전체 권한으로 Codex 를 돌린다.
@@ -6015,7 +6034,7 @@ async def _run_agent_sdk_with_key(
         logger.warning("agent_sdk_mcp_session_missing: 브릿지가 세션 없이 뜬다 — 세션 도구가 실패한다")
     from app.services import plan_mode_guard as _plan_mode_guard
 
-    _bridge_env = {"AADS_SESSION_ID": session_id or ""}
+    _bridge_env = {"AADS_SESSION_ID": session_id or "", "AADS_SDK_CHAT_TURN": "1"}
     if _plan_mode_guard.plan_mode_active():
         _bridge_env["AADS_RESPONSE_MODE"] = _plan_mode_guard.RESPONSE_MODE_PLAN
     _mcp_cfg = json.dumps({
