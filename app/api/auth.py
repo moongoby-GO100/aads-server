@@ -658,6 +658,7 @@ async def e2e_inject(
     credential_id: str = Query(..., description="Vault credential ID"),
     tenant_id: str = Query(..., description="Tenant ID that owns the vault credential"),
     redirect: str = Query("/chat", description="인증 후 리다이렉트 경로"),
+    _internal_admin: dict = Depends(auth_module.require_internal_admin),
 ):
     """E2E 자동 인증 — vault 자격증명으로 로그인 후 토큰을 브라우저에 주입."""
     from app.core.credential_vault import VaultUnavailableError, get_credential
