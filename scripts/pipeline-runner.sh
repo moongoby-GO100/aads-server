@@ -6868,6 +6868,111 @@ except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
         rm -f "$acquired" "$executor_file"
         output_tail=$(tail -n "$tail_lines" "$out")
         verdict=$(self_verify_classify "$classify_cmd" "$rc" "$(cat "$out")" "$kind")
+        # ruff 가 오류를 찾았으면(rc=1) 시작 기준 커밋의 같은 파일에도 있던 오류인지 비교해 늘어난 것만 실패로 본다.
+        # 메시지의 줄 번호는 줄이 밀리기만 해도 바뀌므로 비교에서 뺀다. 비교하지 못하면 실패 판정을 그대로 둔다.
+        local ruff_compare="" ruff_result="" ruff_note="" ruff_new ruff_existing
+        if [[ "$kind" == command && "$verdict" == fail && "$rc" == 1 && "${run_argv[0]:-}" == ruff && "${run_argv[1]:-}" == check ]]; then
+            ruff_compare=$(cd "$run_cwd" && timeout "$secs" python3 -c '
+import collections, json, os, re, subprocess, sys
+root, base, *args = sys.argv[1:]
+def stop(reason):
+    print("unknown\n" + reason)
+    sys.exit()
+with_value = {"--select", "--ignore", "--extend-select", "--extend-ignore", "--target-version"}
+flags = {"--no-cache", "--isolated", "--preview", "--no-preview", "--quiet", "-q", "--no-fix"}
+options, targets, i = [], [], 0
+while i < len(args):
+    arg = args[i]
+    name = arg.split("=", 1)[0]
+    if arg == "--":
+        targets += args[i + 1:]
+        break
+    if arg == "-" or not arg.startswith("-"):
+        if arg == "-":
+            stop("표준 입력 검사는 비교하지 않음")
+        targets.append(arg)
+    elif name in with_value or name == "--output-format":
+        width = 1 if "=" in arg else 2
+        if name != "--output-format":
+            options += args[i:i + width]
+        i += width - 1
+    elif arg in flags:
+        options.append(arg)
+    else:
+        stop("비교를 지원하지 않는 옵션 " + name)
+    i += 1
+if not re.fullmatch(r"[0-9a-f]{40}", base):
+    stop("시작 기준 커밋을 알 수 없음")
+def git(*command):
+    return subprocess.run(["git", "-C", root, *command], check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+def ruff(extra, **source):
+    result = subprocess.run(["ruff", "check", *options, "--output-format", "json", *extra],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **source)
+    if result.returncode not in (0, 1):
+        raise ValueError("ruff rc")
+    return json.loads(result.stdout)
+def key(row):
+    return row["code"] or "syntax", re.sub(r"\bline \d+", "line N", row["message"])
+try:
+    tree = {}
+    for entry in git("ls-tree", "-r", "-z", base).split(b"\0")[:-1]:
+        meta, path = entry.split(b"\t", 1)
+        mode, _, blob = meta.split()
+        if mode in (b"100644", b"100755"):
+            tree[os.fsdecode(path)] = blob.decode()
+    moved = {}
+    fields = iter(git("diff", "-M", "--diff-filter=R", "--name-status", "-z", base, "HEAD").split(b"\0")[:-1])
+    for _ in fields:
+        old = os.fsdecode(next(fields))
+        moved[os.fsdecode(next(fields))] = old
+    found = collections.defaultdict(list)
+    for row in ruff(["--", *targets], stdin=subprocess.DEVNULL):
+        found[os.path.relpath(os.path.realpath(row["filename"]), os.path.realpath(root))].append(row)
+    if not found:
+        raise ValueError("no rows")
+    kept, added, lines = 0, 0, []
+    for path, rows in sorted(found.items()):
+        blob = tree.get(moved.get(path, path))
+        before = collections.Counter()
+        if blob:
+            # 같은 설정과 같은 경로로 검사하도록 기준 커밋의 내용을 표준 입력으로 넘긴다.
+            before.update(map(key, ruff(["--stdin-filename", path, "-"], input=git("cat-file", "blob", blob))))
+        groups = collections.defaultdict(list)
+        for row in rows:
+            groups[key(row)].append(row["location"]["row"])
+        for (code, message), places in groups.items():
+            more = max(0, len(places) - before[code, message])
+            added += more
+            kept += len(places) - more
+            if more:
+                where = ", ".join(map(str, places[:5])) + (" 등" if len(places) > 5 else "")
+                lines.append(f"{path}: {code} {message} — 기준 {before[code, message]}건 → 지금 {len(places)}건 (줄 {where})")
+except (OSError, ValueError, KeyError, TypeError, StopIteration, subprocess.SubprocessError):
+    stop("시작 기준과 비교하지 못함")
+print(f"compared {added} {kept}")
+print("\n".join(line[:300] for line in lines[:12]))
+if len(lines) > 12:
+    print(f"외 {len(lines) - 12}종")
+' "$dir" "$base" "${run_argv[@]:2}" </dev/null 2>/dev/null) || ruff_compare=$'unknown\n시작 기준과 비교하지 못함'
+            ruff_result="${ruff_compare%%$'\n'*}"
+            if [[ "$ruff_result" =~ ^compared\ ([0-9]+)\ ([0-9]+)$ ]]; then
+                # 이벤트 기록 함수도 =~ 를 쓰므로 BASH_REMATCH 는 다른 함수를 부르기 전에 옮겨 둔다.
+                ruff_new="${BASH_REMATCH[1]}"
+                ruff_existing="${BASH_REMATCH[2]}"
+                ruff_note="새 오류 ${ruff_new}건, 시작 기준에도 있던 오류 ${ruff_existing}건"
+                record_runner_event "$jid" "self_verify_ruff_compared" "" "" "" "" "" "" "{\"new\":${ruff_new},\"existing\":${ruff_existing}}" || true
+                if [[ "$ruff_new" == 0 ]]; then
+                    verdict=pass
+                    output_tail="$ruff_note"
+                else
+                    output_tail="$ruff_note"$'\n'"${ruff_compare#*$'\n'}"
+                fi
+            else
+                ruff_note="시작 기준과 비교하지 못해 전체 오류로 판정(${ruff_compare#*$'\n'})"
+                output_tail+=$'\n'"$ruff_note"
+            fi
+            SELF_VERIFY_SCOPE_NOTE+=$'\n'"ruff 비교: \`$cmd\` — $ruff_note"
+        fi
         if [[ "$kind" == related_tests && "$related_changed" == 0 && "$rc" == 124 ]] && python3 -c '
 import re, sys
 text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
@@ -6884,6 +6989,7 @@ sys.exit(0 if progress and not failed and not any(re.search(r"[FE]", row) for ro
         if [[ "$kind" == related_tests && "$verdict" == unavailable ]]; then
             summary+=" — unavailable; AI 검수 진행"
         fi
+        [[ -z "$ruff_note" ]] || summary+=" — ruff ${ruff_note}"
         summary+=$'\n'
         if [[ -n "$glob_summary" ]]; then
             summary+="$glob_summary"
