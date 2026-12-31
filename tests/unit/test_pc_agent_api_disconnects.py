@@ -639,7 +639,7 @@ async def test_pc_agent_diagnostics_merges_peer_online_agents(
         ),
     )
 
-    result = await pc_agent.pc_agent_diagnostics(_DummyRequest())
+    result = await pc_agent.pc_agent_diagnostics(_internal_request())
 
     assert result["backend_source"] == "local+peer"
     assert result["online_count"] == 2

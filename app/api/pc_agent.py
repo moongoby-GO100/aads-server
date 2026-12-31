@@ -2063,6 +2063,10 @@ def _event_metadata_dict(value: Any) -> dict[str, Any]:
 @router.get("/pc-agent/diagnostics")
 async def pc_agent_diagnostics(request: Request):
     """Return online agent details and the latest launcher telemetry per node."""
+    if not _is_direct_internal_request(request) and not _requester_is_admin_principal(request):
+        if not _resolve_requester_user_id(request):
+            raise HTTPException(status_code=401, detail="인증이 필요합니다.")
+        raise HTTPException(status_code=403, detail="관리자만 조회할 수 있습니다.")
     await _flush_pending_reload_disconnects()
     launcher_rows: list[dict[str, Any]] = []
     connection_rows: list[dict[str, Any]] = []
