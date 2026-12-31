@@ -236,3 +236,24 @@ def test_pay_dialog_defaults_and_parsing():
     assert 'value="2619120"' in inherited.stdout
     assert ok == {"body": {"paid_amount": 2619120, "paid_date": "2026-11-06", "paid_source": "bank"}}
     assert "error" in bad_amount and "error" in bad_date
+
+
+def test_admin_estimate_precedes_saved_totals_and_hides_when_closed(tmp_path):
+    from tests.unit.test_obys_payroll_list_ux import _run as render
+
+    render(r"""
+const summary={month_closed:false,as_of:'2026-11-10T12:34:56+09:00',gross_expected:9876543,
+  gross_to_date:876543,net_expected:null,review_count:1,unavailable_count:1};
+const roster=state.payrollListPeople={business:'b1',month:'2026-11',people:[],summary};
+renderPeopleV41(configs.payroll);
+for(const t of ['2026년 11월 예상지급 현황 (마감 전)','예상 금액이며 확정·지급 금액이 아닙니다',
+  '12:34 기준 (KST)','예상 총지급','예상 실수령','현재까지 발생','확인 필요 인원','다시 계산','9,876,543원',
+  '876,543원','산정 불가'])assert(page.innerHTML.includes(t),t);
+assert(page.innerHTML.indexOf('id="payrollEstimate"')<page.innerHTML.indexOf('id="payrollSummary"'));
+summary.month_closed=true;renderPeopleV41(configs.payroll);
+assert(!page.innerHTML.includes('id="payrollEstimate"'));
+roster.people.push({key:'missing',emp:{id:'x'},name:'합성 직원'});
+renderPeopleV41(configs.payroll);assert(page.innerHTML.includes('id="payrollEstimate"'));
+state.readRole='member';renderPeopleV41(configs.payroll);
+assert(!page.innerHTML.includes('id="payrollEstimate"'));
+""", tmp_path)

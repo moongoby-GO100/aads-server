@@ -138,3 +138,41 @@ confirmRow();
 await flush();
 assert.equal(clicks,1);
 """, tmp_path)
+
+
+def test_estimate_refresh_throttles_and_preserves_open_form(tmp_path):
+    _run(r"""
+const roster=state.payrollListPeople={business:'b1',month:'2026-11',current:'2026-11',loadedAt:Date.now(),people:[]};
+payrollRefreshV41('visible');payrollRefreshV41('button');payrollRefreshV41('menu');
+assert.equal(loads,0);
+roster.loadedAt-=61000;payrollRefreshV41('visible');assert.equal(loads,1);
+const input={value:'12345'};
+document.querySelector=()=>input;
+payrollRefreshV41('button');payrollRefreshV41('visible');
+assert.equal(loads,1);assert.equal(input.value,'12345');assert(state.payrollRefreshDeferred);
+document.querySelector=()=>null;
+renderPeopleV41(configs.payroll);elements.payrollBack.onclick();assert.equal(loads,2);
+state.liveError='<조회 실패>';renderPeopleV41(configs.payroll);
+assert(page.innerHTML.includes('&lt;조회 실패&gt;')&&page.innerHTML.includes('다시 조회'));
+""", tmp_path)
+
+
+def test_bulk_transfer_preview_uses_only_server_totals(tmp_path):
+    from tests.unit.test_obys_payroll_list_ux import _lines
+
+    bulk = _lines(("function openPayrollBulkTransferV41(",))
+    _run(bulk + r"""
+state.businesses=[{id:'b1',name:'합성 사업장'}];
+state.payrollListPeople={summary:{net_expected:98765},people:[{estimate:{net_expected:98765}}]};
+const nodes={};
+const field=k=>nodes[k]||(nodes[k]={querySelector:field,value:'',checked:false,replaceChildren(){},addEventListener(){}});
+field('[name=business]').value='b1';field('[name=month]').value='2026-11';
+const dialog={querySelector:field,setAttribute(){},addEventListener(){},showModal(){this.open=true}};
+document.createElement=()=>dialog;document.body={append(){}};
+let request;
+financeApiV41=async(path,opt)=>{request={path,opt};return {verified:true,count:1,total_amount:23456,included:[],excluded:[]}};
+openPayrollBulkTransferV41('2026-11');await new Promise(resolve=>setImmediate(resolve));
+assert.equal(request.path,'/payroll/bulk-transfer/preview?business_id=b1&month=2026-11&include_draft=false');
+assert(!request.opt.body);assert(field('[data-transfer-preview]').innerHTML.includes('23,456원'));
+assert(!field('[data-transfer-preview]').innerHTML.includes('98,765원'));
+""", tmp_path)
