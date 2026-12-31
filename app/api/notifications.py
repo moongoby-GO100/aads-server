@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from app.auth import get_current_user
-from app.services import push_notifications
+from app.services import push_notifications, web_push_keys
 
 router = APIRouter(prefix="/notifications", tags=["notifications"])
 
@@ -20,15 +20,12 @@ class PushSubscriptionRequest(BaseModel):
 
 class PushSubscriptionBody(BaseModel):
     subscription: PushSubscriptionRequest
+    application_server_key: str | None = None
 
 
 @router.get("/vapid-public-key")
 async def get_vapid_public_key() -> dict[str, Any]:
-    public_key = push_notifications.vapid_public_key()
-    return {
-        "configured": bool(public_key and push_notifications.vapid_private_key()),
-        "public_key": public_key,
-    }
+    return await web_push_keys.current_public_key_info()
 
 
 @router.post("/push-subscriptions", status_code=201)
@@ -42,9 +39,12 @@ async def save_push_subscription(
             current_user=current_user,
             subscription=body.subscription.model_dump(by_alias=True),
             user_agent=user_agent,
+            application_server_key=body.application_server_key,
         )
+    except push_notifications.PushKeyMismatch:
+        raise HTTPException(status_code=409, detail={"code": "push_key_mismatch"}) from None
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=str(exc)) from None
     return {"ok": True, "subscription": saved}
 
 
