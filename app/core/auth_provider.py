@@ -249,13 +249,11 @@ _LAST_KNOWN_DISABLED_SLOTS: set = set()
 
 
 async def query_disabled_anthropic_slots() -> Optional[List[str]]:
-    """DB 에서 is_active=false 인 Anthropic 키의 고정 슬롯 번호.
+    """DB 관리 중인 Claude 슬롯에서 자동 선택을 차단할 번호를 반환한다.
 
-    get_oauth_key_records_async 는 활성 키만 돌려주므로, 꺼진 슬롯은 거기서 "없는 것"
-    이 된다. 릴레이는 자격증명 파일만 있으면 슬롯 1·2 를 폴백으로 고르기 때문에,
-    꺼진 슬롯을 따로 알려 줘야 화면의 끄기 토글이 실제 효과를 낸다.
-    조회 실패는 None — "꺼진 슬롯 없음"([]) 과 구분해야 호출자가 기존 차단 상태를
-    지우지 않는다.
+    고정 슬롯 행이 하나라도 있으면 활성화된 슬롯만 허용한다. 삭제된 슬롯의
+    호스트 자격증명과 env 토큰이 남아 있어도 폴백으로 선택되지 않도록 한다.
+    고정 슬롯 행이 없으면 env 폴백을 허용하고, 조회 실패 시 None을 반환한다.
     """
     global _LAST_KNOWN_DISABLED_SLOTS
     try:
@@ -263,19 +261,21 @@ async def query_disabled_anthropic_slots() -> Optional[List[str]]:
 
         async with get_pool().acquire() as conn:
             rows = await conn.fetch(
-                "SELECT key_name, is_active FROM llm_api_keys WHERE provider = 'anthropic'"
+                "SELECT key_name, is_active, COALESCE(manual_disabled, FALSE) AS manual_disabled "
+                "FROM llm_api_keys WHERE provider = 'anthropic'"
             )
     except Exception as e:
         logger.warning("auth_provider: disabled slot lookup failed: %s", e)
         return None
-    off: set = set()
-    on: set = set()
+    mapped: set[str] = set()
+    on: set[str] = set()
     for r in rows:
         slot = _KEY_NAME_SLOTS.get(str(r["key_name"]), "")
         if slot:
-            (on if r["is_active"] else off).add(slot)
-    # 같은 슬롯을 가리키는 활성 행이 하나라도 있으면 그 슬롯은 막지 않는다.
-    _LAST_KNOWN_DISABLED_SLOTS = off - on
+            mapped.add(slot)
+            if bool(r["is_active"]) and not bool(r.get("manual_disabled", False)):
+                on.add(slot)
+    _LAST_KNOWN_DISABLED_SLOTS = set(_SLOT_KEY_NAMES) - on if mapped else set()
     return sorted(_LAST_KNOWN_DISABLED_SLOTS)
 
 

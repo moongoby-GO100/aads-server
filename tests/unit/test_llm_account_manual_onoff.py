@@ -350,7 +350,7 @@ def test_disabled_slots_lookup_ignores_slot_that_still_has_active_key(monkeypatc
     db_pool = types.ModuleType("app.core.db_pool")
     db_pool.get_pool = lambda: Pool()
     monkeypatch.setitem(sys.modules, "app.core.db_pool", db_pool)
-    assert asyncio.run(auth_provider.get_disabled_anthropic_slots()) == ["2"]
+    assert asyncio.run(auth_provider.get_disabled_anthropic_slots()) == ["2", "3", "4", "5"]
 
 
 def test_model_selector_drops_disabled_slot_from_candidates(monkeypatch):
@@ -496,6 +496,7 @@ def test_env_tokens_not_returned_for_slots_turned_off_in_db(monkeypatch):
 
 def test_env_tokens_only_for_slots_still_on(monkeypatch):
     ap = _auth_provider_with(monkeypatch, active_rows=[], all_rows=[
+        {"key_name": "ANTHROPIC_AUTH_TOKEN", "is_active": True},
         {"key_name": "ANTHROPIC_AUTH_TOKEN_2", "is_active": False},
     ])
     slots = [r["slot"] for r in asyncio.run(ap.get_oauth_key_records_async())]
@@ -512,13 +513,59 @@ def test_db_failure_reports_unknown_and_reuses_last_known_block(monkeypatch):
     ap = _auth_provider_with(monkeypatch, active_rows=[], all_rows=[
         {"key_name": "ANTHROPIC_AUTH_TOKEN_2", "is_active": False},
     ])
-    assert asyncio.run(ap.query_disabled_anthropic_slots()) == ["2"]
+    blocked = ["1", "2", "3", "4", "5"]
+    assert asyncio.run(ap.query_disabled_anthropic_slots()) == blocked
 
     ap = _auth_provider_with(monkeypatch, active_rows=[], all_rows=[], db_ok=False)
-    ap._LAST_KNOWN_DISABLED_SLOTS = {"2"}
+    ap._LAST_KNOWN_DISABLED_SLOTS = set(blocked)
     assert asyncio.run(ap.query_disabled_anthropic_slots()) is None
-    assert asyncio.run(ap.get_disabled_anthropic_slots()) == ["2"]
-    assert [r["slot"] for r in asyncio.run(ap.get_oauth_key_records_async())] == ["1"]
+    assert asyncio.run(ap.get_disabled_anthropic_slots()) == blocked
+    assert asyncio.run(ap.get_oauth_key_records_async()) == []
+
+
+def test_manual_disabled_blocks_even_active_row(monkeypatch):
+    ap = _auth_provider_with(monkeypatch, active_rows=[], all_rows=[
+        {"key_name": "ANTHROPIC_AUTH_TOKEN", "is_active": True, "manual_disabled": True},
+        {"key_name": "ANTHROPIC_AUTH_TOKEN_2", "is_active": True},
+    ])
+    assert asyncio.run(ap.query_disabled_anthropic_slots()) == ["1", "3", "4", "5"]
+    assert asyncio.run(ap.is_container_env_token_disabled()) is True
+    assert asyncio.run(ap.get_oauth_tokens_async()) == ["env-token-2"]
+
+
+def test_deleted_slot_stays_blocked_during_relay_fallback(monkeypatch, relay_state, tmp_path):
+    from app.api import health
+
+    rows = [
+        {"key_name": "ANTHROPIC_AUTH_TOKEN_2", "is_active": True, "value": "tok-2", "priority": 1},
+        {"key_name": "ANTHROPIC_AUTH_TOKEN_3", "is_active": False},
+        {"key_name": "ANTHROPIC_AUTH_TOKEN_4", "is_active": False},
+    ]
+    ap = _auth_provider_with(monkeypatch, active_rows=rows[:1], all_rows=rows)
+    blocked = ["1", "3", "4", "5"]
+    assert asyncio.run(ap.query_disabled_anthropic_slots()) == blocked
+    assert asyncio.run(ap.is_container_env_token_disabled()) is True
+
+    monkeypatch.setattr(health, "_require_relay_secret", lambda _r: None)
+    payload = asyncio.run(health.claude_relay_oauth_state(None))
+    assert payload["disabled_slots"] == blocked
+    monkeypatch.setattr(relay.urllib_request, "urlopen", _fake_urlopen(payload))
+    monkeypatch.setattr(relay, "_EXTRA_SLOT_AUTH", {})
+    monkeypatch.setattr(relay, "_slot_credentials_path", lambda slot: tmp_path / slot)
+    for slot in ("1", "2"):
+        (tmp_path / slot).touch()
+    monkeypatch.setattr(relay, "_slot_auth_status", lambda slot, **kwargs: {
+        "status": "authentication_failed" if slot == "2" else "ok",
+        "refresh_capable": True,
+    })
+    monkeypatch.setattr(relay, "_last_429_slot", 0)
+    assert relay._pick_auth()["source"] == "none"
+
+    monkeypatch.setattr(relay, "_last_429_slot", 2)
+    monkeypatch.setattr(relay, "_slot_auth_status", lambda slot, **kwargs: {
+        "status": "ok", "refresh_capable": True,
+    })
+    assert relay._pick_auth()["slot"] == "2"
 
 
 def test_oauth_state_endpoint_omits_field_when_lookup_failed(monkeypatch):
@@ -572,8 +619,8 @@ class _AuthDb(FakeDb):
 
     async def fetch(self, query, *args):
         q = " ".join(query.split())
-        if q.startswith("SELECT key_name, is_active FROM llm_api_keys"):
-            return [{"key_name": r["key_name"], "is_active": r["is_active"]} for r in self.rows.values()]
+        if q.startswith("SELECT key_name, is_active, COALESCE(manual_disabled, FALSE) AS manual_disabled"):
+            return [r for r in self.rows.values() if r["provider"] == "anthropic"]
         return await super().fetch(query, *args)
 
 

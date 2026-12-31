@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.auth import require_internal_admin
 from app.core.claude_slots import (
+    CLAUDE_SLOTS,
     KEY_NAME_TO_SLOT,
     SLOT_EXPECTED_ACCOUNTS,
     STRICT_LOGIN_SLOTS,
@@ -22,6 +23,7 @@ from app.core.claude_slots import (
 from app.core.credential_vault import decrypt_value, encrypt_value
 from app.core.db_pool import get_pool
 from app.core.llm_key_provider import invalidate_key_cache, key_unavailable_reason
+from app.services import slot_projects, subscription_slots
 from app.services.model_registry import append_key_audit_log, invalidate_registry_cache, normalize_provider, sync_model_registry
 
 logger = logging.getLogger(__name__)
@@ -90,7 +92,7 @@ class LlmKeyEnabled(BaseModel):
     reason: str | None = Field(None, max_length=500)
 
 
-MANUAL_DISABLE_ACTOR = "ceo-settings"
+MANUAL_DISABLE_ACTOR = subscription_slots.ACTOR
 MANUAL_DISABLED_DETAIL = (
     "Manually disabled by CEO — use POST /llm-keys/{key_id}/enabled to turn it back on"
 )
@@ -100,6 +102,15 @@ def _mask(val: str) -> str:
     if len(val) <= 8:
         return "****"
     return val[:4] + "****" + val[-4:]
+
+
+def _display_value(row) -> str:
+    if normalize_provider(row["provider"]) in SUBSCRIPTION_PROVIDERS:
+        return "****"
+    try:
+        return _mask(decrypt_value(row["encrypted_value"]))
+    except Exception:
+        return "****"
 
 
 async def _validate_priority(
@@ -158,11 +169,7 @@ async def list_llm_keys() -> list[dict[str, Any]]:
         )
     result = []
     for row in rows:
-        try:
-            plain = decrypt_value(row["encrypted_value"])
-            masked = _mask(plain)
-        except Exception:
-            masked = "****"
+        masked = _display_value(row)
         result.append(
             {
                 "id": row["id"],
@@ -275,14 +282,14 @@ async def _relay_call(method: str, path: str, payload: dict[str, Any] | None = N
         async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=2.0)) as client:
             resp = await client.request(method, f"{relay_url}{path}",
                                         headers=headers, json=payload)
-    except httpx.HTTPError as exc:
-        raise HTTPException(status_code=503, detail=f"릴레이에 닿지 못했다: {str(exc)[:200]}") from exc
+    except httpx.HTTPError:
+        raise HTTPException(status_code=503, detail="릴레이에 닿지 못했다") from None
     try:
         body = resp.json()
     except ValueError:
         raise HTTPException(status_code=502, detail="릴레이 응답을 읽을 수 없다") from None
     if resp.status_code >= 400:
-        raise HTTPException(status_code=resp.status_code, detail=body.get("error") or "로그인 요청 실패")
+        raise HTTPException(status_code=resp.status_code, detail="릴레이 요청 실패")
     return body
 
 
@@ -418,7 +425,7 @@ def _needs_login_detail(binding: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
-_ACCOUNT_EMAIL_RE = re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", re.IGNORECASE)
+_ACCOUNT_EMAIL_RE = subscription_slots.ACCOUNT_EMAIL_RE
 
 
 def _binding_account_mismatch(label: str | None, binding: dict[str, Any] | None) -> bool:
@@ -567,7 +574,7 @@ async def llm_overview() -> dict[str, Any]:
             """
             SELECT k.id, k.provider, k.key_name, k.encrypted_value, k.label, k.priority,
                    k.is_active, k.rate_limited_until, k.notes,
-                   k.manual_disabled, k.manual_disabled_at,
+                   k.manual_disabled, k.manual_disabled_at, k.updated_at,
                    s.used_percent, s.resets_at, s.snapshot_at,
                    s.ok_72h, s.limit_72h, s.collected_at
             FROM llm_api_keys k
@@ -624,12 +631,12 @@ async def llm_overview() -> dict[str, Any]:
         )
     except Exception:
         logger.warning("llm_keys.overview.anthropic_slot_map_unavailable")
-    # Disabled keys are omitted by get_oauth_key_records_async. Keep the strict
-    # login slots (4, 5) addressable while they are quarantined (inactive).
+    # 비활성 슬롯도 고정 이름으로 회사 배정과 연결한다.
     for row in rows:
-        strict_slot = KEY_NAME_TO_SLOT.get(row["key_name"])
-        if strict_slot in STRICT_LOGIN_SLOTS:
-            slot_of[row["key_name"]] = f"slot{strict_slot}"
+        fixed_slot = KEY_NAME_TO_SLOT.get(row["key_name"])
+        if fixed_slot:
+            slot_of[row["key_name"]] = f"slot{fixed_slot}"
+    assignments = await slot_projects.slot_project_map(force=True)
 
     # 슬롯별 구독 상태(active/canceled/free)와 마지막 확인 시각. 릴레이만 안다.
     # 못 읽으면 필드만 비운다 — 화면 전체를 죽이지 않는다.
@@ -643,10 +650,7 @@ async def llm_overview() -> dict[str, Any]:
 
     for row in rows:
         provider = normalize_provider(row["provider"])
-        try:
-            masked = _mask(decrypt_value(row["encrypted_value"]))
-        except Exception:
-            masked = "****"
+        masked = _display_value(row)
 
         if provider == "antigravity":
             # A legacy DB row must not import Codex snapshots as Google quota.
@@ -661,6 +665,9 @@ async def llm_overview() -> dict[str, Any]:
             continue
         if provider in SUBSCRIPTION_PROVIDERS:
             slot = slot_of.get(row["key_name"])
+            assignment = slot_projects.assignment_key(
+                provider, slot[4:] if provider == "anthropic" and slot else row["key_name"]
+            )
             quarantined_slot = (
                 provider == "anthropic"
                 and bool(slot)
@@ -687,6 +694,9 @@ async def llm_overview() -> dict[str, Any]:
                 if provider == "anthropic" else None
             ) or {}
             accounts.append({
+                "id": row["id"],
+                "assigned_companies": sorted(assignments.get(assignment, set())),
+                "updated_at": row["updated_at"].isoformat() if row.get("updated_at") else None,
                 "subscription_status": sub.get("status"),
                 "subscription_checked_at": sub.get("checked_at"),
                 "subscription_hold": bool(sub.get("hold")),
@@ -708,7 +718,7 @@ async def llm_overview() -> dict[str, Any]:
                     else binding
                 ),
                 "binding_mismatch": binding_mismatch,
-                "actual_account": (binding or {}).get("actual_account"),
+                "actual_account": subscription_slots.account_email(binding or {}),
                 "login_in_progress": bool(binding and binding.get("login_in_progress")),
                 # 릴레이 규약은 'claude:<슬롯번호>' 와 'codex:<KEY_NAME>' 이다.
                 # provider 이름(anthropic)을 그대로 쓰면 resolve_target 이 거절한다.
@@ -880,23 +890,52 @@ async def check_duplicate(body: DuplicateCheck) -> dict[str, Any]:
     return {"duplicate": False}
 
 
+@router.get("/subscription-slots/candidates")
+async def subscription_slot_candidates(provider: str | None = None) -> dict[str, Any]:
+    return await subscription_slots.candidates(get_pool(), provider)
+
+
+@router.post("/subscription-slots/preflight")
+async def preflight_subscription_slot(body: subscription_slots.SlotRequest) -> dict[str, Any]:
+    return await subscription_slots.preflight(get_pool(), body, _relay_call)
+
+
+@router.post("/subscription-slots", status_code=201)
+async def create_subscription_slot(body: subscription_slots.SlotCreate) -> dict[str, Any]:
+    return await subscription_slots.create(get_pool(), body, _relay_call)
+
+
+@router.get("/subscription-slots/{key_id}/delete-impact")
+async def subscription_slot_delete_impact(key_id: int) -> dict[str, Any]:
+    return await subscription_slots.delete_impact(get_pool(), key_id, _relay_call)
+
+
+@router.delete("/subscription-slots/{key_id}")
+async def delete_subscription_slot(key_id: int, expected_updated_at: str | None = None) -> dict[str, Any]:
+    return await subscription_slots.delete(get_pool(), key_id, _relay_call, expected_updated_at)
+
+
 @router.get("/account-bindings")
 async def account_bindings() -> dict[str, Any]:
     """구독 계정의 런타임 바인딩 상태. DB 등록과 별개로 파일 존재를 본다."""
-    return await _relay_call("GET", "/account-bindings")
+    payload = await _relay_call("GET", "/account-bindings")
+    fields = {"target", "kind", "account", "bound", "needs_login", "subscription", "reason",
+              "expires_at", "refresh_failures", "login_in_progress", "login_id", "account_source",
+              "account_verified", "actual_account", "credential_present", "usage_status",
+              "usage_collected_at", "usage_note"}
+    return {"bindings": [{k: v for k, v in b.items() if k in fields} for b in payload.get("bindings", [])]}
 
 
 @router.post("/account-login")
 async def start_account_login(body: AccountLoginStart) -> dict[str, Any]:
     """구독 계정 재로그인 시작. 화면의 '재로그인' 버튼이 부른다."""
     result = await _relay_call("POST", "/account-login", {"target": body.target})
-    logger.info("llm_keys.account_login_start", extra={"target": body.target, "state": result.get("state")})
+    logger.info("llm_keys.account_login_start")
     if result.get("state") == "success":
         if not await _reconcile_successful_account_login(str(result.get("login_id") or ""), result):
             result["state"] = "verification_pending"
             result["message"] = "계정 확인 또는 DB 토큰 동기화가 끝나지 않았다. 슬롯 격리를 유지한다."
-    result.pop("credential_fingerprint", None)
-    return result
+    return _public_login(result)
 
 
 @router.get("/account-login/{login_id}")
@@ -906,8 +945,13 @@ async def get_account_login(login_id: str) -> dict[str, Any]:
         if not await _reconcile_successful_account_login(login_id, result):
             result["state"] = "verification_pending"
             result["message"] = "계정 확인 또는 DB 토큰 동기화가 끝나지 않았다. 슬롯 격리를 유지한다. 잠시 후 진행창을 다시 열거나 재로그인해라."
-    result.pop("credential_fingerprint", None)
-    return result
+    return _public_login(result)
+
+
+def _public_login(result: dict[str, Any]) -> dict[str, Any]:
+    fields = {"login_id", "target", "state", "message", "url", "user_code", "expires_in", "needs_code",
+              "created_at", "updated_at", "expires_at", "account", "actual_account", "kind"}
+    return {key: value for key, value in result.items() if key in fields}
 
 
 async def _reconcile_successful_account_login(
@@ -920,6 +964,15 @@ async def _reconcile_successful_account_login(
         return True
 
     expected_account = SLOT_EXPECTED_ACCOUNTS.get(name)
+    if name in CLAUDE_SLOTS and result.get("state") == "success":
+        # 신규 슬롯은 아직 DB 자격증명이 없다. 기존 strict 행의 검증은 아래에서 유지한다.
+        async with get_pool().acquire() as conn:
+            exists = await conn.fetchrow(
+                "SELECT id FROM llm_api_keys WHERE provider = 'anthropic' AND key_name = $1",
+                key_name_for_slot(name),
+            )
+        if not exists:
+            return await subscription_slots.onboarding_bound(_relay_call, target, expected_account)
     if expected_account is None:
         # Keep the established reconciliation for the other numeric Claude slots.
         # Strict slots (4, 5) need the stricter identity and credential proof below.
@@ -935,7 +988,7 @@ async def _reconcile_successful_account_login(
                 await conn.execute(
                     """UPDATE llm_api_keys
                        SET rate_limited_until = NULL, last_verified_at = NOW(), updated_at = NOW()
-                       WHERE key_name = $1 AND provider = 'anthropic'""",
+                       WHERE key_name = $1 AND provider = 'anthropic' AND NOT manual_disabled""",
                     record["key_name"],
                 )
                 await conn.execute(
@@ -1022,16 +1075,21 @@ async def _reconcile_successful_account_login(
 @router.post("/account-login/{login_id}/code")
 async def submit_account_login_code(login_id: str, body: AccountLoginCode) -> dict[str, Any]:
     """클로드 로그인은 stdin 으로 코드를 받는다 — 화면 입력값을 그대로 넘긴다."""
-    return await _relay_call("POST", f"/account-login/{login_id}/code", {"code": body.code})
+    return _public_login(await _relay_call("POST", f"/account-login/{login_id}/code", {"code": body.code}))
 
 
 @router.delete("/account-login/{login_id}")
 async def cancel_account_login(login_id: str) -> dict[str, Any]:
-    return await _relay_call("DELETE", f"/account-login/{login_id}")
+    return _public_login(await _relay_call("DELETE", f"/account-login/{login_id}"))
 
 
 @router.post("")
 async def create_llm_key(body: LlmKeyCreate) -> dict[str, Any]:
+    if body.provider in SUBSCRIPTION_PROVIDERS:
+        raise HTTPException(400, detail={
+            "code": "subscription_field_not_editable",
+            "message": "구독 계정은 로그인 후 구독 슬롯 등록 화면에서 추가하세요.",
+        })
     encrypted = encrypt_value(body.value)
     pool = get_pool()
     try:
@@ -1102,11 +1160,26 @@ async def update_llm_key(key_id: int, body: LlmKeyUpdate) -> dict[str, Any]:
             if not existing:
                 raise HTTPException(status_code=404, detail="Key not found")
 
-            provider = body.provider or normalize_provider(existing["provider"])
+            current_provider = normalize_provider(existing["provider"])
+            provider = body.provider or current_provider
+            if (current_provider in SUBSCRIPTION_PROVIDERS or provider in SUBSCRIPTION_PROVIDERS) and (
+                body.value is not None or provider != current_provider
+            ):
+                raise HTTPException(400, detail={
+                    "code": "subscription_field_not_editable",
+                    "message": "구독 슬롯의 제공자와 인증정보는 직접 변경할 수 없습니다.",
+                })
             priority = body.priority if body.priority is not None else existing["priority"]
             is_active = body.is_active if body.is_active is not None else existing["is_active"]
             if body.is_active is True and existing["manual_disabled"]:
                 raise HTTPException(status_code=409, detail=MANUAL_DISABLED_DETAIL)
+            deactivating_subscription = (
+                current_provider in SUBSCRIPTION_PROVIDERS
+                and body.is_active is False
+                and bool(existing["is_active"])
+            )
+            if deactivating_subscription:
+                await subscription_slots.guard_delete(conn, key_id, _relay_call, legacy=True)
             await _validate_priority(
                 conn,
                 provider=provider,
@@ -1138,6 +1211,10 @@ async def update_llm_key(key_id: int, body: LlmKeyUpdate) -> dict[str, Any]:
             if body.is_active is not None:
                 updates.append(f"is_active=${idx}")
                 params.append(body.is_active)
+                idx += 1
+            if deactivating_subscription:
+                updates.extend(["manual_disabled=TRUE", "manual_disabled_at=NOW()", f"manual_disabled_by=${idx}"])
+                params.append(MANUAL_DISABLE_ACTOR)
                 idx += 1
             if body.notes is not None:
                 updates.append(f"notes=${idx}")
@@ -1172,7 +1249,10 @@ async def update_llm_key(key_id: int, body: LlmKeyUpdate) -> dict[str, Any]:
                 },
             )
 
-    invalidate_key_cache(existing["key_name"])
+    if deactivating_subscription:
+        await subscription_slots.invalidate(current_provider, existing["key_name"])
+    else:
+        invalidate_key_cache(existing["key_name"])
     sync_result = await _run_registry_sync(f"update:{existing['key_name']}")
     result = dict(row)
     if sync_result and not sync_result.get("ok", True):
@@ -1324,36 +1404,54 @@ async def activate_llm_key(key_id: int) -> dict[str, Any]:
 
 
 @router.delete("/{key_id}")
-async def deactivate_llm_key(key_id: int) -> dict[str, Any]:
+async def delete_llm_key(key_id: int) -> dict[str, Any]:
+    return await deactivate_llm_key(key_id, guard=subscription_slots.guard_delete)
+
+
+async def deactivate_llm_key(key_id: int, *, guard=None) -> dict[str, Any]:
+    """구독 행은 삭제 보호 검사를 거친 트랜잭션에서만 비활성화한다."""
     pool = get_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
-            existing = await conn.fetchrow(
-                "SELECT id, provider, key_name FROM llm_api_keys WHERE id=$1",
-                key_id,
-            )
+            if guard is not None:
+                existing = await guard(conn, key_id, _relay_call, legacy=True)
+            else:
+                existing = await conn.fetchrow(
+                    """SELECT id, provider, key_name FROM llm_api_keys
+                       WHERE id = $1 AND lower(btrim(provider)) <> ALL($2::text[]) FOR UPDATE""",
+                    key_id, [*SUBSCRIPTION_PROVIDERS, "claude"],
+                )
             if not existing:
                 raise HTTPException(status_code=404, detail="Key not found")
+            provider = normalize_provider(existing["provider"])
+            manual = provider in SUBSCRIPTION_PROVIDERS
+            fields = "is_active = FALSE, updated_at = NOW()"
+            params = [key_id]
+            if manual:
+                fields += ", manual_disabled = TRUE, manual_disabled_at = NOW(), manual_disabled_by = $2"
+                params.append(MANUAL_DISABLE_ACTOR)
             row = await conn.fetchrow(
-                """
-                UPDATE llm_api_keys
-                SET is_active = FALSE, updated_at = NOW()
+                f"""
+                UPDATE llm_api_keys SET {fields}
                 WHERE id = $1
                 RETURNING id, provider, key_name, is_active, updated_at
                 """,
-                key_id,
+                *params,
             )
             await append_key_audit_log(
                 conn,
                 key_id=key_id,
-                provider=normalize_provider(existing["provider"]),
+                provider=provider,
                 key_name=existing["key_name"],
                 event_type="deactivate",
-                actor="llm_keys_api",
+                actor=MANUAL_DISABLE_ACTOR if manual else "llm_keys_api",
                 details={},
             )
 
-    invalidate_key_cache(existing["key_name"])
+    if manual:
+        await subscription_slots.invalidate(provider, existing["key_name"])
+    else:
+        invalidate_key_cache(existing["key_name"])
     sync_result = await _run_registry_sync(f"deactivate:{existing['key_name']}")
     result = dict(row)
     if sync_result and not sync_result.get("ok", True):
