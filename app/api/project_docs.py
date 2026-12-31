@@ -32,6 +32,7 @@ from app.services.server_registry import get_server_config
 
 TenantContext = dict[str, _Any]
 require_tenant_member = require_tenant_role(TenantRole.MEMBER)
+tenant_admin_dependency = Depends(require_tenant_role(TenantRole.ADMIN))
 
 
 def _tenant_id(context: TenantContext) -> str:
@@ -934,6 +935,18 @@ async def scan_all_docs(force: bool = Query(False, description="캐시 무시하
     return resp
 
 
+# 요청자는 세션 UUID 외에 일반 문자열일 수도 있다. 유효한 UUID만 변환해
+# chat_sessions 기본 키로 조회하고, 같은 테넌트의 제목만 붙인다.
+_APPROVAL_SESSION_JOIN = """
+    LEFT JOIN chat_sessions s
+      ON s.id = CASE
+            WHEN r.requested_by ~ '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'
+            THEN r.requested_by::uuid
+         END
+     AND s.tenant_id = r.tenant_id
+"""
+
+
 @router.get("/approvals/pending")
 async def approvals_pending(
     limit: int = Query(50, ge=1, le=200),
@@ -949,10 +962,10 @@ async def approvals_pending(
 
     try:
         rows = await get_pool().fetch(
-            """
+            f"""
             SELECT r.id::text, r.action_type, r.action_summary, r.risk_level,
                    r.gate_source, r.tier, r.requested_by, r.work_key,
-                   NULLIF(s.title, '') AS session_title, count(*) OVER () AS total,
+                   NULLIF(s.title, '') AS session_title, r.total,
                    r.origin, r.approval_scope->>'credential_request_id' AS credential_request_id,
                    r.approval_scope->>'host' AS credential_host,
                    r.approval_scope->>'login_url' AS credential_login_url,
@@ -973,17 +986,23 @@ async def approvals_pending(
                    r.decision,
                    GREATEST(0, EXTRACT(EPOCH FROM (r.expires_at - now()))::int / 60)
                        AS expires_in_min
-            FROM agent_permission_requests r
+            FROM (
+                SELECT r.id, r.tenant_id, r.action_type, r.action_summary, r.risk_level,
+                       r.gate_source, r.tier, r.requested_by, r.work_key, r.origin,
+                       r.approval_scope, r.source_message_id, r.created_at, r.decision,
+                       r.expires_at, count(*) OVER () AS total,
+                       CASE r.risk_level WHEN 'critical' THEN 0 WHEN 'high' THEN 1
+                                         ELSE 2 END AS risk_order
+                FROM agent_permission_requests r
+                WHERE r.decision = 'pending' AND r.tier = 'approve'
+                  AND r.expires_at > now()
+                  AND ($2 = '' OR r.requested_by = $2)
+                ORDER BY risk_order, r.created_at DESC, r.id DESC
+                LIMIT $1
+            ) r
             LEFT JOIN chat_messages m ON m.id = r.source_message_id
-            LEFT JOIN chat_sessions s ON s.id::text = r.requested_by
-                                     AND s.tenant_id = r.tenant_id
-            WHERE r.decision = 'pending' AND r.tier = 'approve'
-              AND r.expires_at > now()
-              AND ($2 = '' OR r.requested_by = $2)
-            ORDER BY CASE r.risk_level WHEN 'critical' THEN 0 WHEN 'high' THEN 1
-                                       ELSE 2 END,
-                     r.created_at DESC
-            LIMIT $1
+            {_APPROVAL_SESSION_JOIN}
+            ORDER BY r.risk_order, r.created_at DESC, r.id DESC
             """,
             limit, session_id,
         )
@@ -1101,21 +1120,30 @@ async def approvals_notifications(
     """
     from app.core.db_pool import get_pool
 
-    wanted = ["notified", "acknowledged"] if include_acknowledged else ["notified"]
+    # 기본 조회는 (tier, decision, created_at DESC) 인덱스에서 최신 카드부터 읽는다.
+    decision_filter = (
+        "r.decision IN ('notified', 'acknowledged')" if include_acknowledged
+        else "r.decision = 'notified'"
+    )
     try:
         rows = await get_pool().fetch(
-            """
+            f"""
             SELECT r.id::text, r.action_type, r.action_summary, r.risk_level,
                    r.gate_source, r.requested_by, r.decision,
                    NULLIF(s.title, '') AS session_title,
                    to_char(r.created_at AT TIME ZONE 'Asia/Seoul', 'MM-DD HH24:MI') AS at
-            FROM agent_permission_requests r
-            LEFT JOIN chat_sessions s ON s.id::text = r.requested_by
-                                     AND s.tenant_id = r.tenant_id
-            WHERE r.tier = 'notify' AND r.decision = ANY($2::text[])
-            ORDER BY r.created_at DESC LIMIT $1
+            FROM (
+                SELECT r.id, r.tenant_id, r.action_type, r.action_summary, r.risk_level,
+                       r.gate_source, r.requested_by, r.decision, r.created_at
+                FROM agent_permission_requests r
+                WHERE r.tier = 'notify' AND {decision_filter}
+                ORDER BY r.created_at DESC, r.id DESC
+                LIMIT $1
+            ) r
+            {_APPROVAL_SESSION_JOIN}
+            ORDER BY r.created_at DESC, r.id DESC
             """,
-            limit, wanted,
+            limit,
         )
     except Exception as exc:
         logger.warning("approvals_notifications_failed", error=str(exc))
@@ -1131,6 +1159,79 @@ async def approvals_notifications(
             for r in rows
         ],
         "count": len(rows),
+    }
+
+
+# action_summary에는 명령 원문, 도구 인자, 인증 정보가 들어갈 수 있다.
+# 이력에는 카드 종류별 고정 설명만 사용한다.
+_APPROVAL_HISTORY_SUMMARIES = {
+    "next_step": "다음 작업 제안",
+    "goal_workflow": "목표 업무 변경 요청",
+    "goal_owner": "담당 세션 생성 요청",
+    "scheduled_job": "예약 작업 요청",
+    "browser_login_save": "브라우저 로그인 저장 요청",
+    "vault_credential_input": "보안 입력 요청",
+}
+
+
+@router.get("/approvals/history")
+async def approvals_history(
+    limit: int = Query(50, ge=1, le=100),
+    session_id: str = Query("", max_length=64, description="이 세션이 올린 요청만"),
+    context: TenantContext = tenant_admin_dependency,
+):
+    """테넌트 관리자가 수동 승인·거부 결정을 조회한다. 실행 결과는 별도로 관리한다."""
+    from app.core.db_pool import get_pool
+    from app.services.work_recipe.registration import is_human_principal
+
+    user = context["user"]
+    if (
+        user.get("auth_type") != "human_session"
+        or not user.get("user_id")
+        or context["membership"].get("status") != "active"
+        or not is_human_principal(context)
+    ):
+        raise HTTPException(status_code=403, detail="관리자 로그인이 필요합니다")
+
+    try:
+        rows = await get_pool().fetch(
+            f"""
+            SELECT r.id::text, r.requested_by, NULLIF(s.title, '') AS session_title,
+                   r.action_type, r.gate_source, r.risk_level, r.decision, r.decided_at
+            FROM (
+                SELECT r.id, r.tenant_id, r.requested_by, r.action_type, r.gate_source,
+                       r.risk_level, r.decision, r.decided_at
+                FROM agent_permission_requests r
+                WHERE r.tenant_id = $1::uuid AND r.tier = 'approve'
+                  AND r.decision IN ('approved', 'rejected') AND r.decided_at IS NOT NULL
+                  AND ($2 = '' OR r.requested_by = $2)
+                  -- 정책·관리 세션·시스템 결정과 테넌트 ID 폴백은 수동 결정에서 제외한다.
+                  AND btrim(r.decided_by) <> '' AND r.decided_by <> r.tenant_id::text
+                  AND r.decided_by !~* '^(policy|manager|system|auto|agent|delegation|runner|service|pipeline|chat|session)(:|$)'
+                  AND r.decided_by NOT ILIKE '%@aads.internal'
+                  -- 보안 입력의 approved는 자격 증명 제출로도 기록된다.
+                  AND NOT (r.action_type = 'vault_credential_input' AND r.decision = 'approved')
+                ORDER BY r.decided_at DESC, r.id DESC
+                LIMIT $3
+            ) r
+            {_APPROVAL_SESSION_JOIN}
+            ORDER BY r.decided_at DESC, r.id DESC
+            """,
+            _tenant_id(context), session_id, limit + 1,
+        )
+    except Exception as exc:
+        logger.warning("approvals_history_failed", error_type=type(exc).__name__)
+        raise HTTPException(status_code=503, detail="승인 내역을 읽지 못했습니다") from exc
+
+    return {
+        "items": [
+            {"id": r["id"], "requested_by": r["requested_by"], "session_title": r["session_title"],
+             "tool": r["action_type"], "risk": r["risk_level"],
+             "summary": _APPROVAL_HISTORY_SUMMARIES.get(r["gate_source"], "도구 실행 요청"),
+             "decision": r["decision"], "decided_at": r["decided_at"].isoformat()}
+            for r in rows[:limit]
+        ],
+        "has_more": len(rows) > limit,
     }
 
 
