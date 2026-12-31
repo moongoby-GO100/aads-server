@@ -147,6 +147,7 @@ async def upsert_subscription(
     subscription: dict[str, Any],
     user_agent: str = "",
     application_server_key: str | None = None,
+    replaced_endpoint: str | None = None,
 ) -> dict[str, Any]:
     endpoint = str(subscription.get("endpoint") or "").strip()
     keys = subscription.get("keys") if isinstance(subscription.get("keys"), dict) else {}
@@ -163,34 +164,66 @@ async def upsert_subscription(
     uid = _user_id(current_user)
     tid = _tenant_id(current_user)
     sub_json = json.dumps(subscription, ensure_ascii=False)
+    replaced = False
     async with get_pool().acquire() as conn:
-        # Omitting the column preserves a previously recorded key on conflict.
-        args = [uuid.uuid4(), tid, uid, endpoint, sub_json, user_agent[:500]]
-        key_column = key_value = key_update = ""
-        if key_id is not None and await _has_key_column(conn):
-            key_column = ", vapid_key_id"
-            key_value = ", $7"
-            key_update = "vapid_key_id = EXCLUDED.vapid_key_id,"
-            args.append(key_id)
-        row = await conn.fetchrow(
-            f"""
-            INSERT INTO app_push_subscriptions (
-                id, tenant_id, user_id, endpoint, subscription, user_agent, enabled, updated_at{key_column}
+        async def save_and_maybe_disable() -> dict[str, Any]:
+            nonlocal replaced
+            # Omitting the column preserves a previously recorded key on conflict.
+            args = [uuid.uuid4(), tid, uid, endpoint, sub_json, user_agent[:500]]
+            key_column = key_value = key_update = ""
+            if key_id is not None and await _has_key_column(conn):
+                key_column = ", vapid_key_id"
+                key_value = ", $7"
+                key_update = "vapid_key_id = EXCLUDED.vapid_key_id,"
+                args.append(key_id)
+            row = await conn.fetchrow(
+                f"""
+                INSERT INTO app_push_subscriptions (
+                    id, tenant_id, user_id, endpoint, subscription, user_agent, enabled, updated_at{key_column}
+                )
+                VALUES ($1, $2, $3, $4, $5::jsonb, $6, TRUE, NOW(){key_value})
+                ON CONFLICT (tenant_id, user_id, endpoint) DO UPDATE
+                   SET subscription = EXCLUDED.subscription,
+                       {key_update}
+                       user_agent = EXCLUDED.user_agent,
+                       enabled = TRUE,
+                       last_error = NULL,
+                       last_error_at = NULL,
+                       updated_at = NOW()
+                RETURNING id::text, enabled, updated_at
+                """,
+                *args,
             )
-            VALUES ($1, $2, $3, $4, $5::jsonb, $6, TRUE, NOW(){key_value})
-            ON CONFLICT (tenant_id, user_id, endpoint) DO UPDATE
-               SET subscription = EXCLUDED.subscription,
-                   {key_update}
-                   user_agent = EXCLUDED.user_agent,
-                   enabled = TRUE,
-                   last_error = NULL,
-                   last_error_at = NULL,
-                   updated_at = NOW()
-            RETURNING id::text, enabled, updated_at
-            """,
-            *args,
-        )
-    return {"id": row["id"], "enabled": row["enabled"], "updated_at": row["updated_at"].isoformat()}
+            if replaced_endpoint and replaced_endpoint != endpoint:
+                result = await conn.execute(
+                    """
+                    UPDATE app_push_subscriptions
+                       SET enabled = FALSE, updated_at = NOW()
+                     WHERE tenant_id IS NOT DISTINCT FROM $1
+                       AND user_id = $2
+                       AND endpoint = $3
+                       AND enabled IS DISTINCT FROM FALSE
+                    """,
+                    tid,
+                    uid,
+                    replaced_endpoint,
+                )
+                replaced = result.endswith("1")
+            return {"id": row["id"], "enabled": row["enabled"], "updated_at": row["updated_at"].isoformat()}
+
+        if replaced_endpoint and replaced_endpoint != endpoint:
+            async with conn.transaction():
+                # Serialize endpoint swaps per user so the next statements see the
+                # prior swap's commit and cannot deadlock on opposite row order.
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                    f"app_push_subscriptions:{tid}:{uid}",
+                )
+                saved = await save_and_maybe_disable()
+        else:
+            saved = await save_and_maybe_disable()
+    saved["replaced"] = replaced
+    return saved
 
 
 async def disable_subscription(*, current_user: dict[str, Any], endpoint: str) -> bool:

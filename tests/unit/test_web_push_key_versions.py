@@ -44,6 +44,22 @@ class Db:
         """)
         self.busy = False
         self.probes = 0
+        self.fail_disable = False
+        self.fail_upsert = False
+        self.fail_lock = False
+        self.operations = []
+
+    @asynccontextmanager
+    async def transaction(self):
+        self.sql.execute("BEGIN")
+        self.operations.append("BEGIN")
+        try:
+            yield self
+        except Exception:
+            self.sql.execute("ROLLBACK")
+            raise
+        else:
+            self.sql.execute("COMMIT")
 
     def migrate(self):
         self.sql.execute("ALTER TABLE app_push_subscriptions ADD COLUMN vapid_key_id TEXT")
@@ -71,6 +87,9 @@ class Db:
         ))
 
     async def fetchrow(self, sql, *args):
+        self.operations.append("save")
+        if self.fail_upsert:
+            raise RuntimeError("fake upsert failure")
         row = dict(self.query(sql, *args).fetchone())
         row["updated_at"] = datetime.fromisoformat(row["updated_at"])
         return row
@@ -79,7 +98,18 @@ class Db:
         return list(self.query(sql, *args))
 
     async def execute(self, sql, *args):
-        self.query(sql, *args)
+        if "pg_advisory_xact_lock" in sql:
+            self.operations.append(("lock", args[0]))
+            if self.fail_lock:
+                raise RuntimeError("fake advisory lock failure")
+            return "SELECT 1"
+        if self.fail_disable and "SET enabled = FALSE" in sql:
+            self.operations.append("disable")
+            raise RuntimeError("fake disable failure")
+        if "SET enabled = FALSE" in sql:
+            self.operations.append("disable")
+        cursor = self.query(sql, *args)
+        return f"UPDATE {cursor.rowcount}"
 
     def row(self, suffix=""):
         return dict(self.sql.execute(
@@ -139,14 +169,140 @@ def two_keys(env, monkeypatch):
     return env
 
 
-async def save(key=None, suffix=""):
+async def save(key=None, suffix="", replaced_endpoint=None):
     body = {"subscription": {
         "endpoint": ENDPOINT + suffix,
         "keys": {"auth": "fake-auth", "p256dh": "fake-p256dh"},
     }}
     if key is not None:
         body["application_server_key"] = key
+    if replaced_endpoint is not None:
+        body["replaced_endpoint"] = replaced_endpoint
     return await api.save_push_subscription(api.PushSubscriptionBody(**body), "ua", USER)
+
+
+def insert_row(db, endpoint, user="user", tenant=USER["tenant_id"], enabled=True):
+    db.sql.execute(
+        "INSERT INTO app_push_subscriptions "
+        "(id,tenant_id,user_id,endpoint,subscription,user_agent,enabled,updated_at,last_success_at,last_error,last_error_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            str(UUID(int=len(db.sql.execute("SELECT * FROM app_push_subscriptions").fetchall()) + 1)),
+            tenant, user, endpoint, "{}", "ua", enabled, "old", "success", "old-error", "old-error-at",
+        ),
+    )
+
+
+def row_for(db, endpoint, user="user", tenant=USER["tenant_id"]):
+    row = db.sql.execute(
+        "SELECT * FROM app_push_subscriptions WHERE endpoint=? AND user_id=? AND tenant_id IS ?",
+        (endpoint, user, tenant),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+async def test_replaced_endpoint_disables_old_atomically_and_reports_change(env):
+    old_endpoint = "https://push.invalid/old-private"
+    insert_row(env.db, old_endpoint)
+    result = await save(suffix="/new", replaced_endpoint=f" {old_endpoint} ")
+    assert result["replaced"] is True
+    assert row_for(env.db, old_endpoint)["enabled"] == 0
+    assert env.db.row("/new")["enabled"] == 1
+    assert env.db.operations[:4] == [
+        "BEGIN", ("lock", f"app_push_subscriptions:{USER['tenant_id']}:user"), "save", "disable"
+    ]
+    again = await save(suffix="/new", replaced_endpoint=old_endpoint)
+    assert again["replaced"] is False
+    assert env.db.row("/new")["enabled"] == 1
+
+
+@pytest.mark.parametrize("old_endpoint,owner,tenant", [
+    (ENDPOINT + "/new", "user", USER["tenant_id"]),
+    ("https://push.invalid/missing-private", "user", USER["tenant_id"]),
+    ("https://push.invalid/other-user-private", "other", USER["tenant_id"]),
+    ("https://push.invalid/other-tenant-private", "user", "00000000-0000-0000-0000-000000000002"),
+])
+async def test_replaced_endpoint_only_disables_exact_owner_row(env, old_endpoint, owner, tenant):
+    if old_endpoint != "https://push.invalid/missing-private":
+        insert_row(env.db, old_endpoint, user=owner, tenant=tenant)
+    result = await save(suffix="/new", replaced_endpoint=old_endpoint)
+    assert result["replaced"] is False
+    assert env.db.row("/new")["enabled"] == 1
+    row = row_for(env.db, old_endpoint, owner, tenant)
+    assert row is None or row["enabled"] == 1
+
+
+@pytest.mark.parametrize("failure", ["upsert", "disable"])
+async def test_replacement_failure_rolls_back_both_rows(env, failure):
+    old_endpoint = "https://push.invalid/rollback-private"
+    insert_row(env.db, old_endpoint)
+    setattr(env.db, "fail_" + failure, True)
+    with pytest.raises(RuntimeError):
+        await save(suffix="/new", replaced_endpoint=old_endpoint)
+    assert row_for(env.db, old_endpoint)["enabled"] == 1
+    assert row_for(env.db, ENDPOINT + "/new") is None
+
+
+async def test_advisory_lock_failure_rolls_back_before_any_row_changes(env):
+    old_endpoint = "https://push.invalid/lock-failure-private"
+    insert_row(env.db, old_endpoint)
+    env.db.fail_lock = True
+    with pytest.raises(RuntimeError, match="fake advisory lock failure"):
+        await save(suffix="/new", replaced_endpoint=old_endpoint)
+    assert row_for(env.db, old_endpoint)["enabled"] == 1
+    assert row_for(env.db, ENDPOINT + "/new") is None
+    assert env.db.operations == [
+        "BEGIN", ("lock", f"app_push_subscriptions:{USER['tenant_id']}:user")
+    ]
+
+
+async def test_non_replacement_and_delete_do_not_take_advisory_lock(env):
+    await save()
+    assert not any(isinstance(item, tuple) and item[0] == "lock" for item in env.db.operations)
+    env.db.operations.clear()
+    await save(suffix="/same", replaced_endpoint=ENDPOINT + "/same")
+    await api.delete_push_subscription(
+        api.PushSubscriptionBody(subscription=api.PushSubscriptionRequest(
+            endpoint=ENDPOINT, keys={"auth": "fake-auth", "p256dh": "fake-p256dh"}
+        )), USER,
+    )
+    assert not any(isinstance(item, tuple) and item[0] == "lock" for item in env.db.operations)
+
+
+@pytest.mark.parametrize("value", ["   ", "x" * 2049])
+async def test_invalid_replaced_endpoint_has_no_changes(env, value):
+    with pytest.raises(HTTPException) as exc:
+        await save(suffix="/new", replaced_endpoint=value)
+    assert (exc.value.status_code, exc.value.detail) == (400, "invalid_replaced_endpoint")
+    assert row_for(env.db, ENDPOINT + "/new") is None
+
+
+async def test_replacement_is_not_applied_on_key_mismatch(two_keys):
+    old_endpoint = "https://push.invalid/mismatch-private"
+    insert_row(two_keys.db, old_endpoint)
+    with pytest.raises(HTTPException) as exc:
+        await save(UNKNOWN, "/new", old_endpoint)
+    assert exc.value.status_code == 409
+    assert row_for(two_keys.db, old_endpoint)["enabled"] == 1
+    assert row_for(two_keys.db, ENDPOINT + "/new") is None
+
+
+async def test_legacy_and_old_schema_replacement_fields(env):
+    old_endpoint = "https://push.invalid/legacy-private"
+    insert_row(env.db, old_endpoint)
+    legacy = await save()
+    assert legacy["ok"] and legacy["replaced"] is False
+    assert set(legacy["subscription"]) == {"id", "enabled", "updated_at"}
+    result = await save(suffix="/new", replaced_endpoint=old_endpoint)
+    assert result["replaced"] is True
+    assert "vapid_key_id" not in env.db.row("/new")
+
+
+async def test_replaced_endpoint_is_not_logged_or_returned(env, caplog):
+    old_endpoint = "https://push.invalid/redacted-private"
+    insert_row(env.db, old_endpoint)
+    result = await save(suffix="/new", replaced_endpoint=old_endpoint)
+    assert old_endpoint not in str(result) + caplog.text
 
 
 async def send():

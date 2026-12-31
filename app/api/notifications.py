@@ -21,6 +21,7 @@ class PushSubscriptionRequest(BaseModel):
 class PushSubscriptionBody(BaseModel):
     subscription: PushSubscriptionRequest
     application_server_key: str | None = None
+    replaced_endpoint: str | None = None
 
 
 @router.get("/vapid-public-key")
@@ -34,18 +35,25 @@ async def save_push_subscription(
     user_agent: str = Header("", alias="User-Agent"),
     current_user: dict = Depends(get_current_user),
 ) -> dict[str, Any]:
+    replaced_endpoint = body.replaced_endpoint
+    if replaced_endpoint is not None:
+        replaced_endpoint = replaced_endpoint.strip()
+        if not replaced_endpoint or len(replaced_endpoint) > 2048:
+            raise HTTPException(status_code=400, detail="invalid_replaced_endpoint")
     try:
         saved = await push_notifications.upsert_subscription(
             current_user=current_user,
             subscription=body.subscription.model_dump(by_alias=True),
             user_agent=user_agent,
             application_server_key=body.application_server_key,
+            replaced_endpoint=replaced_endpoint,
         )
     except push_notifications.PushKeyMismatch:
         raise HTTPException(status_code=409, detail={"code": "push_key_mismatch"}) from None
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
-    return {"ok": True, "subscription": saved}
+    replaced = saved.pop("replaced", False)
+    return {"ok": True, "subscription": saved, "replaced": replaced}
 
 
 @router.delete("/push-subscriptions")
