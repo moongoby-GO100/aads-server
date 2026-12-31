@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from app.logging_config import configure_logging
+from app.core.validation_error_redaction import register_validation_error_handler
 
 from app.api import design_intake
 from app.api import health, projects, checkpoints, stream, auth, context, visual_qa, mobile_qa, memory, terminal, browser_bridge, design_modifications, google_sheets, obys_finance, obys_notifications, notifications, unni_naengmyeon
@@ -3982,6 +3983,7 @@ app = FastAPI(
     description="Autonomous AI Development System — Phase 2 Dashboard",
     lifespan=lifespan,
 )
+register_validation_error_handler(app)
 
 # H-07: CORS middleware — restrict to AADS dashboard origin
 app.add_middleware(
