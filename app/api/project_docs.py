@@ -32,6 +32,7 @@ from app.services.server_registry import get_server_config
 
 TenantContext = dict[str, _Any]
 require_tenant_member = require_tenant_role(TenantRole.MEMBER)
+tenant_admin_dependency = Depends(require_tenant_role(TenantRole.ADMIN))
 
 
 def _tenant_id(context: TenantContext) -> str:
@@ -934,10 +935,23 @@ async def scan_all_docs(force: bool = Query(False, description="캐시 무시하
     return resp
 
 
+# 요청자는 세션 UUID 외에 일반 문자열일 수도 있다. 유효한 UUID만 변환해
+# chat_sessions 기본 키로 조회하고, 같은 테넌트의 제목만 붙인다.
+_APPROVAL_SESSION_JOIN = """
+    LEFT JOIN chat_sessions s
+      ON s.id = CASE
+            WHEN r.requested_by ~ '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'
+            THEN r.requested_by::uuid
+         END
+     AND s.tenant_id = r.tenant_id
+"""
+
+
 @router.get("/approvals/pending")
 async def approvals_pending(
     limit: int = Query(50, ge=1, le=200),
     session_id: str = Query("", max_length=64, description="이 세션이 올린 요청만"),
+    context: TenantContext = Depends(require_tenant_member),
 ):
     """CEO 승인 대기 목록.
 
@@ -949,9 +963,10 @@ async def approvals_pending(
 
     try:
         rows = await get_pool().fetch(
-            """
+            f"""
             SELECT r.id::text, r.action_type, r.action_summary, r.risk_level,
                    r.gate_source, r.tier, r.requested_by, r.work_key,
+                   NULLIF(s.title, '') AS session_title, r.total,
                    r.origin, r.approval_scope->>'credential_request_id' AS credential_request_id,
                    r.approval_scope->>'host' AS credential_host,
                    r.approval_scope->>'login_url' AS credential_login_url,
@@ -972,17 +987,26 @@ async def approvals_pending(
                    r.decision,
                    GREATEST(0, EXTRACT(EPOCH FROM (r.expires_at - now()))::int / 60)
                        AS expires_in_min
-            FROM agent_permission_requests r
+            FROM (
+                SELECT r.id, r.tenant_id, r.action_type, r.action_summary, r.risk_level,
+                       r.gate_source, r.tier, r.requested_by, r.work_key, r.origin,
+                       r.approval_scope, r.source_message_id, r.created_at, r.decision,
+                       r.expires_at, count(*) OVER () AS total,
+                       CASE r.risk_level WHEN 'critical' THEN 0 WHEN 'high' THEN 1
+                                         ELSE 2 END AS risk_order
+                FROM agent_permission_requests r
+                WHERE r.decision = 'pending' AND r.tier = 'approve'
+                  AND r.expires_at > now()
+                  AND ($2 = '' OR r.requested_by = $2)
+                  AND r.tenant_id = $3::uuid
+                ORDER BY risk_order, r.created_at DESC, r.id DESC
+                LIMIT $1
+            ) r
             LEFT JOIN chat_messages m ON m.id = r.source_message_id
-            WHERE r.decision = 'pending' AND r.tier = 'approve'
-              AND r.expires_at > now()
-              AND ($2 = '' OR r.requested_by = $2)
-            ORDER BY CASE r.risk_level WHEN 'critical' THEN 0 WHEN 'high' THEN 1
-                                       ELSE 2 END,
-                     r.created_at DESC
-            LIMIT $1
+            {_APPROVAL_SESSION_JOIN}
+            ORDER BY r.risk_order, r.created_at DESC, r.id DESC
             """,
-            limit, session_id,
+            limit, session_id, _tenant_id(context),
         )
     except Exception as exc:
         logger.warning("approvals_pending_failed", error=str(exc))
@@ -993,6 +1017,7 @@ async def approvals_pending(
             {"id": r["id"], "tool": r["action_type"], "summary": r["action_summary"],
              "risk": r["risk_level"], "gate_source": r["gate_source"],
              "tier": r["tier"], "requested_by": r["requested_by"],
+             "session_title": r.get("session_title"),
              "work_key": r["work_key"], "at": r["at"],
              "expires_in_min": r["expires_in_min"],
              # 어느 응답 버블 아래에 붙일 카드인가. 없으면 화면은 기존대로
@@ -1080,6 +1105,7 @@ async def approvals_pending(
             for r in rows
         ],
         "count": len(rows),
+        "total": rows[0].get("total", len(rows)) if rows else 0,
     }
 
 
@@ -1087,6 +1113,7 @@ async def approvals_pending(
 async def approvals_notifications(
     limit: int = Query(50, ge=1, le=200),
     include_acknowledged: bool = Query(False, description="확인한 것도 보기"),
+    context: TenantContext = Depends(require_tenant_member),
 ):
     """막지 않고 알린 것들.
 
@@ -1096,18 +1123,31 @@ async def approvals_notifications(
     """
     from app.core.db_pool import get_pool
 
-    wanted = ["notified", "acknowledged"] if include_acknowledged else ["notified"]
+    # 기본 조회는 (tier, decision, created_at DESC) 인덱스에서 최신 카드부터 읽는다.
+    decision_filter = (
+        "r.decision IN ('notified', 'acknowledged')" if include_acknowledged
+        else "r.decision = 'notified'"
+    )
     try:
         rows = await get_pool().fetch(
-            """
-            SELECT id::text, action_type, action_summary, risk_level,
-                   gate_source, requested_by, decision,
-                   to_char(created_at AT TIME ZONE 'Asia/Seoul', 'MM-DD HH24:MI') AS at
-            FROM agent_permission_requests
-            WHERE tier = 'notify' AND decision = ANY($2::text[])
-            ORDER BY created_at DESC LIMIT $1
+            f"""
+            SELECT r.id::text, r.action_type, r.action_summary, r.risk_level,
+                   r.gate_source, r.requested_by, r.decision,
+                   NULLIF(s.title, '') AS session_title,
+                   to_char(r.created_at AT TIME ZONE 'Asia/Seoul', 'MM-DD HH24:MI') AS at
+            FROM (
+                SELECT r.id, r.tenant_id, r.action_type, r.action_summary, r.risk_level,
+                       r.gate_source, r.requested_by, r.decision, r.created_at
+                FROM agent_permission_requests r
+                WHERE r.tier = 'notify' AND {decision_filter}
+                  AND r.tenant_id = $2::uuid
+                ORDER BY r.created_at DESC, r.id DESC
+                LIMIT $1
+            ) r
+            {_APPROVAL_SESSION_JOIN}
+            ORDER BY r.created_at DESC, r.id DESC
             """,
-            limit, wanted,
+            limit, _tenant_id(context),
         )
     except Exception as exc:
         logger.warning("approvals_notifications_failed", error=str(exc))
@@ -1118,10 +1158,84 @@ async def approvals_notifications(
             {"id": r["id"], "tool": r["action_type"], "summary": r["action_summary"],
              "risk": r["risk_level"], "gate_source": r["gate_source"],
              "requested_by": r["requested_by"], "decision": r["decision"],
+             "session_title": r.get("session_title"),
              "at": r["at"]}
             for r in rows
         ],
         "count": len(rows),
+    }
+
+
+# action_summary에는 명령 원문, 도구 인자, 인증 정보가 들어갈 수 있다.
+# 이력에는 카드 종류별 고정 설명만 사용한다.
+_APPROVAL_HISTORY_SUMMARIES = {
+    "next_step": "다음 작업 제안",
+    "goal_workflow": "목표 업무 변경 요청",
+    "goal_owner": "담당 세션 생성 요청",
+    "scheduled_job": "예약 작업 요청",
+    "browser_login_save": "브라우저 로그인 저장 요청",
+    "vault_credential_input": "보안 입력 요청",
+}
+
+
+@router.get("/approvals/history")
+async def approvals_history(
+    limit: int = Query(50, ge=1, le=100),
+    session_id: str = Query("", max_length=64, description="이 세션이 올린 요청만"),
+    context: TenantContext = tenant_admin_dependency,
+):
+    """테넌트 관리자가 수동 승인·거부 결정을 조회한다. 실행 결과는 별도로 관리한다."""
+    from app.core.db_pool import get_pool
+    from app.services.work_recipe.registration import is_human_principal
+
+    user = context["user"]
+    if (
+        user.get("auth_type") != "human_session"
+        or not user.get("user_id")
+        or context["membership"].get("status") != "active"
+        or not is_human_principal(context)
+    ):
+        raise HTTPException(status_code=403, detail="관리자 로그인이 필요합니다")
+
+    try:
+        rows = await get_pool().fetch(
+            f"""
+            SELECT r.id::text, r.requested_by, NULLIF(s.title, '') AS session_title,
+                   r.action_type, r.gate_source, r.risk_level, r.decision, r.decided_at
+            FROM (
+                SELECT r.id, r.tenant_id, r.requested_by, r.action_type, r.gate_source,
+                       r.risk_level, r.decision, r.decided_at
+                FROM agent_permission_requests r
+                WHERE r.tenant_id = $1::uuid AND r.tier = 'approve'
+                  AND r.decision IN ('approved', 'rejected') AND r.decided_at IS NOT NULL
+                  AND ($2 = '' OR r.requested_by = $2)
+                  -- 정책·관리 세션·시스템 결정과 테넌트 ID 폴백은 수동 결정에서 제외한다.
+                  AND btrim(r.decided_by) <> '' AND r.decided_by <> r.tenant_id::text
+                  AND r.decided_by !~* '^(policy|manager|system|auto|agent|delegation|runner|service|pipeline|chat|session)(:|$)'
+                  AND r.decided_by NOT ILIKE '%@aads.internal'
+                  -- 보안 입력의 approved는 자격 증명 제출로도 기록된다.
+                  AND NOT (r.action_type = 'vault_credential_input' AND r.decision = 'approved')
+                ORDER BY r.decided_at DESC, r.id DESC
+                LIMIT $3
+            ) r
+            {_APPROVAL_SESSION_JOIN}
+            ORDER BY r.decided_at DESC, r.id DESC
+            """,
+            _tenant_id(context), session_id, limit + 1,
+        )
+    except Exception as exc:
+        logger.warning("approvals_history_failed", error_type=type(exc).__name__)
+        raise HTTPException(status_code=503, detail="승인 내역을 읽지 못했습니다") from exc
+
+    return {
+        "items": [
+            {"id": r["id"], "requested_by": r["requested_by"], "session_title": r["session_title"],
+             "tool": r["action_type"], "risk": r["risk_level"],
+             "summary": _APPROVAL_HISTORY_SUMMARIES.get(r["gate_source"], "도구 실행 요청"),
+             "decision": r["decision"], "decided_at": r["decided_at"].isoformat()}
+            for r in rows[:limit]
+        ],
+        "has_more": len(rows) > limit,
     }
 
 
@@ -1139,9 +1253,10 @@ async def approvals_acknowledge(
            SET decision = 'acknowledged', decided_by = $2, decided_at = now(),
                updated_at = now()
          WHERE id = $1::uuid AND tier = 'notify' AND decision = 'notified'
+           AND tenant_id = $3::uuid
         RETURNING id::text
         """,
-        request_id, str(_tenant_id(context) or "CEO"),
+        request_id, str(_tenant_id(context) or "CEO"), _tenant_id(context),
     )
     if not row:
         raise HTTPException(status_code=404, detail="확인 대기 중인 알림이 아닙니다")
@@ -1162,17 +1277,18 @@ async def approvals_acknowledge_all(
                SET decision = 'acknowledged', decided_by = $1, decided_at = now(),
                    updated_at = now()
              WHERE tier = 'notify' AND decision = 'notified'
+               AND tenant_id = $2::uuid
             RETURNING 1
         )
         SELECT count(*) FROM updated
         """,
-        str(_tenant_id(context) or "CEO"),
+        str(_tenant_id(context) or "CEO"), _tenant_id(context),
     )
     return {"ok": True, "acknowledged": int(count or 0)}
 
 
 @router.get("/approvals/gate-status")
-async def approvals_gate_status():
+async def approvals_gate_status(context: TenantContext = Depends(require_tenant_member)):
     """게이트가 켜져 있나.
 
     조용히 꺼져 있으면 대표님은 "승인할 게 없다" 로 읽는다. 화면이 그것을
@@ -1192,7 +1308,9 @@ async def approvals_gate_status():
                    count(*) FILTER (WHERE decision = 'notified' AND tier = 'notify')
                        AS unread
             FROM agent_permission_requests
-            """
+            WHERE tenant_id = $1::uuid
+            """,
+            _tenant_id(context),
         )
     except Exception:
         counts = None
@@ -1208,6 +1326,7 @@ async def approvals_gate_status():
 async def approvals_active(
     session_id: str = Query("", max_length=64, description="이 세션이 받은 승인만"),
     limit: int = Query(20, ge=1, le=100),
+    context: TenantContext = Depends(require_tenant_member),
 ):
     """지금 살아 있는 승인 — 잔여 횟수와 남은 시간.
 
@@ -1229,9 +1348,10 @@ async def approvals_active(
              WHERE decision = 'approved' AND expires_at > now()
                AND COALESCE((approval_scope->>'used')::int, 0) < max_executions
                AND ($2 = '' OR requested_by = $2)
+               AND tenant_id = $3::uuid
              ORDER BY decided_at DESC LIMIT $1
             """,
-            limit, session_id,
+            limit, session_id, _tenant_id(context),
         )
     except Exception as exc:
         logger.warning("approvals_active_failed", error=str(exc))

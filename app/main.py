@@ -4059,6 +4059,11 @@ _MONITOR_KEY_PATHS = (
     "/api/v1/approval",
 )
 
+
+def _is_monitor_key_path(path: str) -> bool:
+    return any(path == prefix or path.startswith(prefix + "/") for prefix in _MONITOR_KEY_PATHS)
+
+
 # External trace ingest has its own scoped, hashed service credential.  Keep
 # this exact-path exception narrow so the surrounding LLMOps/admin routes still
 # require the normal AADS JWT middleware.
@@ -4125,7 +4130,7 @@ async def jwt_auth_middleware(request: Request, call_next):
         return await call_next(request)
 
     # 2) 모니터 키 인증 경로 (별도 인증 체계)
-    if any(path.startswith(p) for p in _MONITOR_KEY_PATHS):
+    if _is_monitor_key_path(path):
         return await call_next(request)
 
     # 2-1) 핸드오버 쓰기 전용 키: (POST, 정확 경로) 하나만 통과. 키 검증은 get_current_user 가 한다.
