@@ -1972,7 +1972,8 @@ async def _backlog_candidates(pool: Any, kind: str) -> list:
     condition = ("pending_reply IS NOT NULL" if kind == "arrived" else
                  "pending_reply IS NULL AND answer_message_id IS NULL "
                  "AND created_at < now() - ($2::int * interval '1 hour') "
-                 f"AND coalesce(error, '') <> 'urgent_unconfirmed' AND NOT ({_URGENT_REQUEST_SQL})")
+                 f"AND coalesce(error, '') <> 'urgent_unconfirmed' AND NOT ({_URGENT_REQUEST_SQL}) "
+                 f"AND {_GOAL_RUNNING_SQL}")
     args = [_BACKLOG_BATCH, _ORPHAN_MAX_AGE_HOURS]
     after = ""
     if cursor:
@@ -2052,11 +2053,13 @@ async def _close_unlinked_backlog_row(pool: Any, row: Any) -> str:
         async with conn.transaction():
             current = await conn.fetchrow(
                 "SELECT id::text AS id, target_session_id::text AS target, "
-                "target_execution_id::text AS target_execution_id, created_at FROM session_relay "
+                "target_execution_id::text AS target_execution_id, goal_id::text AS goal_id, "
+                "created_at FROM session_relay "
                 "WHERE id=$1::uuid AND status='pending' AND pending_reply IS NULL "
                 "AND answer_message_id IS NULL "
                 "AND created_at < now() - ($2::int * interval '1 hour') "
-                f"AND coalesce(error, '') <> 'urgent_unconfirmed' AND NOT ({_URGENT_REQUEST_SQL})",
+                f"AND coalesce(error, '') <> 'urgent_unconfirmed' AND NOT ({_URGENT_REQUEST_SQL}) "
+                f"AND {_GOAL_RUNNING_SQL}",
                 rid, _ORPHAN_MAX_AGE_HOURS,
             )
             if not current:
@@ -2076,12 +2079,17 @@ async def _close_unlinked_backlog_row(pool: Any, row: Any) -> str:
                 current["target"], current["created_at"], _ORPHAN_MAX_AGE_HOURS,
             ):
                 return "skipped"
+            if current.get("goal_id") and await conn.fetchval(
+                "SELECT paused_at IS NOT NULL FROM goals WHERE id=$1::uuid FOR SHARE",
+                current["goal_id"],
+            ):
+                return "skipped"
             result = await conn.execute(
                 "UPDATE session_relay SET status='failed', error=$2, answer_message_id=$3::uuid "
                 "WHERE id=$1::uuid AND status='pending' AND pending_reply IS NULL "
                 "AND answer_message_id IS NULL "
                 "AND coalesce(error, '') <> 'urgent_unconfirmed' "
-                f"AND NOT ({_URGENT_REQUEST_SQL})",
+                f"AND NOT ({_URGENT_REQUEST_SQL}) AND {_GOAL_RUNNING_SQL}",
                 rid, "reply_expired_undelivered" if answer else "orphan_expired_unlinked",
                 answer["id"] if answer else None,
             )

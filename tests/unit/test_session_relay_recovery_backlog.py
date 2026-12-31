@@ -354,3 +354,137 @@ async def test_row_cleanup_survives_deadline_and_external_cancel(monkeypatch, ex
     assert cleanup_finished.is_set()
     assert cancellations == [1]
     assert len(row_tasks) == 1 and row_tasks[0].done()
+
+
+@pytest.mark.asyncio
+async def test_backlog_goal_filter_only_applies_to_unlinked(monkeypatch):
+    pool = AsyncMock()
+    pool.fetch.return_value = []
+    monkeypatch.setattr(relay, "_backlog_cursors", {"arrived": None, "unlinked": None})
+    await relay._backlog_candidates(pool, "unlinked")
+    unlinked = pool.fetch.await_args.args[0]
+    assert relay._GOAL_RUNNING_SQL in unlinked
+    assert "status='pending'" in unlinked
+    assert "pending_reply IS NULL" in unlinked and "answer_message_id IS NULL" in unlinked
+    await relay._backlog_candidates(pool, "arrived")
+    arrived = pool.fetch.await_args.args[0]
+    assert relay._GOAL_RUNNING_SQL not in arrived
+    assert "pending_reply IS NOT NULL" in arrived
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("goal_id,paused,answer,update,expected", [
+    ("goal", True, None, "UPDATE 1", "skipped"),
+    ("goal", True, {"id": "answer"}, "UPDATE 1", "skipped"),
+    ("goal", False, None, "UPDATE 1", "no_answer"),
+    ("goal", False, {"id": "answer"}, "UPDATE 1", "with_answer"),
+    (None, False, None, "UPDATE 1", "no_answer"),
+    (None, False, {"id": "answer"}, "UPDATE 1", "with_answer"),
+    ("goal", False, None, "UPDATE 0", "skipped"),
+])
+async def test_unlinked_goal_rechecked_under_share_lock(monkeypatch, goal_id, paused, answer, update, expected):
+    row = {"id": "r", "target": "t", "target_execution_id": "e", "created_at": 1, "goal_id": goal_id}
+    conn = AsyncMock()
+    conn.fetchrow.return_value = row
+    conn.fetchval.return_value = paused
+    conn.execute.return_value = update
+
+    @asynccontextmanager
+    async def guard(*args, **kwargs):
+        yield conn
+
+    conn.transaction = lambda: guard()
+    monkeypatch.setattr(relay, "_active_relays", set())
+    monkeypatch.setattr(relay, "_reply_guard", guard)
+    monkeypatch.setattr(relay, "_execution_answer", AsyncMock(return_value=("completed", answer)))
+    run = AsyncMock()
+    deliver = AsyncMock()
+    monkeypatch.setattr(relay, "_run_relay", run)
+    monkeypatch.setattr(relay, "_deliver_answer", deliver)
+    assert await relay._close_unlinked_backlog_row(object(), row) == expected
+    select = conn.fetchrow.await_args.args[0]
+    assert relay._GOAL_RUNNING_SQL in select
+    assert "status='pending'" in select and "pending_reply IS NULL" in select
+    assert "answer_message_id IS NULL" in select
+    if goal_id:
+        lock = conn.fetchval.await_args.args[0]
+        assert "FOR SHARE" in lock and "paused_at" in lock
+    else:
+        conn.fetchval.assert_not_awaited()
+    if paused:
+        conn.execute.assert_not_awaited()
+    else:
+        sql = conn.execute.await_args.args[0]
+        assert relay._GOAL_RUNNING_SQL in sql
+        assert "status='pending'" in sql and "pending_reply IS NULL" in sql
+        assert "answer_message_id IS NULL" in sql
+    run.assert_not_awaited()
+    deliver.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unlinked_requery_rejects_excluded_rows(monkeypatch):
+    conn = AsyncMock()
+    conn.fetchrow.return_value = None
+
+    @asynccontextmanager
+    async def guard(*args, **kwargs):
+        yield conn
+
+    conn.transaction = lambda: guard()
+    monkeypatch.setattr(relay, "_active_relays", set())
+    monkeypatch.setattr(relay, "_reply_guard", guard)
+    run, deliver = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(relay, "_run_relay", run)
+    monkeypatch.setattr(relay, "_deliver_answer", deliver)
+    assert await relay._close_unlinked_backlog_row(object(), {"id": "r"}) == "skipped"
+    sql = conn.fetchrow.await_args.args[0]
+    assert relay._GOAL_RUNNING_SQL in sql
+    assert "status='pending'" in sql and "pending_reply IS NULL" in sql
+    assert "answer_message_id IS NULL" in sql
+    conn.execute.assert_not_awaited()
+    run.assert_not_awaited()
+    deliver.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lock_blocks", [False, True])
+async def test_unlinked_update_zero_and_locked_goal_are_counted(monkeypatch, lock_blocks):
+    import asyncio
+
+    row = {"id": "r", "target": "t", "target_execution_id": "e", "created_at": 1, "goal_id": "goal"}
+    conn = AsyncMock()
+    conn.fetchrow.return_value = row
+    conn.execute.return_value = "UPDATE 0"
+    if lock_blocks:
+        async def wait_for_lock(*args):
+            await asyncio.Event().wait()
+        conn.fetchval.side_effect = wait_for_lock
+    else:
+        conn.fetchval.return_value = False
+
+    @asynccontextmanager
+    async def guard(*args, **kwargs):
+        yield conn
+
+    async def candidates(pool, kind):
+        return [row] if kind == "unlinked" else []
+
+    conn.transaction = lambda: guard()
+    monkeypatch.setattr(relay, "_active_relays", set())
+    monkeypatch.setattr(relay, "_reply_guard", guard)
+    monkeypatch.setattr(relay, "_execution_answer", AsyncMock(return_value=("completed", None)))
+    monkeypatch.setattr(relay, "_backlog_candidates", candidates)
+    monkeypatch.setattr(relay, "_backlog_cursors", {"arrived": None, "unlinked": None})
+    monkeypatch.setattr(relay, "_BACKLOG_ROW_TIMEOUT_SEC", 0.01)
+    run, deliver = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(relay, "_run_relay", run)
+    monkeypatch.setattr(relay, "_deliver_answer", deliver)
+    result = await relay._reconcile_recovery_backlog(object())
+    assert result["timeout" if lock_blocks else "skipped"] == 1
+    if lock_blocks:
+        conn.execute.assert_not_awaited()
+    else:
+        conn.execute.assert_awaited_once()
+    run.assert_not_awaited()
+    deliver.assert_not_awaited()
