@@ -257,3 +257,21 @@ renderPeopleV41(configs.payroll);assert(page.innerHTML.includes('id="payrollEsti
 state.readRole='member';renderPeopleV41(configs.payroll);
 assert(!page.innerHTML.includes('id="payrollEstimate"'));
 """, tmp_path)
+
+
+def test_bank_status_and_auto_payment_keep_estimate_and_hide_from_members(tmp_path):
+    from tests.unit.test_obys_payroll_list_ux import _run as render
+
+    render(r"""
+const bank={matches:[],collection:{last_success_at:'2026-11-12T09:22:00+09:00',stale:true,status:'partial'}};
+state.payrollListPeople={business:'b1',month:'2026-11',people:[],bank,summary:{month_closed:false}};
+configs.payroll.data[2].__live.raw.statement_payload=JSON.stringify({
+  payout:{recorded_by:'system:payroll-bank-match',match_rule:'auto',source:'bank',date:'2026-11-12'}
+});
+renderPeopleV41(configs.payroll);
+for(const t of ['거래내역 확인 · 자동 처리 · 출금일 2026-11-12','은행 수집 최종 성공','일부 수집',
+  '24시간 초과','id="payrollBankRefresh"','id="payrollEstimate"','id="payrollSummary"'])assert(page.innerHTML.includes(t),t);
+elements.payrollBankRefresh.onclick();assert.equal(loads,1);
+state.readRole='member';renderPeopleV41(configs.payroll);
+assert(!page.innerHTML.includes('거래내역 확인 · 자동 처리')&&!page.innerHTML.includes('은행 수집 최종 성공'));
+""", tmp_path)

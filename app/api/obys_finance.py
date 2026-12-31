@@ -102,6 +102,18 @@ class PayrollBulkPayPayload(BaseModel):
     paid_source: str | None = None
 
 
+class PayrollBankPayment(BaseModel):
+    model_config = {"extra": "forbid"}
+    bank_item_ids: list[UUID] = Field(min_length=1)
+
+
+def _payroll_payment_body(payload: GenericPayload | None) -> dict[str, Any]:
+    body = payload.model_dump() if payload else {}
+    if {"recorded_by", "paid_by", "bank_item_ids", "match_rule", "payout"} & body.keys():
+        raise HTTPException(400, "지급 기록자와 거래 근거는 서버에서 지정합니다")
+    return body
+
+
 class ManualLedgerPayload(BaseModel):
     model_config = {"extra": "forbid"}
     business_id: str = Field(min_length=3, max_length=64)
@@ -1147,6 +1159,24 @@ async def payroll_list_people(
     return await run_in_threadpool(svc.payroll_list_people, current_user, business_id, payroll_month)
 
 
+@router.get("/payroll/bank-matches")
+async def payroll_bank_matches(
+    business_id: str, payroll_month: str, response: Response, current_user: Annotated[dict, Depends(get_current_user)],
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return await run_in_threadpool(svc.payroll_bank_matches, current_user, business_id, payroll_month)
+
+
+@router.post("/payroll/{statement_id}/pay-from-bank")
+async def pay_payroll_from_bank(
+    statement_id: str, payload: PayrollBankPayment, response: Response, current_user: Annotated[dict, Depends(get_current_user)],
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return {"statement": await run_in_threadpool(
+        svc.pay_payroll_from_bank, statement_id, current_user, [str(key) for key in payload.bank_item_ids],
+    )}
+
+
 @router.get("/payroll/bulk-transfer/preview")
 async def payroll_bulk_transfer_preview(
     business_id: str, month: str, include_draft: bool = False,
@@ -1238,7 +1268,7 @@ async def unconfirm_payroll(
 async def pay_payroll(
     statement_id: str, payload: GenericPayload | None = None, current_user: dict = Depends(get_current_user)
 ) -> dict[str, Any]:
-    body = payload.model_dump() if payload else {}
+    body = _payroll_payment_body(payload)
     return {"statement": await run_in_threadpool(
         svc.pay_payroll, statement_id, current_user, body.get("paid_amount"), body.get("paid_date"), body.get("paid_source"),
     )}
@@ -1246,7 +1276,7 @@ async def pay_payroll(
 
 @router.post("/payroll/{statement_id}/payout")
 async def record_payroll_payout(statement_id: str, payload: GenericPayload, current_user: dict = Depends(get_current_user)) -> dict[str, Any]:
-    body = payload.model_dump()
+    body = _payroll_payment_body(payload)
     return {"statement": await run_in_threadpool(
         svc.record_payroll_payout, statement_id, current_user, body.get("paid_amount"), body.get("paid_date"), body.get("paid_source"),
     )}
