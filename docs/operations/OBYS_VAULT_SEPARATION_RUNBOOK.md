@@ -38,6 +38,8 @@ grep -c 'VAULT_ENCRYPTION_KEY' obys.env.sh             # 0 이어야 한다
 
 ## 2. 마이그레이션 실행 순서
 
+> **보류 중, 실행 금지.** 해제는 ACCT 담당이 확인한 뒤에만 한다.
+
 1. **테이블 생성** (진아서버 인증 DB, 소유 역할로):
    ```bash
    psql "$OBYS_AUTH_DATABASE_URL" -v ON_ERROR_STOP=1 \
