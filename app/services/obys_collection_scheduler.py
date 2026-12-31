@@ -2,6 +2,7 @@
 
 수집 성공 후 자동 확정은 OBYS_AUTO_CONFIRM_ENABLED=1일 때만 수행한다. 앱 lifespan 에는 붙지 않고 CLI(--once)로만 돈다:
     python -m app.services.obys_collection_scheduler --once
+    python -m app.services.obys_collection_scheduler --once --dry-run  # 수집 없이 급여 출금만 모의 대조
 호출은 카페24 systemd timer → 래퍼 → docker exec 이다(deploy/acct/).
 """
 from __future__ import annotations
@@ -63,7 +64,7 @@ async def load_state() -> tuple[list[dict[str, Any]], dict[str, dict[str, dict[s
     conn = await svc._connect()
     try:
         links = await conn.fetch(
-            "SELECT clobe_company_id FROM obys_clobe_company_link "
+            "SELECT clobe_company_id, tenant_id, business_id FROM obys_clobe_company_link "
             "WHERE link_status='linked' AND permission_ok IS NOT FALSE ORDER BY clobe_company_id")
         states = await conn.fetch(
             "SELECT clobe_company_id, data_kind, status, last_success_at, covered_to, next_retry_at "
@@ -260,6 +261,30 @@ async def _run_company(
     return out
 
 
+async def _match_payroll(links, *, dry_run: bool):
+    from app.services import yeoljeong_finance_service as finance
+
+    results = []
+    failures = 0
+    seen = set()
+    for link in links:
+        try:
+            tenant, business = str(link["tenant_id"]), link["business_id"]
+            if not core.tenant_in_scope(tenant) or business in core.blocked_businesses():
+                continue
+            if (tenant, business) in seen:
+                continue
+            seen.add((tenant, business))
+            report = await asyncio.to_thread(finance.run_payroll_bank_match, tenant, business, dry_run=dry_run)
+            results.append(report)
+            if not dry_run:
+                logger.info("payroll_bank_match counts=%s collection=%s", report["counts"], report["collection"])
+        except Exception as exc:  # noqa: BLE001 - 다음 사업자는 계속 처리한다
+            failures += 1
+            logger.warning("payroll_bank_match_failed type=%s", type(exc).__name__)
+    return {"ok": not failures, "failures": failures, "results": results}
+
+
 async def run_due(now: datetime | None = None, *, budget_seconds: float = BUDGET_SECONDS) -> dict[str, Any]:
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
@@ -292,11 +317,18 @@ async def run_due(now: datetime | None = None, *, budget_seconds: float = BUDGET
         tally[c["status"]] = tally.get(c["status"], 0) + 1
     budget_exhausted = tally.get("skipped_budget", 0) > 0
     ok = not budget_exhausted and not any(s in FAILURE_STATUSES for s in tally)
-    return {
+    summary = {
         "ok": ok, "instance": instance, "today_kst": today.isoformat(), "total": len(companies),
         "tally": tally, "budget_exhausted": budget_exhausted, "permission_rechecks": rechecks,
         "elapsed_seconds": round(time.monotonic() - started, 1), "companies": companies,
     }
+    if os.getenv("OBYS_PAYROLL_BANK_AUTO_PAID") == "1":
+        try:
+            summary["payroll_bank_match"] = await _match_payroll(links, dry_run=False)
+        except Exception as exc:  # noqa: BLE001 - 급여 모듈 오류로 수집 결과를 바꾸지 않는다
+            summary["payroll_bank_match"] = {"ok": False, "failures": 1, "results": []}
+            logger.warning("payroll_bank_match_unavailable type=%s", type(exc).__name__)
+    return summary
 
 
 async def run_backfill(
@@ -378,6 +410,11 @@ async def _main_async(args: argparse.Namespace | None = None) -> int:
                 args.kinds or [core.KIND_CHANNEL], date.fromisoformat(args.backfill_from),
                 date.fromisoformat(args.backfill_to) if args.backfill_to else datetime.now(KST).date(),
                 company_ids=args.company or None, dry_run=args.dry_run, pause_seconds=args.pause_seconds)
+        elif args is not None and args.dry_run:
+            links, _ = await load_state()
+            if args.company:
+                links = [link for link in links if link["clobe_company_id"] in args.company]
+            result = await _match_payroll(links, dry_run=True)
         else:
             result = await run_due()
     except approval.BackfillNotApproved as exc:
@@ -400,7 +437,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--backfill-to", metavar="YYYY-MM-DD", help="재수집 끝 날짜(기본 오늘 KST)")
     parser.add_argument("--kinds", nargs="+", choices=list(core.COLLECTION_KINDS), help="재수집 종류(기본 channel_revenue)")
     parser.add_argument("--company", action="append", help="재수집할 clobe_company_id(반복 가능, 기본 연결된 전체)")
-    parser.add_argument("--dry-run", action="store_true", help="재수집 대상만 출력하고 호출하지 않는다")
+    parser.add_argument("--dry-run", action="store_true", help="수집 없이 급여 출금 대조만 수행한다. 재수집 지정 시에는 대상만 출력한다")
     parser.add_argument("--pause-seconds", type=float, default=2.0, help="회사 사이 대기(기본 2초)")
     args = parser.parse_args(argv)
     if args.backfill_to and not args.backfill_from:

@@ -411,3 +411,35 @@ def test_estimate_small_screen_wraps_and_keeps_time_and_gross_visible():
     assert 'min-width:0;white-space:normal;overflow-wrap:anywhere' in mobile
     assert 'td.c-work,.payroll-list tr[data-status="none"] td.c-gross{display:block}' in mobile
     assert 'id="payrollRecalculate" style="min-height:44px"' in SRC
+
+
+def test_review_choices_confirmation_and_server_only_payment(tmp_path):
+    _run(r"""
+const t1={item_id:'fixture-1',amount:800003,date:'2026-11-19'},t2={item_id:'fixture-2',amount:999994,date:'2026-11-20'};
+const match={statement_id:'p2',decision:'review',reason:'분할 이체 <확인>',split_ids:[t1.item_id,t2.item_id],transactions:[t1,t2]};
+state.payrollListPeople={business:'b1',month:'2026-11',people:[],bank:{matches:[match]}};
+const query=page.querySelectorAll.bind(page);
+let selected=[t1,t2],prompt='',sent=null;
+const button={dataset:{bankPay:'p2'},closest:()=>({querySelectorAll:()=>selected.map(t=>({dataset:{bankId:t.item_id}}))})};
+page.querySelectorAll=sel=>sel==='[data-bank-pay]'?[button]:query(sel);
+renderPeopleV41(configs.payroll);
+assert(page.innerHTML.includes('출금 확인 필요 · 분할 이체 &lt;확인&gt;'));
+assert(page.innerHTML.includes('이 거래로 지급완료')&&!page.innerHTML.includes('<확인>'));
+assert.equal((page.innerHTML.match(/data-bank-id="fixture-\d" checked/g)||[]).length,2);
+globalThis.confirm=msg=>{prompt=msg;return false};
+financeApiV41=async(path,opts)=>{sent={path,body:JSON.parse(opts.body)};return {}};
+await button.onclick();assert.equal(sent,null);
+for(const t of ['확정직원','출금일 2026-11-19, 2026-11-20','출금액 1,799,997원','차액 -3원'])assert(prompt.includes(t),t);
+selected=[t2];globalThis.confirm=()=>true;await button.onclick();
+assert.deepEqual(sent,{path:'/payroll/p2/pay-from-bank',body:{bank_item_ids:['fixture-2']}});
+assert.equal(loads,1);sent=null;state.businessId='b2';await button.onclick();assert.equal(sent,null);
+renderPeopleV41(configs.payroll);assert(!page.innerHTML.includes('이 거래로 지급완료'));
+""", tmp_path)
+
+
+def test_bank_refresh_and_mobile_wrapping():
+    assert 'await payrollBankLoadV41(state.payrollListPeople)' in SRC
+    assert 'financeApiV41("/payroll/bank-matches?"+params,{cache:"no-store"})' in SRC
+    assert re.search(r'\.payroll-bank-choice \.btn,\.payroll-bank-info \.btn\{[^}]*min-height:44px;max-width:100%', SRC)
+    assert re.search(r'\.payroll-bank-choice\{display:grid;grid-template-columns:minmax\(0,1fr\)', SRC)
+    assert '.payroll-list td.c-act{grid-column:1/-1}' in SRC

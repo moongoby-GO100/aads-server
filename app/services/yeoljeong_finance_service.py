@@ -43,6 +43,7 @@ from openpyxl.utils.exceptions import InvalidFileException
 from PIL import Image, ImageChops
 from app.services import obys_bankbook_extract as bankbook_extract
 from app.services import obys_identity_extract as identity_extract
+from app.services import obys_payroll_bank_match as bank_match
 from app.services import obys_resident_number as resident_number
 from app.services import yeoljeong_company_seal
 from app.services.auth_challenge_orchestrator import approved_operator_input, classify_portal_state, make_resume_token
@@ -11090,12 +11091,12 @@ def save_payroll(payload: dict[str, Any], user: dict[str, Any]) -> dict[str, Any
     return _payroll_locked(email, write)
 
 
-def _payroll_locked(email: str, operation):
+def _payroll_locked(email: str, operation, *extra_keys: str):
     """급여 명세 쓰기를 직원 쓰기 잠금 안에서 수행한다. 계약 연결 백필·초안 생성과 같은 잠금이다.
 
     이메일 연결 전 명세들은 빈 이메일 키를 공유한다. 중첩 호출 금지(같은 잠금을 두 번 잡지 않는다).
     """
-    return _serialized_employee_write(email, operation)
+    return _serialized_employee_write(email, operation, *extra_keys)
 
 
 def _payroll_lock_email(row: dict[str, Any]) -> str:
@@ -12400,8 +12401,10 @@ def _build_payout(row: dict[str, Any], user: dict[str, Any], amount: Any, paid_d
 
 def _pay_payroll_unlocked(
     statement_id: str, user: dict[str, Any], paid_amount: Any = None, paid_date: Any = None, paid_source: Any = None,
-    *, bulk: bool = False,
+    *, bulk: bool = False, bank_item_ids: list[str] | None = None, match_rule: str = "",
 ) -> dict[str, Any]:
+    if _email(user) == bank_match.SYSTEM_ACTOR and not (bank_item_ids and match_rule == "auto"):
+        raise HTTPException(403, "시스템 지급 주체를 지정할 수 없습니다")
     _, row = _admin_payroll_row(statement_id, user, action_label="지급 처리")
     if _payroll_state(row) != "confirmed" or row.get("superseded_by"):
         raise _PayrollPayConflict(row)
@@ -12409,12 +12412,171 @@ def _pay_payroll_unlocked(
     blank = paid_amount is None or (isinstance(paid_amount, str) and not paid_amount.strip())
     # 입력이 없으면(단건·일괄 공통) 정정 버전이 이어받은 기존 지급 기록을 유지한다.
     payout = inherited if inherited and blank else _build_payout(row, user, paid_amount, paid_date, paid_source, default_amount=int(row.get("net_pay") or 0))
+    if bank_item_ids:
+        payout = {**payout, "bank_item_ids": bank_item_ids, "match_rule": match_rule}
     now = _now()
     paid = {**row, "status": "paid", "paid_by": _email(user), "paid_at": now, "updated_at": now, "payout": payout}
     _assert_resolution_compatible(paid)
     _write_hr_record("payroll_statements", paid, user)
     _audit_payroll(user, paid, "payroll.paid", {"payout": payout})
     return paid if bulk else _statement_with_settlement(paid, user)
+
+
+def _bank_collection_state(states):
+    # 최신 성공 시각과 별개로 한 연결이라도 미수집·지연이면 경고한다.
+    statuses = {s["status"] or "unknown" for s in states}
+    successes = [s["last_success_at"] for s in states if s["last_success_at"]]
+    return {
+        "status": "partial" if len(statuses) > 1 else next(iter(statuses), "unknown"),
+        "last_success_at": max(successes, default=None),
+        "updated_at": max((s["updated_at"] for s in states if s["updated_at"]), default=None),
+        "stale": not successes or len(successes) != len(states) or _now_dt() - min(successes) > timedelta(hours=24),
+    }
+
+
+async def _db_payroll_bank_inputs(tenant: str, business: str, month: str = ""):
+    import asyncpg
+
+    scope = (UUID(tenant), business)
+    conn = await asyncpg.connect(_db_url(), timeout=5)
+    try:
+        async with conn.transaction(isolation="repeatable_read", readonly=True):
+            states = await conn.fetch(
+                """SELECT s.status, s.last_success_at, s.updated_at
+                   FROM obys_clobe_company_link l LEFT JOIN obys_clobe_collection_state s
+                     ON s.clobe_company_id=l.clobe_company_id AND s.data_kind='bank_transaction'
+                   WHERE l.tenant_id=$1 AND l.business_id=$2 AND l.link_status='linked'""", *scope)
+            state = _bank_collection_state(states)
+            # 대체·삭제된 명세의 거래도 소비된 상태다. 사용 여부를 조회 월로 자르지 않는다.
+            statements = await conn.fetch(
+                """SELECT id, tenant_id, business_id, payroll_month, status, deleted_at, net_pay,
+                          COALESCE(NULLIF(statement_payload->>'employee_name',''),employee_name) AS employee_name,
+                          statement_payload->>'superseded_by' AS superseded_by, statement_payload->'payout' AS payout
+                   FROM yeoljeong_payroll_statements WHERE tenant_id=$1 AND business_id=$2
+                     AND (status IN ('confirmed','paid') OR statement_payload->'payout'->'bank_item_ids' IS NOT NULL)""", *scope)
+            rows = [{**r, "payout": _payload_dict(r["payout"])} for r in statements]
+            # 한 달 조회·잠금 안 재검사 때도 앞뒤 달의 경쟁 명세와 모든 지급 근거는 유지한다.
+            months = {r["payroll_month"] for r in rows if r["status"] == "confirmed"
+                      and not r["deleted_at"] and not r["superseded_by"] and (r["net_pay"] or 0) > 0
+                      and re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", r["payroll_month"] or "")}
+            if month:
+                months.intersection_update({month})
+            if not months:
+                return rows, [], [], dict(state or {})
+            first = date.fromisoformat(min(months) + "-01")
+            end = date.fromisoformat(_month_shift(max(months), 2) + "-01")
+            employees = await conn.fetch(
+                """SELECT tenant_id, business_id, status, COALESCE(NULLIF(request_payload->>'name',''),employee_name) AS name
+                   FROM yeoljeong_employee_join_requests WHERE tenant_id=$1 AND business_id=$2
+                     AND deleted_at IS NULL AND status='approved'""", *scope)
+            # 정정 전후 id·원천 키는 기간 밖에서도 필요하다. 유효 후보와 후속 입금만 상세 값을 읽는다.
+            items = await conn.fetch(
+                """SELECT tenant_id, business_id, item_id, data_kind, source_key, supersedes_item_id, stage,
+                          direction, occurred_on, amount,
+                          CASE WHEN in_window THEN counterparty END AS counterparty,
+                          CASE WHEN in_window THEN payload->>'transactionAt' END AS transaction_at
+                   FROM (SELECT i.*, stage <> 'superseded' AND occurred_on >= $3
+                                 AND (direction='IN' OR (direction='OUT' AND occurred_on < $4)) AS in_window
+                         FROM obys_clobe_item i
+                         WHERE tenant_id=$1 AND business_id=$2 AND data_kind='bank_transaction') scoped""",
+                *scope, first, end)
+            return rows, items, employees, dict(state or {})
+    finally:
+        await conn.close()
+
+
+def _payroll_bank_snapshot(user: dict[str, Any], business: str, month: str = "") -> dict[str, Any]:
+    tenant = _tenant_id(user)
+    if not _is_admin(user):
+        raise HTTPException(403, "급여 출금 대조 권한이 없습니다")
+    business = _require_business_for_tenant(business, user)
+    inputs = _run_db(_db_payroll_bank_inputs(tenant, business, month))
+    if inputs is None:
+        raise HTTPException(503, "급여 출금 자료를 읽을 수 없습니다")
+    rows, items, employees, state = inputs
+    success = state.get("last_success_at")
+    return {
+        "matches": bank_match.match_payroll(tenant, business, rows, items, employees),
+        "collection": {
+            "status": state.get("status") or "unknown", "last_success_at": _iso(success),
+            "updated_at": _iso(state.get("updated_at")),
+            "stale": state.get("stale", False) or not success or _now_dt() - success > timedelta(hours=24),
+        },
+    }
+
+
+def payroll_bank_matches(user: dict[str, Any], business_id: str, payroll_month: str) -> dict[str, Any]:
+    month = _normalize_payroll_month({"payroll_month": payroll_month})
+    if not month:
+        raise HTTPException(400, "급여월이 필요합니다")
+    snapshot = _payroll_bank_snapshot(user, business_id, month)
+    return {"collection": snapshot["collection"], "matches": [
+        {k: v for k, v in match.items() if k != "_versions"}
+        for match in snapshot["matches"] if match["payroll_month"] == month
+    ]}
+
+
+def pay_payroll_from_bank(statement_id: str, user: dict[str, Any], bank_item_ids: list[str]) -> dict[str, Any]:
+    if _email(user) == bank_match.SYSTEM_ACTOR:
+        raise HTTPException(403, "시스템 지급 주체를 지정할 수 없습니다")
+    return _pay_bank_match(statement_id, user, bank_item_ids, automatic=False)
+
+
+def _pay_bank_match(
+    statement_id: str, user: dict[str, Any], bank_item_ids: list[str], *, automatic: bool,
+) -> dict[str, Any]:
+    _, original = _admin_payroll_row(statement_id, user, action_label="출금 확인")
+    business = _require_business_for_tenant(original.get("business_id"), user)
+    email = _payroll_lock_email(original)
+    if not bank_item_ids or len(bank_item_ids) != len(set(bank_item_ids)):
+        raise HTTPException(400, "중복 없이 출금 거래를 선택하세요")
+
+    def apply():
+        # 직원 잠금만으로는 다른 직원이 같은 거래를 먼저 사용하는 경우를 막지 못한다.
+        _, current = _admin_payroll_row(statement_id, user, action_label="출금 확인")
+        if current.get("business_id") != business or _payroll_lock_email(current) != email:
+            raise HTTPException(409, "명세가 변경되었습니다. 다시 조회하세요")
+        snapshot = _payroll_bank_snapshot(user, business, current["payroll_month"])
+        match = next((m for m in snapshot["matches"] if m["statement_id"] == statement_id), None)
+        rule = "auto" if automatic else "review"
+        if not match or match["decision"] != rule:
+            raise HTTPException(409, "출금 대조 결과가 변경되었습니다. 다시 조회하세요")
+        selected = [t for t in match["transactions"] if t["item_id"] in bank_item_ids]
+        versions = {match["_versions"][t["item_id"]] for t in selected}
+        if len(versions) != len(bank_item_ids):
+            raise HTTPException(409, "사용할 수 없거나 중복된 출금 거래입니다")
+        if automatic and (os.getenv("OBYS_PAYROLL_BANK_AUTO_PAID") != "1" or _email(user) != bank_match.SYSTEM_ACTOR):
+            raise HTTPException(403, "자동 지급 처리가 꺼져 있습니다")
+        return _pay_payroll_unlocked(
+            statement_id, user, sum(t["amount"] for t in selected), max(t["date"] for t in selected),
+            "bank", bank_item_ids=[t["item_id"] for t in selected], match_rule=rule,
+        )
+
+    return _payroll_locked(email, apply, f"obys-payroll-bank:{_tenant_id(user)}:{business}")
+
+
+def run_payroll_bank_match(tenant: str, business: str, *, dry_run: bool) -> dict[str, Any]:
+    """스케줄러 전용. 외부 응답에 이름·금액·계좌·거래 키를 내보내지 않는다."""
+    user = {"tenant_id": tenant, "current_membership": {"tenant_id": tenant, "status": "active"},
+            "email": bank_match.SYSTEM_ACTOR, "user_role": "system"}
+    snapshot = _payroll_bank_snapshot(user, business)
+    counts = {"auto": 0, "review": 0, "none": 0, "paid": 0, "conflicts": 0}
+    details = []
+    for match in snapshot["matches"]:
+        decision = match["decision"]
+        counts[decision] += 1
+        if dry_run:
+            details.append({"statement_id": match["statement_id"][:8], "decision": decision, "reason": match["reason"]})
+        elif decision == "auto" and os.getenv("OBYS_PAYROLL_BANK_AUTO_PAID") == "1":
+            try:
+                _pay_bank_match(match["statement_id"], user, [match["transactions"][0]["item_id"]], automatic=True)
+            except HTTPException as exc:
+                if exc.status_code != 409:
+                    raise
+                counts["conflicts"] += 1
+            else:
+                counts["paid"] += 1
+    return {"counts": counts, "matches": details, "collection": snapshot["collection"]}
 
 
 def record_payroll_payout(statement_id: str, user: dict[str, Any], paid_amount: Any, paid_date: Any = None, paid_source: Any = None) -> dict[str, Any]:
@@ -12431,6 +12593,12 @@ def _record_payroll_payout_unlocked(statement_id: str, user: dict[str, Any], pai
         raise HTTPException(status_code=400, detail="정정할 지급액을 입력하십시오")
     previous = row.get("payout") if isinstance(row.get("payout"), dict) else None
     payout = _build_payout(row, user, paid_amount, paid_date or (previous or {}).get("date"), paid_source or (previous or {}).get("source"), default_amount=0)
+    if _email(user) == bank_match.SYSTEM_ACTOR:
+        raise HTTPException(403, "시스템 지급 주체를 지정할 수 없습니다")
+    if previous and previous.get("bank_item_ids"):
+        # 지급액을 정정해도 사용한 거래가 다시 후보가 되어서는 안 된다.
+        payout["bank_item_ids"] = previous["bank_item_ids"]
+        payout["match_rule"] = previous.get("match_rule")
     updated = {**row, "payout": payout, "updated_at": _now()}
     _assert_resolution_compatible(updated)
     _write_hr_record("payroll_statements", updated, user)
