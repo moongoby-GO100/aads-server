@@ -19,7 +19,8 @@ PREFIXES = (
     "function displayDateV41(", "function attendanceTimeV41(", "function attendanceDisplayV41(", "function liveRow(",
     "function filteredRows(c)", "function employmentMatchV41(", "function peopleWorkLinksV41(",
     "function peopleMonthBoundsV41(", "function activeMonthV41(", "async function peopleLoadV41(",
-    "function payrollLatestMonthV41(", "function payrollMonthRowsV41(", "function payrollDetailRowV41(",
+    "async function payrollRosterV41(", "function payrollEstimateHtmlV41(", "function payrollEstimateCellsV41(",
+    "function payrollRefreshV41(", "function payrollLatestMonthV41(", "function payrollMonthRowsV41(", "function payrollDetailRowV41(",
     "function payrollPayloadV41(", "function payrollNumV41(", "function payrollDeductionTotalV41(",
     "function payrollContractIdV41(", "function payrollUnsplitV41(", "function payrollPaymentCheckV41(",
     "function payrollFlagsV41(", "function payrollSummaryV41(", "function payrollSummaryHtmlV41(",
@@ -61,7 +62,7 @@ const kstDateV41=()=>'2026-11-11';
 function bindWorkSchedulesV41(){};function loadLiveRoute(){loads++};function openDetailV41(){};function showToast(){};
 let loads=0;
 function renderPageV41(){renderPeopleV41(configs.payroll)}
-const financeApiV41=async()=>({employees:[]});const BIZDOC_API_V41='/x';
+let financeApiV41=async()=>({employees:[]});const BIZDOC_API_V41='/x';
 """
 
 TAIL = r"""
@@ -359,3 +360,54 @@ assert.equal(state.payrollMonth,'2026-10');assert.equal(state.payrollDetailKey,'
 """, tmp_path)
 
 
+
+
+def test_estimate_rows_escape_notes_and_leave_statement_payments_untouched(tmp_path):
+    _run(r"""
+const estimate={work_minutes:135,gross_expected:98765,net_expected:95515,tax_withholding:3250,insurance_deduction:0,
+  method_label:"시급 × 근무시간",notes:["<script>fixture</script>"]};
+const person={key:'schedule',emp:{id:'s'},name:'예정 직원',reasons:['근태 월 확정 전'],estimate};
+state.payrollListPeople={business:'b1',month:'2026-11',people:[person,
+  {...person,key:'unknown',emp:{id:'u'},estimate:{work_minutes:0,gross_expected:null,notes:['근무표·기록 없음']}}]};
+renderPeopleV41(configs.payroll);
+const html=page.innerHTML;
+for(const t of ['예상 2시간 15분','예상 98,765원','예상 95,515원','예상 3,250원','시급 × 근무시간',
+  '&lt;script&gt;fixture','산정 불가 · 근무표·기록 없음','근태 확정하러 가기'])assert(html.includes(t),t);
+assert(!html.includes('<script>fixture'));
+const summary=html.split('id="payrollSummary"')[1].split('</section>')[0];
+assert(summary.includes('6,000,000원')&&summary.includes('1,800,000원')&&!summary.includes('98,765'));
+assert.deepEqual([...html.matchAll(/data-payroll-bulk-id="([^"]+)"/g)].map(m=>m[1]),['p2']);
+assert(!html.includes('data-net="95515"'));
+configs.payroll.data.push(mk('now-saved',{employee_request_id:'s',gross_pay:45678,net_pay:45678,status:'draft'},'예정 직원',{employee_key:'schedule'}));
+renderPeopleV41(configs.payroll);
+assert(!page.innerHTML.includes('98,765원')&&page.innerHTML.includes('45,678원'));
+state.readRole='member';renderPeopleV41(configs.payroll);
+assert(!page.innerHTML.includes('산정 불가 · 근무표·기록 없음'));
+""", tmp_path)
+
+
+def test_payroll_current_activity_and_explicit_selection(tmp_path):
+    _run(r"""
+let activity=true;
+const calls=[];
+globalThis.workspaceApi=async()=>({records:[{raw:{payroll_month:'2026-10'}}]});
+financeApiV41=async path=>{
+  const month=new URL(path,'https://example.test').searchParams.get('payroll_month');
+  calls.push(month);return {has_activity:activity,people:[],estimate_summary:{gross_expected:43210}};
+};
+state.payrollMonth='';await peopleLoadV41();
+assert.equal(state.payrollListPeople.month,'2026-11');assert.equal(state.payrollListPeople.summary.gross_expected,43210);
+activity=false;await peopleLoadV41();assert.equal(state.payrollListPeople.month,'2026-10');
+state.payrollMonthSelected=true;state.payrollMonth='2026-09';activity=true;
+await peopleLoadV41();assert.equal(state.payrollListPeople.month,'2026-09');
+assert.deepEqual(calls,['2026-11','2026-11','2026-10','2026-09']);
+""", tmp_path)
+
+
+def test_estimate_small_screen_wraps_and_keeps_time_and_gross_visible():
+    mobile = SRC.split('@media(max-width:600px){\n      .payroll-screen .payroll-tabs', 1)[1].split('</style>', 1)[0]
+    assert 'flex-wrap:wrap;max-width:100%' in mobile
+    assert 'tr[data-status="none"]{grid-template-columns:minmax(0,1fr)}' in mobile
+    assert 'min-width:0;white-space:normal;overflow-wrap:anywhere' in mobile
+    assert 'td.c-work,.payroll-list tr[data-status="none"] td.c-gross{display:block}' in mobile
+    assert 'id="payrollRecalculate" style="min-height:44px"' in SRC

@@ -20,7 +20,7 @@ def _load_list_service():
     functions = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
     boundaries = {"_tenant_id", "_is_admin", "_require_business_for_tenant", "_read_hr", "_db_available", "_record_business_id",
                   "_run_db", "_payroll_month_confirmed", "_payroll_pending_request_counts",
-                  "_payroll_default_present_rows", "_db_payroll_list_attendance"}
+                  "_db_payroll_list_inputs", "_db_payroll_list_attendance"}
     selected = {"payroll_list_people", "_payroll_list_reasons", "_payroll_contract_order_warnings", "_derive_current_employment"}
     pending = list(selected)
     while pending:
@@ -54,14 +54,18 @@ def contract(cid="original", email="staff@example.test", **extra):
             "wage_type": "hourly", "wage": 11000, **extra}
 
 
-def install(monkeypatch, contracts, rows, *, confirmed=False, pending=0):
+def install(monkeypatch, contracts, rows, *, confirmed=False, pending=0, schedules=(), employees=(), statements=()):
     monkeypatch.setattr(svc, "_tenant_id", lambda u: "fixture")
     monkeypatch.setattr(svc, "_is_admin", lambda u: u.get("is_admin", False))
     monkeypatch.setattr(svc, "_require_business_for_tenant", lambda b, u: b)
     monkeypatch.setattr(svc, "_record_business_id", lambda r: r.get("business_id", ""))
     monkeypatch.setattr(svc, "_read_hr", lambda table, u: contracts if table == "contracts" else [])
     monkeypatch.setattr(svc, "_db_available", lambda: True)
-    monkeypatch.setattr(svc, "_payroll_default_present_rows", lambda *a: [])
+    async def inputs(tenant, business, month, previous_month):
+        return {"contracts": [{"tenant_id": tenant, **c} for c in contracts],
+                "employee_join_requests": employees, "payroll_statements": statements,
+                "schedules": schedules, "pending": {"staff@example.test": pending}}
+    monkeypatch.setattr(svc, "_db_payroll_list_inputs", inputs)
     async def attendance(*a):
         return rows
     monkeypatch.setattr(svc, "_db_payroll_list_attendance", attendance)
@@ -194,8 +198,14 @@ assert(!page.innerHTML.includes('data-row-person="email-hash"'));
 
 
 def test_default_present_schedule_prevents_false_zero_work(monkeypatch):
-    install(monkeypatch, [contract()], [], confirmed=True)
-    monkeypatch.setattr(svc, "_payroll_default_present_rows", lambda *a: [{"status": "approved", "work_date": MONTH+"-02", "worked_minutes": 60, "default_present": True}])
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return cls(2026, 11, 3, tzinfo=tz)
+    monkeypatch.setattr(svc, "datetime", Clock)
+    install(monkeypatch, [contract()], [], confirmed=True, schedules=[
+        {"employee_email": "staff@example.test", "work_date": MONTH+"-02", "kind": "work",
+         "start_time": "09:00", "end_time": "10:00"}])
     assert people()[0]["reasons"] == []
 
 
