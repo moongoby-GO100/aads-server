@@ -37,7 +37,8 @@ def project_work(attendance, schedules, *, now: datetime, last_work_date=None):
         status = str(row.get("status") or "").strip().lower()
         if status not in ("approved", "pending") or (last_work_date and day > last_work_date):
             continue
-        if not row.get("check_out_at"):
+        # 관리자 수기·추정 승인 기록에는 타각 시각이 없다. 출근만 찍힌 기록만 퇴근 누락이다(초안 규칙과 같다).
+        if row.get("check_in_at") and not row.get("check_out_at"):
             missing += 1
             continue
         minutes = int(row.get("worked_minutes") or 0)
@@ -122,7 +123,8 @@ def _deductions(month, gross, terms, previous, scheduled_hours):
 
 
 def estimate_payroll(*, month: str, now: datetime, terms, fee_basis, work, previous=None,
-                     last_work_date=None, scheduled_hours=None, pending_requests=0) -> dict[str, Any]:
+                     last_work_date=None, scheduled_hours=None, pending_requests=0,
+                     contract_conflict=False) -> dict[str, Any]:
     """월말 예상과 현재까지의 발생액을 분리한다. 미산정 금액은 None 이다."""
     terms, previous = terms or {}, previous or {}
     current = now.astimezone(KST).strftime("%Y-%m")
@@ -130,6 +132,8 @@ def estimate_payroll(*, month: str, now: datetime, terms, fee_basis, work, previ
     notes = list(work["notes"])
     if pending_requests:
         notes.append(f"처리 안 된 근무·정정 신청 {pending_requests}건")
+    if contract_conflict:
+        notes.append("계약 순서 확인 필요")
     basis = fee_basis or terms.get("wage_type")
     rate = int(terms.get("fee_rate") or terms.get("wage") or 0)
     prior = int(previous.get("gross_pay") or 0)
@@ -149,7 +153,7 @@ def estimate_payroll(*, month: str, now: datetime, terms, fee_basis, work, previ
             earned = (work["minutes_to_date"] * rate + 30) // 60
         else:
             gross, earned = days * rate, (days - remaining) * rate
-    elif basis == "monthly":
+    elif basis == "monthly" and not (contract_conflict and prior > 0):
         method, label = "contract_monthly", "계약 월정액"
         if rate > 0:
             gross, earned = rate, rate if month <= current else None
@@ -161,20 +165,24 @@ def estimate_payroll(*, month: str, now: datetime, terms, fee_basis, work, previ
         ends = (last_work_date or "", str(terms.get("end_date") or "")[:10])
         if first < start <= last or any(first <= end < last for end in ends):
             notes.append("월중 입사·퇴사 — 일할 계산 없이 월정액 적용, 확인 필요")
+        prior_pay = _previous_pay(previous)[0]
+        if rate > 0 and prior_pay > 0 and prior_pay != rate:
+            notes.append(f"전월 지급액 {prior_pay:,}원과 다름 — 확인 필요")
     elif basis == "lump" and rate > 0 and prior >= 2 * rate and prior % rate == 0:
         method, label = "per_visit", "1회 단가 × 근무일수"
         if days:
             gross, earned = days * rate, (days - remaining) * rate
         else:
             notes.append("근무표·기록 없음")
-    elif not terms or basis == "lump":
+    elif not terms or basis == "lump" or (basis == "monthly" and contract_conflict):
         prior_pay, extra = _previous_pay(previous)
         if not days:
             notes.append("근무표·기록 없음")
         elif prior_pay > 0:
             method, label = "previous_month", "전월 지급액"
             gross = prior_pay
-            earned = gross if month < current else None
+            # 계약 월정액과 같은 기준으로 당월까지 전액을 발생액에 넣는다.
+            earned = gross if month <= current else None
             notes.append("전월 지급액 기준 — 확인 필요")
             if extra:
                 notes.append(f"전월 추가 지급 {extra:,}원 포함")

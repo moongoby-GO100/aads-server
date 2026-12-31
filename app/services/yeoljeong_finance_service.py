@@ -11013,6 +11013,7 @@ def payroll_list_people(user: dict[str, Any], business_id: str, payroll_month: s
         estimate = estimate_payroll(
             month=month, now=now, terms=terms, fee_basis=basis, work=work, previous=statements[previous_month].get(email),
             last_work_date=last_work_date, scheduled_hours=_monthly_scheduled_hours(terms), pending_requests=pending,
+            contract_conflict=bool(_payroll_contract_order_warnings(sources)),
         )
         people.append({"employee_email": email, "masked_email": _mask_email(email),
                        "employee_request_id": employee.get("id") or "", "name": sample.get("name") or sample.get("employee_name") or "이름 미등록",

@@ -30,11 +30,11 @@ def record(day, **extra):
             "check_out_at": "11:00", "worked_minutes": 60, **extra}
 
 
-def calculate(terms, schedules=(), rows=(), previous=None, now=NOW, last_work_date=None):
+def calculate(terms, schedules=(), rows=(), previous=None, now=NOW, last_work_date=None, conflict=False):
     work = estimate.project_work(rows, schedules, now=now, last_work_date=last_work_date)
     fee = svc.freelancer_fee_basis(terms.get("contract_type"), terms.get("wage_type"), terms.get("fee_basis"))
     return estimate.estimate_payroll(month=MONTH, now=now, terms=terms, work=work, fee_basis=fee,
-                                     previous=previous, last_work_date=last_work_date)
+                                     previous=previous, last_work_date=last_work_date, contract_conflict=conflict)
 
 
 @pytest.mark.parametrize("wage_type", ["hourly", "daily"])
@@ -218,3 +218,28 @@ def test_all_unavailable_totals_remain_unknown():
                                         {}, now=NOW, month_closed=True)
     assert summary["unavailable_count"] == summary["review_count"] == 1
     assert summary["gross_expected"] is summary["gross_to_date"] is summary["net_expected"] is None
+
+
+def test_manual_records_without_clock_times_are_worked_not_missing():
+    manual = record(1, check_in_at=None, check_out_at=None, worked_minutes=300)
+    result = calculate({**FREE, "fee_basis": "hourly"}, [shift(1)], [manual])
+    assert (result["work_days"], result["work_minutes"]) == (1, 300)
+    assert result["notes"] == [] and result["needs_review"] is False
+
+
+def test_contract_order_conflict_uses_previous_month_and_flags_review():
+    prior = {"gross_pay": 2000000, "tax_withholding": 1000, "insurance_deduction": 2000}
+    result = calculate(REGULAR, [shift(1)], previous=prior, conflict=True)
+    assert result["method"] == "previous_month"
+    assert result["gross_expected"] == result["gross_to_date"] == 2000000
+    assert "계약 순서 확인 필요" in result["notes"] and result["needs_review"]
+    without_prior = calculate(REGULAR, [shift(1)], conflict=True)
+    assert without_prior["gross_expected"] == REGULAR["wage"] and without_prior["needs_review"]
+
+
+def test_monthly_contract_different_from_previous_month_is_flagged():
+    changed = calculate(REGULAR, previous={"gross_pay": 2000000})
+    assert changed["gross_expected"] == REGULAR["wage"]
+    assert "전월 지급액 2,000,000원과 다름 — 확인 필요" in changed["notes"]
+    same = calculate(REGULAR, previous={"gross_pay": REGULAR["wage"]})
+    assert not any("다름" in note for note in same["notes"])
