@@ -105,8 +105,9 @@ class Connection:
             return copy.deepcopy(permission) if permission and permission['tenant_id'] == TENANT else None
         sid = args[0]
         key, value = args[1:] if len(args) == 3 else ('card_id', args[1])
-        return next((copy.deepcopy(t) for t in self.todos if str(t['session_id']) == str(sid)
-                     and t['metadata'].get(key) == value), None)
+        matches = [t for t in self.todos if str(t['session_id']) == str(sid)
+                   and t['metadata'].get(key) == value]
+        return copy.deepcopy(min(matches, key=lambda t: t['created_at'])) if matches else None
 
     async def fetch(self, sql, *args):
         if 'FROM session_auto_approve_policies p' in sql:
@@ -156,6 +157,10 @@ class Connection:
         if 'FROM goals' in sql:
             self.goal_queries += 1
             return [{'id': g, 'priority': p} for g, p in self.goals.items() if g in args[0]]
+        if 'FROM chat_todo_items' in sql and 'metadata->>$1 = ANY' in sql:
+            key, values = args
+            return sorted((copy.deepcopy(t) for t in self.todos if t['metadata'].get(key) in values),
+                          key=lambda t: t['created_at'])
         if 'FROM chat_todo_items' in sql:
             closure, = args
             return [copy.deepcopy(t) for t in self.todos if t['source'] == 'approved_card'
@@ -1120,6 +1125,17 @@ async def test_card_terminal_change_after_scan_is_preserved(db, monkeypatch, ter
             db.todos[0]['title'] = '사용자 결정'
         return await original(sql, *args)
     monkeypatch.setattr(db, 'fetchrow', concurrent_completion)
+    if not submitted:
+        # No write is needed in this case, so inject the user edit after the
+        # batch snapshot rather than waiting for a row lock that is skipped.
+        original_fetch = db.fetch
+        async def concurrent_after_snapshot(sql, *args):
+            result = await original_fetch(sql, *args)
+            if 'metadata->>$1 = ANY' in sql and args[0] == 'card_id':
+                db.todos[0]['status'] = terminal
+                db.todos[0]['title'] = '사용자 결정'
+            return result
+        monkeypatch.setattr(db, 'fetch', concurrent_after_snapshot)
     before = db.writes
     await sync.sync_runner_todos()
     assert db.todos[0]['status'] == terminal
@@ -1768,3 +1784,142 @@ async def test_push_runner_certified_deploy_provenance_cases():
                                      job('done', phase='push_only_by_directive', commit_hash=task,
                                          instruction=PUSH_ONLY), NOW, push_only=True)
     assert result[0] == 'completed' and '푸시 검증' in result[1]
+
+@run_async
+async def test_periodic_unchanged_jobs_do_not_lock_each_row(db, monkeypatch):
+    db.jobs = [job(job_id=f'runner-{i:08x}') for i in range(4)]
+    await sync.sync_runner_todos()
+    reads, batches = [], []
+    original_fetch = db.fetch
+    async def tracked_fetch(sql, *args):
+        if 'metadata->>$1 = ANY' in sql:
+            batches.append(args[0])
+        return await original_fetch(sql, *args)
+    monkeypatch.setattr(db, 'fetch', tracked_fetch)
+    original = db.fetchrow
+    async def tracked(sql, *args):
+        if 'FOR UPDATE' in sql and 'chat_todo_items' in sql:
+            reads.append(args)
+        return await original(sql, *args)
+    monkeypatch.setattr(db, 'fetchrow', tracked)
+    writes = db.writes
+    await sync.sync_runner_todos()
+    assert reads == []
+    assert batches == ['runner_job_id']
+    assert db.writes == writes
+
+
+@run_async
+async def test_periodic_busy_lock_skips_and_resets(db, monkeypatch, caplog):
+    monkeypatch.setattr(sync, '_lock_busy_count', 0)
+    original = db.fetchval
+    async def busy(sql, *args):
+        if 'pg_try_advisory' in sql:
+            return False
+        return await original(sql, *args)
+    monkeypatch.setattr(db, 'fetchval', busy)
+    for _ in range(5):
+        assert await sync.sync_runner_todos() == {'enabled': True, 'skipped': 'lock_busy'}
+    records = [r for r in caplog.records if 'runner_todo_sync_lock_busy' in r.message]
+    assert len(records) == 5
+    assert [r.levelname for r in records] == ['WARNING'] * 4 + ['ERROR']
+    monkeypatch.setattr(db, 'fetchval', original)
+    await sync.sync_runner_todos()
+    monkeypatch.setattr(db, 'fetchval', busy)
+    await sync.sync_runner_todos()
+    assert caplog.records[-1].levelname == 'WARNING'
+
+@run_async
+async def test_prefetch_only_changed_job_rechecks_and_audits(db, monkeypatch):
+    db.jobs = [job(job_id=f'runner-{i:08x}') for i in range(3)]
+    await sync.sync_runner_todos()
+    db.jobs[1].update(status='running', phase='running')
+    reads = []
+    original = db.fetchrow
+    async def tracked(sql, *args):
+        if 'FOR UPDATE' in sql and 'chat_todo_items' in sql:
+            reads.append(args[2])
+        return await original(sql, *args)
+    monkeypatch.setattr(db, 'fetchrow', tracked)
+    writes = db.writes
+    await sync.sync_runner_todos()
+    assert reads == [db.jobs[1]['job_id']]
+    assert db.writes == writes + 1
+    assert db.todos[1]['metadata']['audit'][-1]['from'] == 'pending'
+    assert db.todos[1]['metadata']['audit'][-1]['to'] == 'in_progress'
+
+
+@run_async
+async def test_prefetch_rechecks_concurrent_manual_terminal(db, monkeypatch):
+    await sync.sync_runner_todos()
+    db.jobs[0].update(status='done', phase='done')
+    original = db.fetchrow
+    async def changed(sql, *args):
+        if 'FOR UPDATE' in sql and 'chat_todo_items' in sql:
+            db.todos[0]['status'] = 'skipped'
+            db.todos[0]['metadata']['updated_from'] = 'todo_write'
+        return await original(sql, *args)
+    monkeypatch.setattr(db, 'fetchrow', changed)
+    writes = db.writes
+    await sync.sync_runner_todos()
+    assert db.todos[0]['status'] == 'skipped'
+    assert db.writes == writes
+
+
+@run_async
+async def test_prefetch_pairs_and_earliest_row(db):
+    await sync.sync_runner_todos()
+    original = db.todos[0]
+    duplicate = copy.deepcopy(original)
+    duplicate.update(id=uuid4(), created_at=NOW + timedelta(seconds=1), title='later')
+    other = copy.deepcopy(original)
+    other.update(id=uuid4(), session_id=SID2, created_at=NOW - timedelta(seconds=1), title='other')
+    db.todos.extend([duplicate, other])
+    writes = db.writes
+    await sync.sync_runner_todos()
+    assert db.writes == writes
+    assert duplicate['title'] == 'later'
+    assert other['title'] == 'other'
+
+
+@run_async
+async def test_prefetch_heartbeat_after_thirty_minutes(db):
+    await sync.sync_runner_todos()
+    db.todos[0]['updated_at'] = NOW - timedelta(minutes=31)
+    writes = db.writes
+    await sync.sync_runner_todos()
+    assert db.writes == writes + 1
+
+
+@run_async
+async def test_periodic_lock_timeout_propagates(db, monkeypatch):
+    original = db.fetchval
+    async def timeout(sql, *args):
+        if 'pg_try_advisory' in sql:
+            raise TimeoutError('lock query')
+        return await original(sql, *args)
+    monkeypatch.setattr(db, 'fetchval', timeout)
+    with pytest.raises(TimeoutError, match='lock query'):
+        await sync.sync_runner_todos()
+
+@run_async
+async def test_unchanged_cards_are_batched_without_row_locks(db, monkeypatch):
+    db.jobs = []
+    await ensure_card(db, SID, [card()])
+    batches, reads = [], []
+    original_fetch, original_fetchrow = db.fetch, db.fetchrow
+    async def tracked_fetch(sql, *args):
+        if 'metadata->>$1 = ANY' in sql:
+            batches.append(args[0])
+        return await original_fetch(sql, *args)
+    async def tracked_row(sql, *args):
+        if 'FOR UPDATE' in sql and 'chat_todo_items' in sql:
+            reads.append(args)
+        return await original_fetchrow(sql, *args)
+    monkeypatch.setattr(db, 'fetch', tracked_fetch)
+    monkeypatch.setattr(db, 'fetchrow', tracked_row)
+    writes = db.writes
+    await sync.sync_runner_todos()
+    assert batches == ['card_id']
+    assert not reads
+    assert db.writes == writes

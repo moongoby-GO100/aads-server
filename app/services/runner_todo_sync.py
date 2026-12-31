@@ -22,6 +22,7 @@ from app.services.document_refs import RDOC_BLOCK_MARKER, with_rdoc_block
 from app.services.release_evidence import build_evidence_index, is_certified_deploy_row, normalize_full_sha
 
 logger = logging.getLogger(__name__)
+_lock_busy_count = 0
 
 ACTIVE = ('queued', 'running', 'awaiting_approval', 'claude_code_work', 'ai_review',
           'revision', 'deploying', 'verifying')
@@ -114,28 +115,24 @@ async def _lock(conn, *, wait=True):
     await conn.execute("SELECT pg_advisory_xact_lock(hashtext('runner_todo_sync'))")
 
 
-async def _save(conn, *, session_id, key, value, title, status, source, metadata, now, heartbeat=False,
-                preserve_terminal=False, preserve_manual_terminal=False, scanned_card=None):
-    row = await conn.fetchrow(
-        "SELECT * FROM chat_todo_items WHERE session_id=$1 AND metadata->>$2=$3 ORDER BY created_at LIMIT 1 FOR UPDATE",
-        uuid.UUID(str(session_id)), key, value)
-    old = dict(row) if row else None
+def _save_plan(old, *, title, status, source, metadata, now, heartbeat=False,
+               preserve_terminal=False, preserve_manual_terminal=False, scanned_card=None):
     merged = _normalize_metadata(old.get('metadata') if old else {})
     if (source == 'approved_card' and old and old['status'] == 'completed'
             and merged.get('manual_override') is True):
-        return
+        return None
     if (preserve_terminal and old and old['status'] in ('completed', 'skipped', 'failed')
             and (scanned_card is None or merged.get('updated_from') == 'todo_write'
                  or any(old[key] != scanned_card[key] for key in ('status', 'updated_at', 'metadata', 'title')))):
-        return
+        return None
     if (old and scanned_card and scanned_card['status'] in ('completed', 'skipped', 'failed')
             and old['status'] != scanned_card['status']):
-        return
+        return None
     # Runner callers enable this only while the job is inactive; inspect the locked row
     # before merging runner metadata or appending a status-change audit.
     if (preserve_manual_terminal and old and old['status'] in ('completed', 'skipped', 'failed')
             and merged.get('updated_from') == 'todo_write'):
-        return
+        return None
     if scanned_card is not None and 'approval_runner_id' not in metadata:
         scanned_anchor = _normalize_metadata(scanned_card['metadata']).get('approval_runner_id')
         if scanned_anchor and merged.get('approval_runner_id') == scanned_anchor:
@@ -144,20 +141,54 @@ async def _save(conn, *, session_id, key, value, title, status, source, metadata
     if old and old['status'] != status:
         merged = _append_audit(merged, action='status_change', source='runner_todo_sync',
                                detail={'from': old['status'], 'to': status, 'reason': merged.get('reason', '')})
+    if (old and old['title'] == title and old['status'] == status
+            and merged == _normalize_metadata(old['metadata'])
+            and not (heartbeat and now - old['updated_at'] >= timedelta(minutes=30))):
+        return None
+    return merged
+
+
+async def _prefetch_todos(conn, key, values):
+    if not values:
+        return {}
+    rows = await conn.fetch(
+        "SELECT * FROM chat_todo_items WHERE metadata->>$1 = ANY($2::text[]) ORDER BY created_at",
+        key, sorted(values))
+    result = {}
+    for row in rows:
+        value = _normalize_metadata(row['metadata']).get(key)
+        result.setdefault((str(row['session_id']), value), row)
+    return result
+
+
+async def _save(conn, *, session_id, key, value, title, status, source, metadata, now, heartbeat=False,
+                preserve_terminal=False, preserve_manual_terminal=False, scanned_card=None, prefetched=None):
+    options = dict(title=title, status=status, source=source, metadata=metadata, now=now,
+                   heartbeat=heartbeat, preserve_terminal=preserve_terminal,
+                   preserve_manual_terminal=preserve_manual_terminal, scanned_card=scanned_card)
+    if prefetched is not None:
+        old = prefetched.get((str(session_id), value))
+        if old and _save_plan(dict(old), **options) is None:
+            return
+    row = await conn.fetchrow(
+        "SELECT * FROM chat_todo_items WHERE session_id=$1 AND metadata->>$2=$3 ORDER BY created_at LIMIT 1 FOR UPDATE",
+        uuid.UUID(str(session_id)), key, value)
+    old = dict(row) if row else None
+    merged = _save_plan(old, **options)
+    if merged is None:
+        return
     if not old:
         await conn.execute(
             "INSERT INTO chat_todo_items(session_id,title,status,source,metadata,completed_at) VALUES($1,$2,$3,$4,$5::jsonb,"
             "CASE WHEN $3::varchar IN ('completed','skipped','failed') THEN NOW() ELSE NULL END)",
             uuid.UUID(str(session_id)), title, status, source, json.dumps(merged, ensure_ascii=False))
         return
-    if (old['title'] != title or old['status'] != status or merged != _normalize_metadata(old['metadata'])
-            or (heartbeat and now - old['updated_at'] >= timedelta(minutes=30))):
-        await conn.execute(
-            "UPDATE chat_todo_items SET title=$2,status=$3,metadata=$4::jsonb,updated_at=NOW(), "
-            "completed_at=CASE WHEN $3::varchar IN ('completed','skipped','failed') "
-            "THEN CASE WHEN source='approved_card' AND $3<>status THEN NOW() "
-            "ELSE COALESCE(completed_at,NOW()) END ELSE NULL END WHERE id=$1",
-            old['id'], title, status, json.dumps(merged, ensure_ascii=False))
+    await conn.execute(
+        "UPDATE chat_todo_items SET title=$2,status=$3,metadata=$4::jsonb,updated_at=NOW(), "
+        "completed_at=CASE WHEN $3::varchar IN ('completed','skipped','failed') "
+        "THEN CASE WHEN source='approved_card' AND $3<>status THEN NOW() "
+        "ELSE COALESCE(completed_at,NOW()) END ELSE NULL END WHERE id=$1",
+        old['id'], title, status, json.dumps(merged, ensure_ascii=False))
 
 
 def _eligible_card_reference(instruction, card_ref, historical_ref, *, historical):
@@ -976,6 +1007,7 @@ async def _expire_stale_todos(conn, now):
 
 
 async def sync_runner_todos(*, lookback_hours=48) -> dict:
+    global _lock_busy_count
     from app.services.session_auto_approve_policy import sweep_spent_policies
 
     async def sweep():
@@ -992,7 +1024,12 @@ async def sync_runner_todos(*, lookback_hours=48) -> dict:
     now = datetime.now(timezone.utc)
     async with get_pool().acquire() as conn:
         async with conn.transaction():
-            await _lock(conn)
+            if not await _lock(conn, wait=False):
+                _lock_busy_count += 1
+                log = logger.error if _lock_busy_count >= 5 else logger.warning
+                log('runner_todo_sync_lock_busy consecutive=%d', _lock_busy_count)
+                return {'enabled': True, 'skipped': 'lock_busy'}
+            _lock_busy_count = 0
             try:
                 async with conn.transaction():
                     await _expire_stale_todos(conn, now)
@@ -1012,6 +1049,7 @@ async def sync_runner_todos(*, lookback_hours=48) -> dict:
             # Successors may be outside the lookback; do not create TODOs for them.
             # job 마다 조회하지 않는다 — 실패 job 의 세션 전체를 사이클당 1회(없으면 0회) 조회해 색인한다.
             link_index, completed_tasks = await _link_index(conn, jobs)
+            job_todos = await _prefetch_todos(conn, 'runner_job_id', {j['job_id'] for j in jobs})
             for job in jobs:
                 session = str(job['chat_session_id'])
                 linked, successor = [], None
@@ -1029,7 +1067,8 @@ async def sync_runner_todos(*, lookback_hours=48) -> dict:
                 await _save(conn, session_id=job['chat_session_id'], key='runner_job_id', value=job['job_id'],
                             title=f"[{label}] {title_of(job.get('instruction'))} ({job['job_id']})",
                             status=status, source='runner_job', now=now, heartbeat=job['status'] in ACTIVE,
-                            metadata=job_meta, preserve_manual_terminal=job['status'] not in ACTIVE)
+                            metadata=job_meta, preserve_manual_terminal=job['status'] not in ACTIVE,
+                            prefetched=job_todos)
             cards = await conn.fetch("""
                 SELECT * FROM chat_todo_items WHERE source='approved_card' AND (
                     status IN ('pending','in_progress') OR (
@@ -1043,6 +1082,9 @@ async def sync_runner_todos(*, lookback_hours=48) -> dict:
                     )
                 )
             """, SUBMISSION_CLOSURE)
+            card_todos = await _prefetch_todos(
+                conn, 'card_id', {value for c in cards
+                                  if (value := _normalize_metadata(c['metadata']).get('card_id'))})
             for card in cards:
                 meta = _normalize_metadata(card['metadata'])
                 saved_anchor = meta.get('approval_runner_id')
@@ -1076,5 +1118,6 @@ async def sync_runner_todos(*, lookback_hours=48) -> dict:
                     continue
                 await _save(conn, session_id=card['session_id'], key='card_id', value=meta['card_id'],
                             title=f"[{label}] {meta.get('card_title') or card['title']}", status=status,
-                            source='approved_card', metadata=meta, now=now, preserve_terminal=True, scanned_card=card)
+                            source='approved_card', metadata=meta, now=now, preserve_terminal=True, scanned_card=card,
+                            prefetched=card_todos)
     return {'enabled': True, 'jobs': len(jobs), 'cards': len(cards)}
