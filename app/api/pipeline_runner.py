@@ -1568,7 +1568,7 @@ def _self_verify_section_warning(instruction: str) -> dict[str, str] | None:
         return None
     return {
         "code": "runner.self_verify_section_missing",
-        "message": "검증 절이 없어 러너가 시험을 실행하지 않습니다. "
+        "message": "검증 절이 없어 러너가 지시서에 적은 시험을 실행하지 않습니다. "
                    "## 검증 명령 제목 아래에 백틱으로 감싼 명령을 한 줄에 하나씩 최대 3개 작성하세요.",
     }
 

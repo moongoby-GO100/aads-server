@@ -6078,7 +6078,7 @@ if not has_section:
     sys.exit(0)
 lines = selected
 seen = set()
-count = 0
+count = omitted = 0
 prefix = re.compile(r"^(?:bash scripts/run_unit_tests\.sh|scripts/run_unit_tests\.sh|pytest|python(?:3)? -m pytest|npx vitest run|npm test|npm run test|(?:npx )?tsc|ruff check)(?:\s|$)")
 options_with_value = {"-k", "--keyword", "-m", "--mark", "-c", "--config", "--config-file", "-o", "--override-ini", "-p", "-r", "--report", "-W", "--warning", "-n", "--numprocesses", "--rootdir", "--ignore", "--ignore-glob", "--deselect", "--import-mode", "--capture", "--tb", "--color", "--maxfail"}
 for line in lines:
@@ -6151,6 +6151,10 @@ for line in lines:
             if count < 3:
                 count += 1
                 print("command\t" + shlex.join(args))
+            else:
+                omitted += 1
+if omitted:
+    print(f"omitted\t{omitted}")
 ' "$1"
 }
 
@@ -6467,13 +6471,20 @@ for group in groups:
 ' "$dir" "$base" "$@"
 }
 
+# 지시서가 적은 명령과 러너가 스스로 고른 관련 시험은 따로 센다. 관련 시험만 통과한 작업을
+# '통과'로 표시하면 지시서의 시험이 실행되지 않은 사실이 가려진다.
 self_verify_completion_notice() {
-    if (( ${SELF_VERIFY_RAN:-0} > 0 )); then
-        if (( ${SELF_VERIFY_BAD:-0} == 0 )); then
-            printf '✅ 러너 자체 검증 통과 (명령 %s건)' "$SELF_VERIFY_RAN"
+    local ran="${SELF_VERIFY_CMD_RAN:-0}" related="${SELF_VERIFY_RELATED_RAN:-0}" omitted="${SELF_VERIFY_OMITTED:-0}" extra=""
+    if (( ran > 0 )); then
+        (( related == 0 )) || extra=", 관련 시험 ${related}묶음"
+        if (( ${SELF_VERIFY_BAD:-0} == 0 && omitted == 0 )); then
+            printf '✅ 러너 자체 검증 통과 (명령 %s건%s)' "$ran" "$extra"
         else
-            printf '⚠️ 러너 자체 검증 일부만 실행 (통과 %s건)' "$SELF_VERIFY_RAN"
+            (( omitted == 0 )) || extra+=", 한도 3건을 넘은 명령 ${omitted}건은 실행 안 함"
+            printf '⚠️ 러너 자체 검증 일부만 실행 (통과 %s건%s)' "$ran" "$extra"
         fi
+    elif (( related > 0 )); then
+        printf '⚠️ 지시서 시험 미실행 — %s. 러너가 고른 관련 시험 %s묶음만 통과했습니다.' "${SELF_VERIFY_SKIP_REASON:-실행 환경 사유}" "$related"
     else
         printf '⚠️ 러너 자체 검증 미실행 — %s. AI 검수 통과는 시험 통과가 아닙니다.' "${SELF_VERIFY_SKIP_REASON:-실행 환경 사유}"
     fi
@@ -6488,6 +6499,10 @@ pre_review_self_verify() {
     SELF_VERIFY_RAN=0
     SELF_VERIFY_BAD=0
     SELF_VERIFY_UNSAFE=0
+    # 완료 알림용: 지시서 명령 통과 수 / 관련 시험 묶음 통과 수 / 3건 한도로 실행하지 않은 명령 수
+    SELF_VERIFY_CMD_RAN=0
+    SELF_VERIFY_RELATED_RAN=0
+    SELF_VERIFY_OMITTED=0
     SELF_VERIFY_SKIP_REASON="실행 환경 사유"
     case "${PIPELINE_SELF_VERIFY:-1}" in 0|[Ff][Aa][Ll][Ss][Ee]|[Oo][Ff][Ff]|[Nn][Oo]) SELF_VERIFY_BAD=1; SELF_VERIFY_SKIP_REASON="자체 검증 꺼짐"; return 0 ;; esac
     if printf '%s\n' "$inst" | grep -Eq '^[[:space:]]*NO_SELF_VERIFY[[:space:]]*$'; then SELF_VERIFY_BAD=1; SELF_VERIFY_SKIP_REASON="자체 검증 꺼짐"; return 0; fi
@@ -6510,6 +6525,11 @@ pre_review_self_verify() {
         fi
         if [[ "$kind" == no_section ]]; then
             no_section=1
+            continue
+        fi
+        if [[ "$kind" == omitted ]]; then
+            SELF_VERIFY_OMITTED="$cmd"
+            summary+="[Runner self-verify] 명령 한도 3건 초과 — ${cmd}건 실행하지 않음; AI 검수 진행"$'\n'
             continue
         fi
         if [[ "$kind" == skipped_missing_path || "$kind" == skipped_no_target ]]; then
@@ -6826,7 +6846,16 @@ sys.exit(0 if progress and not failed and not any(re.search(r"[FE]", row) for ro
             return 1
         fi
         record_runner_event "$jid" "self_verify_${verdict}" || true
-        if [[ "$verdict" == pass ]]; then SELF_VERIFY_RAN=$((SELF_VERIFY_RAN + 1)); else SELF_VERIFY_BAD=1; fi
+        if [[ "$verdict" == pass ]]; then
+            SELF_VERIFY_RAN=$((SELF_VERIFY_RAN + 1))
+            if [[ "$kind" == related_tests ]]; then
+                SELF_VERIFY_RELATED_RAN=$((SELF_VERIFY_RELATED_RAN + 1))
+            else
+                SELF_VERIFY_CMD_RAN=$((SELF_VERIFY_CMD_RAN + 1))
+            fi
+        else
+            SELF_VERIFY_BAD=1
+        fi
         if [[ "$verdict" == unavailable ]]; then
             if [[ -z "$SELF_VERIFY_NOTICE" && ( "$rc" == 127 || "$executor" == 'bash scripts/run_unit_tests.sh' ) ]]; then
                 SELF_VERIFY_NOTICE="테스트 미실행 — 실행할 수 없는 자가검증 명령이 있습니다."
@@ -6843,14 +6872,18 @@ sys.exit(0 if progress and not failed and not any(re.search(r"[FE]", row) for ro
         metadata=$(python3 -c 'import json,sys; print(json.dumps({"count":int(sys.argv[1]), "examples":sys.argv[2].splitlines()[:3]}))' "$unsafe_count" "$unsafe_examples")
         record_runner_event "$jid" "skipped_unsafe" "" "" "" "" "" "" "$metadata" || true
     fi
+    # 관련 시험이 돌았더라도 지시서 명령이 0건이면 그 사유를 알림에 남긴다.
+    if (( no_section )); then
+        SELF_VERIFY_SKIP_REASON="지시서에 검증 절 없음"
+    elif (( count == 0 )); then
+        SELF_VERIFY_SKIP_REASON="검증 절에 실행할 수 있는 명령 없음"
+    fi
     if (( count == 0 && ! related_attempted )); then
         SELF_VERIFY_BAD=1
         if (( no_section )); then
-            SELF_VERIFY_SKIP_REASON="지시서에 검증 절 없음"
             record_runner_event "$jid" "self_verify_skipped_no_section" || true
             summary+="[Runner self-verify] skipped: 지시서에 '## 검증 명령' 또는 '## 검증' 절 없음 — AI 검수 진행"$'\n'
         else
-            SELF_VERIFY_SKIP_REASON="검증 절에 실행할 수 있는 명령 없음"
             record_runner_event "$jid" "self_verify_skipped_no_cmd" || true
         fi
     fi
@@ -8257,7 +8290,7 @@ runner_prepare_effort() {
 
 run_job() {
     SELF_VERIFY_PREFIX="" SELF_VERIFY_NOTICE="" SELF_VERIFY_RAN=0 SELF_VERIFY_BAD=0 SELF_VERIFY_UNSAFE=0
-    SELF_VERIFY_SKIP_REASON="실행 환경 사유"
+    SELF_VERIFY_CMD_RAN=0 SELF_VERIFY_RELATED_RAN=0 SELF_VERIFY_OMITTED=0 SELF_VERIFY_SKIP_REASON="실행 환경 사유"
     local effort_previous_model=""
     local job_id="$1" project="$2" instruction="$3" session_id="$4" max_cycles="$5" job_model="${6:-auto}" job_size="${7:-M}" parallel_group="${8:-}"
 

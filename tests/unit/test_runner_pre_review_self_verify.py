@@ -50,7 +50,8 @@ def test_extraction_order_limit_and_duplicates(tmp_path):
                  'python3 -m pytest b\nnpm test\n')
     assert result.returncode == 0
     assert result.stdout.splitlines() == ['command\tpytest a', 'command\truff check .',
-                                          'command\tpython3 -m pytest b']
+                                          'command\tpython3 -m pytest b',
+                                          'omitted\t1']  # 한도 3건을 넘은 npm test
 
 
 @pytest.mark.parametrize('command', ['pytest x; rm -rf /', 'pytest x && echo bad',
