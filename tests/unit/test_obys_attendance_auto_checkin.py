@@ -183,12 +183,16 @@ def checkin_api(geofence_api):
     from datetime import datetime, time
     from zoneinfo import ZoneInfo
 
+    from app.api import obys_workspaces as api
+
     _, db, consent, scope = geofence_api
     branches = db.fetch.return_value
     history = []
 
     async def fetch(sql, *args):
-        return branches if sql == "branch-read" else history
+        if sql == "branch-read":
+            return branches
+        return history if "FROM yeoljeong_attendance_records" in sql else []
 
     @asynccontextmanager
     async def transaction():
@@ -206,6 +210,8 @@ def checkin_api(geofence_api):
         _clock_now=lambda: datetime(2026, 11, 30, 9, tzinfo=ZoneInfo("Asia/Seoul")), time=time,
         run_in_threadpool=AsyncMock(return_value=True), finance_svc=SimpleNamespace(attendance_employee_allowed=None),
         _clock_lock=AsyncMock(), _clock_judge=AsyncMock(return_value=(branches[0], "consented", verdict)),
+        _clock_context=api._clock_context, _clock_pending_past=api._clock_pending_past,
+        clock_missed_checkout=api.clock_missed_checkout,
         assert_month_open=AsyncMock(),
         _attendance_audit=AsyncMock(), ATTENDANCE_CLOCK_COLUMNS="test-columns",
         _clock_response=lambda business, row, verdict: {"record": row},
@@ -261,13 +267,15 @@ def test_auto_server_rejects_withdrawn_consent(checkin_api):
     db.fetchrow.assert_not_awaited()
 
 
-@pytest.mark.parametrize("record", [
-    {"work_date": "2026-11-30", "check_in_at": "today", "check_out_at": "done"},
-    {"work_date": "2026-11-29", "check_in_at": "yesterday", "check_out_at": None},
-])
-def test_auto_server_rejects_completed_today_or_existing_open(checkin_api, record):
-    client, db, _, _, history = checkin_api
-    history.append(record)
+@pytest.mark.parametrize("hours_ago,closed", [(2, True), (10, False)])
+def test_auto_server_rejects_completed_today_or_existing_open(checkin_api, hours_ago, closed):
+    from datetime import timedelta
+
+    client, db, _, scope, history = checkin_api
+    now = scope["_clock_now"]()
+    check_in = now - timedelta(hours=hours_ago)
+    history.append({"id": "existing", "source": "pwa", "work_date": check_in.date(),
+                    "check_in_at": check_in, "check_out_at": now if closed else None})
     assert client.post("/biz/attendance/check-in", json=_auto_body()).status_code == 409
     db.fetchrow.assert_not_awaited()
 

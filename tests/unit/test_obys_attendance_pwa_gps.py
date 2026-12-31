@@ -63,6 +63,8 @@ def _columns(sql: str) -> list[str]:
 class FakeDB:
     def __init__(self):
         self.rows: dict[str, dict] = {}
+        self.shifts: list[dict] = []
+        self.corrections: list[dict] = []
         self.branches: dict[str, dict] = {}
         self.audit: list[dict] = []
         self.locks: list[str] = []
@@ -111,14 +113,37 @@ class FakeConnection:
             return []
         if "FROM yeoljeong_branches" in sql:
             return self._branches(args[0])
+        if "FROM yeoljeong_work_schedules" in sql:
+            business_id, email, days, today = args
+            assert "lower(employee_email)=$2" in sql and "deleted_at IS NULL" in sql
+            shifts = sorted((s for s in self.db.shifts if s["business_id"] == business_id
+                             and s["employee_email"].lower() == email and not s.get("deleted_at")),
+                            key=lambda s: s["work_date"])
+            future = next((s for s in shifts if today and s["work_date"] > today and s["kind"] == "work"), None)
+            fields = ("kind", "work_date", "start_time", "end_time", "break_minutes", "branch")
+            return [{key: s[key] for key in fields} for s in shifts if s["work_date"] in days or s is future]
+        if "FROM obys_attendance_corrections" in sql:
+            business_id, email, tenant, ids = args
+            assert "lower(employee_email)=$2" in sql and "status='pending'" in sql and "tenant_id=$3" in sql
+            return [{"record_id": c["record_id"]} for c in self.db.corrections
+                    if c["business_id"] == business_id and c["employee_email"].lower() == email
+                    and c["tenant_id"] == str(tenant) and c["status"] == "pending" and c["record_id"] in ids]
         assert "FROM yeoljeong_attendance_records" in sql
         cols = _columns(sql)
         rows = [r for r in self.db.rows.values() if r["business_id"] == args[0] and r["deleted_at"] is None]
-        if "employee_email=$2" in sql:
+        if "lower(employee_email)=$2" in sql:
+            rows = [r for r in rows if r["employee_email"].lower() == args[1]]
+        elif "employee_email=$2" in sql:
             rows = [r for r in rows if r["employee_email"] == args[1]]
+        if "work_date=$3 OR" in sql:
+            rows = [r for r in rows if r["work_date"] == args[2]
+                    or (r["check_in_at"] is not None and r["check_out_at"] is None)]
         if "source='pwa'" in sql:
             rows = [r for r in rows if r["source"] == "pwa"]
-        return [{c: r.get(c) for c in cols} for r in sorted(rows, key=lambda r: r["work_date"], reverse=True)]
+        rows.sort(key=lambda r: (r["work_date"], r["start_at"]), reverse=True)
+        if "LIMIT 31" in sql:
+            rows = rows[:31]
+        return [{c: r.get(c) for c in cols} for r in rows]
 
     async def fetchval(self, sql, business_id, email, *dates):
         if "FROM obys_attendance_month_closes" in sql:
@@ -140,6 +165,8 @@ class FakeConnection:
     async def fetchrow(self, sql, *args):
         db = self.db
         head = sql.lstrip()
+        if sql == api.ABSENCE_EMPLOYEE_ROSTER_SQL:
+            return None
         if "FROM yeoljeong_audit_logs" in sql:
             business_id, actor, actions = args
             hits = [a for a in db.audit if a["business_id"] == business_id and a["actor"] == actor

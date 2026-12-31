@@ -3596,8 +3596,10 @@ async def _clock_lock(connection, business_id: str, email: str) -> None:
     await connection.execute("SELECT pg_advisory_xact_lock(hashtext($1))", f"obys-clock:{business_id}:{email}")
 
 
-def _clock_memo(previous: str | None, label: str, reason: str) -> str:
-    text = f"{label}: {reason}"
+def _clock_memo(previous: str | None, label: str, reason: str | None = None) -> str:
+    text = label if reason is None else f"{label}: {reason}"
+    if previous and reason is None:
+        previous = previous[:500 - len(text) - len(" / ")]
     return (f"{previous} / {text}" if previous else text)[:500]
 
 
@@ -3616,6 +3618,62 @@ def _clock_response(business: dict[str, Any], row: Any, verdict: dict[str, Any])
     }
 
 
+def _clock_end_at(day: date, start: time, end: time) -> datetime:
+    if end <= start:
+        day += timedelta(days=1)
+    return datetime.combine(day, end, tzinfo=_KST)
+
+
+def clock_missed_checkout(record, schedule, now: datetime) -> bool:
+    check_in = record.get("check_in_at")
+    if (record.get("source") != "pwa" or check_in is None or record.get("check_out_at") is not None
+            or record.get("status") == "rejected" or record.get("deleted_at") is not None):
+        return False
+    now = now.astimezone(_KST)
+    elapsed = now - check_in
+    if elapsed >= CLOCK_OPEN_WINDOW:
+        return True
+    if record["work_date"] >= now.date():
+        return False
+    if not schedule or schedule["kind"] != "work":
+        return elapsed >= timedelta(hours=14)
+    end = _clock_end_at(record["work_date"], schedule["start_time"], schedule["end_time"])
+    return now >= end + timedelta(hours=4)
+
+
+async def _clock_context(connection, business_id, email, tenant, rows, *, today=None):
+    """열린 기록의 근무표와 대기 신청을 묶어서 조회한다. 상태 조회에서만 오늘과 다음 근무를 포함한다."""
+    opened = [row for row in rows if row["check_in_at"] is not None and row["check_out_at"] is None]
+    days = {row["work_date"] for row in opened}
+    if today is not None:
+        days.add(today)
+    shifts = await connection.fetch(
+        """WITH shifts AS (
+               SELECT kind,work_date,start_time,end_time,break_minutes,branch
+                 FROM yeoljeong_work_schedules
+                WHERE business_id=$1 AND lower(employee_email)=$2 AND deleted_at IS NULL
+           )
+           SELECT * FROM shifts WHERE work_date=ANY($3::date[])
+              OR work_date=(SELECT min(work_date) FROM shifts WHERE work_date>$4 AND kind='work')
+           ORDER BY work_date""",
+        business_id, email, list(days), today,
+    )
+    pending = set()
+    if opened:
+        requests = await connection.fetch(
+            """SELECT record_id FROM obys_attendance_corrections
+                WHERE business_id=$1 AND lower(employee_email)=$2 AND tenant_id=$3
+                  AND status='pending' AND record_id=ANY($4::text[])""",
+            business_id, email, tenant, [row["id"] for row in opened],
+        )
+        pending = {row["record_id"] for row in requests}
+    return {row["work_date"]: dict(row) for row in shifts}, pending
+
+
+def _clock_pending_past(row, pending, today):
+    return row["work_date"] < today and row["id"] in pending
+
+
 @router.get("/{business_id}/attendance/clock/state")
 async def attendance_clock_state(
     business_id: str,
@@ -3630,21 +3688,41 @@ async def attendance_clock_state(
         consent = await _clock_consent(connection, business_id, current_user)
         rows = await connection.fetch(
             f"""SELECT {ATTENDANCE_CLOCK_COLUMNS} FROM yeoljeong_attendance_records
-                 WHERE business_id=$1 AND employee_email=$2 AND deleted_at IS NULL
+                 WHERE business_id=$1 AND lower(employee_email)=$2 AND deleted_at IS NULL
                  ORDER BY work_date DESC, start_at DESC LIMIT 31""",
             business_id, identity["email"],
         )
+        shifts, pending = await _clock_context(
+            connection, business_id, identity["email"], upload_svc._tenant(current_user), rows, today=now.date())
         identity["name"] = await _clock_employee_name(connection, business_id, identity, current_user)
     finally:
         await connection.close()
-    open_row = next((row for row in rows if row["source"] == "pwa" and row["check_out_at"] is None
-                     and row["check_in_at"] is not None and row["check_in_at"] >= now - CLOCK_OPEN_WINDOW), None)
     recent = [_clock_view(row) for row in rows]
+    open_record = None
+    missed = []
+    for row, view in zip(rows, recent):
+        shift = shifts.get(row["work_date"])
+        if clock_missed_checkout(row, shift, now):
+            if row["id"] not in pending:
+                work = shift if shift and shift["kind"] == "work" else None
+                missed.append({
+                    **view,
+                    "suggested_end_at": work["end_time"].strftime("%H:%M") if work else None,
+                    "suggested_break_minutes": work["break_minutes"] if work else row["break_minutes"],
+                })
+        elif (open_record is None and row["source"] == "pwa" and view["open"]
+              and row["check_in_at"] >= now - CLOCK_OPEN_WINDOW
+              and not _clock_pending_past(row, pending, now.date())):
+            open_record = view
+    next_shift = next((shift for day, shift in shifts.items() if day > now.date()), None)
     return {
         "business": {"id": business["id"], "name": business["name"]},
         "employee": {"name": identity["name"], "email_masked": identity["masked"]},
         "consent": _json_value(consent),
-        "open_record": _clock_view(open_row) if open_row is not None else None,
+        "open_record": open_record,
+        "today_shift": _json_value(shifts.get(now.date())),
+        "next_shift": _json_value(next_shift),
+        "missed_checkouts": missed,
         "today": [item for item in recent if item["work_date"] == now.date().isoformat()],
         "recent": recent,
         "branches": [
@@ -3786,13 +3864,19 @@ async def attendance_check_in(
                 # 잠금 안에서 다시 확인: 다른 기기·수동 타각과의 경합도 차단한다.
                 existing = await connection.fetch(
                     f"""SELECT {ATTENDANCE_CLOCK_COLUMNS} FROM yeoljeong_attendance_records
-                         WHERE business_id=$1 AND employee_email=$2 AND deleted_at IS NULL
+                         WHERE business_id=$1 AND lower(employee_email)=$2 AND deleted_at IS NULL
                            AND (work_date=$3 OR (check_in_at IS NOT NULL AND check_out_at IS NULL))""",
                     business_id, identity["email"], now.date(),
                 )
-                if any(str(row["work_date"]) == now.date().isoformat()
-                       or (row["check_in_at"] and not row["check_out_at"]) for row in existing):
+                if any(row["work_date"] == now.date() for row in existing):
                     raise HTTPException(409, "이미 출퇴근 기록이 있어 자동 출근하지 않습니다")
+                if existing:
+                    shifts, pending = await _clock_context(
+                        connection, business_id, identity["email"], upload_svc._tenant(current_user), existing)
+                    if any(not _clock_pending_past(row, pending, now.date())
+                           and not clock_missed_checkout(row, shifts.get(row["work_date"]), now)
+                           for row in existing):
+                        raise HTTPException(409, "이미 출퇴근 기록이 있어 자동 출근하지 않습니다")
             branch, consent_at, verdict = await _clock_judge(
                 connection, business_id, current_user, payload,
                 branch_id=payload.branch_id.strip(), branch_name=None)

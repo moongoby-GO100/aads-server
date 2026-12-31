@@ -195,11 +195,17 @@ async def approve(conn, tenant, business_id, record_id, record, request, before)
         "AND lower(employee_email)=$2 AND work_date=$3 AND id<>$4 AND deleted_at IS NULL)",
         business_id, email(request["employee_email"]), requested.work_date, record_id):
         raise HTTPException(409, "정정 날짜에 기존 근태가 있습니다")
+    checkout = memo = None
+    if record.get("check_in_at") is not None and record.get("check_out_at") is None:
+        checkout = ws._clock_end_at(requested.work_date, requested.start_at, requested.end_at)
+        memo = ws._clock_memo(record.get("memo"), "퇴근 시각은 정정 승인으로 입력")
     await conn.execute(
-        "UPDATE yeoljeong_attendance_records SET work_date=$3,start_at=$4,end_at=$5,break_minutes=$6,worked_minutes=$7,night_minutes=$8,updated_at=now() WHERE id=$1 AND business_id=$2",
+        "UPDATE yeoljeong_attendance_records SET work_date=$3,start_at=$4,end_at=$5,break_minutes=$6,"
+        "worked_minutes=$7,night_minutes=$8,check_out_at=COALESCE($9,check_out_at),memo=COALESCE($10,memo),"
+        "updated_at=now() WHERE id=$1 AND business_id=$2",
         record_id, business_id, requested.work_date, requested.start_at, requested.end_at, requested.break_minutes,
         ws.attendance_worked_minutes(requested.start_at, requested.end_at, requested.break_minutes),
-        ws.attendance_night_minutes(requested.start_at, requested.end_at, requested.break_minutes))
+        ws.attendance_night_minutes(requested.start_at, requested.end_at, requested.break_minutes), checkout, memo)
     for day in {record["work_date"], requested.work_date}:
         await ws._recompute_attendance_week(conn, business_id, request["employee_email"], day)
 
