@@ -423,7 +423,7 @@ def test_t35_revocation_strategy_is_fixed_on_grant():
 
 
 def test_w14b_execution_key_replay_requires_same_canonical_body():
-    body = SERVICE[SERVICE.index("async def reserve_grant_use"):SERVICE.index("async def _decision")]
+    body = SERVICE[SERVICE.index("async def reserve_grant_use"):SERVICE.index("async def _decision(")]
     assert "request_hash = canonical_hash(dict(request))" in body
     assert 'raise _error(409, "execution_key_conflict")' in body
     assert body.index("execution_key_conflict") < body.index("idempotent_replay")
@@ -449,7 +449,7 @@ def test_w14b_lineage_depth_cycle_and_separation_are_db_enforced():
 def test_w14b_append_only_estimated_actual_and_unknown_outcome_contract():
     assert "goal_auto_approval_usage_events" in W14B
     assert "grant usage events are append-only" in W14B
-    body = SERVICE[SERVICE.index("async def reconcile_grant_use"):SERVICE.index("async def _decision")]
+    body = SERVICE[SERVICE.index("async def reconcile_grant_use"):SERVICE.index("async def _decision(")]
     for marker in ("actual_budget", "budget_overrun", "manual_reconciliation",
                    '"auto_refund": False', '"auto_replay": False', "status='stale'"):
         assert marker in body

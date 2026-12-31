@@ -175,6 +175,8 @@ class FakeConn:
             return self._candidate(sql, args)
         if "FROM goal_auto_approval_uses" in sql:
             return None
+        if "FROM server_runtime_secrets" in sql:
+            return None
         if "SELECT title,description" in sql:
             return {"title": self.title, "description": "", "status": "planned", "priority": "P1",
                     "progress": 0, "assignment_id": None, "version": self.item["version"]}

@@ -346,15 +346,21 @@ async def consume(conn: Any, candidate: Candidate) -> Optional[tuple[int, int]]:
 
 
 # ── 판정 기록 (AA-5) ─────────────────────────────────────────────────────────
-def _signing_key():
+async def _signing_key(conn: Any = None):
     """W-14F 서명 키. 없으면 None — 감사 전용 무서명 기록으로 남긴다.
 
     무서명 기록은 signature_algorithm 이 HMAC 이 아니므로
     verify_immediately_before_execution 이 실행 근거로 받아들이지 않는다.
     """
     from app.services.goal_policy_foundation import SigningKey
+    from app.services.server_secret_store import (
+        GOAL_POLICY_DECISION_SIGNING_SECRET,
+        resolve_runtime_secret_bytes,
+    )
 
-    secret = os.getenv("GOAL_POLICY_DECISION_SIGNING_SECRET", "").encode()
+    secret, _source = await resolve_runtime_secret_bytes(
+        conn, GOAL_POLICY_DECISION_SIGNING_SECRET,
+    )
     if len(secret) < 32:
         return None
     try:
@@ -518,10 +524,11 @@ async def record_decision(
                             goal=candidate.goal_id[:8], result=verdict.allowed)
                 return None
             now = datetime.now(timezone.utc)
+            signing_key = await _signing_key(conn)
             row = build_decision(
                 candidate, verdict, session_id=session_id, tool_name=tool_name,
                 risk_level=risk_level, target_project=target_project,
-                policy_version=policy_version, decided_at=now, signing_key=_signing_key(),
+                policy_version=policy_version, decided_at=now, signing_key=signing_key,
             )
             async with conn.transaction():
                 await conn.execute(

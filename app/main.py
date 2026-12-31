@@ -34,6 +34,7 @@ from app.api.ops import router as ops_router
 from app.api.internal_token import router as internal_token_router
 from app.api.internal_scheduler import router as internal_scheduler_router
 from app.api.admin import router as admin_router
+from app.api.admin_server_secrets import router as admin_server_secrets_router
 from app.api.admin_users import router as admin_users_router
 from app.api.lessons import router as lessons_router
 from app.api.strategy import router as strategy_router
@@ -4241,6 +4242,7 @@ app.include_router(aag_router, prefix="/api/v1", tags=["aag"])
 app.include_router(agenda_router, prefix="/api/v1/agenda", tags=["agenda"])
 app.include_router(hot_reload_router, prefix="/api/v1", tags=["hot-reload"])
 app.include_router(admin_router, prefix="/api/v1", tags=["admin"])
+app.include_router(admin_server_secrets_router, prefix="/api/v1", tags=["admin-server-secrets"])
 app.include_router(admin_users_router, prefix="/api/v1", tags=["admin-users"])
 app.include_router(design_intake.router, prefix="/api/v1")
 app.include_router(design_modifications.router, prefix="/api/v1", tags=["design-modifications"])

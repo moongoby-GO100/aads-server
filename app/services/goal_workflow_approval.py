@@ -302,10 +302,17 @@ _SIGNING_KEY_MESSAGES = {
 }
 
 
-def _decision_signing_secret() -> tuple[bytes, str | None]:
-    secret = os.getenv("GOAL_POLICY_DECISION_SIGNING_SECRET", "").encode()
+async def _decision_signing_secret(conn: Any) -> tuple[bytes, str | None]:
+    from app.services.server_secret_store import (
+        GOAL_POLICY_DECISION_SIGNING_SECRET,
+        resolve_runtime_secret_bytes,
+    )
+
+    secret, _source = await resolve_runtime_secret_bytes(
+        conn, GOAL_POLICY_DECISION_SIGNING_SECRET,
+    )
     if not secret:
-        return secret, "policy_signing_key_missing"
+        return b"", "policy_signing_key_missing"
     if len(secret) < 32:
         return secret, "policy_signing_key_too_short"
     return secret, None
@@ -490,7 +497,7 @@ async def _issue_route_approval_decision(
         return
     log = structlog.get_logger(__name__)
     change_set_id = str(row["id"])
-    secret, problem = _decision_signing_secret()
+    secret, problem = await _decision_signing_secret(conn)
     if problem:
         log.warning("changeset_policy_decision_not_issued", change_set_id=change_set_id, reason=problem)
         return
@@ -1072,7 +1079,7 @@ async def execute_change_set(
             payload={"stored_patch_hash": row["patch_hash"]}, correlation_id=str(uuid4()),
         )
         raise _error(409, "patch_hash_mismatch")
-    secret, key_problem = _decision_signing_secret()
+    secret, key_problem = await _decision_signing_secret(conn)
     if key_problem:
         raise _error(503, key_problem, _SIGNING_KEY_MESSAGES[key_problem])
     await _bind_tenant(conn, tenant_id)
