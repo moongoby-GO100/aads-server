@@ -38,7 +38,7 @@
     .info { width:100%; display:flex; background:var(--soft); border-radius:18px; padding:14px 0 }
     .info div { flex:1 }
     .info div+div { border-left:1px solid #dfe5ee }
-    .info small,.rec small { display:block; color:var(--sub); font-size:14px }
+    .info small { display:block; color:var(--sub); font-size:14px }
     .info b { font-size:19px; font-variant-numeric:tabular-nums }
     .link { min-height:48px; padding:0 16px; color:var(--sub); font-size:16px; text-decoration:underline; text-underline-offset:4px; text-decoration-color:#c4ccda; justify-content:center }
     nav { display:flex; position:sticky; bottom:0; background:white; border-top:1px solid var(--line); padding-bottom:env(safe-area-inset-bottom) }
@@ -47,12 +47,29 @@
     .page { flex:1; display:flex; flex-direction:column; padding:12px 24px 16px }
     .page h1 { font-size:25px; margin:0 0 4px }
     .page p { margin:0 0 12px; color:var(--sub); font-size:16px }
-    .rec { display:flex; align-items:center; justify-content:space-between; gap:10px; width:100%; min-height:74px; padding:8px 0; text-align:left; border-bottom:1px solid var(--line) }
-    .rec b { display:block; font-size:18px; color:var(--ink) }
-    .rec span { color:var(--sub); font-size:16px }
-    .rec em { font-style:normal; font-size:14px; font-weight:700; color:var(--sub); white-space:nowrap }
-    .rec .ok { color:var(--green) }
-    .rec .fix { color:#fff; background:var(--blue); border-radius:99px; padding:9px 14px }
+    #attendanceCorrections { padding:8px 0 16px }
+    #recordMessage,#reloadRecords { margin-inline:16px }
+    .m { display:flex; align-items:center; justify-content:space-between; padding:12px 12px 4px }
+    .m b { font-size:23px }
+    .m button { width:52px; height:52px; font-size:26px; color:var(--sub) }
+    .todo { margin:4px 16px 10px; padding:14px 16px; border-radius:16px; background:#eef3ff; color:var(--blue); font-weight:700; font-size:16px; text-align:left; min-height:52px }
+    .g { display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); padding:0 8px; row-gap:4px; text-align:center }
+    .g button { min-height:58px; border-radius:14px; padding:6px 0 4px; font-size:17px; font-weight:600; display:flex; flex-direction:column; align-items:center; gap:5px }
+    .g .today { background:var(--soft); font-weight:800; color:var(--blue) }
+    .g .off { color:#8791a3; font-weight:400 }
+    .dot { height:8px; width:8px; border-radius:50% }
+    .dot.ok { background:var(--green) }
+    .dot.wait { box-shadow:inset 0 0 0 2px var(--sub) }
+    .need { height:18px; border-radius:9px; background:#c5303f; color:#fff; font-size:12px; line-height:18px; padding:0 6px; font-weight:700 }
+    .legend { display:flex; flex-wrap:wrap; justify-content:center; gap:8px 14px; margin:16px 8px; font-size:14px; color:var(--sub) }
+    .legend span { display:inline-flex; align-items:center; gap:5px }
+    .dayEntry + .dayEntry { border-top:1px solid var(--line); margin-top:16px; padding-top:16px }
+    .dayEntry p { white-space:pre-line; margin-bottom:8px }
+    #editRecord .time input { width:64%; min-width:0; min-height:50px; font-size:22px; margin:0 }
+    #editRecord .time { padding:8px 0 }
+    #editRecord .chips { gap:5px; margin:12px 0 }
+    #editRecord .chips button { padding:0 10px }
+    #editTitle { font-size:19px }
     .time { display:flex; justify-content:space-between; align-items:center; padding:14px 0; border-bottom:1px solid var(--line); font-size:18px }
     .time input { font-size:24px; font-weight:800; border:0; background:var(--soft); border-radius:14px; min-height:56px; width:164px; text-align:center }
     .time input[type=date] { font-size:18px; width:75% }
@@ -87,12 +104,18 @@
       .info { padding:10px 0 }
       .home { gap:4px }
     }
+    @media (max-height:580px) {
+      .home { padding:0 12px 4px }
+      .top h1 { font-size:22px; margin-top:2px }
+      .info { padding:6px 0 }
+      .note { font-size:15px }
+      .home .link { min-height:44px }
+    }
     #notice:empty { display:none }
     #notice { margin:0 }
     #doneLinks { display:flex; flex-wrap:wrap; justify-content:center }
     #doneLinks .link { padding:0 8px }
     #recordMessage { scroll-margin-top:12px }
-    #recordsView > .link { margin-top:8px }
   </style>
 <script src="modules/obys-notify.js?v=20261130-r1"></script>
 </head>
@@ -138,34 +161,20 @@
     <p id="recordMessage" role="status"></p>
     <button class="link" id="reloadRecords" hidden>다시 시도</button>
     <div id="recordsView">
-      <h1>내 기록</h1>
-      <p>고칠 날을 눌러 주세요</p>
-      <div id="recordList"></div>
-      <button class="sec" id="addRecord" disabled>빠진 근무 추가하기</button>
-      <a class="link" href="/static/apps/obys/employee.html">한 달 근태 보기</a>
-    </div>
-    <form id="editRecord" hidden>
-      <h1 id="editTitle" tabindex="-1"></h1>
-      <p id="recordDetails"></p>
-      <div id="editFields">
-        <label id="dateLine" class="time">근무일<input type="date" id="workDate" required></label>
-        <label class="time">출근<input type="time" id="startAt" required></label>
-        <label class="time">퇴근<input type="time" id="endAt" required></label>
-        <details id="breakDetails">
-          <summary id="breakSummary"></summary>
-          <label class="time">휴게(분)<input type="number" min="0" max="1439" step="1" id="breakMinutes" required></label>
-        </details>
-        <div class="chips" role="group" aria-label="이유">
-          <button type="button" id="late">늦게 눌렀어요</button>
-          <button type="button" id="forgot">깜빡했어요</button>
-          <button type="button" id="custom">직접 쓰기</button>
-        </div>
-        <textarea id="reason" maxlength="1000" aria-label="직접 쓴 이유" placeholder="이유를 적어 주세요" hidden></textarea>
-        <button class="cta" type="submit" id="sendRecord">사장님께 보내기</button>
+      <div class="m">
+        <button id="prevMonth" aria-label="이전 달">‹</button>
+        <b id="monthTitle" aria-live="polite"></b>
+        <button id="nextMonth" aria-label="다음 달">›</button>
       </div>
-      <button class="sec" type="button" id="withdraw" hidden>신청 취소하기</button>
-      <button class="link" type="button" id="cancelEdit">취소</button>
-    </form>
+      <button class="todo" id="recordTodo" hidden></button>
+      <div class="g" aria-hidden="true"><span>일</span><span>월</span><span>화</span><span>수</span><span>목</span><span>금</span><span>토</span></div>
+      <div class="g" id="recordList" role="group" aria-label="날짜 선택"></div>
+      <div class="legend">
+        <span><i class="need">퇴근</i><i class="need">반려</i> 할 일</span>
+        <span><i class="dot wait"></i>사장님 확인 중</span>
+        <span><i class="dot ok"></i>확정</span>
+      </div>
+    </div>
   </section>
   <nav aria-label="하단 메뉴" id="tabs" hidden>
     <button id="homeTab" class="on">출퇴근</button>
@@ -176,6 +185,33 @@
 <dialog id="sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
   <button id="sheetClose">닫기</button>
   <h2 id="sheetTitle" tabindex="-1"></h2>
+  <section id="dayView" hidden>
+    <div id="dayDetails"></div>
+    <button class="sec" id="addRecord" hidden>근무 추가하기</button>
+    <p id="dayMessage" role="status"></p>
+    <form id="editRecord" hidden>
+      <h3 id="editTitle" tabindex="-1"></h3>
+      <p id="recordDetails"></p>
+      <div id="editFields">
+        <label id="dateLine" class="time" hidden>근무일<input type="date" id="workDate" disabled></label>
+        <label class="time">출근<input type="time" id="startAt" required></label>
+        <label class="time">퇴근<input type="time" id="endAt" required></label>
+        <details id="breakDetails">
+          <summary id="breakSummary"></summary>
+          <label class="time">휴게(분)<input type="number" min="0" max="1439" step="1" id="breakMinutes" required></label>
+        </details>
+        <div id="reasonChoices" class="chips" role="group" aria-label="이유">
+          <button type="button" id="late">늦게 눌렀어요</button>
+          <button type="button" id="forgot">깜빡했어요</button>
+          <button type="button" id="custom">직접 쓰기</button>
+        </div>
+        <textarea id="reason" maxlength="1000" aria-label="직접 쓴 이유" placeholder="이유를 적어 주세요" hidden></textarea>
+        <button class="cta" type="submit" id="sendRecord">사장님께 보내기</button>
+      </div>
+      <button class="sec" type="button" id="withdraw" hidden>신청 취소</button>
+      <button class="link" type="button" id="cancelEdit">뒤로</button>
+    </form>
+  </section>
   <section id="settingsView" hidden>
     <label class="set" id="businessView" hidden>매장 바꾸기<select id="businessSelect"></select></label>
     <label class="set" id="branchView" hidden>근무 지점<select id="branchSelect"></select></label>
@@ -228,7 +264,7 @@
 </dialog>
 
 <script src="modules/attendance-auto-checkin.js?v=20261223-r1"></script>
-<script src="modules/clock-records.js?v=20261231-r1"></script>
+<script src="modules/clock-records.js?v=20261231-r3"></script>
 <script src="modules/app-install-ping.js?v=20261105-r1" data-business-keys="obys_clock_business_id"></script>
 <script>
 (() => {
@@ -320,7 +356,7 @@
   const sheet = $("sheet");
   let returnFocus;
   function openSheet(view, title) {
-    for (const id of ["settingsView","earlyView","permissionView","consentView","missedView"]) show(id, id === view);
+    for (const id of ["settingsView","earlyView","permissionView","consentView","missedView","dayView"]) show(id, id === view);
     $("sheetTitle").textContent = title;
     if (!sheet.open) {
       returnFocus = document.activeElement;
@@ -363,7 +399,9 @@
     return `${hour < 12 ? "오전" : "오후"} ${hour % 12 || 12}:${time.slice(3)}`;
   }
   function duration(minutes) {
-    return `${Math.floor(minutes / 60)}시간 ${minutes % 60}분`;
+    if (minutes == null || !Number.isFinite(Number(minutes)) || minutes < 0) return "";
+    if (minutes < 60) return `${minutes}분`;
+    return `${Math.floor(minutes / 60)}시간` + (minutes % 60 ? ` ${minutes % 60}분` : "");
   }
   function schedule() {
     const {today_shift: shift, open_record: open} = state.clock;
@@ -385,7 +423,7 @@
     const shift = schedule();
     if (open) {
       const minutes = Math.max(0, Math.floor((current - timestamp(open.check_in_at)) / 60000));
-      $("todayElapsed").textContent = `${duration(minutes)}째`;
+      $("todayElapsed").textContent = `${Math.floor(minutes / 60)}시간 ${minutes % 60}분째`;
     }
     const progress = open && shift ? Math.max(0, Math.min(100, (current-shift.start)*100/(shift.end-shift.start))) : 100;
     $("ring").style.setProperty("--p", String(progress));
@@ -423,7 +461,7 @@
 
   // 서비스워커에는 HTML만 남을 수 있다. 기록 모듈을 받지 못해도 출퇴근과 재접속 안내는 동작한다.
   const records = window.ObysClockRecords ? window.ObysClockRecords.mount({
-    api, $, show, openSheet, closeSheet, now, kst,
+    api, $, show, openSheet, closeSheet, now, kst, duration,
     getClock: () => state.clock, getBusiness: () => state.businessId,
     reload: loadState, busy: () => clockSaving || state.loading,
     lock: saving => { clockSaving = saving; controls(); }
@@ -459,6 +497,7 @@
   function verdictBadge(record) {
     if (!record) return "";
     const status = record.status === "approved" ? "확정" : record.status === "rejected" ? "반려" : "사장님 확인 중";
+    if (record.geofence_result === "unknown") return status + " · 위치 확인 안 됨";
     return status + (record.geofence_result === "outside" ? " · 매장 밖에서 기록" : "");
   }
   function render() {
@@ -471,8 +510,8 @@
     const last = open || clock.today[0];
     const blocked = !open && clock.can_check_in === false;
     $("todayReason").textContent = blocked
-      ? clock.check_in_block_reason || clock.check_in_reason || last?.memo || "지금은 출근할 수 없어요. 사장님께 확인해 주세요."
-      : last?.memo || "";
+      ? clock.check_in_block_reason || clock.check_in_reason || "지금은 출근할 수 없어요. 사장님께 확인해 주세요."
+      : "";
     show("todayReason", Boolean($("todayReason").textContent));
     $("todayBadge").textContent = verdictBadge(open || done || last);
     show("todayBadge", Boolean($("todayBadge").textContent));
@@ -484,7 +523,7 @@
     show("doneLinks", Boolean(done));
     show("manualClockBtn", !done);
     $("clockBtn").textContent = open ? "퇴근하기" : "출근하기";
-    if (done) $("worked").textContent = duration(done.worked_minutes);
+    $("worked").textContent = done ? duration(done.worked_minutes) : "";
     show("todayVerdict", true);
     show("secondInfo", Boolean(open || done));
     $("firstLabel").textContent = open || done ? "출근" : "오늘 근무";
@@ -525,23 +564,24 @@
       $(id).setAttribute("aria-current", active ? "page" : "false");
     }
     window.scrollTo(0,0);
+    if (!history) records.reset();
     return history;
   }
-  function navigate(history, editId) {
+  function navigate(history, day) {
     if (clockSaving) return;
     window.history.replaceState(null, "", window.location.pathname + window.location.search + (history ? recordsHash : ""));
     closeSheet();
-    if (page()) loadState(editId);
+    if (page()) loadState(day);
   }
   $("homeTab").addEventListener("click", () => navigate(false));
   $("recordsTab").addEventListener("click", () => navigate(true));
-  $("fixToday").addEventListener("click", () => navigate(true, finished().id));
+  $("fixToday").addEventListener("click", () => navigate(true, kst(now()).slice(0,10)));
   window.addEventListener("hashchange", () => {
     closeSheet();
     if (page() && state.businessId && !clockSaving) loadState();
   });
 
-  async function loadState(editId) {
+  async function loadState(day) {
     clearError();
     $("notice").textContent = "";
     $("autoCheckinResult")?.remove();
@@ -579,7 +619,7 @@
       if (current()) {
         state.loading = false;
         controls();
-        if (window.location.hash === recordsHash) await records.refresh(editId);
+        if (window.location.hash === recordsHash) await records.refresh(day);
         else if (state.clock && !sheet.open) records.promptMissed();
       }
     }

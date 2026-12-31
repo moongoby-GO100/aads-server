@@ -28,6 +28,8 @@ def test_sheet_accessibility_and_disclosure():
     sheet = html.split("<dialog ", 1)[1].split("</dialog>", 1)[0]
     assert 'role="dialog" aria-modal="true" aria-labelledby="sheetTitle"' in sheet
     assert 'id="sheetClose"' in sheet and 'id="obysNotifications"' in sheet
+    assert 'id="dayView"' in sheet and 'id="editRecord"' in sheet
+    assert 'id="workDate" disabled' in sheet and "한 달 근태 보기" not in html
     assert 'sheet.showModal()' in html and 'sheet.addEventListener("cancel"' in html
     assert 'event.key !== "Tab"' in html and 'returnFocus?.focus()' in html
     assert "prefers-reduced-motion" in html
@@ -37,4 +39,5 @@ def test_sheet_accessibility_and_disclosure():
         assert text in details
     module = (OBYS / "modules/clock-records.js").read_text()
     assert "geolocation" not in module
+    assert ".memo" not in html + module
     assert "watchPosition" not in html + module and "indexedDB" not in html + module

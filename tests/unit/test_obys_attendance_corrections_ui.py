@@ -26,7 +26,7 @@ def test_inline_scripts_and_correction_mount(filename):
 
     html = (ROOT / "app/static/apps/obys" / filename).read_text()
     if filename == "clock.html":
-        assert "modules/clock-records.js?v=20261231-r1" in html
+        assert "modules/clock-records.js?v=20261231-r3" in html
         assert "ObysClockRecords.mount" in html and "attendance-corrections.js" not in html
     else:
         assert "modules/attendance-corrections.js?v=20261105-r1" in html

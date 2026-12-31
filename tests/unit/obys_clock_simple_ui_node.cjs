@@ -17,7 +17,8 @@ const missed = {...open,work_date:"2026-12-30",suggested_end_at:"16:05",suggeste
 const request = {id:"c/1",record_id:record.id,version:3,requested:JSON.stringify({...record,end_at:"17:15:00"}),
   status:"pending",reason:"늦게 눌렀어요",decision_reason:"<img src=x onerror=alert(1)>"};
 
-async function boot({clock={},items=[],history=false,storage=new Map(),error,detail,auto,denied,expired=false}={}) {
+async function boot({clock={},items=[],history=false,storage=new Map(),error,detail,auto,denied,expired=false,
+  monthly,schedules=[],monthClose={},read}={}) {
   const elements = new Map(), handlers = {}, calls = [];
   const document = {cookie:"",body:{},getElementById(id) {
     if (["autoCheckinError","autoCheckinResult"].includes(id)) return null;
@@ -36,9 +37,19 @@ async function boot({clock={},items=[],history=false,storage=new Map(),error,det
   }
   const state = {business:{id:"biz",name:"<매장>"},employee:{name:"<직원>"},today:[],branches:[],recent:[],
     consent:{agreed:true},server_time:"2026-12-31T13:00:00+09:00",...clock};
+  const cells = new Map();
+  el("obysNotifications").firstElementChild = {hidden:true};
+  el("recordList").querySelector = selector => {
+    const day = selector.split('"')[1];
+    if (!el("recordList").innerHTML.includes(selector.slice(1,-1))) return null;
+    if (!cells.has(day)) cells.set(day,{dataset:{day},focus(){document.activeElement=this;},closest(){return this;}});
+    return cells.get(day);
+  };
   const location = {pathname:path,search:"",hash:history?hash:"",replace(value){this.redirect=value;}};
   const window = {location,ObysAttendanceAutoCheckin:auto,addEventListener(n,f){handlers[n]=f;},scrollTo(){},
     history:{replaceState(a,b,url){location.hash=url.endsWith(hash)?hash:"";}}};
+  let scrolls = 0;
+  window.scrollTo = () => { scrolls++; };
   const localStorage = {getItem:k=>storage.get(k) || null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)};
   storage.set("aads_token","fake");
   const response = (payload,status=200)=>({ok:status===200,status,json:async()=>structuredClone(payload)});
@@ -48,7 +59,15 @@ async function boot({clock={},items=[],history=false,storage=new Map(),error,det
     if (expired) return response({},401);
     if (url.endsWith("/businesses")) return response({businesses:[state.business]});
     if (url.endsWith("/clock/state")) return response(state);
-    if (!body) { assert(url.endsWith("/corrections")); return response({items}); }
+    if (!body) {
+      const custom = await read?.(url);
+      if (custom) return response(custom);
+      if (url.includes("/records?")) return response({records:monthly ?? [...state.recent,...(state.missed_checkouts || [])]});
+      if (url.includes("/schedules?")) return response({schedules});
+      if (url.includes("/month-close?")) return monthClose ? response(monthClose) : response({},403);
+      assert(url.endsWith("/corrections"));
+      return response({items});
+    }
     if (error==="lost") throw new TypeError("Failed to fetch");
     if (error==="timeout") throw Object.assign(Error("signal is aborted"),{name:"AbortError"});
     if (error==="malformed") return response({});
@@ -73,12 +92,192 @@ async function boot({clock={},items=[],history=false,storage=new Map(),error,det
   vm.runInContext(script,context);
   await flush();
   const click=async id=>{assert(!el(id).disabled,id+" disabled");el(id).focus();el(id).onclick();await flush();};
-  const row=async (index=0)=>{el("recordList").onclick({target:{closest:()=>({dataset:{index}})}});await flush();};
+  const day=async (date=record.work_date)=>{
+    const target=el("recordList").querySelector(`[data-day="${date}"]`);
+    assert(target,date);
+    el("recordList").onclick({target});
+    await flush();
+  };
+  const row=async (index=0)=>{
+    if (!el("sheet").open) await day();
+    if (!el("editRecord").hidden) return;
+    assert(el("dayDetails").innerHTML.includes(`data-index="${index}"`));
+    el("dayDetails").onclick({target:{closest:()=>({dataset:{index}})}});
+    await flush();
+  };
   const send=async (id="editRecord")=>{el(id).onsubmit({preventDefault(){}});await flush();};
-  return {el,click,row,send,calls,state,storage,handlers,navigator,location,document,reads:()=>reads,posts:()=>calls.filter(c=>c.body)};
+  return {el,click,day,row,send,calls,state,storage,handlers,navigator,location,document,
+    scrolls:()=>scrolls,reads:()=>reads,posts:()=>calls.filter(c=>c.body)};
 }
 
 const cases={
+  async privacy() {
+    const memo="출근: 매장에서 23m (반경 50m 안) — 관리자 확인 필요";
+    const row={...record,memo,geofence_result:"unknown",status:"pending"};
+    for (const clock of [
+      {today:[{...row,check_out_at:null}]}, {open_record:{...open,memo,geofence_result:"unknown"}},
+      {today:[row]}, {today:[row],can_check_in:false,check_in_reason:"근무일이 아니에요"}
+    ]) {
+      const ui=await boot({clock,monthly:[{id:record.id,raw:row,display:{memo}}]});
+      assert.equal(ui.el("todayReason").hidden,clock.can_check_in!==false);
+      assert.equal(ui.el("todayReason").textContent,clock.check_in_reason || "");
+      assert.match(ui.el("todayBadge").textContent,/위치 확인 안 됨/);
+      if (clock.today?.[0].check_out_at) await ui.click("fixToday");
+      else { await ui.click("recordsTab"); await ui.day(); }
+      assert(ui.el("sheet").open);
+      assert.match(ui.el("sheetTitle").textContent,/12월 31일/);
+      for (const id of ["todayReason","todayBadge","recordList","dayDetails","recordDetails"]) {
+        assert(!ui.el(id).textContent.includes(memo) && !ui.el(id).innerHTML.includes(memo));
+      }
+    }
+    for (const [worked_minutes,label] of [[45,"45분"],[360,"6시간"],[367,"6시간 7분"]]) {
+      const ui=await boot({clock:{today:[{...record,worked_minutes}]}});
+      assert.equal(ui.el("worked").textContent,label);
+    }
+  },
+  async months() {
+    const ui=await boot({history:true,clock:{server_time:"2027-01-05T10:00:00+09:00"},
+      schedules:[{...shift,work_date:"2027-02-02"},{kind:"off",work_date:"2027-02-03"}]});
+    assert.equal(ui.el("monthTitle").textContent,"2027년 1월");
+    const grid=ui.el("recordList");
+    assert.equal(grid.innerHTML.match(/data-day=/g).length,31);
+    assert(grid.innerHTML.startsWith("<span></span>".repeat(5)));
+    assert.match(grid.innerHTML,/2027-01-05" class="today" aria-current="date"/);
+    await ui.day("2027-01-02");await ui.click("addRecord");
+    assert.equal(ui.el("workDate").value,"2027-01-02");
+    ui.el("startAt").value="09:00";ui.el("endAt").value="12:00";
+    await ui.send();
+    assert.equal(ui.posts()[0].body.work_date,"2027-01-02");
+    assert.equal(ui.el("monthTitle").textContent,"2027년 1월");
+    await ui.click("nextMonth");
+    assert(ui.el("nextMonth").disabled);
+    assert.equal(grid.innerHTML.match(/data-day=/g).length,28);
+    assert.match(grid.innerHTML,/2027-02-03" class="off"/);
+    assert(ui.calls.some(c=>c.url.endsWith("/records?from=2027-02-01&to=2027-02-28&limit=500")));
+    assert(ui.calls.some(c=>c.url.endsWith("/schedules?from=2027-02-01&to=2027-02-28")));
+    for (const [date,line] of [["2027-02-02","10:00 ~ 16:00"],["2027-02-03","쉬는 날"],["2027-02-04","등록된 근무가 없어요"]]) {
+      await ui.day(date);
+      assert(ui.el("dayDetails").innerHTML.includes(line));
+      assert(!ui.el("dayDetails").innerHTML.includes("<button") && ui.el("addRecord").hidden);
+      await ui.click("sheetClose");
+      assert.equal(ui.document.activeElement.dataset.day,date);
+    }
+    grid.onkeydown({key:"ArrowDown",target:ui.document.activeElement,preventDefault(){}});
+    assert.equal(ui.document.activeElement.dataset.day,"2027-02-11");
+    await ui.click("prevMonth");await ui.click("prevMonth");
+    assert.equal(ui.el("monthTitle").textContent,"2026년 12월");
+    const leap=await boot({history:true,clock:{server_time:"2028-02-01T12:00:00+09:00"}});
+    assert.match(leap.el("recordList").innerHTML,/2028-02-29/);
+  },
+  async stale() {
+    let resolve;
+    const delay=()=>new Promise(done=>{resolve=done;});
+    const ui=await boot({history:true,read:url=>{
+      if (url.includes("/records?from=2026-11") || url.includes("/biz/attendance/records?from=2027-01")) return delay();
+    }});
+    await ui.click("prevMonth");await ui.click("nextMonth");
+    resolve({records:[{...record,status:"rejected"}]});await flush();
+    assert.equal(ui.el("monthTitle").textContent,"2026년 12월");
+    assert(!ui.el("recordList").innerHTML.includes("반려"));
+    await ui.click("nextMonth");
+    ui.state.business={id:"other",name:"다른 매장"};
+    ui.el("businessSelect").onchange({target:{value:"other",selectedOptions:[{textContent:"다른 매장"}]}});
+    await flush();
+    resolve({records:[{...record,status:"rejected"}]});await flush();
+    assert.equal(ui.el("monthTitle").textContent,"2026년 12월");
+    assert(!ui.el("recordList").innerHTML.includes("반려"));
+    assert(ui.calls.some(c=>c.url.includes("/other/attendance/records?")));
+  },
+  async calendarDays() {
+    const on=(day,props={})=>({...record,id:day,work_date:"2026-12-"+day,...props});
+    const missing=on("30",{end_at:record.start_at,worked_minutes:0,check_out_at:null});
+    const monthly=[{id:"a",raw:on("31",{status:"pending",worked_minutes:367})},
+      {id:"b",raw:on("31",{worked_minutes:360})},missing,on("29",{worked_minutes:45}),
+      on("29",{id:"second",end_at:null}),{raw:on("28",{id:null})},{id:"old",raw:on("27"),legacy_source:true}];
+    const schedules=[{...shift,work_date:missing.work_date,break_minutes:15},
+      {...shift,work_date:"2026-12-26",judgment:{default_present:true}},
+      {...shift,work_date:"2026-12-25",judgment:{labels:["결근"]}},
+      {kind:"leave",work_date:"2026-12-24"}];
+    const ui=await boot({history:true,monthly,schedules,read:url=>{
+      if (url.includes("/records?") && !url.includes("offset=")) return {records:[monthly[0]],has_more:true,next_offset:1};
+      if (url.includes("/records?") && url.includes("offset=")) return {records:monthly.slice(1)};
+      if (url.includes("/schedules?") && !url.includes("offset=")) return {schedules:schedules.slice(0,2),has_more:true,next_offset:2};
+      if (url.includes("/schedules?") && url.includes("offset=")) return {schedules:schedules.slice(2)};
+    }});
+    const grid=ui.el("recordList").innerHTML;
+    assert.match(grid,/12월 30일 수요일, 퇴근 시간을 넣어야 해요/);
+    assert.match(grid,/12월 31일 목요일, 사장님 확인 중, 확정[^<]+<span class="dot wait"/);
+    assert.match(grid,/12월 26일 토요일, 근무표대로 출근[^<]+<span class="dot ok"/);
+    assert.equal(ui.el("recordTodo").textContent,"퇴근 시간을 넣을 날이 2일 있어요");
+    await ui.day();const details=ui.el("dayDetails").innerHTML;
+    assert.match(details,/확정된 근무예요. 6시간 근무했어요./);
+    assert.match(details,/6시간 7분 근무했어요. 사장님이 확인하고 있어요./);
+    assert.equal(details.match(/시간 고치기/g).length,2);
+    await ui.click("sheetClose");await ui.day("2026-12-29");
+    assert.match(ui.el("dayDetails").innerHTML,/45분 근무했어요/);
+    assert.match(ui.el("dayDetails").innerHTML,/퇴근 기록 없음/);
+    assert(!ui.el("dayDetails").innerHTML.includes("0시간"));
+    await ui.click("sheetClose");
+    for (const date of ["2026-12-27","2026-12-28","2026-12-25"]) {
+      await ui.day(date);
+      assert(!ui.el("dayDetails").innerHTML.includes("<button"));
+      assert.match(ui.el("dayDetails").innerHTML,date.endsWith("25") ? /결근/ : /사장님께 문의해 주세요/);
+      await ui.click("sheetClose");
+    }
+    await ui.day("2026-12-24");assert(!ui.el("addRecord").hidden);await ui.click("sheetClose");
+    await ui.click("recordTodo");
+    assert.equal(ui.el("workDate").value,"2026-12-30");
+    assert.equal(ui.el("endAt").value,"16:00");assert.equal(ui.el("breakMinutes").value,15);
+    assert(ui.el("startAt").disabled);
+    const scrolls=ui.scrolls();
+    await ui.send();assert(!ui.el("sheet").open);assert.equal(ui.scrolls(),scrolls);
+    assert(ui.posts()[0].url.endsWith("/records/30/corrections"));
+    assert.deepEqual(ui.posts()[0].body,{work_date:missing.work_date,start_at:"09:52",end_at:"16:00",break_minutes:15,reason:"퇴근 버튼을 누르지 못했어요"});
+    await ui.day("2026-12-26");assert.match(ui.el("dayDetails").innerHTML,/실제 시간이 달라요/);
+    await ui.row();assert.equal(ui.el("startAt").value,"10:00");assert.equal(ui.el("endAt").value,"16:00");
+    await ui.send();assert(ui.posts()[1].url.endsWith("/attendance/corrections"));
+    assert.equal(ui.posts()[1].body.work_date,"2026-12-26");
+  },
+  async calendarRequests() {
+    for (const [start_at,end_at,break_minutes,label] of [
+      ["10:00","11:00",15,"45분"],["09:00","16:00",60,"6시간"],["22:00","04:37",30,"6시간 7분"]
+    ]) {
+      const requested={work_date:record.work_date,start_at,end_at,break_minutes};
+      const item={...request,requested,original:record,reason:"<x> & 이유"};
+      const ui=await boot({history:true,monthly:[record],items:[item]});
+      await ui.day();
+      const details=ui.el("recordDetails").textContent;
+      assert(details.includes("신청한 근무시간 "+label+" · 사장님이 확인하고 있어요."));
+      assert.match(details,/원래 시간 · 09:52 ~ 16:03/);
+      assert.match(details,/<x> & 이유/);
+      assert(!ui.el("recordDetails").innerHTML.includes("<img") && !details.includes("확정된 근무"));
+      assert(!ui.el("withdraw").hidden);
+    }
+    const items=[];
+    const ui=await boot({history:true,monthly:[record],items});
+    await ui.row();items.push(request);await ui.send();
+    assert.match(ui.el("recordList").innerHTML,/12월 31일 목요일, 사장님 확인 중/);
+    assert(!ui.el("sheet").open);
+    assert.equal(ui.document.activeElement.dataset.day,record.work_date);
+    const rejected=await boot({history:true,monthly:[record],items:[{...request,status:"rejected"}]});
+    await rejected.day();assert.match(rejected.el("dayDetails").innerHTML,/다시 보내기/);
+    assert.match(rejected.el("recordList").innerHTML,/class="need">반려/);
+  },
+  async calendarLocks() {
+    for (const monthClose of [{status:"confirmed"},{payroll_locked_employees:[{status:"confirmed"}]},null]) {
+      const ui=await boot({history:true,monthly:[record],monthClose});
+      await ui.day();
+      if (!monthClose) {
+        assert.match(ui.el("dayDetails").innerHTML,/시간 고치기/);
+        continue;
+      }
+      assert.match(ui.el("dayDetails").innerHTML,/마감된 달이에요. 사장님께 문의해 주세요/);
+      assert(!ui.el("dayDetails").innerHTML.includes("<button"));
+      await ui.click("sheetClose");await ui.day("2026-12-22");
+      assert(ui.el("addRecord").hidden);
+      assert.equal(ui.posts().length,0);
+    }
+  },
   async consent() {
     const clock={consent:{agreed:false}};
     const ui=await boot({clock});
@@ -154,7 +353,7 @@ const cases={
     assert(!blank.el("sheet").open && !blank.el("clockBtn").disabled);
     const again=await boot({clock,storage:blank.storage});
     assert(!again.el("sheet").open);
-    await again.click("recordsTab");assert.match(again.el("recordList").innerHTML,/퇴근 시간 넣기/);
+    await again.click("recordsTab");assert.match(again.el("recordList").innerHTML,/퇴근 시간을 넣어야 해요/);
     const tomorrow=await boot({clock:{...clock,server_time:"2027-01-01T01:00:00+09:00"},storage:blank.storage});
     assert(tomorrow.el("sheet").open);
   },
@@ -163,10 +362,12 @@ const cases={
       {...record,geofence_result:"outside"}],missed_checkouts:[{...missed,id:"missing"}]}});
     assert(!ui.el("attendanceCorrections").hidden && ui.el("todayView").hidden && !ui.el("sheet").open);
     const list=ui.el("recordList").innerHTML;
-    assert(list.indexOf("31일") < list.indexOf("30일") && list.indexOf("30일") < list.indexOf("28일"));
-    assert(!list.includes("<x>"));assert.match(list,/&lt;x&gt;&amp;&#39;/);
+    assert(list.indexOf("31일") > list.indexOf("30일") && list.indexOf("30일") > list.indexOf("28일"));
+    await ui.day("2026-12-28");
+    const details=ui.el("dayDetails").innerHTML;
+    assert(!details.includes("<x>"));assert.match(details,/&lt;x&gt;&amp;&#39;/);
     const edit=await boot({history:true,clock:{recent:[{...record,geofence_result:"outside"}]}});
-    assert.match(edit.el("recordList").innerHTML,/매장 밖에서 기록/);
+    await edit.day();assert.match(edit.el("dayDetails").innerHTML,/매장 밖에서 기록/);
     await edit.row();assert(edit.el("dateLine").hidden && edit.el("workDate").disabled);
     edit.el("endAt").value="16:30";await edit.click("forgot");
     const first=edit.send();
@@ -174,13 +375,15 @@ const cases={
     await edit.send();await first;assert.equal(edit.posts().length,1);
     assert.deepEqual(edit.posts()[0].body,{work_date:record.work_date,start_at:"09:52",end_at:"16:30",break_minutes:30,reason:"깜빡했어요"});
     assert.match(edit.el("recordMessage").textContent,/사장님이 확인하면 반영돼요/);
-    await edit.click("addRecord");assert(!edit.el("dateLine").hidden && !edit.el("workDate").disabled);
-    edit.el("workDate").value="2026-12-25";edit.el("startAt").value="10:00";edit.el("endAt").value="18:00";
+    await edit.day("2026-12-25");await edit.click("addRecord");
+    assert(edit.el("dateLine").hidden && edit.el("workDate").disabled);
+    assert.equal(edit.el("workDate").value,"2026-12-25");
+    edit.el("startAt").value="10:00";edit.el("endAt").value="18:00";
     await edit.click("custom");edit.el("reason").value="  기록 누락 ";await edit.send();
     assert(edit.posts()[1].url.endsWith("/attendance/corrections"));
     assert.deepEqual(edit.posts()[1].body,{work_date:"2026-12-25",start_at:"10:00",end_at:"18:00",break_minutes:0,reason:"기록 누락"});
     const active=await boot({history:true,clock:{recent:[open],open_record:open}});
-    await active.row();assert(active.el("editFields").hidden);assert.match(active.el("recordDetails").textContent,/퇴근한 뒤에/);
+    await active.day();assert(active.el("editRecord").hidden);assert.match(active.el("dayDetails").innerHTML,/퇴근한 뒤에/);
   },
   async requests() {
     const fresh=await boot({history:true,items:[{...request,kind:"new_entry",record_id:null,status:"rejected"}]});
@@ -223,7 +426,7 @@ const cases={
     const blocked=await boot({clock:{can_check_in:false,check_in_block_reason:reason}});
     assert.equal(blocked.el("todayReason").textContent,reason);
     const done=await boot({clock:{can_check_in:false,today:[{...record,memo:reason}]}});
-    assert.equal(done.el("todayReason").textContent,reason);
+    assert.equal(done.el("todayReason").textContent,"지금은 출근할 수 없어요. 사장님께 확인해 주세요.");
     assert.equal(done.el("todayBadge").textContent,"확정");
     const pending=await boot({clock:{open_record:{...open,status:"pending",geofence_result:"outside"}}});
     assert.equal(pending.el("todayBadge").textContent,"사장님 확인 중 · 매장 밖에서 기록");
