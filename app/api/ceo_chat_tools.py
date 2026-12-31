@@ -1644,6 +1644,9 @@ TOOL_DEFINITIONS: List[Dict] = [
             "예약 작업 등록 (cron/interval/once). 결과는 텔레그램으로 알림.\n"
             "action_type: remote_command(명령실행), health_check(헬스체크), "
             "db_query(DB조회), url_check(URL 확인).\n"
+            "cron의 hour·minute·day_of_week는 모두 KST(Asia/Seoul) 기준. "
+            "범위·목록 예: hour='9-15', day_of_week='mon-fri'. "
+            "등록 결과의 다음 실행 3회(next_runs)를 KST 요일로 확인.\n"
             "예(매일 9:30 KST): schedule_task(name='daily_check', schedule_type='cron', "
             "action_type='health_check', action_config={}, schedule_config={'hour':9,'minute':30})"
         ),
@@ -1676,6 +1679,9 @@ TOOL_DEFINITIONS: List[Dict] = [
                     "type": "object",
                     "description": (
                         "스케줄 설정. cron: {hour, minute, day_of_week(선택)}. "
+                        "hour·minute·day_of_week는 모두 KST(Asia/Seoul) 기준. "
+                        "범위·목록 예: hour='9-15', day_of_week='mon-fri'. "
+                        "등록 결과의 다음 실행 3회(next_runs)를 KST 요일로 확인. "
                         "interval: {minutes} 또는 {hours}. "
                         "once: {delay_minutes} (N분 후 1회)"
                     ),

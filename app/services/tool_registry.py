@@ -1154,7 +1154,7 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
     # ── AADS-190: 스케줄러 도구 ────────────────────────────────────────────
     "schedule_task": {
         "name": "schedule_task",
-        "description": "예약 작업을 등록합니다. 매일/매주/주기적 서버 점검, DB 조회, URL 체크 등을 예약. 결과는 텔레그램과 연결된 채팅 세션으로 보고하고, 필요 시 해당 세션의 AI 후속 반응을 트리거합니다.",
+        "description": "예약 작업을 등록합니다. 매일/매주/주기적 서버 점검, DB 조회, URL 체크 등을 예약. cron의 hour·minute·day_of_week는 모두 KST(Asia/Seoul) 기준이며, 범위·목록 예는 hour='9-15', day_of_week='mon-fri'입니다. 등록 결과의 다음 실행 3회(next_runs)를 KST 요일로 확인하세요. 결과는 텔레그램과 연결된 채팅 세션으로 보고하고, 필요 시 해당 세션의 AI 후속 반응을 트리거합니다.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -1175,7 +1175,7 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
                 },
                 "schedule_config": {
                     "type": "object",
-                    "description": "스케줄 설정. cron: {hour, minute, day_of_week}, interval: {minutes 또는 hours}, once: {delay_minutes}",
+                    "description": "스케줄 설정. cron: {hour, minute, day_of_week}. hour·minute·day_of_week는 모두 KST(Asia/Seoul) 기준. 범위·목록 예: hour='9-15', day_of_week='mon-fri'. 등록 결과의 다음 실행 3회(next_runs)를 KST 요일로 확인. interval: {minutes 또는 hours}, once: {delay_minutes}",
                 },
                 "report_to_session": {
                     "type": "boolean",
