@@ -13695,18 +13695,15 @@ async def _defer_automatic_input_for_protected_turn(
     ohvis_task_id: Optional[str] = None,
     already_queued: bool = False,
 ) -> bool:
-    """Before any stream-state/message mutation, preserve unfinished human work.
-
-    Read the durable execution, rather than this slot's task/lease cache. An
-    expired lease does not mean that the attached CEO instruction is DONE.
-    """
+    """Protect unfinished human work and leased automatic turns before stream mutation."""
     if not _is_automatic_turn_input(content, intent_override):
         return False
     try:
         async with get_pool().acquire() as conn:
             turn = await conn.fetchrow(
                 """
-                SELECT te.id, um.role, um.intent, um.content
+                SELECT te.id, um.role, um.intent, um.content,
+                       (te.lease_expires_at > NOW()) AS lease_live
                 FROM chat_turn_executions te
                 LEFT JOIN chat_messages um ON um.id = te.user_message_id
                 WHERE te.session_id = $1
@@ -13719,8 +13716,8 @@ async def _defer_automatic_input_for_protected_turn(
             )
             # Persisted system_trigger is authoritative. Prefix fallback only
             # applies to old rows without an intent, never to an explicit intent.
-            protected = bool(turn and turn["role"] == "user" and not _is_automatic_turn_input(
-                turn["content"], turn["intent"],
+            protected = bool(turn and turn["role"] == "user" and (
+                turn.get("lease_live") or not _is_automatic_turn_input(turn["content"], turn["intent"])
             ))
             if not protected and not _instruction_followup_ids(content):
                 protected = bool(await conn.fetchval(

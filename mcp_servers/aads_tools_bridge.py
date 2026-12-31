@@ -50,11 +50,11 @@ _tool_definitions = None
 _db_initialized = False
 
 
-async def _ensure_db():
+async def _ensure_db() -> bool:
     """DB pool 초기화 (최초 1회)."""
     global _db_initialized
     if _db_initialized:
-        return
+        return True
     try:
         from app.core.db_pool import init_pool
         dsn = os.getenv("DATABASE_URL", "")
@@ -63,9 +63,12 @@ async def _ensure_db():
             await init_pool()
             _db_initialized = True
             logger.info("DB pool initialized")
-    except Exception as e:
-        logger.warning(f"DB pool init failed (non-fatal): {e}")
+    except Exception as exc:
         # A failed initialization must be retried by the next DB call.
+        logger.warning("DB pool init failed execution=%s error=%s",
+                       _RELAY_EXECUTION_ID[:8], type(exc).__name__)
+        return False
+    return True
 
 
 async def _heartbeat(interval: float = 30.0):
@@ -219,12 +222,42 @@ async def _session_in_plan_mode(session_id: str) -> bool:
         return True
 
 
+async def _execution_superseded() -> bool:
+    """호출마다 이 브리지를 시작한 실행의 상태를 다시 읽는다."""
+    try:
+        from app.core.db_pool import get_pool
+
+        async with get_pool().acquire() as conn:
+            turn = await conn.fetchrow(
+                """SELECT status, interrupt_category
+                   FROM chat_turn_executions WHERE id = $1::uuid""",
+                _RELAY_EXECUTION_ID,
+            )
+        return bool(
+            turn and turn["status"] == "interrupted"
+            and turn["interrupt_category"] in {"superseded", "user_action"}
+        )
+    except Exception as exc:
+        logger.warning(
+            "execution_status_lookup_failed execution=%s error=%s",
+            _RELAY_EXECUTION_ID[:8], type(exc).__name__,
+        )
+        return False
+
+
 async def _call_tool(name: str, params: dict) -> str:
+    # 소스 조회는 DB 없이도 가능해야 한다.
+    if name != "plan_read_source":
+        db_ready = await _ensure_db()
+        if _RELAY_EXECUTION_ID and db_ready and await _execution_superseded():
+            return json.dumps({
+                "error": "execution_superseded",
+                "blocked": True,
+                "message": "이 실행은 새 지시로 중단됐습니다. 도구를 더 호출하지 말고 끝내십시오.",
+            }, ensure_ascii=False)
+
     from mcp_servers import plan_mode_guard
 
-    # Source inspection must work even when container DNS is unavailable.
-    if name != "plan_read_source":
-        await _ensure_db()
     _, session_id = _bind_aads_chat_session(name, params)
     plan_token = plan_mode_guard.set_response_mode(
         plan_mode_guard.RESPONSE_MODE_PLAN if await _session_in_plan_mode(session_id) else ""
@@ -299,8 +332,6 @@ async def _call_tool_unguarded(name: str, params: dict) -> str:
     TOOL_NAME_MAP으로 MCP 이름 → ToolExecutor dispatch 이름 변환 후 실행.
     ToolExecutor가 unknown_tool 반환 시 execute_tool 폴백.
     """
-    await _ensure_db()
-
     # MCP 이름 → ToolExecutor dispatch 이름 변환
     dispatch_name = TOOL_NAME_MAP.get(name, name)
     bound_params, session_id = _bind_aads_chat_session(name, params)

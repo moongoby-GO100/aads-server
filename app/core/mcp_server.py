@@ -7,9 +7,10 @@ AADS-186C: FastAPI-MCP 통합
 from __future__ import annotations
 
 import os
+from typing import TYPE_CHECKING
 
 import structlog
-from typing import TYPE_CHECKING
+from fastapi.routing import APIRoute
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -63,12 +64,30 @@ def setup_mcp(app: "FastAPI") -> None:
     try:
         from fastapi_mcp import FastApiMCP  # type: ignore[import]
 
+        routes = [
+            route for route in app.routes
+            if isinstance(route, APIRoute) and route.include_in_schema
+        ]
+        present = {route.operation_id or route.unique_id for route in routes}
+        blocked = {
+            route.operation_id or route.unique_id
+            for route in routes
+            if route.path.startswith(tuple(_EXCLUDED_PATH_PREFIXES))
+        }
+        missing = sorted(set(_EXPOSED_OPERATIONS) - present)
+        if missing:
+            logger.warning("mcp_exposed_operations_missing", operations=missing)
+        blocked_exposed = sorted(set(_EXPOSED_OPERATIONS) & blocked)
+        if blocked_exposed:
+            logger.warning("mcp_exposed_operations_blocked", operations=blocked_exposed)
+
         mcp = FastApiMCP(
             app,
             name="aads-mcp-server",
             description="AADS AI Development System MCP Server — 자율 AI 개발 시스템",
             describe_all_responses=True,
             describe_full_response_schema=True,
+            include_operations=[op for op in _EXPOSED_OPERATIONS if op not in blocked],
         )
         mcp.mount()
 

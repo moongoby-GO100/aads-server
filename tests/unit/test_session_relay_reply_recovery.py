@@ -88,6 +88,8 @@ class Store:
         return self.query(sql, args).fetchone()
 
     async def fetchval(self, sql, *args):
+        if "pg_attribute" in sql:
+            return False
         row = self.query(sql, args).fetchone()
         if "pg_try_advisory_lock" in sql:
             return bool(row[0])
