@@ -6856,7 +6856,8 @@ pre_review_build_verify() {
         SELF_VERIFY_PREFIX="${SELF_VERIFY_PREFIX:-}[Runner build-verify] runner_build_verify.py 없음 — 지시서의 RUNNER_BUILD_VERIFY 를 실행하지 못함(러너 동기화 누락)"$'\n'
         return 0
     fi
-    local secs lock_wait kind expect rel envs argv_json cmd rc verdict out feedback summary="" line frontend
+    local secs lock_wait kind expect rel envs argv_json cmd rc verdict out feedback summary="" line frontend base
+    base=$(resolve_job_base_sha "$dir")
     secs="${PIPELINE_BUILD_VERIFY_TIMEOUT_SEC:-2400}"
     [[ "$secs" =~ ^[1-9][0-9]{0,5}$ ]] || secs=2400
     while IFS=$'\t' read -r kind expect rel envs argv_json; do
@@ -6881,7 +6882,7 @@ pre_review_build_verify() {
         fi
         out=$(mktemp)
         rc=0
-        python3 "$helper" execute "$dir" "$rel" "$envs" "$argv_json" "$secs" "$lock_wait" >"$out" 2>&1 || rc=$?
+        python3 "$helper" execute "$dir" "$rel" "$envs" "$argv_json" "$secs" "$lock_wait" "$base" >"$out" 2>&1 || rc=$?
         if [[ "$frontend" == false && "$rc" == 125 ]] && grep -q '^build_verify_lane_unavailable ' "$out"; then
             record_runner_event "$jid" "build_verify_unavailable" || true
             summary+="[Runner build-verify] $cmd skipped: directory/lock unavailable; AI 검수 진행"$'\n'

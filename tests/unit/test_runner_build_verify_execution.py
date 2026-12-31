@@ -429,3 +429,147 @@ def test_self_node_pruning_preserves_in_use_cache(tmp_path, monkeypatch):
     assert rc == 0
     assert (cache / active_key / 'node_modules').is_dir()
     assert (cache / (hashlib.sha256(b'{}').hexdigest() + '-20') / 'node_modules').is_dir()
+
+
+def cache_project(tmp_path, monkeypatch):
+    from collections import namedtuple
+    project = tmp_path / 'project'
+    project.mkdir()
+    package = '{"dependencies":{"example":"1"}}'
+    (project / 'package.json').write_text(package)
+    (project / 'package-lock.json').write_text('{"lockfileVersion":3}')
+    subprocess.run(['git', 'init', '-q', str(project)], check=True)
+    entries = []
+    for name in ('package.json', 'package-lock.json'):
+        oid = subprocess.check_output(['git', '-C', str(project), 'hash-object', '-w', name], text=True).strip()
+        entries.append(f'100644 blob {oid}\t{name}\n')
+    tree = subprocess.check_output(['git', '-C', str(project), 'mktree'], input=''.join(entries), text=True).strip()
+    env = {**os.environ, 'GIT_AUTHOR_NAME': 'Test', 'GIT_AUTHOR_EMAIL': 'test@example.invalid',
+           'GIT_COMMITTER_NAME': 'Test', 'GIT_COMMITTER_EMAIL': 'test@example.invalid'}
+    base = subprocess.check_output(['git', '-C', str(project), 'commit-tree', tree], input='test\n', text=True, env=env).strip()
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    node = bin_dir / 'node'
+    node.write_text('#!/bin/sh\necho v20.1.0\n')
+    node.chmod(0o755)
+    npm = bin_dir / 'npm'
+    npm.write_text('#!' + sys.executable + '\nimport fcntl, os, sys\n'
+                   'if sys.argv[1] == "ci":\n'
+                   '    os.makedirs(os.environ["RUNNER_HEAVY_DIR"], exist_ok=True)\n'
+                   '    with open(os.path.join(os.environ["RUNNER_HEAVY_DIR"], "slot-0"), "a") as f:\n'
+                   '        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)\n'
+                   '    open(os.environ["TEST_INSTALLS"], "a").write("ci\\n")\n'
+                   '    if os.environ.get("TEST_FAIL_INSTALL"): sys.exit(1)\n'
+                   '    os.mkdir("node_modules")\n'
+                   'else:\n'
+                   '    assert os.path.isdir("node_modules")\n'
+                   '    open(os.environ["TEST_BUILDS"], "a").write("build\\n")\n')
+    npm.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{bin_dir}:{os.environ["PATH"]}')
+    monkeypatch.setenv('PIPELINE_SELF_VERIFY_NODE_MODULES_CACHE', str(tmp_path / 'cache'))
+    monkeypatch.setenv('RUNNER_HEAVY_DIR', str(tmp_path / 'lane'))
+    monkeypatch.setenv('TEST_INSTALLS', str(tmp_path / 'installs'))
+    monkeypatch.setenv('TEST_BUILDS', str(tmp_path / 'builds'))
+    monkeypatch.delenv('PIPELINE_BUILD_VERIFY_NODE_MODULES_SRC', raising=False)
+    usage = namedtuple('usage', 'total used free')
+    monkeypatch.setattr(rbv.shutil, 'disk_usage', lambda _: usage(30 * 1024**3, 0, 30 * 1024**3))
+    return project, base
+
+
+def test_execute_cache_reuse_and_slot_free(tmp_path, monkeypatch):
+    project, base = cache_project(tmp_path, monkeypatch)
+    for _ in range(2):
+        assert rbv.execute(str(project), '.', '', ['npm', 'run', 'build'], 5, 2, base) == 0
+        assert not os.path.lexists(project / 'node_modules')
+    assert (tmp_path / 'installs').read_text().splitlines() == ['ci']
+    assert (tmp_path / 'builds').read_text().splitlines() == ['build', 'build']
+    assert len([p for p in (tmp_path / 'cache').iterdir() if not p.name.startswith('.')]) == 1
+
+
+@pytest.mark.parametrize('failure', ['lock', 'dependencies', 'install'])
+def test_execute_cache_fail_closed(tmp_path, monkeypatch, capsys, failure):
+    project, base = cache_project(tmp_path, monkeypatch)
+    if failure == 'lock':
+        (project / 'package-lock.json').write_text('{}')
+    elif failure == 'dependencies':
+        (project / 'package.json').write_text('{"dependencies":{"example":"2"}}')
+    else:
+        monkeypatch.setenv('TEST_FAIL_INSTALL', '1')
+    assert rbv.execute(str(project), '.', '', ['npm', 'run', 'build'], 5, 2, base) == 126
+    assert 'build_verify_env_missing reason=cache_unavailable' in capsys.readouterr().out
+    assert not (tmp_path / 'builds').exists()
+    assert not os.path.lexists(project / 'node_modules')
+    assert not list((tmp_path / 'cache').glob('.tmp-*'))
+
+
+@pytest.mark.parametrize('valid', [True, False])
+def test_execute_explicit_source_never_uses_cache(tmp_path, monkeypatch, capsys, valid):
+    project, base = cache_project(tmp_path, monkeypatch)
+    source = tmp_path / 'source'
+    if valid:
+        (source / '.bin').mkdir(parents=True)
+        (source / '.bin' / 'next').write_text('next')
+    monkeypatch.setenv('PIPELINE_BUILD_VERIFY_NODE_MODULES_SRC', str(source))
+    assert rbv.execute(str(project), '.', '', ['npm', 'run', 'build'], 5, 2, base) == (0 if valid else 126)
+    if not valid:
+        assert 'reason=no_dir' in capsys.readouterr().out
+    assert not (tmp_path / 'cache').exists()
+    assert not os.path.lexists(project / 'node_modules')
+
+
+def test_execute_missing_base_keeps_no_env(tmp_path, monkeypatch, capsys):
+    project, _ = cache_project(tmp_path, monkeypatch)
+    assert rbv.execute(str(project), '.', '', ['npm', 'run', 'build'], 5, 2) == 126
+    assert 'reason=no_env' in capsys.readouterr().out
+    assert not (tmp_path / 'cache').exists()
+
+
+def test_pre_review_passes_resolved_base(tmp_path):
+    src = (ROOT / 'scripts/pipeline-runner.sh').read_text()
+    function = re.search(r'^pre_review_build_verify\(\) \{\n.*?^\}', src, re.M | re.S)[0]
+    fake_helper = tmp_path / 'helper.py'
+    fake_helper.write_text('import json,sys\n'
+                           'if sys.argv[1] == "extract": print("command\\t0\\t.\\t-\\t" + json.dumps(["npm", "run", "build"]))\n'
+                           'elif sys.argv[1] == "execute": print("base=" + sys.argv[8])\n'
+                           'elif sys.argv[1] == "classify": print("pass")\n')
+    script = function + '''
+resolve_job_base_sha() { printf '%s' expected-base; }
+record_runner_event() { :; }
+pre_review_build_verify j s "$WT" 'RUNNER_BUILD_VERIFY: npm run build'
+printf '%s' "$SELF_VERIFY_PREFIX"
+'''
+    result = subprocess.run(['bash', '-c', script], capture_output=True, text=True,
+                            env={**os.environ, 'WT': str(tmp_path), 'RUNNER_BUILD_VERIFY_PY': str(fake_helper)})
+    assert result.returncode == 0, result.stderr
+    assert 'base=expected-base' in result.stdout
+
+
+def test_execute_signal_during_install_cleans_process_and_temp(tmp_path, monkeypatch):
+    import multiprocessing
+    project, base = cache_project(tmp_path, monkeypatch)
+    pidfile = tmp_path / 'install-pids'
+    npm = tmp_path / 'bin/npm'
+    npm.write_text('#!' + sys.executable + '\nimport os, subprocess, time\n'
+                   'child = subprocess.Popen(["sleep", "60"])\n'
+                   f'open({str(pidfile)!r}, "w").write(str(os.getpid()) + " " + str(child.pid))\n'
+                   'time.sleep(60)\n')
+    def worker():
+        os._exit(rbv.execute(str(project), '.', '', ['npm', 'run', 'build'], 60, 2, base))
+    process = multiprocessing.get_context('fork').Process(target=worker)
+    process.start()
+    deadline = time.monotonic() + 5
+    while not pidfile.exists() and time.monotonic() < deadline:
+        time.sleep(.02)
+    assert pidfile.exists()
+    process.terminate()
+    process.join(5)
+    assert process.exitcode == 128 + signal.SIGTERM
+    for pid in pidfile.read_text().split():
+        stat = Path(f'/proc/{pid}/stat')
+        deadline = time.monotonic() + 2
+        while stat.exists() and stat.read_text().split()[2] != 'Z' and time.monotonic() < deadline:
+            time.sleep(.02)
+        assert not stat.exists() or stat.read_text().split()[2] == 'Z'
+    assert not list((tmp_path / 'cache').glob('.tmp-*'))
+    assert not os.path.lexists(project / 'node_modules')
+    assert not (tmp_path / 'builds').exists()

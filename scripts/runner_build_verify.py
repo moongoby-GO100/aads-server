@@ -129,10 +129,87 @@ def unlink_owned_link(linked, source):
         os.unlink(linked)
 
 
+class NodeModulesCache:
+    """Own a cache lease and the link created for one invocation."""
+    def __init__(self):
+        self.linked = self.source = self.lease = None
+
+    def prepare(self, cwd, worktree, base, run):
+        modules = os.path.join(cwd, "node_modules")
+        rel = os.path.relpath(cwd, worktree)
+        if rel == ".." or rel.startswith("../") or not base:
+            raise ValueError("기준 커밋 없음")
+        def original(name):
+            path = name if rel == "." else rel + "/" + name
+            return subprocess.check_output(["git", "-C", worktree, "show", base + ":" + path], stderr=subprocess.DEVNULL)
+        with open(os.path.join(cwd, "package-lock.json"), "rb") as f:
+            lock_data = f.read()
+        if lock_data != original("package-lock.json"):
+            raise ValueError("package-lock.json 변경됨")
+        with open(os.path.join(cwd, "package.json"), "rb") as f:
+            current = json.load(f)
+        previous = json.loads(original("package.json"))
+        fields = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "bundledDependencies", "bundleDependencies")
+        if any(current.get(k) != previous.get(k) for k in fields):
+            raise ValueError("package.json 의존성 변경됨")
+        version = subprocess.check_output(["node", "--version"], text=True, timeout=10).strip()
+        match = re.fullmatch(r"v?(\d+)\.\d+\.\d+(?:[-+].*)?", version)
+        if not match:
+            raise ValueError("Node 버전 확인 실패")
+        key = hashlib.sha256(lock_data).hexdigest() + "-" + match.group(1)
+        cache = os.environ.get("PIPELINE_SELF_VERIFY_NODE_MODULES_CACHE", "/root/.cache/aads-runner-node-modules")
+        os.makedirs(cache, exist_ok=True)
+        with open(os.path.join(cache, ".lock"), "a") as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            entry = os.path.join(cache, key)
+            self.lease = open(os.path.join(cache, "." + key + ".lock"), "a")
+            if not os.path.isdir(os.path.join(entry, "node_modules")):
+                fcntl.flock(self.lease, fcntl.LOCK_EX)
+                if shutil.disk_usage(cache).free < 20 * 1024**3:
+                    raise ValueError("디스크 여유 20GB 미만")
+                temp = tempfile.mkdtemp(prefix=".tmp-", dir=cache)
+                try:
+                    for name in ("package.json", "package-lock.json"):
+                        shutil.copyfile(os.path.join(cwd, name), os.path.join(temp, name))
+                    try:
+                        code = run(["npm", "ci", "--prefer-offline", "--no-audit", "--no-fund", "--ignore-scripts"], 300, cwd=temp, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    except subprocess.TimeoutExpired:
+                        raise ValueError("npm ci 시간 초과")
+                    if code or not os.path.isdir(os.path.join(temp, "node_modules")):
+                        raise ValueError("npm ci 실패")
+                    if os.path.exists(entry):
+                        shutil.rmtree(entry)
+                    os.rename(temp, entry)
+                finally:
+                    if os.path.exists(temp):
+                        shutil.rmtree(temp)
+            os.utime(entry, None)
+            fcntl.flock(self.lease, fcntl.LOCK_SH)
+            self.source = os.path.join(entry, "node_modules")
+            self.linked = modules
+            os.symlink(self.source, modules)
+            entries = sorted((os.path.join(cache, n) for n in os.listdir(cache)
+                              if re.fullmatch(r"[0-9a-f]{64}-[0-9]+", n) and os.path.isdir(os.path.join(cache, n))),
+                             key=os.path.getmtime, reverse=True)
+            for old in entries[2:]:
+                with open(os.path.join(cache, "." + os.path.basename(old) + ".lock"), "a") as other:
+                    try:
+                        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue
+                    shutil.rmtree(old)
+
+    def close(self):
+        try:
+            unlink_owned_link(self.linked, self.source)
+        finally:
+            if self.lease:
+                self.lease.close()
+
+
 def self_node(cwd, worktree, base, reason_file, lock_wait, acquired, dir_ready, secs, args, is_tsc, has_project):
     """Prepare a shared cache outside the heavy lane and retain a shared lease while used."""
-    linked = source = None
-    lease = None
+    cache = NodeModulesCache()
     proc = None
     handlers = {}
     def interrupted(signum, frame):
@@ -157,68 +234,7 @@ def self_node(cwd, worktree, base, reason_file, lock_wait, acquired, dir_ready, 
         if (not os.path.lexists(modules) and
                 all(os.path.isfile(os.path.join(cwd, f)) for f in ("package.json", "package-lock.json"))):
             try:
-                rel = os.path.relpath(cwd, worktree)
-                if rel == ".." or rel.startswith("../") or not base:
-                    raise ValueError("기준 커밋 없음")
-                def original(name):
-                    path = name if rel == "." else rel + "/" + name
-                    return subprocess.check_output(["git", "-C", worktree, "show", base + ":" + path], stderr=subprocess.DEVNULL)
-                with open(os.path.join(cwd, "package-lock.json"), "rb") as f:
-                    lock_data = f.read()
-                if lock_data != original("package-lock.json"):
-                    raise ValueError("package-lock.json 변경됨")
-                with open(os.path.join(cwd, "package.json"), "rb") as f:
-                    current = json.load(f)
-                previous = json.loads(original("package.json"))
-                fields = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "bundledDependencies", "bundleDependencies")
-                if any(current.get(k) != previous.get(k) for k in fields):
-                    raise ValueError("package.json 의존성 변경됨")
-                version = subprocess.check_output(["node", "--version"], text=True, timeout=10).strip()
-                match = re.fullmatch(r"v?(\d+)\.\d+\.\d+(?:[-+].*)?", version)
-                if not match:
-                    raise ValueError("Node 버전 확인 실패")
-                key = hashlib.sha256(lock_data).hexdigest() + "-" + match.group(1)
-                cache = os.environ.get("PIPELINE_SELF_VERIFY_NODE_MODULES_CACHE", "/root/.cache/aads-runner-node-modules")
-                os.makedirs(cache, exist_ok=True)
-                with open(os.path.join(cache, ".lock"), "a") as guard:
-                    fcntl.flock(guard, fcntl.LOCK_EX)
-                    entry = os.path.join(cache, key)
-                    lease = open(os.path.join(cache, "." + key + ".lock"), "a")
-                    if not os.path.isdir(os.path.join(entry, "node_modules")):
-                        fcntl.flock(lease, fcntl.LOCK_EX)
-                        if shutil.disk_usage(cache).free < 20 * 1024**3:
-                            raise ValueError("디스크 여유 20GB 미만")
-                        temp = tempfile.mkdtemp(prefix=".tmp-", dir=cache)
-                        try:
-                            for name in ("package.json", "package-lock.json"):
-                                shutil.copyfile(os.path.join(cwd, name), os.path.join(temp, name))
-                            try:
-                                code = run(["npm", "ci", "--prefer-offline", "--no-audit", "--no-fund", "--ignore-scripts"], 300, cwd=temp, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                            except subprocess.TimeoutExpired:
-                                raise ValueError("npm ci 시간 초과")
-                            if code or not os.path.isdir(os.path.join(temp, "node_modules")):
-                                raise ValueError("npm ci 실패")
-                            if os.path.exists(entry):
-                                shutil.rmtree(entry)
-                            os.rename(temp, entry)
-                        finally:
-                            if os.path.exists(temp):
-                                shutil.rmtree(temp)
-                    os.utime(entry, None)
-                    fcntl.flock(lease, fcntl.LOCK_SH)
-                    source = os.path.join(entry, "node_modules")
-                    linked = modules
-                    os.symlink(source, modules)
-                    entries = sorted((os.path.join(cache, n) for n in os.listdir(cache)
-                                      if re.fullmatch(r"[0-9a-f]{64}-[0-9]+", n) and os.path.isdir(os.path.join(cache, n))),
-                                     key=os.path.getmtime, reverse=True)
-                    for old in entries[2:]:
-                        with open(os.path.join(cache, "." + os.path.basename(old) + ".lock"), "a") as other:
-                            try:
-                                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                            except BlockingIOError:
-                                continue
-                            shutil.rmtree(old)
+                cache.prepare(cwd, worktree, base, run)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 with open(reason_file, "w") as f:
                     f.write(str(exc) or type(exc).__name__)
@@ -255,15 +271,13 @@ def self_node(cwd, worktree, base, reason_file, lock_wait, acquired, dir_ready, 
         for sig in handlers:
             signal.signal(sig, signal.SIG_IGN)
         try:
-            unlink_owned_link(linked, source)
-            if lease:
-                lease.close()
+            cache.close()
         finally:
             for sig, handler in handlers.items():
                 signal.signal(sig, handler)
 
 
-def execute(worktree, rel, envs, args, timeout_sec=2400, lock_wait=180):
+def execute(worktree, rel, envs, args, timeout_sec=2400, lock_wait=180, base=""):
     """Host build lock, then heavy slot; one deadline for both lock waits."""
     frontend = is_frontend_build(args)
     parent_pid = os.getppid()
@@ -275,6 +289,18 @@ def execute(worktree, rel, envs, args, timeout_sec=2400, lock_wait=180):
     newline = True
     linked = None
     source = None
+    cache = NodeModulesCache()
+
+    def run_install(command, timeout, **kwargs):
+        nonlocal proc
+        proc = subprocess.Popen(command, start_new_session=True, **kwargs)
+        try:
+            return proc.wait(timeout=timeout)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+            proc = None
 
     def stage(name, **fields):
         nonlocal newline
@@ -312,11 +338,25 @@ def execute(worktree, rel, envs, args, timeout_sec=2400, lock_wait=180):
         if not os.path.isdir(cwd):
             stage("build_verify_lane_unavailable", reason="directory")
             return 125
+        modules = os.path.join(cwd, "node_modules")
+        raw_source = os.environ.get("PIPELINE_BUILD_VERIFY_NODE_MODULES_SRC", "")
+        if frontend and not raw_source:
+            if os.path.islink(modules) and not os.path.exists(modules):
+                os.unlink(modules)
+            if (not os.path.lexists(modules) and base and
+                    all(os.path.isfile(os.path.join(cwd, f)) for f in ("package.json", "package-lock.json"))):
+                try:
+                    cache.prepare(cwd, worktree, base, run_install)
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    reason = str(exc).replace("\n", " ") or type(exc).__name__
+                    print(f"build_verify_env_missing reason=cache_unavailable detail={reason}", flush=True)
+                    rc = 126
+                    return rc
         lane = os.environ.get("RUNNER_HEAVY_DIR", "/run/aads-runner-heavy")
         os.makedirs(lane, exist_ok=True)
         paths = ([os.path.join(lane, "frontend-build.lock")] if frontend else [])
         paths.append(os.path.join(lane, "slot-0"))
-        deadline = started + lock_wait
+        deadline = time.monotonic() + lock_wait
         for path in paths:
             lock = open(path, "a")
             locks.append(lock)
@@ -398,7 +438,10 @@ def execute(worktree, rel, envs, args, timeout_sec=2400, lock_wait=180):
             try:
                 cleanup()
             finally:
-                unlink_owned_link(linked, source)
+                try:
+                    unlink_owned_link(linked, source)
+                finally:
+                    cache.close()
             if proc is not None and proc.stdout is not None:
                 proc.stdout.close()
             stage("build_verify_end", rc=rc,
@@ -417,9 +460,9 @@ def main(argv):
         return self_node(argv[2], argv[3], argv[4], argv[5], int(argv[6]), argv[7], argv[8], int(argv[9]), json.loads(argv[10]), *map(int, argv[11].split(",")))
     if len(argv) == 3 and argv[1] == "is_frontend_build":
         return 0 if is_frontend_build(json.loads(argv[2])) else 1
-    if len(argv) == 8 and argv[1] == "execute":
+    if len(argv) in (8, 9) and argv[1] == "execute":
         return execute(argv[2], argv[3], argv[4], json.loads(argv[5]),
-                       int(argv[6]), int(argv[7]))
+                       int(argv[6]), int(argv[7]), argv[8] if len(argv) == 9 else "")
     if len(argv) >= 3 and argv[1] == "extract":
         for kind, expect, cwd, env, args in parse(sys.stdin.read(), argv[2]):
             print("\t".join([kind, str(expect), cwd.replace("\t", " "), env or "-",
