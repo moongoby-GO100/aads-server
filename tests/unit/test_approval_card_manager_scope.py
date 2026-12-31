@@ -18,6 +18,7 @@ from tests.unit.test_approval_card_execution import DOCUMENT
 from tests.unit.test_secret_write_approval_gate import INPUT, TOOL
 from tests.unit.test_approval_card_manager import (
     OTHER_SESSION,
+    OTHER_TENANT,
     PROJECT,
     REASON,
     SESSION,
@@ -402,18 +403,88 @@ async def test_goal_route_missing_project_is_mismatch(db):
 
 
 async def test_ceo_decision_does_not_complete_independent_review(db, monkeypatch):
+    from app.services.goal_work_hierarchy import ActorScope
+
     card, change_id, _ = goal_card(db, "ceo")
     db.db.execute("INSERT INTO work_item_change_set_approval_routes VALUES (?,?,?,?,?,?,'pending',NULL)",
                   (str(uuid4()), TENANT, "AADS", change_id, "independent_reviewer", str(uuid4())))
     issue = AsyncMock()
     monkeypatch.setattr(workflow, "_issue_route_approval_decision", issue)
-    result = await db.decide(card)
-    assert result["change_set"]["state"] == "pending"
+    db.db.execute("UPDATE agent_permission_requests SET decision='approved', decided_by='ceo' WHERE id=?", (card,))
+    actor = ActorScope(tenant_id=TENANT, session_id=SESSION, role_key="CEO", project="CEO",
+                       workspace_kind="ceo_integrated", user_id="ceo", owner_verified=True)
+    result = await changeset_card_decision.sync_card_decision(
+        db, tenant_id=TENANT, request_id=card, decision="approved", actor=actor, user_id="ceo", reason=REASON,
+    )
+    assert result["state"] == "pending"
     assert db.state(card)["decision"] == "approved"
     assert dict(db.db.execute("SELECT required_role,state FROM work_item_change_set_approval_routes")) == {
         "ceo": "approved", "independent_reviewer": "pending",
     }
     issue.assert_not_awaited()
+
+
+def add_review(db, change_id, state="pending", tenant=TENANT):
+    db.db.execute("INSERT INTO work_item_change_set_approval_routes VALUES (?,?,?,?,?,?,?,NULL)",
+                  (str(uuid4()), tenant, "AADS", change_id, "independent_reviewer", str(uuid4()), state))
+
+
+@pytest.mark.parametrize("states", [("pending",), ("rejected",), ("approved", "pending")])
+async def test_delegated_approval_waits_for_all_reviews(db, states):
+    card, change_id, _ = goal_card(db, "ceo")
+    for state in states:
+        add_review(db, change_id, state)
+    before_card = dict(db.state(card))
+    before_routes = [tuple(row) for row in db.db.execute("SELECT * FROM work_item_change_set_approval_routes")]
+    before_change = tuple(db.db.execute("SELECT * FROM work_item_change_sets").fetchone())
+    result = await db.decide(card)
+    assert result == {"status": "needs_ceo", "reason": manager._REVIEW_FIRST}
+    assert dict(db.state(card)) == before_card
+    assert [tuple(row) for row in db.db.execute("SELECT * FROM work_item_change_set_approval_routes")] == before_routes
+    assert tuple(db.db.execute("SELECT * FROM work_item_change_sets").fetchone()) == before_change
+    assert db.grant_state(db.policy_id)["used_count"] == 0
+
+
+async def test_review_listing_then_approval_and_execution_recheck(db, monkeypatch):
+    card, change_id, _ = goal_card(db, "ceo")
+    add_review(db, change_id)
+    monkeypatch.setattr(workflow, "_issue_route_approval_decision", AsyncMock())
+    listed = await manager.list_managed_cards(db, TENANT, SESSION)
+    assert any(x["id"] == card and x["reason"] == manager._REVIEW_FIRST for x in listed["needs_ceo"])
+    assert all(x["id"] != card for x in listed["decidable"])
+    db.db.execute("UPDATE work_item_change_set_approval_routes SET state='approved' WHERE required_role='independent_reviewer'")
+    listed = await manager.list_managed_cards(db, TENANT, SESSION)
+    assert any(x["id"] == card for x in listed["decidable"])
+    result = await db.decide(card)
+    assert result["change_set"]["state"] == "approved"
+    await manager.recheck_managed_execution(db, TENANT, card, lock=False)
+
+
+async def test_other_tenant_review_does_not_block(db, monkeypatch):
+    card, change_id, _ = goal_card(db, "ceo")
+    add_review(db, change_id, tenant=OTHER_TENANT)
+    monkeypatch.setattr(workflow, "_issue_route_approval_decision", AsyncMock())
+    assert (await db.decide(card))["status"] == "approved"
+
+
+async def test_rejection_allowed_before_review(db, monkeypatch):
+    card, change_id, _ = goal_card(db, "ceo")
+    add_review(db, change_id)
+    monkeypatch.setattr(workflow, "_issue_route_approval_decision", AsyncMock())
+    assert (await db.decide(card, "rejected"))["status"] == "rejected"
+
+
+async def test_unreadable_review_status_fails_closed(db, monkeypatch):
+    card, _, _ = goal_card(db, "ceo")
+    fetchval = db.fetchval
+
+    async def missing(sql, *args):
+        if "required_role='independent_reviewer'" in sql:
+            return None
+        return await fetchval(sql, *args)
+
+    monkeypatch.setattr(db, "fetchval", missing)
+    assert (await db.decide(card))["reason"] == manager._REVIEW_FIRST
 
 
 async def test_goal_execution_rechecks_delegated_policy(db, monkeypatch):

@@ -13,6 +13,7 @@ from app.services import session_auto_approve_policy as policy
 
 _TRADING_PROJECTS = {"GO100", "KIS"}
 _DIRECT_CATEGORIES = {"doc_draft", "runner_push_only"}
+_REVIEW_FIRST = "independent_review_first: 독립 검수가 끝난 뒤 다시 결정하세요"
 
 
 def _pending_cards(*, lock, approved=False):
@@ -264,8 +265,10 @@ async def list_managed_cards(conn, tenant_id, manager_session_id):
     for card in await conn.fetch(_pending_cards(lock=False), tenant_id):
         goal = None
         if card["gate_source"] == "goal_workflow":
-            goal = await managed_route(conn, tenant_id, card["id"], lock=False)
+            goal = await managed_route(conn, tenant_id, card["id"], lock=False, check_reviews=True)
         reason = await _block_reason(conn, card, grant, goal=goal)
+        if not reason and goal and goal.get("review_pending") != 0:
+            reason = _REVIEW_FIRST
         if reason == "protected_project":
             continue
         item = {"id": str(card["id"]), "action_type": card["action_type"], "reason": reason}
@@ -355,7 +358,7 @@ async def decide_managed_card(conn, tenant_id, manager_session_id, card_id, deci
     reason = reason.strip()
     change_set = None
     async with conn.transaction():
-        goal = await managed_route(conn, tenant_id, card_id, lock=True)
+        goal = await managed_route(conn, tenant_id, card_id, lock=True, check_reviews=decision == "approved")
         # A requester can move between workspaces. Hold both identity rows
         # through commit as well as the card and the manager's grant.
         card = await conn.fetchrow(_pending_cards(lock=True), tenant_id, card_id)
@@ -371,6 +374,8 @@ async def decide_managed_card(conn, tenant_id, manager_session_id, card_id, deci
             conn, card, grant, goal=goal, approval_reason=reason if decision == "approved" else None,
         ):
             return _denied(blocked)
+        if decision == "approved" and goal and goal.get("review_pending") != 0:
+            return _denied(_REVIEW_FIRST)
         scope = policy._approval_scope(card)
         audit = {"scope": "single", "used": 0, "manager_session_id": manager_session_id, "manager_reason": reason}
         if goal:

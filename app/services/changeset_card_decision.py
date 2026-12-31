@@ -13,7 +13,7 @@ import structlog
 from app.services.goal_workflow_approval import _error, _row_dict, append_event, decide_change_set
 
 
-async def managed_route(conn, tenant_id, request_id, *, lock):
+async def managed_route(conn, tenant_id, request_id, *, lock, check_reviews=False):
     # Take the change-set lock before the card, matching the workflow tool.
     row = await conn.fetchrow(
         """SELECT c.*, r.project AS route_project, r.state AS route_state, r.required_role,
@@ -30,7 +30,19 @@ async def managed_route(conn, tenant_id, request_id, *, lock):
             WHERE r.tenant_id=$1::uuid AND r.approval_request_id=$2::uuid"""
         + (" FOR UPDATE OF c" if lock else ""), tenant_id, request_id,
     )
-    return _row_dict(row) if row else None
+    if not row:
+        return None
+    goal = _row_dict(row)
+    # A separate statement observes changes committed while waiting for the
+    # change-set lock; workflow route decisions take that same lock first.
+    if check_reviews:
+        goal["review_pending"] = await conn.fetchval(
+            """SELECT EXISTS(SELECT 1 FROM work_item_change_set_approval_routes
+                 WHERE tenant_id=$1::uuid AND change_set_id=$2::uuid
+                   AND required_role='independent_reviewer'
+                   AND (state IS NULL OR state <> 'approved'))""", tenant_id, goal["id"],
+        )
+    return goal
 
 
 def managed_route_block(card, scope, goal, *, executing=False):
