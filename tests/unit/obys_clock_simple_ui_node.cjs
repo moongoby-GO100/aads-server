@@ -191,9 +191,12 @@ const cases={
   async calendarDays() {
     const on=(day,props={})=>({...record,id:day,work_date:"2026-12-"+day,...props});
     const missing=on("30",{end_at:record.start_at,worked_minutes:0,check_out_at:null});
+    const entered=on("23",{status:"pending",start_at:"10:20:00",end_at:"16:00:00",worked_minutes:340,
+      break_minutes:0,check_in_at:"2026-12-23 10:20:00+09:00",check_out_at:null});
     const monthly=[{id:"a",raw:on("31",{status:"pending",worked_minutes:367})},
       {id:"b",raw:on("31",{worked_minutes:360})},missing,on("29",{worked_minutes:45}),
-      on("29",{id:"second",end_at:null}),{raw:on("28",{id:null})},{id:"old",raw:on("27"),legacy_source:true}];
+      on("29",{id:"second",end_at:null}),{id:"entered",raw:entered},{raw:on("28",{id:null})},
+      {id:"old",raw:on("27"),legacy_source:true}];
     const schedules=[{...shift,work_date:missing.work_date,break_minutes:15},
       {...shift,work_date:"2026-12-26",judgment:{default_present:true}},
       {...shift,work_date:"2026-12-25",judgment:{labels:["결근"]}},
@@ -208,12 +211,22 @@ const cases={
     assert.match(grid,/12월 30일 수요일, 퇴근 시간을 넣어야 해요/);
     assert.match(grid,/12월 31일 목요일, 사장님 확인 중, 확정[^<]+<span class="dot wait"/);
     assert.match(grid,/12월 26일 토요일, 근무표대로 출근[^<]+<span class="dot ok"/);
+    assert.match(grid,/12월 23일 수요일, 사장님 확인 중/);
+    assert(!grid.includes("12월 23일 수요일, 퇴근 시간을 넣어야 해요"));
     assert.equal(ui.el("recordTodo").textContent,"퇴근 시간을 넣을 날이 2일 있어요");
     await ui.day();const details=ui.el("dayDetails").innerHTML;
     assert.match(details,/확정된 근무예요. 6시간 근무했어요./);
     assert.match(details,/6시간 7분 근무했어요. 사장님이 확인하고 있어요./);
     assert.equal(details.match(/시간 고치기/g).length,2);
-    await ui.click("sheetClose");await ui.day("2026-12-29");
+    await ui.click("sheetClose");await ui.day("2026-12-23");
+    assert.match(ui.el("dayDetails").innerHTML,/5시간 40분 근무했어요\. 사장님이 확인하고 있어요\./);
+    assert.match(ui.el("dayDetails").innerHTML,/출근 10:20 · 퇴근 16:00 · 휴게 0분/);
+    await ui.row();
+    assert.equal(ui.el("startAt").value,"10:20");
+    assert.equal(ui.el("endAt").value,"16:00");
+    assert.equal(ui.el("breakMinutes").value,0);
+    await ui.click("sheetClose");
+    await ui.day("2026-12-29");
     assert.match(ui.el("dayDetails").innerHTML,/45분 근무했어요/);
     assert.match(ui.el("dayDetails").innerHTML,/퇴근 기록 없음/);
     assert(!ui.el("dayDetails").innerHTML.includes("0시간"));

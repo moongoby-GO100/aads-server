@@ -110,9 +110,12 @@
         const shift = shifts.get(record.work_date);
         const missing = missed.get(id);
         const open = record.open || (record.check_in_at && !record.check_out_at);
+        const enteredCheckout = Boolean(record.start_at && record.end_at &&
+          hm(record.start_at) !== hm(record.end_at) && Number(record.worked_minutes) > 0);
         // 열린 기록은 종료 시각이 시작 시각과 같고 근무분이 0이다.
-        const needsEnd = !current({record}) && (missing || open || !record.end_at ||
-          (hm(record.start_at) === hm(record.end_at) && record.worked_minutes === 0));
+        const needsEnd = !current({record}) && (missing || (!enteredCheckout &&
+          (open || !record.end_at ||
+            (hm(record.start_at) === hm(record.end_at) && record.worked_minutes === 0))));
         if (needsEnd) {
           record.suggested_end_at = shift?.end_time || missing?.suggested_end_at;
           record.suggested_break_minutes = shift?.break_minutes ?? missing?.suggested_break_minutes ?? record.break_minutes;
