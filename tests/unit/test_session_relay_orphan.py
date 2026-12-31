@@ -425,6 +425,8 @@ class _SelectedModelPool:
         yield self
 
     async def fetchval(self, sql, sid):
+        if "followup:priority" in sql:
+            return False
         assert sql.startswith("SELECT current_model FROM chat_sessions")
         self.reads.append(str(sid))
         return self.selected[str(sid)]

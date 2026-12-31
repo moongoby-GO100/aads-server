@@ -1954,6 +1954,200 @@ async def _reconcile_pending_replies(pool: Any, used_origins: set[str]) -> dict[
     return counts
 
 
+# Separate cursors keep the existing delivery recovery ordering unchanged.
+_BACKLOG_BATCH = min(5, max(1, int(os.getenv("SESSION_RELAY_BACKLOG_BATCH", "5"))))
+_BACKLOG_BUDGET_SEC = min(5.0, max(0.1, float(os.getenv("SESSION_RELAY_BACKLOG_BUDGET_SEC", "5"))))
+_BACKLOG_ROW_TIMEOUT_SEC = max(0.01, float(os.getenv("SESSION_RELAY_BACKLOG_ROW_TIMEOUT_SEC", "1")))
+_backlog_cursors: dict[str, tuple[Any, str] | None] = {"arrived": None, "unlinked": None}
+_backlog_unlinked_first = False
+
+
+async def _backlog_candidates(pool: Any, kind: str) -> list:
+    cursor = _backlog_cursors[kind]
+    condition = ("pending_reply IS NOT NULL" if kind == "arrived" else
+                 "pending_reply IS NULL AND answer_message_id IS NULL "
+                 "AND created_at < now() - ($2::int * interval '1 hour') "
+                 f"AND coalesce(error, '') <> 'urgent_unconfirmed' AND NOT ({_URGENT_REQUEST_SQL})")
+    args = [_BACKLOG_BATCH, _ORPHAN_MAX_AGE_HOURS]
+    after = ""
+    if cursor:
+        after = " AND (created_at, id) > ($3::timestamptz, $4::uuid)"
+        args.extend(cursor)
+    # The unused age argument is still referenced for both query shapes.
+    if kind == "arrived":
+        condition += " AND $2::int > 0"
+    return list(await pool.fetch(
+        "SELECT id::text AS id, origin_session_id::text AS origin, "
+        "target_session_id::text AS target, target_execution_id::text AS target_execution_id, "
+        "pending_reply, created_at FROM session_relay WHERE status='pending' AND "
+        + condition + after + " ORDER BY created_at, id LIMIT $1", *args))
+
+
+def _has_reply_end_marker(content: str, relay_id: str) -> bool:
+    for part in re.split(r"\n\n(?=📨 \*\*)", content or ""):
+        tag = _REPLY_END_TAG.search(part)
+        if _REPLY_HEADER.match(part) and tag and tag.group(1).lower() == relay_id.lower():
+            return True
+    return False
+
+
+async def _marked_reply_arrived(conn: Any, relay_id: str, origin: str, created_at: Any) -> bool:
+    marker = f"(relay_id={relay_id})"
+    # Pending queue entries take precedence over a persisted message, as in _reply_evidence.
+    held = await conn.fetch(
+        "SELECT system_message AS content FROM chat_deferred_reactions "
+        "WHERE session_id=$1::uuid AND created_at >= $2::timestamptz "
+        "AND status IN ('pending', 'claimed') AND system_message LIKE $3",
+        origin, created_at, f"%{marker}%",
+    )
+    if any(_has_reply_end_marker(row["content"], relay_id) for row in held):
+        return False
+    for recent in (True, False):
+        bound = ("AND created_at < $2::timestamptz + interval '6 hours' " if recent else
+                 "AND created_at >= $2::timestamptz + interval '6 hours' ")
+        rows = await conn.fetch(
+            "SELECT content FROM chat_messages WHERE session_id=$1::uuid AND role='user' "
+            "AND created_at >= $2::timestamptz " + bound +
+            "AND (intent IN ('system_trigger', 'auto_reaction') OR intent IS NULL) "
+            "AND content LIKE $3", origin, created_at, f"%{marker}%",
+        )
+        if any(_has_reply_end_marker(row["content"], relay_id) for row in rows):
+            return True
+    return False
+
+
+async def _close_arrived_backlog_row(pool: Any, row: Any) -> str:
+    rid = row["id"]
+    if rid in _active_relays:
+        return "skipped"
+    async with _reply_guard(pool, rid, recovery=True) as conn:
+        if conn is None or rid in _active_relays:
+            return "skipped"
+        async with conn.transaction():
+            current = await conn.fetchrow(
+                "SELECT created_at FROM session_relay WHERE id=$1::uuid "
+                "AND status='pending' AND origin_session_id=$2::uuid AND pending_reply=$3",
+                rid, row["origin"], row["pending_reply"],
+            )
+            if not current:
+                return "skipped"
+            arrived = await _marked_reply_arrived(conn, rid, row["origin"], current["created_at"])
+            if arrived and await _close_reply(conn, rid, row["pending_reply"]):
+                return "arrived"
+            return "skipped"
+
+
+async def _close_unlinked_backlog_row(pool: Any, row: Any) -> str:
+    rid = row["id"]
+    if rid in _active_relays:
+        return "skipped"
+    async with _reply_guard(pool, rid, recovery=True) as conn:
+        if conn is None or rid in _active_relays:
+            return "skipped"
+        async with conn.transaction():
+            current = await conn.fetchrow(
+                "SELECT id::text AS id, target_session_id::text AS target, "
+                "target_execution_id::text AS target_execution_id, created_at FROM session_relay "
+                "WHERE id=$1::uuid AND status='pending' AND pending_reply IS NULL "
+                "AND answer_message_id IS NULL "
+                "AND created_at < now() - ($2::int * interval '1 hour') "
+                f"AND coalesce(error, '') <> 'urgent_unconfirmed' AND NOT ({_URGENT_REQUEST_SQL})",
+                rid, _ORPHAN_MAX_AGE_HOURS,
+            )
+            if not current:
+                return "skipped"
+            current = dict(current)
+            execution = current["target_execution_id"] or await _find_tagged_execution(conn, current)
+            answer = None
+            if execution:
+                status, answer = await _execution_answer(conn, execution)
+                if status in _EXECUTION_IN_PROGRESS:
+                    return "skipped"
+            elif await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM chat_turn_executions WHERE session_id=$1::uuid "
+                "AND started_at >= $2::timestamptz "
+                "AND started_at <= $2::timestamptz + ($3::int * interval '1 hour') "
+                "AND status IN ('running', 'retrying'))",
+                current["target"], current["created_at"], _ORPHAN_MAX_AGE_HOURS,
+            ):
+                return "skipped"
+            result = await conn.execute(
+                "UPDATE session_relay SET status='failed', error=$2, answer_message_id=$3::uuid "
+                "WHERE id=$1::uuid AND status='pending' AND pending_reply IS NULL "
+                "AND answer_message_id IS NULL "
+                "AND coalesce(error, '') <> 'urgent_unconfirmed' "
+                f"AND NOT ({_URGENT_REQUEST_SQL})",
+                rid, "reply_expired_undelivered" if answer else "orphan_expired_unlinked",
+                answer["id"] if answer else None,
+            )
+            return ("with_answer" if answer else "no_answer") if result == "UPDATE 1" else "skipped"
+
+
+async def _finish_row_task(task):
+    # Re-cancelling during asyncpg close can leave the connection and its lock open.
+    # Wait for the first cancellation's cleanup even if the caller is cancelled.
+    if not task.done():
+        task.cancel()
+    interrupted = False
+    while not task.done():
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            interrupted = True
+    if not task.cancelled():
+        task.exception()
+    if interrupted:
+        raise asyncio.CancelledError
+
+
+async def _reconcile_recovery_backlog(pool: Any) -> dict[str, int]:
+    global _backlog_unlinked_first
+    counts = {"arrived": 0, "no_answer": 0, "with_answer": 0, "skipped": 0, "timeout": 0}
+    order = ("unlinked", "arrived") if _backlog_unlinked_first else ("arrived", "unlinked")
+    _backlog_unlinked_first = not _backlog_unlinked_first
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _BACKLOG_BUDGET_SEC
+    try:
+        async with asyncio.timeout_at(deadline):
+            for kind in order:
+                try:
+                    rows = await _backlog_candidates(pool, kind)
+                    if not rows and _backlog_cursors[kind] is not None:
+                        _backlog_cursors[kind] = None
+                        rows = await _backlog_candidates(pool, kind)
+                except Exception as exc:
+                    logger.warning("session_relay_backlog_scan_error kind=%s error=%s",
+                                   kind, type(exc).__name__)
+                    continue
+                for row in rows:
+                    # Advance before starting: a timeout or lost connection must not pin the cursor.
+                    _backlog_cursors[kind] = (row["created_at"], row["id"])
+                    operation = (_close_arrived_backlog_row(pool, row) if kind == "arrived"
+                                 else _close_unlinked_backlog_row(pool, row))
+                    task = asyncio.create_task(operation)
+                    try:
+                        timeout = min(_BACKLOG_ROW_TIMEOUT_SEC, _BACKLOG_BUDGET_SEC / 2)
+                        done, _ = await asyncio.wait({task}, timeout=timeout)
+                        if not done:
+                            counts["timeout"] += 1
+                        elif task.cancelled():
+                            counts["skipped"] += 1
+                        else:
+                            counts[task.result()] += 1
+                    except Exception as exc:
+                        counts["skipped"] += 1
+                        logger.warning("session_relay_backlog_row_error relay=%s error=%s",
+                                       row["id"][:8], type(exc).__name__)
+                    finally:
+                        await _finish_row_task(task)
+    except TimeoutError:
+        counts["timeout"] += 1
+    except Exception as exc:
+        logger.warning("session_relay_backlog_scan_error error=%s", type(exc).__name__)
+    logger.info("session_relay_backlog_summary", **counts)
+    return counts
+
+
 async def reconcile_orphan_relays() -> dict[str, int]:
     """실행 태스크가 사라진 pending relay 를 대상 실행의 답으로 회신하거나 실패로 닫는다."""
     from app.core.db_pool import get_pool
@@ -1979,6 +2173,7 @@ async def reconcile_orphan_relays() -> dict[str, int]:
             logger.warning("session_relay_orphan_error relay=%s error=%s",
                            str(relay["id"])[:8], type(exc).__name__)
     counts.update(await _reconcile_pending_replies(pool, used_origins))
+    await _reconcile_recovery_backlog(pool)
     return counts
 
 
