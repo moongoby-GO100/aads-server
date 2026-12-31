@@ -49,6 +49,11 @@ def _extract_diff_contract_block(script: str) -> str:
     return script[start:end]
 
 
+def _extract_functions(script: str, *names: str) -> str:
+    """이 분기가 부르는 판정 함수도 스텁 대신 진짜 본문을 얹는다."""
+    return "\n".join(re.search(rf"^{name}\(\) \{{\n.*?^\}}", script, re.M | re.S)[0] for name in names) + "\n"
+
+
 # ── 정적 계약 ────────────────────────────────────────────────────────────
 
 
@@ -96,7 +101,8 @@ def test_uncommitted_worktree_changes_branch_present():
     assert "head -20" in block
     # 워크트리를 지우지 않고 회수 가능하게 남긴다 — 이 분기에는 worktree remove 가 없어야 한다.
     dirty_branch_start = block.index("_dirty_status=$(git status --porcelain")
-    dirty_branch_end = block.index("log \"  NO_CHANGES job=$job_id target=$target_repo")
+    # 바로 뒤의 VERIFY_ONLY 정상 종결 분기는 워크트리를 지우는 것이 맞으므로 그 앞까지만 본다.
+    dirty_branch_end = block.index("local _vo=0", dirty_branch_start)
     dirty_branch = block[dirty_branch_start:dirty_branch_end]
     assert "git worktree remove" not in dirty_branch
     assert "_preserve_worktree_patch" in dirty_branch
@@ -141,6 +147,7 @@ run_block() {
     local workdir="$WORKDIR" worktree_dir="$WORKDIR" main_workdir="$WORKDIR"
     local pre_exec_sha="$PRE_SHA"
     local output="stub output" output_file="$OUTPUT_FILE"
+    local err_file="$OUTPUT_FILE.err" current_model="codex:test"
     local git_diff=""
     local actual_changed_files=""
     cd "$workdir"
@@ -182,6 +189,9 @@ def harness_file(tmp_path):
     fn_file.write_text(
         "set -eo pipefail\n"
         + _extract_diff_contract_block(_read_script())
+        + _extract_functions(
+            _read_script(), "is_verify_only_instruction", "runner_no_changes_reason", "verify_only_error_detail",
+        )
         + REAL_STUBS.format(
             log_file=str(log_file), db_log=str(db_log),
             event_log=str(event_log), chat_log=str(chat_log),

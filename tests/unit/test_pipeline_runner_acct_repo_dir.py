@@ -101,6 +101,8 @@ _REAL_FUNCS = [
     "acct_repo_is_aads_server", "acct_release_via_aads", "deploy_job", "get_job_status",
     "classify_push_state", "attempt_stale_base_rebase", "instruction_forbids_deploy",
     "already_present_decision", "is_deploy_only_instruction",
+    # runner_host 가 비어 있으면(이 하니스의 DB 스텁) 인계 복구 없이 통과하는 실제 분기를 탄다.
+    "deploy_restore_missing_handoff", "runner_push_release",
 ]
 _ORIGIN_RE = r"/aads-server\.git$"
 _FAKE_DB = r'''
