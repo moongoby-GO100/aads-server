@@ -15,6 +15,7 @@ id 만 남아 있으면 카드는 인라인으로도 팝업으로도 뜨지 않�
 """
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[2] / "app" / "api" / "project_docs.py"
@@ -45,3 +46,70 @@ def test_세션_필터와_대기_조건은_그대로다():
     assert "r.decision = 'pending' AND r.tier = 'approve'" in sql
     assert "r.expires_at > now()" in sql
     assert "($2 = '' OR r.requested_by = $2)" in sql
+
+
+def test_두_목록의_세션_조인은_문자열과_테넌트로_제한한다():
+    text = SRC.read_text(encoding="utf-8")
+    for name in ("approvals_pending", "approvals_notifications"):
+        start = text.index(f"async def {name}(")
+        sql = text[start:text.index("\n@router", start)]
+        assert "LEFT JOIN chat_sessions s ON s.id::text = r.requested_by" in sql
+        assert "AND s.tenant_id = r.tenant_id" in sql
+        assert "NULLIF(s.title, '') AS session_title" in sql
+        assert "r.requested_by::uuid" not in sql
+
+
+class _Pool:
+    def __init__(self, rows):
+        self.rows = rows
+        self.query = ""
+        self.args = ()
+
+    async def fetch(self, query, *args):
+        self.query, self.args = query, args
+        return self.rows
+
+
+def _row(requested_by, session_title, **extra):
+    return {
+        "id": requested_by, "action_type": "tool", "action_summary": "summary",
+        "risk_level": "low", "gate_source": "next_step", "tier": "approve",
+        "requested_by": requested_by, "session_title": session_title,
+        "work_key": "work", "at": "12-31 10:00", "expires_in_min": 10,
+        "source_message_id": None, "decision": "pending", **extra,
+    }
+
+
+def test_pending_세션_이름과_제한_전_전체_건수(monkeypatch):
+    from app.api import project_docs
+    import app.core.db_pool as db_pool
+
+    pool = _Pool([_row("session-id", "담당 대화", total=5),
+                  _row("not-a-uuid", None, total=5)])
+    monkeypatch.setattr(db_pool, "get_pool", lambda: pool)
+    result = asyncio.run(project_docs.approvals_pending(limit=2, session_id=""))
+    assert [row["session_title"] for row in result["pending"]] == ["담당 대화", None]
+    assert result["count"] == 2 and result["total"] == 5
+    assert "count(*) OVER () AS total" in pool.query
+    assert pool.args == (2, "")
+
+
+def test_pending_결과가_없으면_전체_건수도_0(monkeypatch):
+    from app.api import project_docs
+    import app.core.db_pool as db_pool
+
+    monkeypatch.setattr(db_pool, "get_pool", lambda: _Pool([]))
+    result = asyncio.run(project_docs.approvals_pending(limit=1, session_id="missing"))
+    assert result["count"] == result["total"] == 0
+
+
+def test_notifications_세션_이름(monkeypatch):
+    from app.api import project_docs
+    import app.core.db_pool as db_pool
+
+    pool = _Pool([_row("session-id", "담당 대화"), _row("not-a-uuid", None)])
+    monkeypatch.setattr(db_pool, "get_pool", lambda: pool)
+    result = asyncio.run(project_docs.approvals_notifications(limit=2, include_acknowledged=False))
+    assert [row["session_title"] for row in result["notifications"]] == ["담당 대화", None]
+    assert result["count"] == 2
+    assert pool.args == (2, ["notified"])

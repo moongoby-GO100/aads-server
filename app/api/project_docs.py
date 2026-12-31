@@ -952,6 +952,7 @@ async def approvals_pending(
             """
             SELECT r.id::text, r.action_type, r.action_summary, r.risk_level,
                    r.gate_source, r.tier, r.requested_by, r.work_key,
+                   NULLIF(s.title, '') AS session_title, count(*) OVER () AS total,
                    r.origin, r.approval_scope->>'credential_request_id' AS credential_request_id,
                    r.approval_scope->>'host' AS credential_host,
                    r.approval_scope->>'login_url' AS credential_login_url,
@@ -974,6 +975,8 @@ async def approvals_pending(
                        AS expires_in_min
             FROM agent_permission_requests r
             LEFT JOIN chat_messages m ON m.id = r.source_message_id
+            LEFT JOIN chat_sessions s ON s.id::text = r.requested_by
+                                     AND s.tenant_id = r.tenant_id
             WHERE r.decision = 'pending' AND r.tier = 'approve'
               AND r.expires_at > now()
               AND ($2 = '' OR r.requested_by = $2)
@@ -993,6 +996,7 @@ async def approvals_pending(
             {"id": r["id"], "tool": r["action_type"], "summary": r["action_summary"],
              "risk": r["risk_level"], "gate_source": r["gate_source"],
              "tier": r["tier"], "requested_by": r["requested_by"],
+             "session_title": r.get("session_title"),
              "work_key": r["work_key"], "at": r["at"],
              "expires_in_min": r["expires_in_min"],
              # 어느 응답 버블 아래에 붙일 카드인가. 없으면 화면은 기존대로
@@ -1080,6 +1084,7 @@ async def approvals_pending(
             for r in rows
         ],
         "count": len(rows),
+        "total": rows[0].get("total", len(rows)) if rows else 0,
     }
 
 
@@ -1100,12 +1105,15 @@ async def approvals_notifications(
     try:
         rows = await get_pool().fetch(
             """
-            SELECT id::text, action_type, action_summary, risk_level,
-                   gate_source, requested_by, decision,
-                   to_char(created_at AT TIME ZONE 'Asia/Seoul', 'MM-DD HH24:MI') AS at
-            FROM agent_permission_requests
-            WHERE tier = 'notify' AND decision = ANY($2::text[])
-            ORDER BY created_at DESC LIMIT $1
+            SELECT r.id::text, r.action_type, r.action_summary, r.risk_level,
+                   r.gate_source, r.requested_by, r.decision,
+                   NULLIF(s.title, '') AS session_title,
+                   to_char(r.created_at AT TIME ZONE 'Asia/Seoul', 'MM-DD HH24:MI') AS at
+            FROM agent_permission_requests r
+            LEFT JOIN chat_sessions s ON s.id::text = r.requested_by
+                                     AND s.tenant_id = r.tenant_id
+            WHERE r.tier = 'notify' AND r.decision = ANY($2::text[])
+            ORDER BY r.created_at DESC LIMIT $1
             """,
             limit, wanted,
         )
@@ -1118,6 +1126,7 @@ async def approvals_notifications(
             {"id": r["id"], "tool": r["action_type"], "summary": r["action_summary"],
              "risk": r["risk_level"], "gate_source": r["gate_source"],
              "requested_by": r["requested_by"], "decision": r["decision"],
+             "session_title": r.get("session_title"),
              "at": r["at"]}
             for r in rows
         ],
