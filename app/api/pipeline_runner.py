@@ -1816,9 +1816,9 @@ async def _release_auto_file_dependency(conn, *, job_id: str, parent_id: str,
                    jsonb_build_object(
                        'ts', NOW()::text,
                        'event', 'file_conflict_dependency_requeued',
-                       'parent_job_id', $2,
-                       'parent_status', $4,
-                       'parent_error', $5
+                       'parent_job_id', $2::text,
+                       'parent_status', $4::text,
+                       'parent_error', $5::text
                    )
                ),
                updated_at = NOW()
@@ -1832,6 +1832,36 @@ async def _release_auto_file_dependency(conn, *, job_id: str, parent_id: str,
         (parent_error or "unknown")[:1000],
     )
     await conn.execute("SELECT pg_notify('pipeline_new_job', $1)", job_id)
+
+
+async def _release_cancelled_parent_dependency(conn, *, job_id: str, parent_id: str) -> None:
+    """Drop an explicit dependency whose parent was withdrawn, not failed.
+
+    Same policy as ``released`` in scripts/pipeline-runner.sh promote_next_queued.
+    """
+    await conn.execute(
+        """
+        UPDATE pipeline_jobs
+           SET depends_on = NULL,
+               review_feedback = COALESCE(review_feedback, '') || $3::text,
+               updated_at = NOW()
+         WHERE job_id = $1 AND status = 'queued' AND depends_on = $2
+        """,
+        job_id,
+        parent_id,
+        f"\n[Runner Guard] 선행 작업 {parent_id} 이 cancelled 로 끝났다 — "
+        "취소는 실패가 아니므로 의존성만 풀고 단독 실행한다",
+    )
+    await conn.execute("SELECT pg_notify('pipeline_new_job', $1)", job_id)
+
+
+def _is_withdrawn_parent(status: str, phase: str | None, error_detail: str | None) -> bool:
+    """cancelled 이되 상류 실패 전파(blocked_dependency)나 산출물 없음(no_changes)이 아닌 경우."""
+    return (
+        status == "cancelled"
+        and (phase or "") != "blocked_dependency"
+        and not (error_detail or "").startswith("no_changes")
+    )
 
 
 async def _cancel_explicit_orphan(conn, *, job_id: str, parent_id: str,
@@ -1851,9 +1881,9 @@ async def _cancel_explicit_orphan(conn, *, job_id: str, parent_id: str,
                    jsonb_build_object(
                        'ts', NOW()::text,
                        'event', 'orphaned_dependency_alert',
-                       'parent_job_id', $4,
-                       'parent_status', $5,
-                       'parent_failure_reason', $6,
+                       'parent_job_id', $4::text,
+                       'parent_status', $5::text,
+                       'parent_failure_reason', $6::text,
                        'notification_required', true
                    )
                ),
@@ -2387,7 +2417,7 @@ async def promote_next_queued(conn, project: str) -> str | None:
         if dep:
             # 의존 작업 상태 확인
             dep_row = await conn.fetchrow(
-                "SELECT status, error_detail FROM pipeline_jobs WHERE job_id = $1", dep,
+                "SELECT status, phase, error_detail FROM pipeline_jobs WHERE job_id = $1", dep,
             )
             if dep_row and dep_row["status"] in ("error", "rejected", "rejected_done", "cancelled"):
                 parent_error = _record_get(dep_row, "error_detail", "unknown")
@@ -2396,6 +2426,16 @@ async def promote_next_queued(conn, project: str) -> str | None:
                         conn, job_id=row["job_id"], parent_id=dep,
                         parent_status=dep_row["status"], parent_error=parent_error,
                     )
+                    return row["job_id"]
+                if _is_withdrawn_parent(
+                    dep_row["status"], _record_get(dep_row, "phase", ""),
+                    _record_get(dep_row, "error_detail", ""),
+                ):
+                    await _release_cancelled_parent_dependency(
+                        conn, job_id=row["job_id"], parent_id=dep,
+                    )
+                    logger.info("pipeline_runner.withdrawn_parent_dependency_released",
+                                job_id=row["job_id"], parent=dep)
                     return row["job_id"]
                 # Only a directive's explicit dependency remains an orphan.
                 await _cancel_explicit_orphan(
@@ -5573,8 +5613,8 @@ async def submit_batch(
                                     jsonb_build_array(jsonb_build_object(
                                       'ts', NOW()::text,
                                       'event', 'dedup_blocked',
-                                      'existing_job_id', $15,
-                                      'parallel_scope', $16,
+                                      'existing_job_id', $15::text,
+                                      'parallel_scope', $16::text,
                                       'auto_retryable', false
                                     )),
                                     NOW(), NOW(), $17::uuid)
