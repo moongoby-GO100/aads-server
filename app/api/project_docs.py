@@ -951,6 +951,7 @@ _APPROVAL_SESSION_JOIN = """
 async def approvals_pending(
     limit: int = Query(50, ge=1, le=200),
     session_id: str = Query("", max_length=64, description="이 세션이 올린 요청만"),
+    context: TenantContext = Depends(require_tenant_member),
 ):
     """CEO 승인 대기 목록.
 
@@ -997,6 +998,7 @@ async def approvals_pending(
                 WHERE r.decision = 'pending' AND r.tier = 'approve'
                   AND r.expires_at > now()
                   AND ($2 = '' OR r.requested_by = $2)
+                  AND r.tenant_id = $3::uuid
                 ORDER BY risk_order, r.created_at DESC, r.id DESC
                 LIMIT $1
             ) r
@@ -1004,7 +1006,7 @@ async def approvals_pending(
             {_APPROVAL_SESSION_JOIN}
             ORDER BY r.risk_order, r.created_at DESC, r.id DESC
             """,
-            limit, session_id,
+            limit, session_id, _tenant_id(context),
         )
     except Exception as exc:
         logger.warning("approvals_pending_failed", error=str(exc))
@@ -1111,6 +1113,7 @@ async def approvals_pending(
 async def approvals_notifications(
     limit: int = Query(50, ge=1, le=200),
     include_acknowledged: bool = Query(False, description="확인한 것도 보기"),
+    context: TenantContext = Depends(require_tenant_member),
 ):
     """막지 않고 알린 것들.
 
@@ -1137,13 +1140,14 @@ async def approvals_notifications(
                        r.gate_source, r.requested_by, r.decision, r.created_at
                 FROM agent_permission_requests r
                 WHERE r.tier = 'notify' AND {decision_filter}
+                  AND r.tenant_id = $2::uuid
                 ORDER BY r.created_at DESC, r.id DESC
                 LIMIT $1
             ) r
             {_APPROVAL_SESSION_JOIN}
             ORDER BY r.created_at DESC, r.id DESC
             """,
-            limit,
+            limit, _tenant_id(context),
         )
     except Exception as exc:
         logger.warning("approvals_notifications_failed", error=str(exc))
@@ -1249,9 +1253,10 @@ async def approvals_acknowledge(
            SET decision = 'acknowledged', decided_by = $2, decided_at = now(),
                updated_at = now()
          WHERE id = $1::uuid AND tier = 'notify' AND decision = 'notified'
+           AND tenant_id = $3::uuid
         RETURNING id::text
         """,
-        request_id, str(_tenant_id(context) or "CEO"),
+        request_id, str(_tenant_id(context) or "CEO"), _tenant_id(context),
     )
     if not row:
         raise HTTPException(status_code=404, detail="확인 대기 중인 알림이 아닙니다")
@@ -1272,17 +1277,18 @@ async def approvals_acknowledge_all(
                SET decision = 'acknowledged', decided_by = $1, decided_at = now(),
                    updated_at = now()
              WHERE tier = 'notify' AND decision = 'notified'
+               AND tenant_id = $2::uuid
             RETURNING 1
         )
         SELECT count(*) FROM updated
         """,
-        str(_tenant_id(context) or "CEO"),
+        str(_tenant_id(context) or "CEO"), _tenant_id(context),
     )
     return {"ok": True, "acknowledged": int(count or 0)}
 
 
 @router.get("/approvals/gate-status")
-async def approvals_gate_status():
+async def approvals_gate_status(context: TenantContext = Depends(require_tenant_member)):
     """게이트가 켜져 있나.
 
     조용히 꺼져 있으면 대표님은 "승인할 게 없다" 로 읽는다. 화면이 그것을
@@ -1302,7 +1308,9 @@ async def approvals_gate_status():
                    count(*) FILTER (WHERE decision = 'notified' AND tier = 'notify')
                        AS unread
             FROM agent_permission_requests
-            """
+            WHERE tenant_id = $1::uuid
+            """,
+            _tenant_id(context),
         )
     except Exception:
         counts = None
@@ -1318,6 +1326,7 @@ async def approvals_gate_status():
 async def approvals_active(
     session_id: str = Query("", max_length=64, description="이 세션이 받은 승인만"),
     limit: int = Query(20, ge=1, le=100),
+    context: TenantContext = Depends(require_tenant_member),
 ):
     """지금 살아 있는 승인 — 잔여 횟수와 남은 시간.
 
@@ -1339,9 +1348,10 @@ async def approvals_active(
              WHERE decision = 'approved' AND expires_at > now()
                AND COALESCE((approval_scope->>'used')::int, 0) < max_executions
                AND ($2 = '' OR requested_by = $2)
+               AND tenant_id = $3::uuid
              ORDER BY decided_at DESC LIMIT $1
             """,
-            limit, session_id,
+            limit, session_id, _tenant_id(context),
         )
     except Exception as exc:
         logger.warning("approvals_active_failed", error=str(exc))

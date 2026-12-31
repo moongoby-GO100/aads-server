@@ -26,6 +26,8 @@ from app.core import db_pool
 
 SRC = Path(__file__).resolve().parents[2] / "app" / "api" / "project_docs.py"
 SESSION = "abcdef01-2345-6789-abcd-ef0123456789"
+TENANT = "00000000-0000-0000-0000-000000000001"
+CONTEXT = {"tenant": {"id": TENANT}}
 
 
 def _pending_sql() -> str:
@@ -94,7 +96,7 @@ def test_pending_세션_이름과_제한_전_전체_건수(monkeypatch):
     pool = _Pool([_row(SESSION, "담당 대화", total=5),
                   _row("not-a-uuid", None, total=5)])
     monkeypatch.setattr(db_pool, "get_pool", lambda: pool)
-    result = asyncio.run(project_docs.approvals_pending(limit=2, session_id=""))
+    result = asyncio.run(project_docs.approvals_pending(limit=2, session_id="", context=CONTEXT))
     assert [row["session_title"] for row in result["pending"]] == ["담당 대화", None]
     assert result["count"] == 2 and result["total"] == 5
     sql = pool.query
@@ -103,12 +105,12 @@ def test_pending_세션_이름과_제한_전_전체_건수(monkeypatch):
     assert "NULLIF(s.title, '') AS session_title" in sql
     assert "ORDER BY risk_order, r.created_at DESC, r.id DESC" in sql
     assert "ORDER BY r.risk_order, r.created_at DESC, r.id DESC" in sql
-    assert pool.args == (2, "")
+    assert pool.args == (2, "", TENANT)
 
 
 def test_pending_결과가_없으면_전체_건수도_0(monkeypatch):
     monkeypatch.setattr(db_pool, "get_pool", lambda: _Pool([]))
-    result = asyncio.run(project_docs.approvals_pending(limit=1, session_id="missing"))
+    result = asyncio.run(project_docs.approvals_pending(limit=1, session_id="missing", context=CONTEXT))
     assert result["count"] == result["total"] == 0
 
 
@@ -123,12 +125,12 @@ def test_notifications_최신_카드만_조인하고_동일_시각에도_정렬�
     second["decision"] = "acknowledged" if include else "notified"
     pool = _Pool([first, second])
     monkeypatch.setattr(db_pool, "get_pool", lambda: pool)
-    result = asyncio.run(project_docs.approvals_notifications(limit=2, include_acknowledged=include))
+    result = asyncio.run(project_docs.approvals_notifications(limit=2, include_acknowledged=include, context=CONTEXT))
     assert [row["session_title"] for row in result["notifications"]] == ["담당 대화", None]
     assert [row["decision"] for row in result["notifications"]] == [first["decision"], second["decision"]]
     assert result["notifications"][1]["requested_by"] == "not-a-uuid"
     assert result["count"] == 2
-    assert pool.args == (2,)
+    assert pool.args == (2, TENANT)
     sql = pool.query
     assert f"WHERE r.tier = 'notify' AND {predicate}" in sql
     assert "NULLIF(s.title, '') AS session_title" in sql

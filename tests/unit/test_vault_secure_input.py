@@ -675,7 +675,7 @@ async def test_pending_list_exposes_credential_request_fields(monkeypatch):
 
     pool = _PendingPool([_pending_row()])
     monkeypatch.setattr("app.core.db_pool.get_pool", lambda: pool)
-    out = await project_docs.approvals_pending(limit=50, session_id=SESSION)
+    out = await project_docs.approvals_pending(limit=50, session_id=SESSION, context={"tenant": {"id": "00000000-0000-0000-0000-000000000001"}})
     card = out["pending"][0]
     assert card["tool"] == "vault_credential_input" and card["gate_source"] == "vault_credential_input"
     assert card["credential_request"] == {
@@ -692,7 +692,7 @@ async def test_pending_list_other_cards_have_no_credential_request(monkeypatch):
 
     pool = _PendingPool([_pending_row(gate_source="browser_login_save", action_type="save_browser_credential")])
     monkeypatch.setattr("app.core.db_pool.get_pool", lambda: pool)
-    card = (await project_docs.approvals_pending(limit=50, session_id=""))["pending"][0]
+    card = (await project_docs.approvals_pending(limit=50, session_id="", context={"tenant": {"id": "00000000-0000-0000-0000-000000000001"}}))["pending"][0]
     assert card["credential_request"] is None
     assert [c["key"] for c in card["choices"]] == ["single", "reject"]
 

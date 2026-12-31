@@ -289,7 +289,7 @@ def test_goal_owner_card_offers_only_approve_and_reject(monkeypatch):
         db_pool, "get_pool", lambda: _PendingPool(_pending_rows("goal_owner")),
         raising=False,
     )
-    out = asyncio.run(project_docs.approvals_pending(limit=50, session_id=""))
+    out = asyncio.run(project_docs.approvals_pending(limit=50, session_id="", context={"tenant": {"id": "00000000-0000-0000-0000-000000000001"}}))
     choices = out["pending"][0]["choices"]
 
     assert len(choices) == 2, f"1회성 생성에 반복 권한이 붙었다: {choices}"
@@ -311,6 +311,6 @@ def test_other_gates_keep_their_wider_choices(monkeypatch):
     monkeypatch.setattr(
         db_pool, "get_pool", lambda: _PendingPool(rows), raising=False,
     )
-    out = asyncio.run(project_docs.approvals_pending(limit=50, session_id=""))
+    out = asyncio.run(project_docs.approvals_pending(limit=50, session_id="", context={"tenant": {"id": "00000000-0000-0000-0000-000000000001"}}))
     keys = [c["key"] for c in out["pending"][0]["choices"]]
     assert keys == ["single", "mission", "session", "project", "reject"]
