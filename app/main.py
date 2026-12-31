@@ -4015,12 +4015,10 @@ _AUTH_EXEMPT_PREFIXES = (
     "/health",
     "/api/v1/health",
     "/api/v1/ops/health-check",  # 운영 헬스체크 (정정: -check 포함)
-    "/api/v1/auth/login",
     "/api/v1/auth/register",
     # 로그인 전 아이디 찾기·비밀번호 재설정 요청(라우터가 IP+대상 기준 빈도 제한을 건다).
     "/api/v1/auth/recovery",
     "/api/v1/auth/me",
-    "/api/v1/auth/e2e-inject",
     "/docs",
     "/openapi.json",
     "/redoc",
@@ -4065,6 +4063,8 @@ _MONITOR_KEY_PATHS = (
 # this exact-path exception narrow so the surrounding LLMOps/admin routes still
 # require the normal AADS JWT middleware.
 _SERVICE_AUTH_EXACT_PATHS = {
+    # 로그인은 이 경로 하나만 면제한다.
+    "/api/v1/auth/login",
     "/api/v1/ohvis/llmops/trace-ingest",
     # NTV2 가 AADS DB 의 LLM 토큰을 빌려쓰는 내부 경로. 라우터 자신이
     # X-Internal-Secret 을 검증하므로(app/api/internal_token.py) 여기서는

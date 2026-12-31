@@ -213,6 +213,7 @@ def test_only_the_exact_callback_path_is_exempt():
     assert yeoljeong_main._AUTH_EXEMPT_EXACT_PATHS == {
         CALLBACK,
         "/login",
+        "/api/v1/auth/login",
         "/api/v1/yeoljeong-finance/public/join-workplaces",
         "/api/v1/yeoljeong-finance/public/join-email-check",
         "/api/v1/yeoljeong-finance/employees/invites/public-resolve",
