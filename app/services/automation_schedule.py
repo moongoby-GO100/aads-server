@@ -3,8 +3,7 @@
 - 승인 전에는 등록한 직후 일시정지(비활성)로 둔다. 승인되면 재개한다.
 - 한 번만(once) 실행은 지금부터의 지연(delay)으로만 등록할 수 있어, 비활성 등록이 의미가 없다.
   활성화 시점에 등록한다.
-- KST 가 9시 이전이면 UTC 로는 전날이다. 기존 스케줄러는 시각만 바꾸고 요일은 그대로 두므로
-  요일 지정(평일·매주)은 여기서 하루 앞당겨서 넘긴다.
+- 시각과 요일은 모두 KST 기준으로 스케줄러에 넘긴다.
 """
 
 from __future__ import annotations
@@ -36,12 +35,8 @@ def job_id_of(draft_id: str) -> str:
     return f"{JOB_PREFIX}{job_name(draft_id)}"
 
 
-def _shift_back(days: tuple[str, ...]) -> tuple[str, ...]:
-    return tuple(DAY_NAMES[(DAY_NAMES.index(day) - 1) % 7] for day in days)
-
-
 def cron_config(schedule: dict[str, Any]) -> dict[str, Any]:
-    """{kind,hour,minute,day_of_week?} → schedule_task_on 의 cron 설정. 요일은 UTC 기준으로 보정."""
+    """{kind,hour,minute,day_of_week?} → schedule_task_on 의 KST 기준 cron 설정."""
     kind = schedule["kind"]
     hour, minute = int(schedule["hour"]), int(schedule["minute"])
     if kind == "daily":
@@ -52,8 +47,6 @@ def cron_config(schedule: dict[str, Any]) -> dict[str, Any]:
         days = (str(schedule["day_of_week"]),)
     else:
         raise ValueError("schedule_kind_not_cron")
-    if hour < 9:
-        days = _shift_back(days)
     return {"hour": hour, "minute": minute, "day_of_week": ",".join(days)}
 
 

@@ -614,7 +614,7 @@ async def schedule_task_on(
         action_type: remote_command, health_check, db_query, url_check
         action_config: 실행 설정 (project, command, query, url 등)
         schedule_config: 스케줄 설정
-            - cron: {hour, minute, day_of_week} (KST 기준)
+            - cron: {hour, minute, day_of_week} (시각과 요일 모두 KST 기준, 범위 예: hour='9-15')
             - interval: {minutes} 또는 {hours}
             - once: {delay_minutes} (지금부터 N분 후 1회)
         report_session_id: 실행 결과를 자동 보고할 chat_sessions.id
@@ -748,20 +748,24 @@ async def schedule_task_on(
         job_func = _execute_scheduled_job
         if schedule_type == "cron":
             from apscheduler.triggers.cron import CronTrigger
-            # KST → UTC 변환 (KST = UTC+9)
-            hour_kst = schedule_config.get("hour", 9)
+            hour = schedule_config.get("hour", 9)
             minute = schedule_config.get("minute", 0)
             day_of_week = schedule_config.get("day_of_week", "mon-fri")
-            hour_utc = (hour_kst - 9) % 24
-
-            _register(
-                job_func,
-                CronTrigger(
-                    hour=hour_utc, minute=minute,
-                    day_of_week=day_of_week, timezone="UTC"
-                ),
+            kst = ZoneInfo("Asia/Seoul")
+            trigger = CronTrigger(
+                hour=hour, minute=minute, day_of_week=day_of_week, timezone=kst
             )
-            desc = f"cron: {day_of_week} {hour_kst:02d}:{minute:02d} KST"
+            now = datetime.now(kst)
+            previous = None
+            next_runs = []
+            for _ in range(3):
+                previous = trigger.get_next_fire_time(previous, now)
+                if previous is None:
+                    break
+                next_runs.append(previous.strftime("%Y-%m-%d (%a) %H:%M KST"))
+                now = previous
+            _register(job_func, trigger)
+            desc = f"cron: {day_of_week} {hour}:{minute} KST; 다음 실행: {', '.join(next_runs)}"
 
         elif schedule_type == "interval":
             minutes = schedule_config.get("minutes", 0)
@@ -797,6 +801,8 @@ async def schedule_task_on(
             "report_when": report_when or "",
             "persisted": persisted,
         }
+        if schedule_type == "cron":
+            result["next_runs"] = next_runs
         if not persisted:
             result["persisted_reason"] = persist_error
         return result

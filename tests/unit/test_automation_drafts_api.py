@@ -1019,12 +1019,12 @@ def test_request_new_input_uses_existing_secure_input(monkeypatch):
 
 # ── 9. 예약 변환 ───────────────────────────────────────────────────────────
 
-def test_cron_config_shifts_weekday_back_when_kst_before_nine():
+def test_cron_config_preserves_kst_weekdays():
     assert schedule.cron_config({"kind": "daily", "hour": 9, "minute": 0})["day_of_week"] == "mon,tue,wed,thu,fri,sat,sun"
     assert schedule.cron_config({"kind": "weekdays", "hour": 9, "minute": 0})["day_of_week"] == "mon,tue,wed,thu,fri"
-    assert schedule.cron_config({"kind": "weekdays", "hour": 8, "minute": 0})["day_of_week"] == "sun,mon,tue,wed,thu"
+    assert schedule.cron_config({"kind": "weekdays", "hour": 8, "minute": 0})["day_of_week"] == "mon,tue,wed,thu,fri"
     assert schedule.cron_config({"kind": "weekly", "hour": 7, "minute": 30, "day_of_week": "mon"}) == {
-        "hour": 7, "minute": 30, "day_of_week": "sun",
+        "hour": 7, "minute": 30, "day_of_week": "mon",
     }
     with pytest.raises(ValueError):
         schedule.cron_config({"kind": "once", "hour": 9, "minute": 0})
