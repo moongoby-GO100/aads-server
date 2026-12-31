@@ -6488,6 +6488,7 @@ self_verify_completion_notice() {
     else
         printf '⚠️ 러너 자체 검증 미실행 — %s. AI 검수 통과는 시험 통과가 아닙니다.' "${SELF_VERIFY_SKIP_REASON:-실행 환경 사유}"
     fi
+    [[ -z "${SELF_VERIFY_SCOPE_NOTE:-}" ]] || printf '%s' "$SELF_VERIFY_SCOPE_NOTE"
 }
 
 pre_review_self_verify() {
@@ -6503,6 +6504,8 @@ pre_review_self_verify() {
     SELF_VERIFY_CMD_RAN=0
     SELF_VERIFY_RELATED_RAN=0
     SELF_VERIFY_OMITTED=0
+    # 완료 알림용: 대상 없는 ruff 를 바뀐 .py 로 좁혔거나 실행하지 않은 내역(줄마다 1건)
+    SELF_VERIFY_SCOPE_NOTE=""
     SELF_VERIFY_SKIP_REASON="실행 환경 사유"
     case "${PIPELINE_SELF_VERIFY:-1}" in 0|[Ff][Aa][Ll][Ss][Ee]|[Oo][Ff][Ff]|[Nn][Oo]) SELF_VERIFY_BAD=1; SELF_VERIFY_SKIP_REASON="자체 검증 꺼짐"; return 0 ;; esac
     if printf '%s\n' "$inst" | grep -Eq '^[[:space:]]*NO_SELF_VERIFY[[:space:]]*$'; then SELF_VERIFY_BAD=1; SELF_VERIFY_SKIP_REASON="자체 검증 꺼짐"; return 0; fi
@@ -6517,6 +6520,8 @@ pre_review_self_verify() {
     related_max=$((10#$related_max))
     local -a argv=() targets=() covered_tests=() related=() changed_related=() selected_related=()
     local related_phase=0 related_left="$secs" related_changed=0 run_secs="$secs" item changed_item is_changed
+    local ruff_state ruff_list ruff_names ruff_skip=""
+    local -a ruff_files=()
     while IFS=$'\t' read -r kind cmd; do
         [[ -n "$kind" ]] || continue
         if [[ "$kind" == trimmed_prose ]]; then
@@ -6615,6 +6620,66 @@ pre_review_self_verify() {
                     fi
                 done < "$glob_meta"
                 rm -f "$glob_meta"
+            fi
+            # 대상 없는 ruff 는 저장소 전체를 검사해 이번 작업과 무관한 기존 오류로 실패한다.
+            # 시작 기준과 후보 커밋 사이에서 바뀐 .py 로만 좁히고, 정할 수 없으면 실행하지 않는다.
+            if [[ "${argv[0]:-}" == ruff && "${argv[1]:-}" == check ]]; then
+                ruff_list=$(mktemp)
+                ruff_state=$(python3 -c '
+import os, re, subprocess, sys
+root, base, out, *args = sys.argv[1:]
+takes_value = {
+    "--output-format", "-o", "--output-file", "--target-version", "--extension", "--select", "--ignore",
+    "--extend-select", "--extend-ignore", "--per-file-ignores", "--extend-per-file-ignores", "--fixable",
+    "--unfixable", "--extend-fixable", "--exclude", "--extend-exclude", "--cache-dir", "--stdin-filename",
+    "--config", "--color"}
+pending = end = target = False
+for arg in args:
+    if pending:
+        pending = False
+    elif end or arg == "-" or not arg.startswith("-"):
+        target = True
+    elif arg == "--":
+        end = True
+    else:
+        pending = arg in takes_value
+if target or pending:  # 값이 빠진 옵션은 그대로 실행해 ruff 가 사용법 오류로 실패하게 둔다.
+    print("keep")
+    sys.exit()
+if not re.fullmatch(r"[0-9a-f]{40}", base):
+    print("시작 기준 커밋을 알 수 없음")
+    sys.exit()
+names = subprocess.check_output([
+    "git", "-C", root, "diff", "--no-renames", "--diff-filter=d", "--name-only", "-z", base, "HEAD", "--", "*.py",
+], stderr=subprocess.DEVNULL).split(b"\0")
+paths = [os.path.join(os.fsencode(root), name) for name in names]
+files = [name for name, path in zip(names, paths) if name and os.path.isfile(path) and not os.path.islink(path)]
+if not files:
+    print("이번 작업에서 바뀐 .py 파일 없음")
+    sys.exit()
+with open(out, "wb") as output:
+    output.write(b"".join(name + b"\0" for name in files))
+print("scoped")
+' "$dir" "$base" "$ruff_list" "${argv[@]:2}" 2>/dev/null) || ruff_state="바뀐 파일 목록을 읽지 못함"
+                mapfile -d '' -t ruff_files < "$ruff_list"
+                rm -f "$ruff_list"
+                if [[ "$ruff_state" == scoped ]]; then
+                    printf -v ruff_names '%s, ' "${ruff_files[@]:0:5}"
+                    ruff_names="${ruff_names%, }"
+                    (( ${#ruff_files[@]} <= 5 )) || ruff_names+=" 외 $(( ${#ruff_files[@]} - 5 ))개"
+                    [[ " ${argv[*]} " == *" -- "* ]] || argv+=(--)
+                    argv+=("${ruff_files[@]}")
+                    SELF_VERIFY_SCOPE_NOTE+=$'\n'"ruff 범위: \`$cmd\` 에 대상이 없어 바뀐 .py ${#ruff_files[@]}개만 검사 — ${ruff_names}"
+                    cmd+=" [바뀐 .py ${#ruff_files[@]}개만: ${ruff_names}]"
+                    record_runner_event "$jid" "self_verify_ruff_scoped" "" "" "" "" "" "" "{\"files\":${#ruff_files[@]}}" || true
+                elif [[ "$ruff_state" != keep ]]; then
+                    ruff_skip="ruff 대상 없음(${ruff_state})"
+                    SELF_VERIFY_BAD=1
+                    SELF_VERIFY_SCOPE_NOTE+=$'\n'"ruff 실행 안 함: \`$cmd\` — ${ruff_state}"
+                    summary+="[Runner self-verify] NOT RUN: $cmd — ${ruff_skip}; 저장소 전체로 넓히지 않음; AI 검수 진행"$'\n'
+                    record_runner_event "$jid" "self_verify_skipped_no_target" || true
+                    continue
+                fi
             fi
             if (( related_max > 0 )); then
                 mapfile -d '' -t targets < <(self_verify_pytest_targets "${argv[@]}")
@@ -6876,7 +6941,7 @@ sys.exit(0 if progress and not failed and not any(re.search(r"[FE]", row) for ro
     if (( no_section )); then
         SELF_VERIFY_SKIP_REASON="지시서에 검증 절 없음"
     elif (( count == 0 )); then
-        SELF_VERIFY_SKIP_REASON="검증 절에 실행할 수 있는 명령 없음"
+        SELF_VERIFY_SKIP_REASON="${ruff_skip:-검증 절에 실행할 수 있는 명령 없음}"
     fi
     if (( count == 0 && ! related_attempted )); then
         SELF_VERIFY_BAD=1
@@ -8290,7 +8355,7 @@ runner_prepare_effort() {
 
 run_job() {
     SELF_VERIFY_PREFIX="" SELF_VERIFY_NOTICE="" SELF_VERIFY_RAN=0 SELF_VERIFY_BAD=0 SELF_VERIFY_UNSAFE=0
-    SELF_VERIFY_CMD_RAN=0 SELF_VERIFY_RELATED_RAN=0 SELF_VERIFY_OMITTED=0 SELF_VERIFY_SKIP_REASON="실행 환경 사유"
+    SELF_VERIFY_CMD_RAN=0 SELF_VERIFY_RELATED_RAN=0 SELF_VERIFY_OMITTED=0 SELF_VERIFY_SCOPE_NOTE="" SELF_VERIFY_SKIP_REASON="실행 환경 사유"
     local effort_previous_model=""
     local job_id="$1" project="$2" instruction="$3" session_id="$4" max_cycles="$5" job_model="${6:-auto}" job_size="${7:-M}" parallel_group="${8:-}"
 
