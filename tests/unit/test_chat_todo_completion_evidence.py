@@ -84,6 +84,74 @@ async def test_failure_gate_preserves_runner_ownership(monkeypatch, source):  # 
         chat_service._current_todo_context.reset(token)
 
 
+@pytest.mark.asyncio
+async def test_resume_session_scope_does_not_change_any_todo_status(monkeypatch):
+    session_id = uuid.uuid4()
+    items = [
+        {"id": str(uuid.uuid4()), "title": f"할 일 {index}", "source": "user_turn", "metadata": {}}
+        for index in range(34)
+    ]
+    monkeypatch.setattr(svc, "list_todo_items", AsyncMock(side_effect=[[], items]))
+    failed = AsyncMock()
+    complete = AsyncMock()
+    update = AsyncMock()
+    monkeypatch.setattr(svc, "mark_failed", failed)
+    monkeypatch.setattr(svc, "mark_complete", complete)
+    monkeypatch.setattr(svc, "update_todo_item", update)
+    token = chat_service._current_todo_context.set({
+        "session_id": str(session_id), "execution_id": str(uuid.uuid4()), "resume_session_scope": True,
+    })
+    try:
+        _, result = await chat_service._apply_todo_completion_gate(
+            session_id=session_id, content="요청과 무관한 응답입니다. 처리 중 실패했습니다.",
+        )
+    finally:
+        chat_service._current_todo_context.reset(token)
+    assert result["has_failure_signal"] is True
+    assert failed.call_count == complete.call_count == update.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_resume_session_scope_does_not_complete_matching_title_with_commit(monkeypatch):
+    session_id = uuid.uuid4()
+    items = [{"id": str(uuid.uuid4()), "title": "기능 구현", "source": "user_turn", "metadata": {}}]
+    monkeypatch.setattr(svc, "list_todo_items", AsyncMock(side_effect=[[], items]))
+    complete = AsyncMock()
+    monkeypatch.setattr(svc, "mark_complete", complete)
+    token = chat_service._current_todo_context.set({
+        "session_id": str(session_id), "execution_id": str(uuid.uuid4()), "resume_session_scope": True,
+    })
+    try:
+        _, result = await chat_service._apply_todo_completion_gate(
+            session_id=session_id, content="기능 구현 완료: 커밋 abc1234",
+        )
+    finally:
+        chat_service._current_todo_context.reset(token)
+    assert result["completed_ids"] == [items[0]["id"]]
+    assert complete.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_execution_todos_keep_existing_completion_behavior_and_skip_session_query(monkeypatch):
+    session_id = uuid.uuid4()
+    item = {"id": str(uuid.uuid4()), "title": "기능 구현", "source": "user_turn", "metadata": {}}
+    list_items = AsyncMock(return_value=[item])
+    monkeypatch.setattr(svc, "list_todo_items", list_items)
+    complete = AsyncMock()
+    monkeypatch.setattr(svc, "mark_complete", complete)
+    token = chat_service._current_todo_context.set({
+        "session_id": str(session_id), "execution_id": str(uuid.uuid4()), "resume_session_scope": False,
+    })
+    try:
+        await chat_service._apply_todo_completion_gate(
+            session_id=session_id, content="기능 구현 완료: 커밋 abc1234",
+        )
+    finally:
+        chat_service._current_todo_context.reset(token)
+    assert list_items.await_count == 1
+    assert complete.await_count == 1
+
+
 @pytest.mark.parametrize("metadata", [None, "x", '{"broken":', '[]'])
 def test_malformed_metadata(metadata):  # T10
     assert svc.is_evidence_required_todo({"title": "기능 구현", "metadata": metadata}) == "evidence_required"

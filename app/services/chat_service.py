@@ -2715,6 +2715,7 @@ async def _apply_todo_completion_gate(
     )
 
     todo_items = []
+    session_scope_items = False
     execution_id = todo_context.get("execution_id")
     if execution_id:
         todo_items = await list_todo_items(
@@ -2729,6 +2730,7 @@ async def _apply_todo_completion_gate(
             include_completed=False,
             conn=conn,
         )
+        session_scope_items = bool(todo_items)
     if not todo_items:
         return content, None
 
@@ -2741,39 +2743,40 @@ async def _apply_todo_completion_gate(
     missing_ids = {str(item.get("id")) for item in evaluation["missing_items"]}
     has_failure_signal = bool(evaluation["has_failure_signal"])
 
-    missing_order = 0
-    for item in todo_items:
-        if is_evidence_required_todo(item) == "response_excluded":
-            continue
-        todo_id = str(item.get("id"))
-        if todo_id in completed_ids:
-            await mark_complete(
-                todo_id,
-                metadata={"completion_gate": "matched_response"},
+    if not session_scope_items:
+        missing_order = 0
+        for item in todo_items:
+            if is_evidence_required_todo(item) == "response_excluded":
+                continue
+            todo_id = str(item.get("id"))
+            if todo_id in completed_ids:
+                await mark_complete(
+                    todo_id,
+                    metadata={"completion_gate": "matched_response"},
+                    conn=conn,
+                )
+                continue
+            if todo_id not in missing_ids:
+                continue
+            if has_failure_signal:
+                await mark_failed(
+                    todo_id,
+                    reason="assistant_response_failed",
+                    metadata={"completion_gate": "failure_signal"},
+                    conn=conn,
+                )
+                continue
+            await update_todo_item(
+                todo_id=todo_id,
+                status=TODO_STATUS_IN_PROGRESS if missing_order == 0 else TODO_STATUS_PENDING,
+                metadata={
+                    "completion_gate_missing": True,
+                    "last_response_excerpt": content[:400],
+                },
+                source="completion_gate",
                 conn=conn,
             )
-            continue
-        if todo_id not in missing_ids:
-            continue
-        if has_failure_signal:
-            await mark_failed(
-                todo_id,
-                reason="assistant_response_failed",
-                metadata={"completion_gate": "failure_signal"},
-                conn=conn,
-            )
-            continue
-        await update_todo_item(
-            todo_id=todo_id,
-            status=TODO_STATUS_IN_PROGRESS if missing_order == 0 else TODO_STATUS_PENDING,
-            metadata={
-                "completion_gate_missing": True,
-                "last_response_excerpt": content[:400],
-            },
-            source="completion_gate",
-            conn=conn,
-        )
-        missing_order += 1
+            missing_order += 1
 
     if evaluation["missing_titles"] and not has_failure_signal:
         missing_note = build_missing_todo_note(evaluation["missing_titles"])
