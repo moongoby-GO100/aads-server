@@ -191,6 +191,50 @@ async def test_repeat_and_two_slots_create_one_item(store):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["ceo_instruction", "relay_followup"])
+@pytest.mark.parametrize("offset", [0, 36, 65])
+async def test_auto_titles_redact_tokens_before_truncation(store, source, offset):
+    token = "sk-ant-" + "Q7w9" * 10
+    body = "x" * offset + token + " 끝"
+    if source == "ceo_instruction":
+        store.instruction(f"[추가 지시] {body}")
+    else:
+        store.flag(RELAY_FLAG)
+        store.relay(question=body)
+
+    await sync.sync_instruction_todos()
+
+    item, = store.items()
+    assert token[7:] not in item["title"]
+    assert token[7:] not in item["metadata"]["auto_title"]
+    assert item["title"] == item["metadata"]["auto_title"]
+
+
+@pytest.mark.asyncio
+async def test_redaction_failure_uses_fixed_title_and_preserves_title_metadata(store, monkeypatch):
+    store.instruction("[추가 지시] sk-ant-" + "R4m2" * 10)
+
+    def fail(_text):
+        raise RuntimeError("redactor unavailable")
+
+    monkeypatch.setattr(sync, "redact_text", fail)
+    await sync.sync_instruction_todos()
+
+    item, = store.items()
+    assert item["title"] == "[비밀값 가림 실패]"
+    assert item["metadata"]["auto_title"] == item["title"]
+
+
+@pytest.mark.asyncio
+async def test_title_without_secret_keeps_existing_format(store):
+    store.instruction("[추가 지시] 재검토 후 보고")
+    await sync.sync_instruction_todos()
+    item, = store.items()
+    assert item["title"] == "[대기] 재검토 후 보고"
+    assert item["metadata"]["auto_title"] == item["title"]
+
+
+@pytest.mark.asyncio
 async def test_distinct_messages_with_identical_text_and_quoted_relay_tag(store):
     text = f"[추가 지시] (relay_id={uuid4()}) 기록을 확인해"
     ids = {store.instruction(text), store.instruction(text), store.instruction(text, session=OTHER)}

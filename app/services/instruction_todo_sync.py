@@ -9,6 +9,7 @@ import re
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
+from app.core.secret_redact import redact_text
 from app.core.db_pool import get_pool
 from app.services.chat_todo_service import _PRIORITY_TAG
 from app.services.runner_todo_sync import _save
@@ -74,7 +75,12 @@ SELECT r.id, r.origin_session_id AS session_id, r.question, r.status, r.error,
 def _title(label, text):
     line = " ".join(text.split())
     # 순찰은 제목 안의 우선순위 표기도 읽는다.
-    return _PRIORITY_TAG.sub(lambda tag: f"({tag[0][1:-1]})", f"[{label}] {line}")[:80]
+    title = _PRIORITY_TAG.sub(lambda tag: f"({tag[0][1:-1]})", f"[{label}] {line}")
+    try:
+        title = redact_text(title)
+    except Exception:  # noqa: BLE001 - 가림 실패 시 원문 대신 고정 제목만 저장한다.
+        return "[비밀값 가림 실패]"
+    return title[:80]
 
 
 def _instruction(row):
