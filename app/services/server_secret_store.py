@@ -1,12 +1,13 @@
 """서버 런타임 비밀값 암호화 저장소 및 런타임 조회 서비스.
 
-허용 목록(ALLOWED_SERVER_SECRETS)에 등록된 비밀값만 관리자 웹 세션에서 생성해
-`server_runtime_secrets` 테이블에 Fernet 암호화하여 저장한다.
+허용 목록(ALLOWED_SERVER_SECRETS)은 런타임 비밀값의 생성·목록·조회에만 사용한다.
+Claude 개발자 키는 별도 이름으로 암호화 보관하고 등록 상태만 조회한다.
 값·일부 값·길이·해시·암호문은 응답·로그·예외·감사 기록 어디에도 남기지 않는다.
 """
 from __future__ import annotations
 
 import os
+import re
 import secrets
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -19,6 +20,10 @@ from app.core.credential_vault import decrypt_value, encrypt_value
 logger = structlog.get_logger(__name__)
 
 GOAL_POLICY_DECISION_SIGNING_SECRET = "GOAL_POLICY_DECISION_SIGNING_SECRET"
+
+# 런타임 허용 목록과 분리한다. 등록 상태는 키의 유효성이나 활성화를 뜻하지 않는다.
+CLAUDE_API_KEY_STAGED = "CLAUDE_API_KEY_STAGED"
+_CLAUDE_KEY_FORMAT = re.compile(r"sk-ant-(?:usr|svc|api03)-[A-Za-z0-9_-]{32,128}")
 
 
 @dataclass(frozen=True)
@@ -88,6 +93,7 @@ async def record_audit(
     actor_auth_type: str | None = None,
     reason: str | None = None,
     client_ip: str | None = None,
+    strict: bool = False,
 ) -> None:
     """성공·거절 감사 이력을 남긴다. 값·암호문·비밀번호는 절대 받지 않는다."""
     if conn is None:
@@ -118,6 +124,8 @@ async def record_audit(
             outcome=outcome,
             error_type=type(exc).__name__,
         )
+        if strict:
+            raise
 
 
 async def list_server_secrets(conn: Any) -> list[dict[str, Any]]:
@@ -183,6 +191,53 @@ async def list_server_secrets(conn: Any) -> list[dict[str, Any]]:
     return items
 
 
+def is_claude_api_key(value: Any) -> bool:
+    """개인·서비스 계정·기존 워크스페이스 키의 형식만 로컬에서 검사한다."""
+    return isinstance(value, str) and _CLAUDE_KEY_FORMAT.fullmatch(value) is not None
+
+
+async def get_claude_api_key_status(conn: Any) -> dict[str, Any]:
+    """암호문이나 환경변수를 읽지 않고 등록 시각만 확인한다."""
+    try:
+        row = await conn.fetchrow(
+            "SELECT created_at FROM server_runtime_secrets WHERE name = $1",
+            CLAUDE_API_KEY_STAGED,
+        )
+        return {
+            "configured": row is not None,
+            "created_at": _iso(row["created_at"]) if row is not None else None,
+        }
+    except Exception:  # noqa: BLE001 — 저장소 오류의 원문을 전달하지 않는다.
+        raise ServerSecretError(
+            503, "server_secret_store_unavailable", "서버 비밀값 저장소를 조회할 수 없습니다."
+        ) from None
+
+
+async def stage_claude_api_key(
+    conn: Any,
+    *,
+    api_key: str,
+    actor_user_id: str,
+    actor_email: str,
+    actor_auth_type: str,
+    client_ip: str | None = None,
+) -> dict[str, Any]:
+    """고정 이름으로 최초 1회만 보관한다."""
+    if not is_claude_api_key(api_key):
+        raise ServerSecretError(422, "invalid_api_key", "Claude 개발자 API 키 형식을 확인해 주세요.")
+    created_at = await _insert_secret(
+        conn,
+        name=CLAUDE_API_KEY_STAGED,
+        action="stage",
+        raw_secret=api_key,
+        actor_user_id=actor_user_id,
+        actor_email=actor_email,
+        actor_auth_type=actor_auth_type,
+        client_ip=client_ip,
+    )
+    return {"configured": True, "created_at": created_at}
+
+
 async def generate_server_secret(
     conn: Any,
     *,
@@ -227,97 +282,14 @@ async def generate_server_secret(
         )
 
     raw_secret = secrets.token_urlsafe(max(spec.generated_token_bytes, spec.min_bytes))
-    try:
-        encrypted_value = encrypt_value(raw_secret)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(
-            "server_runtime_secret_encrypt_failed",
-            secret_name=spec.name,
-            error_type=type(exc).__name__,
-        )
-        await record_audit(
-            conn,
-            secret_name=spec.name,
-            action="generate",
-            outcome="rejected",
-            actor_user_id=actor_user_id,
-            actor_email=actor_email,
-            actor_auth_type=actor_auth_type,
-            reason="encrypt_failed",
-            client_ip=client_ip,
-        )
-        raise ServerSecretError(
-            503,
-            "server_secret_store_unavailable",
-            "비밀값을 암호화할 수 없습니다.",
-        ) from None
-    finally:
-        del raw_secret
-
-    try:
-        row = await conn.fetchrow(
-            """
-            INSERT INTO server_runtime_secrets (name, encrypted_value, created_by)
-            VALUES ($1, $2, $3)
-            ON CONFLICT (name) DO NOTHING
-            RETURNING name, created_at
-            """,
-            spec.name,
-            encrypted_value,
-            str(actor_user_id),
-        )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(
-            "server_runtime_secret_insert_failed",
-            secret_name=spec.name,
-            error_type=type(exc).__name__,
-        )
-        await record_audit(
-            conn,
-            secret_name=spec.name,
-            action="generate",
-            outcome="rejected",
-            actor_user_id=actor_user_id,
-            actor_email=actor_email,
-            actor_auth_type=actor_auth_type,
-            reason="storage_error",
-            client_ip=client_ip,
-        )
-        raise ServerSecretError(
-            503,
-            "server_secret_store_unavailable",
-            "서버 비밀값 저장소에 기록할 수 없습니다.",
-        ) from None
-    finally:
-        del encrypted_value
-
-    if not row:
-        await record_audit(
-            conn,
-            secret_name=spec.name,
-            action="generate",
-            outcome="rejected",
-            actor_user_id=actor_user_id,
-            actor_email=actor_email,
-            actor_auth_type=actor_auth_type,
-            reason="already_exists",
-            client_ip=client_ip,
-        )
-        raise ServerSecretError(
-            409,
-            "secret_already_configured",
-            "이미 저장소에 생성된 비밀값입니다.",
-        )
-
-    await record_audit(
+    created_at = await _insert_secret(
         conn,
-        secret_name=spec.name,
+        name=spec.name,
         action="generate",
-        outcome="created",
+        raw_secret=raw_secret,
         actor_user_id=actor_user_id,
         actor_email=actor_email,
         actor_auth_type=actor_auth_type,
-        reason="generated",
         client_ip=client_ip,
     )
     logger.info(
@@ -330,8 +302,96 @@ async def generate_server_secret(
         "display_name": spec.display_name,
         "configured": True,
         "source": "vault",
-        "created_at": _iso(row["created_at"]),
+        "created_at": created_at,
     }
+
+
+async def _insert_secret(
+    conn: Any,
+    *,
+    name: str,
+    action: str,
+    raw_secret: str,
+    actor_user_id: str,
+    actor_email: str,
+    actor_auth_type: str,
+    client_ip: str | None,
+) -> str | None:
+    """암호화 후 단일 INSERT로 중복 등록과 덮어쓰기를 막는다."""
+    audit = {
+        "secret_name": name,
+        "action": action,
+        "actor_user_id": actor_user_id,
+        "actor_email": actor_email,
+        "actor_auth_type": actor_auth_type,
+        "client_ip": client_ip,
+    }
+    try:
+        encrypted_value = encrypt_value(raw_secret)
+        if not encrypted_value or encrypted_value == raw_secret:
+            raise ValueError("encryption_failed")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "server_runtime_secret_encrypt_failed",
+            secret_name=name,
+            error_type=type(exc).__name__,
+        )
+        await record_audit(conn, **audit, outcome="rejected", reason="encrypt_failed")
+        raise ServerSecretError(
+            503,
+            "server_secret_store_unavailable",
+            "비밀값을 암호화할 수 없습니다.",
+        ) from None
+    finally:
+        del raw_secret
+
+    async def insert_row(ciphertext: str):
+        return await conn.fetchrow(
+            """
+            INSERT INTO server_runtime_secrets (name, encrypted_value, created_by)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (name) DO NOTHING
+            RETURNING name, created_at
+            """,
+            name,
+            ciphertext,
+            str(actor_user_id),
+        )
+    try:
+        if action == "stage":
+            async with conn.transaction():
+                row = await insert_row(encrypted_value)
+                if row is not None:
+                    await record_audit(conn, **audit, outcome="created", reason="staged", strict=True)
+        else:
+            row = await insert_row(encrypted_value)
+        created_at = _iso(row["created_at"]) if row is not None else None
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "server_runtime_secret_insert_failed",
+            secret_name=name,
+            error_type=type(exc).__name__,
+        )
+        await record_audit(conn, **audit, outcome="rejected", reason="storage_error")
+        raise ServerSecretError(
+            503,
+            "server_secret_store_unavailable",
+            "서버 비밀값 저장소에 기록할 수 없습니다.",
+        ) from None
+    finally:
+        del encrypted_value
+
+    if row is None:
+        await record_audit(conn, **audit, outcome="rejected", reason="already_exists")
+        raise ServerSecretError(
+            409,
+            "secret_already_configured",
+            "이미 저장소에 생성된 비밀값입니다.",
+        )
+
+    if action == "generate":
+        await record_audit(conn, **audit, outcome="created", reason="generated")
+    return created_at
 
 
 async def resolve_runtime_secret_bytes(

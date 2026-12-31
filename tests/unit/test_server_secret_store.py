@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import secrets
+import socket
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
+import structlog
 from cryptography.fernet import Fernet
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -36,6 +40,8 @@ class FakeSecretDB:
         self.outer_tx_broken: bool = False
         self.savepoints_entered: int = 0
         self.savepoints_rolled_back: int = 0
+        self.fail_commit: bool = False
+        self.tx_depth: int = 0
 
     @asynccontextmanager
     async def acquire(self):
@@ -44,11 +50,20 @@ class FakeSecretDB:
     @asynccontextmanager
     async def transaction(self):
         self.savepoints_entered += 1
+        secrets_before = copy.deepcopy(self.secrets)
+        audits_before = copy.deepcopy(self.audits)
+        self.tx_depth += 1
         try:
             yield
+            if self.fail_commit and self.tx_depth == 1:
+                raise RuntimeError("commit failed")
         except BaseException:
+            self.secrets = secrets_before
+            self.audits = audits_before
             self.savepoints_rolled_back += 1
             raise
+        finally:
+            self.tx_depth -= 1
 
     async def fetch(self, sql: str, *args: Any):
         if self.table_missing:
@@ -66,6 +81,7 @@ class FakeSecretDB:
         if self.table_missing:
             raise RuntimeError('relation "server_runtime_secrets" does not exist')
         if "INSERT INTO server_runtime_secrets" in sql:
+            assert "ON CONFLICT (name) DO NOTHING" in sql
             name, encrypted_value, created_by = args[0], args[1], args[2]
             if name in self.secrets:
                 return None  # ON CONFLICT (name) DO NOTHING
@@ -77,6 +93,9 @@ class FakeSecretDB:
                 "created_at": now,
             }
             return {"name": name, "created_at": now}
+        if "SELECT created_at FROM server_runtime_secrets WHERE name = $1" in sql:
+            row = self.secrets.get(args[0])
+            return {"created_at": row["created_at"]} if row else None
         if "SELECT encrypted_value FROM server_runtime_secrets" in sql:
             row = self.secrets.get(args[0])
             if not row:
@@ -642,3 +661,313 @@ def test_migration_and_rollback_files_exist_and_pass_txn_gate():
     result = check_migration_file(mig)
     assert not result.errors, result.errors
     assert not result.warnings, result.warnings
+
+
+# ── 6. Claude 개발자 키 보관 전용 API ─────────────────────────────────────
+
+VAULT_URL = "/api/v1/admin/server-secrets"
+CLAUDE_URL = f"{VAULT_URL}/claude-api-key"
+STAGED = "CLAUDE_API_KEY_STAGED"
+FAKE_KEY = "sk-ant-usr-" + secrets.token_urlsafe(48)
+FAKE_PASSWORD = "test-only-" + secrets.token_urlsafe(16)
+
+
+@pytest.fixture
+def staged_db(monkeypatch):
+    db = FakeSecretDB()
+    calls = []
+
+    def reject_network(*args, **kwargs):
+        calls.append("network")
+        raise AssertionError("external call")
+
+    monkeypatch.setattr(socket.socket, "connect", reject_network)
+    monkeypatch.setattr(socket.socket, "connect_ex", reject_network)
+    monkeypatch.setattr(api_mod, "get_pool", lambda: db)
+    monkeypatch.setattr(
+        api_mod, "check_admin_credentials",
+        lambda email, password: email == _human_admin()["email"] and password == FAKE_PASSWORD,
+    )
+
+    async def fake_saas(email, password):
+        return None
+
+    monkeypatch.setattr(api_mod, "authenticate_saas_user", fake_saas)
+    yield db
+    assert calls == []
+
+
+def _claude_client(user=None):
+    app = FastAPI(debug=True)
+    app.include_router(api_mod.router, prefix="/api/v1")
+
+    async def session():
+        return _human_admin() if user is None else user
+
+    app.dependency_overrides[api_mod.get_current_user] = session
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+
+
+def _assert_safe(responses, db, logs, caplog, *sensitive):
+    output = repr(([r.text for r in responses], db.audits, logs, caplog.text))
+    if any(value in output for value in (FAKE_KEY, FAKE_PASSWORD, *sensitive)):
+        pytest.fail("비밀값 노출", pytrace=False)
+
+
+@pytest.mark.parametrize("kind", ["usr", "svc", "api03"])
+async def test_claude_stage_encrypted_and_isolated(staged_db, monkeypatch, caplog, kind):
+    db = staged_db
+    key = f"sk-ant-{kind}-" + secrets.token_urlsafe(48)
+    monkeypatch.setenv(STAGED, "ignored-test-value")
+    async with _claude_client() as client:
+        with structlog.testing.capture_logs() as logs:
+            before = await client.get(CLAUDE_URL)
+            saved = await client.post(CLAUDE_URL, json={"api_key": key, "password": FAKE_PASSWORD})
+            assert set(db.secrets) == {STAGED}
+            row = db.secrets[STAGED]
+            ciphertext = row["encrypted_value"]
+            assert row["created_by"] == _human_admin()["user_id"]
+            if ciphertext == key or credential_vault.decrypt_value(ciphertext) != key:
+                pytest.fail("암호화 왕복 실패", pytrace=False)
+            monkeypatch.setattr(store, "decrypt_value", lambda _: pytest.fail("unexpected decrypt"))
+            after = await client.get(CLAUDE_URL)
+            duplicate = await client.post(
+                CLAUDE_URL, json={"api_key": FAKE_KEY, "password": FAKE_PASSWORD}
+            )
+            listed = await client.get(VAULT_URL)
+            generated = await client.post(f"{VAULT_URL}/{STAGED}/generate", json={"password": FAKE_PASSWORD})
+            assert await store.resolve_runtime_secret_bytes(db, STAGED) == (b"", "none")
+    _assert_safe([before, saved, after, duplicate, listed, generated], db, logs, caplog, key, ciphertext)
+    assert [before.status_code, saved.status_code, after.status_code] == [200, 200, 200]
+    assert before.json() == {"configured": False, "created_at": None}
+    assert saved.json() == after.json() == {"configured": True, "created_at": row["created_at"].isoformat()}
+    assert duplicate.status_code == 409
+    assert duplicate.json()["detail"]["code"] == "secret_already_configured"
+    assert db.secrets[STAGED]["encrypted_value"] == ciphertext
+    assert [item["name"] for item in listed.json()["secrets"]] == [SECRET_NAME]
+    assert generated.status_code == 404
+    assert store.get_secret_spec(STAGED) is None
+    assert [(a["action"], a["outcome"], a["reason"]) for a in db.audits] == [
+        ("stage", "created", "staged"),
+        ("stage", "rejected", "already_exists"),
+        ("generate", "rejected", "secret_not_found"),
+    ]
+
+
+@pytest.mark.parametrize("user", [_service_monitor_user, _pipeline_internal_user, _regular_member])
+async def test_claude_requires_human_admin(staged_db, user):
+    async with _claude_client(user()) as client:
+        for response in (await client.get(CLAUDE_URL), await client.post(CLAUDE_URL, content=FAKE_KEY)):
+            assert response.status_code == 403
+            assert response.json()["detail"]["code"] == "human_admin_session_required"
+    assert staged_db.secrets == {}
+    assert staged_db.audits[-1]["reason"] == "human_admin_session_required"
+
+
+async def test_claude_saas_reauth_for_session_owner(staged_db, monkeypatch):
+    monkeypatch.setattr(api_mod, "check_admin_credentials", lambda *_: False)
+
+    async def verify(email, password):
+        if email == _human_admin()["email"] and password == FAKE_PASSWORD:
+            return {"email": email.upper()}
+        return None
+
+    monkeypatch.setattr(api_mod, "authenticate_saas_user", verify)
+    async with _claude_client() as client:
+        response = await client.post(CLAUDE_URL, json={"api_key": FAKE_KEY, "password": FAKE_PASSWORD})
+    assert response.status_code == 200
+    assert staged_db.audits[-1]["actor_email"] == _human_admin()["email"]
+
+
+@pytest.mark.parametrize("kind", ["oat01", "admin01", "api01", "api02", "sid", "unknown"])
+async def test_claude_rejects_other_credentials(staged_db, kind):
+    key = f"sk-ant-{kind}-" + secrets.token_urlsafe(48)
+    async with _claude_client() as client:
+        response = await client.post(CLAUDE_URL, json={"api_key": key, "password": FAKE_PASSWORD})
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "invalid_api_key"
+    assert staged_db.secrets == {}
+
+
+async def test_claude_bad_bodies_are_redacted(staged_db, caplog, monkeypatch):
+    bodies = [
+        b"", b"\xff", b"[" * 1200, json.dumps([FAKE_KEY, FAKE_PASSWORD]).encode(),
+        json.dumps(FAKE_KEY + FAKE_PASSWORD).encode(),
+        json.dumps({"api_key": FAKE_KEY, "password": FAKE_PASSWORD}).encode()[:-1],
+        json.dumps({"api_key": FAKE_KEY, "password": FAKE_PASSWORD, "email": "other"}).encode(),
+        ('{"api_key":"' + FAKE_KEY + '","api_key":"' + FAKE_KEY + '","password":"' + FAKE_PASSWORD + '"}').encode(),
+        b" " * (api_mod.MAX_CLAUDE_REQUEST_BYTES + 1),
+    ]
+    malformed_count = len(bodies)
+    invalid_keys = [None, 123, [FAKE_KEY], {"v": FAKE_KEY}, "", "sk-ant-usr-short",
+                    " " + FAKE_KEY, FAKE_KEY + "\n", FAKE_KEY + "\t", FAKE_KEY + "!",
+                    FAKE_KEY + "한", FAKE_KEY + "a" * 2048]
+    bodies.extend(json.dumps({"api_key": key, "password": FAKE_PASSWORD}).encode() for key in invalid_keys)
+    async with _claude_client() as client:
+        with structlog.testing.capture_logs() as logs:
+            responses = [
+                await client.post(CLAUDE_URL, content=body, headers={"content-type": "application/json"})
+                for body in bodies
+            ]
+            responses.append(await client.post(CLAUDE_URL, content=json.dumps({"api_key": FAKE_KEY, "password": FAKE_PASSWORD}), headers={"content-type": "text/plain"}))
+            for password in [None, " ", [FAKE_PASSWORD], 42, FAKE_PASSWORD * 100]:
+                response = await client.post(CLAUDE_URL, json={"api_key": FAKE_KEY, "password": password})
+                assert response.status_code == 422
+                assert response.json()["detail"]["code"] == "password_required"
+                responses.append(response)
+    _assert_safe(responses, staged_db, logs, caplog)
+    # 읽을 수 없는 본문은 비밀번호를 추출할 수 없어 password_required로 처리한다.
+    assert all(r.status_code == 422 and r.json()["detail"]["code"] == "password_required"
+               for r in responses[:malformed_count])
+    assert all(r.status_code == 422 and r.json()["detail"]["code"] == "invalid_api_key"
+               for r in responses[malformed_count:len(bodies)])
+    assert responses[len(bodies)].json()["detail"]["code"] == "password_required"
+    assert staged_db.secrets == {}
+
+
+async def test_claude_reauth_shares_attempts_with_generate(staged_db, monkeypatch, caplog):
+    monkeypatch.setenv("SERVER_SECRET_REAUTH_MAX_ATTEMPTS", "2")
+    checked = []
+
+    async def wrong_identity(email, password):
+        checked.append(email)
+        return {"email": "other@example.com"}
+
+    monkeypatch.setattr(api_mod, "authenticate_saas_user", wrong_identity)
+    async with _claude_client() as client:
+        with structlog.testing.capture_logs() as logs:
+            bad = {"api_key": FAKE_KEY, "password": "wrong"}
+            first = await client.post(CLAUDE_URL, json=bad)
+            second = await client.post(f"{VAULT_URL}/{SECRET_NAME}/generate", json={"password": "wrong"})
+            blocked = await client.post(CLAUDE_URL, json={"api_key": FAKE_KEY, "password": FAKE_PASSWORD})
+    _assert_safe([first, second, blocked], staged_db, logs, caplog)
+    assert checked == [_human_admin()["email"]] * 2
+    assert [first.status_code, second.status_code, blocked.status_code] == [403, 403, 429]
+    assert [a["reason"] for a in staged_db.audits] == ["invalid_password", "invalid_password", "too_many_attempts"]
+    assert int(blocked.headers["Retry-After"]) > 0
+    assert staged_db.secrets == {}
+
+
+async def test_stage_audit_failure_rolls_back_and_retry_succeeds(staged_db, monkeypatch):
+    execute = staged_db.execute
+
+    async def fail_created(sql, *args):
+        if args[2] == "created":
+            raise RuntimeError("audit unavailable")
+        return await execute(sql, *args)
+
+    monkeypatch.setattr(staged_db, "execute", fail_created)
+    async with _claude_client() as client:
+        failed = await client.post(CLAUDE_URL, json={"api_key": FAKE_KEY, "password": FAKE_PASSWORD})
+        assert failed.status_code == 503
+        assert failed.json()["detail"]["code"] == "server_secret_store_unavailable"
+        assert staged_db.secrets == {}
+        assert [a["reason"] for a in staged_db.audits] == ["storage_error"]
+        monkeypatch.setattr(staged_db, "execute", execute)
+        retry = await client.post(CLAUDE_URL, json={"api_key": FAKE_KEY, "password": FAKE_PASSWORD})
+    assert retry.status_code == 200
+    assert len(staged_db.secrets) == 1
+
+
+async def test_stage_commit_failure_rolls_back(staged_db):
+    staged_db.fail_commit = True
+    async with _claude_client() as client:
+        response = await client.post(CLAUDE_URL, json={"api_key": FAKE_KEY, "password": FAKE_PASSWORD})
+    assert response.status_code == 503
+    assert staged_db.secrets == {}
+    # 거절 감사는 실패한 커밋 이후 별도 트랜잭션에서 시도한다.
+
+
+async def test_invalid_password_precedes_key_validation_and_shares_limit(staged_db, monkeypatch):
+    monkeypatch.setenv("SERVER_SECRET_REAUTH_MAX_ATTEMPTS", "5")
+    async with _claude_client() as client:
+        responses = [await client.post(CLAUDE_URL, json={"api_key": "invalid", "password": "wrong"}) for _ in range(8)]
+        generate = await client.post(f"{VAULT_URL}/{SECRET_NAME}/generate", json={"password": "wrong"})
+    assert [r.json()["detail"]["code"] for r in responses] == ["invalid_password"] * 5 + ["too_many_attempts"] * 3
+    assert generate.status_code == 429
+    assert [a["reason"] for a in staged_db.audits] == ["invalid_password"] * 5 + ["too_many_attempts"] * 4
+    assert staged_db.secrets == {}
+
+
+async def test_valid_password_invalid_key_does_not_consume_attempt(staged_db, monkeypatch):
+    monkeypatch.setenv("SERVER_SECRET_REAUTH_MAX_ATTEMPTS", "1")
+    async with _claude_client() as client:
+        for _ in range(2):
+            response = await client.post(CLAUDE_URL, json={"api_key": "invalid", "password": FAKE_PASSWORD})
+            assert (response.status_code, response.json()["detail"]["code"]) == (422, "invalid_api_key")
+    assert staged_db.secrets == {}
+    assert api_mod._failed_attempts == {}
+
+
+async def test_generate_succeeds_if_audit_fails(staged_db, monkeypatch):
+    async def fail_audit(*args):
+        raise RuntimeError("audit unavailable")
+
+    monkeypatch.setattr(staged_db, "execute", fail_audit)
+    async with _claude_client() as client:
+        response = await client.post(f"{VAULT_URL}/{SECRET_NAME}/generate", json={"password": FAKE_PASSWORD})
+    assert response.status_code == 201
+    assert SECRET_NAME in staged_db.secrets
+
+
+async def test_claude_concurrent_insert_only_one_winner(staged_db, monkeypatch):
+    insert = staged_db.fetchrow
+    arrived = asyncio.Event()
+    attempts = 0
+
+    async def simultaneous(sql, *args):
+        nonlocal attempts
+        assert "INSERT INTO server_runtime_secrets" in sql
+        attempts += 1
+        if attempts == 2:
+            arrived.set()
+        await asyncio.wait_for(arrived.wait(), timeout=2)
+        return await insert(sql, *args)
+
+    monkeypatch.setattr(staged_db, "fetchrow", simultaneous)
+    keys = [FAKE_KEY, "sk-ant-svc-" + secrets.token_urlsafe(48)]
+    async with _claude_client() as client:
+        results = await asyncio.gather(*(
+            client.post(CLAUDE_URL, json={"api_key": key, "password": FAKE_PASSWORD}) for key in keys
+        ))
+    assert sorted(r.status_code for r in results) == [200, 409]
+    winner = next(i for i, r in enumerate(results) if r.status_code == 200)
+    if credential_vault.decrypt_value(staged_db.secrets[STAGED]["encrypted_value"]) != keys[winner]:
+        pytest.fail("중복 요청이 최초 등록을 변경함", pytrace=False)
+
+
+@pytest.mark.parametrize("failure", ["auth", "encrypt", "insert", "read", "pool", "stream"])
+async def test_claude_exceptions_fail_closed(staged_db, monkeypatch, caplog, failure):
+    ciphertext = credential_vault.encrypt_value(FAKE_KEY)
+
+    def fail(*args):
+        raise RuntimeError(FAKE_KEY + FAKE_PASSWORD + ciphertext)
+
+    async def fail_query(*args):
+        fail()
+
+    if failure == "auth":
+        monkeypatch.setattr(api_mod, "check_admin_credentials", fail)
+    elif failure == "encrypt":
+        monkeypatch.setattr(store, "encrypt_value", fail)
+    elif failure == "pool":
+        monkeypatch.setattr(api_mod, "get_pool", fail)
+    elif failure == "stream":
+        monkeypatch.setattr(api_mod.Request, "stream", fail)
+    else:
+        monkeypatch.setattr(staged_db, "fetchrow", fail_query)
+    async with _claude_client() as client:
+        with structlog.testing.capture_logs() as logs:
+            if failure == "read":
+                response = await client.get(CLAUDE_URL)
+            else:
+                response = await client.post(CLAUDE_URL, json={"api_key": FAKE_KEY, "password": FAKE_PASSWORD})
+    _assert_safe([response], staged_db, logs, caplog, ciphertext)
+    expected = {
+        "auth": (403, "invalid_password"),
+        "stream": (422, "password_required"),
+    }
+    assert (response.status_code, response.json()["detail"]["code"]) == expected.get(
+        failure, (503, "server_secret_store_unavailable")
+    )
+    assert staged_db.secrets == {}

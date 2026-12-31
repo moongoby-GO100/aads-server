@@ -1,15 +1,17 @@
 """관리자 전용 서버 런타임 비밀값 저장소 API (/api/v1/admin/server-secrets).
 
-- 조회(GET)와 생성(POST /{name}/generate)만 제공한다(교체·삭제 API 없음).
-- 생성은 human_session + is_internal_admin + 본인 비밀번호 재입력 검증이 모두 필요하다.
+- 런타임 비밀값 조회·생성과 Claude 개발자 키의 별도 상태 조회·신규 보관을 제공한다.
+- 쓰기는 human_session + is_internal_admin + 본인 비밀번호 재입력 검증이 모두 필요하다.
 - 응답·오류·로그·감사 기록 어디에도 비밀값·암호문·비밀번호를 남기지 않는다.
 """
 from __future__ import annotations
 
+import json
 import os
 import time
 from collections import deque
-from typing import Any
+from contextlib import asynccontextmanager
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
@@ -21,18 +23,24 @@ from app.auth import (
 )
 from app.core.db_pool import get_pool
 from app.services.server_secret_store import (
+    CLAUDE_API_KEY_STAGED,
     ServerSecretError,
     generate_server_secret,
+    get_claude_api_key_status,
     get_secret_spec,
+    is_claude_api_key,
     list_server_secrets,
     record_audit,
+    stage_claude_api_key,
 )
 
 router = APIRouter(prefix="/admin/server-secrets", tags=["admin-server-secrets"])
+_current_user = Depends(get_current_user)
 
 DEFAULT_REAUTH_MAX_ATTEMPTS = 5
 DEFAULT_REAUTH_WINDOW_SECONDS = 300
 MAX_PASSWORD_LEN = 2000
+MAX_CLAUDE_REQUEST_BYTES = 16 * 1024
 
 _clock = time.monotonic
 _failed_attempts: dict[str, deque[float]] = {}
@@ -118,6 +126,15 @@ def _client_ip(request: Request) -> str | None:
     return None
 
 
+def _audit_actor(request: Request, current_user: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "actor_user_id": str(current_user.get("user_id") or ""),
+        "actor_email": str(current_user.get("email") or "").strip(),
+        "actor_auth_type": str(current_user.get("auth_type") or "service"),
+        "client_ip": _client_ip(request),
+    }
+
+
 async def _verify_own_password(email: str, password: str) -> bool:
     """토큰 본인 이메일과 재입력 비밀번호를 기존 인증 경로로 검증한다."""
     normalized_email = str(email or "").strip()
@@ -131,9 +148,54 @@ async def _verify_own_password(email: str, password: str) -> bool:
     return str(saas_user.get("email") or "").strip().lower() == normalized_email.lower()
 
 
+async def _reauthenticate(conn: Any, audit: dict[str, Any], password: Any) -> None:
+    actor_email = audit["actor_email"]
+    actor_user_id = audit["actor_user_id"]
+    if not isinstance(password, str) or not password.strip() or len(password) > MAX_PASSWORD_LEN:
+        await record_audit(conn, **audit, outcome="rejected", reason="password_required")
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "password_required",
+                "message": "비밀번호를 입력해 주세요.",
+            },
+        )
+
+    rate_key = f"{actor_email.lower()}|{actor_user_id}"
+    retry_after = _check_rate_limit(rate_key)
+    if retry_after is not None:
+        await record_audit(conn, **audit, outcome="rejected", reason="too_many_attempts")
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "code": "too_many_attempts",
+                "message": "비밀번호 재확인 시도 횟수를 초과했습니다. 잠시 후 다시 시도해 주세요.",
+            },
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    # 검증을 기다리는 동안 들어온 동시 요청도 세도록 먼저 차감하고 성공하면 되돌린다.
+    _reserve_attempt(rate_key)
+    try:
+        password_ok = await _verify_own_password(actor_email, password)
+    except Exception:  # noqa: BLE001 — 인증 예외에서 비밀번호가 유출되지 않도록 거부
+        password_ok = False
+    if not password_ok:
+        await record_audit(conn, **audit, outcome="rejected", reason="invalid_password")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "invalid_password",
+                "message": "비밀번호가 올바르지 않습니다.",
+            },
+        )
+
+    _release_attempt(rate_key)
+
+
 @router.get("")
 async def api_list_server_secrets(
-    current_user: dict[str, Any] = Depends(get_current_user),
+    current_user: dict[str, Any] = _current_user,
 ) -> dict[str, Any]:
     if not _is_human_internal_admin(current_user):
         raise HTTPException(
@@ -155,32 +217,117 @@ async def api_list_server_secrets(
     return {"secrets": items}
 
 
+@asynccontextmanager
+async def _claude_connection():
+    """풀 획득·반납 오류도 내부 예외 메시지 없이 처리한다."""
+    try:
+        async with get_pool().acquire() as conn:
+            yield conn
+    except HTTPException:
+        raise
+    except ServerSecretError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from None
+    except Exception:  # noqa: BLE001 — 저장소 예외의 원문을 전달하지 않는다.
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "server_secret_store_unavailable",
+                "message": "서버 비밀값 저장소를 사용할 수 없습니다.",
+            },
+        ) from None
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate_field")
+    return fields
+
+
+async def _read_claude_body(request: Request) -> dict[str, Any]:
+    """FastAPI의 422 응답에 원본 입력이 포함되지 않게 제한된 JSON만 직접 읽는다."""
+    media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if media_type != "application/json":
+        return {}
+    data = bytearray()
+    try:
+        async for chunk in request.stream():
+            if len(data) + len(chunk) > MAX_CLAUDE_REQUEST_BYTES:
+                return {}
+            data.extend(chunk)
+        body = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_fields)
+    except Exception:  # noqa: BLE001 — 파싱 및 스트림 오류에서 원본 본문을 노출하지 않는다.
+        return {}
+    if not isinstance(body, dict) or body.keys() - {"api_key", "password"}:
+        return {}
+    return body
+
+
+@router.get("/claude-api-key")
+async def api_get_claude_api_key_status(
+    current_user: Annotated[dict[str, Any], _current_user],
+) -> dict[str, Any]:
+    if not _is_human_internal_admin(current_user):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "human_admin_session_required",
+                "message": "관리자 웹 세션으로만 조회할 수 있습니다.",
+            },
+        )
+    async with _claude_connection() as conn:
+        return await get_claude_api_key_status(conn)
+
+
+@router.post("/claude-api-key")
+async def api_stage_claude_api_key(
+    request: Request,
+    current_user: Annotated[dict[str, Any], _current_user],
+) -> dict[str, Any]:
+    actor = _audit_actor(request, current_user)
+    audit = dict(actor, secret_name=CLAUDE_API_KEY_STAGED, action="stage")
+    if not _is_human_internal_admin(current_user) or not actor["actor_user_id"]:
+        async with _claude_connection() as conn:
+            await record_audit(conn, **audit, outcome="rejected", reason="human_admin_session_required")
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "human_admin_session_required",
+                "message": "관리자 웹 세션으로만 API 키를 보관할 수 있습니다.",
+            },
+        )
+
+    # 느린 요청 본문을 읽는 동안 DB 연결을 점유하지 않는다.
+    body = await _read_claude_body(request)
+    async with _claude_connection() as conn:
+        await _reauthenticate(conn, audit, body.get("password"))
+        api_key = body.get("api_key")
+        if not is_claude_api_key(api_key):
+            await record_audit(conn, **audit, outcome="rejected", reason="invalid_api_key")
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "invalid_api_key", "message": "Claude 개발자 API 키 형식을 확인해 주세요."},
+            )
+        return await stage_claude_api_key(conn, api_key=api_key, **actor)
+
+
 @router.post("/{name}/generate", status_code=status.HTTP_201_CREATED)
 async def api_generate_server_secret(
     name: str,
     body: ServerSecretGenerateIn,
     request: Request,
-    current_user: dict[str, Any] = Depends(get_current_user),
+    current_user: dict[str, Any] = _current_user,
 ) -> dict[str, Any]:
-    actor_user_id = str(current_user.get("user_id") or "")
-    actor_email = str(current_user.get("email") or "").strip()
-    actor_auth_type = str(current_user.get("auth_type") or "service")
-    client_ip = _client_ip(request)
+    actor = _audit_actor(request, current_user)
+    audit = dict(actor, secret_name=name, action="generate")
 
     pool = get_pool()
     async with pool.acquire() as conn:
         if not _is_human_internal_admin(current_user):
-            await record_audit(
-                conn,
-                secret_name=name,
-                action="generate",
-                outcome="rejected",
-                actor_user_id=actor_user_id,
-                actor_email=actor_email,
-                actor_auth_type=actor_auth_type,
-                reason="human_admin_session_required",
-                client_ip=client_ip,
-            )
+            await record_audit(conn, **audit, outcome="rejected", reason="human_admin_session_required")
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={
@@ -190,17 +337,7 @@ async def api_generate_server_secret(
             )
 
         if get_secret_spec(name) is None:
-            await record_audit(
-                conn,
-                secret_name=name,
-                action="generate",
-                outcome="rejected",
-                actor_user_id=actor_user_id,
-                actor_email=actor_email,
-                actor_auth_type=actor_auth_type,
-                reason="secret_not_found",
-                client_ip=client_ip,
-            )
+            await record_audit(conn, **audit, outcome="rejected", reason="secret_not_found")
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={
@@ -209,83 +346,10 @@ async def api_generate_server_secret(
                 },
             )
 
-        if not isinstance(body.password, str) or not body.password.strip() or len(body.password) > MAX_PASSWORD_LEN:
-            await record_audit(
-                conn,
-                secret_name=name,
-                action="generate",
-                outcome="rejected",
-                actor_user_id=actor_user_id,
-                actor_email=actor_email,
-                actor_auth_type=actor_auth_type,
-                reason="password_required",
-                client_ip=client_ip,
-            )
-            raise HTTPException(
-                status_code=422,
-                detail={
-                    "code": "password_required",
-                    "message": "비밀번호를 입력해 주세요.",
-                },
-            )
-
-        rate_key = f"{actor_email.lower()}|{actor_user_id}"
-        retry_after = _check_rate_limit(rate_key)
-        if retry_after is not None:
-            await record_audit(
-                conn,
-                secret_name=name,
-                action="generate",
-                outcome="rejected",
-                actor_user_id=actor_user_id,
-                actor_email=actor_email,
-                actor_auth_type=actor_auth_type,
-                reason="too_many_attempts",
-                client_ip=client_ip,
-            )
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail={
-                    "code": "too_many_attempts",
-                    "message": "비밀번호 재확인 시도 횟수를 초과했습니다. 잠시 후 다시 시도해 주세요.",
-                },
-                headers={"Retry-After": str(retry_after)},
-            )
-
-        # 검증을 기다리는 동안 들어온 동시 요청도 세도록 먼저 차감하고 성공하면 되돌린다.
-        _reserve_attempt(rate_key)
-        password_ok = await _verify_own_password(actor_email, body.password)
-        if not password_ok:
-            await record_audit(
-                conn,
-                secret_name=name,
-                action="generate",
-                outcome="rejected",
-                actor_user_id=actor_user_id,
-                actor_email=actor_email,
-                actor_auth_type=actor_auth_type,
-                reason="invalid_password",
-                client_ip=client_ip,
-            )
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail={
-                    "code": "invalid_password",
-                    "message": "비밀번호가 올바르지 않습니다.",
-                },
-            )
-
-        _release_attempt(rate_key)
+        await _reauthenticate(conn, audit, body.password)
 
         try:
-            created = await generate_server_secret(
-                conn,
-                name=name,
-                actor_user_id=actor_user_id,
-                actor_email=actor_email,
-                actor_auth_type=actor_auth_type,
-                client_ip=client_ip,
-            )
+            created = await generate_server_secret(conn, name=name, **actor)
         except ServerSecretError as exc:
             raise HTTPException(
                 status_code=exc.status_code,
