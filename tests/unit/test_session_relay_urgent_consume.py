@@ -450,3 +450,154 @@ async def test_postgres_competing_consumers_and_dispatch(monkeypatch):
                 assert claims + relay._run_relay.await_count == 1
                 assert await pool.fetchval("SELECT count(*) FROM chat_messages") == claims
                 assert await pool.fetchval("SELECT status FROM session_relay") == "pending"
+
+
+@pytest.mark.parametrize("boundary", ["committed", "acknowledged"])
+async def test_timeout_after_commit_requeues_once(store, monkeypatch, boundary):
+    store.queue()
+    real_wait = asyncio.wait
+    original_transaction = store.transaction
+    original_execute = store.execute
+    reached = asyncio.Event()
+    depth = 0
+
+    @asynccontextmanager
+    async def transaction():
+        nonlocal depth
+        depth += 1
+        try:
+            async with original_transaction():
+                yield
+        finally:
+            depth -= 1
+        # 저장 함수의 안쪽 트랜잭션이 아니라 바깥 커밋이 끝난 때만 멈춘다.
+        if boundary == "committed" and not depth and not reached.is_set():
+            reached.set()
+            await asyncio.Event().wait()
+
+    async def execute(sql, *args):
+        result = await original_execute(sql, *args)
+        if boundary == "acknowledged" and "SET error=NULL" in sql and not reached.is_set():
+            reached.set()
+            await asyncio.Event().wait()
+        return result
+
+    async def short_wait(tasks, **kwargs):
+        await reached.wait()
+        return await real_wait(tasks, timeout=0)
+
+    monkeypatch.setattr(store, "transaction", transaction)
+    monkeypatch.setattr(store, "execute", execute)
+    monkeypatch.setattr(relay.asyncio, "wait", short_wait)
+    assert await consume() is None
+    await asyncio.gather(*relay._running, return_exceptions=True)
+    row = store.row()
+    assert (row["status"], row["error"], row["request_message_id"], row["target_execution_id"]) == (
+        "queued", "urgent", None, None,
+    )
+    intent = store.db.execute("SELECT intent FROM chat_messages WHERE execution_id=?", (EXEC,)).fetchone()[0]
+    assert intent == "interrupt_expired" and intent not in ("queued_interrupt", "interrupt_confirmed")
+    monkeypatch.setattr(relay.asyncio, "wait", real_wait)
+    assert (await consume())[0] == RID
+    assert await consume() is None
+
+
+async def test_completed_claim_does_not_requeue(store, monkeypatch):
+    store.queue()
+    requeue = AsyncMock(wraps=relay._requeue_timed_out_urgent)
+    monkeypatch.setattr(relay, "_requeue_timed_out_urgent", requeue)
+    assert (await consume())[0] == RID
+    requeue.assert_not_awaited()
+    assert (store.row()["status"], store.row()["error"]) == ("pending", None)
+
+
+async def test_timeout_before_commit_rolls_back(store, monkeypatch):
+    store.queue()
+    real_wait = asyncio.wait
+    original_execute = store.execute
+    reached = asyncio.Event()
+    requeue = AsyncMock(wraps=relay._requeue_timed_out_urgent)
+
+    async def execute(sql, *args):
+        result = await original_execute(sql, *args)
+        if "SET status='pending', error='urgent_unconfirmed'" in sql:
+            reached.set()
+            await asyncio.Event().wait()
+        return result
+
+    async def short_wait(tasks, **kwargs):
+        await reached.wait()
+        return await real_wait(tasks, timeout=0)
+
+    monkeypatch.setattr(store, "execute", execute)
+    monkeypatch.setattr(relay.asyncio, "wait", short_wait)
+    monkeypatch.setattr(relay, "_requeue_timed_out_urgent", requeue)
+    assert await consume() is None
+    await asyncio.gather(*relay._running, return_exceptions=True)
+    requeue.assert_not_awaited()
+    assert (store.row()["status"], store.row()["error"]) == ("queued", "urgent")
+    assert store.db.execute("SELECT count(*) FROM chat_messages WHERE execution_id=?", (EXEC,)).fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("column,value", [
+    ("status", "answered"), ("request_message_id", SECOND),
+    ("target_execution_id", SECOND), ("pending_reply", "reply"),
+])
+async def test_requeue_preserves_changed_claim(store, column, value):
+    store.queue()
+    store.db.execute("INSERT INTO chat_messages (id, session_id, execution_id, role, intent) "
+                     "VALUES (?, ?, ?, 'user', 'interrupt_applied')", (SECOND, TARGET, EXEC))
+    store.db.execute("UPDATE session_relay SET status='pending', error='urgent_unconfirmed', "
+                     "request_message_id=?, target_execution_id=? WHERE id=?", (SECOND, EXEC, RID))
+    if column == "request_message_id":
+        value = REQUEST
+    store.db.execute(f"UPDATE session_relay SET {column}=? WHERE id=?", (value, RID))
+    before = dict(store.row())
+    await relay._requeue_timed_out_urgent(RID, SECOND, EXEC)
+    assert dict(store.row()) == before
+    assert store.db.execute("SELECT intent FROM chat_messages WHERE id=?", (SECOND,)).fetchone()[0] == "interrupt_applied"
+
+
+async def test_timeout_cleanup_unavailable_leaves_recovery_to_reconciler(store, monkeypatch):
+    store.queue()
+    real_wait = asyncio.wait
+    original_transaction = store.transaction
+    committed = asyncio.Event()
+    depth = 0
+
+    @asynccontextmanager
+    async def transaction():
+        nonlocal depth
+        depth += 1
+        try:
+            async with original_transaction():
+                yield
+        finally:
+            depth -= 1
+        if not depth:
+            committed.set()
+            await asyncio.Event().wait()
+
+    async def short_wait(tasks, **kwargs):
+        await committed.wait()
+        return await real_wait(tasks, timeout=0)
+
+    monkeypatch.setattr(store, "transaction", transaction)
+    monkeypatch.setattr(relay.asyncio, "wait", short_wait)
+    monkeypatch.setattr(relay, "_cleanup_timed_out_urgent", AsyncMock())
+    assert await consume() is None
+    await asyncio.gather(*relay._running, return_exceptions=True)
+    assert (store.row()["status"], store.row()["error"]) == ("pending", "urgent_unconfirmed")
+    monkeypatch.setattr(store, "transaction", original_transaction)
+    monkeypatch.setattr(relay.asyncio, "wait", real_wait)
+    store.finish(ORIGINAL)
+    await relay.reconcile_orphan_relays()
+    await asyncio.gather(*relay._running)
+    assert store.row()["status"] == "failed"
+
+
+async def test_disabled_urgent_does_not_acquire_connection(store, monkeypatch):
+    monkeypatch.delenv(FLAG)
+    store.queue()
+    assert await consume() is None
+    assert store.acquired == 0

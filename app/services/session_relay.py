@@ -1326,21 +1326,56 @@ async def consume_urgent_relay(
     if not execution_id or owner_epoch is None or not tenant_id:
         return None
     # DB 드라이버의 취소·연결 정리까지 기다리면 응답이 무기한 멈출 수 있다.
-    task = asyncio.create_task(_claim_urgent(session_id, execution_id, owner_instance, owner_epoch, tenant_id))
+    claim = {}
+    task = asyncio.create_task(_claim_urgent(session_id, execution_id, owner_instance, owner_epoch, tenant_id, claim))
     _running.add(task)
     task.add_done_callback(_running.discard)
     try:
         done, _ = await asyncio.wait((task,), timeout=2.8)
         if done:
             return task.result()
+        cleanup = asyncio.create_task(_cleanup_timed_out_urgent(task, claim, execution_id))
+        _running.add(cleanup)
+        cleanup.add_done_callback(_running.discard)
         return None
     finally:
         if not task.done():
             task.cancel()
 
 
+async def _cleanup_timed_out_urgent(task: asyncio.Task, claim: dict, execution_id: str) -> None:
+    # 롤백 또는 커밋의 종료를 기다리는 일은 응답 경로 밖에서만 수행한다.
+    await asyncio.gather(task, return_exceptions=True)
+    if claim:
+        try:
+            await _requeue_timed_out_urgent(claim["id"], claim["message_id"], execution_id)
+        except Exception as exc:
+            logger.warning("session_relay_urgent_requeue_failed relay=%s error=%s",
+                           claim["id"][:8], type(exc).__name__)
+
+
+async def _requeue_timed_out_urgent(relay_id: str, message_id: str, execution_id: str) -> None:
+    from app.core.db_pool import get_pool
+
+    async with get_pool().acquire() as conn:
+        async with conn.transaction():
+            updated = await conn.execute(
+                "UPDATE session_relay SET status='queued', error='urgent', "
+                "target_execution_id=NULL, request_message_id=NULL "
+                "WHERE id=$1::uuid AND status='pending' AND request_message_id=$2::uuid "
+                "AND target_execution_id=$3::uuid AND pending_reply IS NULL "
+                "AND (error='urgent_unconfirmed' OR error IS NULL)",
+                relay_id, message_id, execution_id,
+            )
+            if updated == "UPDATE 1":
+                await conn.execute(
+                    "UPDATE chat_messages SET intent='interrupt_expired' "
+                    "WHERE id=$1::uuid AND intent='interrupt_applied'", message_id,
+                )
+
+
 async def _claim_urgent(session_id: str, execution_id: str, owner_instance: str,
-                        owner_epoch: int, tenant_id: str) -> tuple[str, str] | None:
+                        owner_epoch: int, tenant_id: str, claim: dict) -> tuple[str, str] | None:
     from app.core.db_pool import get_pool
     from app.services import chat_service
 
@@ -1404,6 +1439,7 @@ async def _claim_urgent(session_id: str, execution_id: str, owner_instance: str,
                     )
                     if updated != "UPDATE 1":
                         raise RuntimeError("urgent relay claim lost")
+                    claim.update(id=row["id"], message_id=msg["id"])
                     claimed = (row["id"], prompt)
     except Exception as exc:
         logger.warning("session_relay_urgent_claim_failed session=%s error=%s",

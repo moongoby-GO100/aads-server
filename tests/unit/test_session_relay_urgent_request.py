@@ -328,6 +328,8 @@ async def test_commit_boundary(store, monkeypatch, mode):
         finally:
             depth -= 1
         if not depth:
+            if mode == "unknown" and committed.is_set():
+                return
             committed.set()
             if mode in ("lost_ack", "unreadable"):
                 if mode == "unreadable":
@@ -338,6 +340,14 @@ async def test_commit_boundary(store, monkeypatch, mode):
             await asyncio.sleep(0.55)
 
     monkeypatch.setattr(store, "transaction", transaction)
+    if mode == "unknown":
+        real_wait = asyncio.wait
+
+        async def short_wait(tasks, **kwargs):
+            await committed.wait()
+            return await real_wait(tasks, timeout=0)
+
+        monkeypatch.setattr(relay.asyncio, "wait", short_wait)
     task = asyncio.create_task(consume())
     await asyncio.wait_for(committed.wait(), 1)
     if mode == "cancel":
@@ -346,8 +356,16 @@ async def test_commit_boundary(store, monkeypatch, mode):
             await task
         return
     result = await asyncio.wait_for(task, 3)
-    assert store.row()["status"] == "pending"
-    if mode in ("unknown", "unreadable"):
+    if mode == "unknown":
+        assert result is None
+        await asyncio.gather(*relay._running, return_exceptions=True)
+        assert (store.row()["status"], store.row()["error"]) == ("queued", "urgent")
+        monkeypatch.setattr(relay.asyncio, "wait", real_wait)
+        monkeypatch.setattr(store, "transaction", original)
+        assert (await consume())[0] == RID
+        assert await consume() is None
+    elif mode == "unreadable":
+        assert store.row()["status"] == "pending"
         assert result is None
         await asyncio.gather(*relay._running, return_exceptions=True)
         await asyncio.sleep(0)
@@ -358,6 +376,7 @@ async def test_commit_boundary(store, monkeypatch, mode):
         relay._deliver_answer.assert_not_awaited()
         assert store.row()["status"] == "failed"
     else:
+        assert store.row()["status"] == "pending"
         assert result and result[0] == RID and "긴급 질문" in result[1]
 
 
