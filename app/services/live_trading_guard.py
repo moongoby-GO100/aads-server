@@ -552,20 +552,34 @@ def _approval_project(tool_name: str, tool_input: Dict[str, Any]) -> str:
     return str(tool_input.get("project") or "").strip().upper()
 
 
+def _approval_payload(tool_input: dict[str, Any]) -> str | None:
+    """실행기가 채우는 최상위 두 키만 빼고 입력 전체를 승인에 묶는다."""
+    def validate(value: Any) -> None:
+        # JSON 변환 시 튜플과 배열, 숫자 키와 문자열 키가 같은 값으로 합쳐질 수 있다.
+        if type(value) is dict:
+            for key, item in value.items():
+                if type(key) is not str:
+                    raise TypeError
+                validate(item)
+        elif type(value) is list:
+            for item in value:
+                validate(item)
+        elif type(value) not in (str, int, float, bool, type(None)):
+            raise TypeError
+
+    payload = {k: v for k, v in tool_input.items() if k not in ("session_id", "tenant_id")}
+    try:
+        validate(payload)
+        serialized = json.dumps(payload, sort_keys=True, ensure_ascii=False, allow_nan=False)
+        serialized.encode()  # UTF-8로 표현할 수 없는 입력은 승인 키로 쓰지 않는다.
+        return serialized
+    except (TypeError, ValueError, RecursionError):
+        return None
+
+
 def _work_key(session_id: str, tool_name: str, summary: str) -> str:
-    """요청을 가리키는 키. **프로세스가 달라도 같아야 한다.**
-
-    예전에는 파이썬 내장 `hash()` 를 썼다. 문자열 해시는 프로세스마다
-    무작위로 바뀐다(PYTHONHASHSEED). API 워커가 여러 개라, 요청을 남긴
-    워커와 승인을 확인하는 워커가 다르면 **같은 명령인데 키가 달라졌다.**
-
-    결과는 이랬다 — 승인 카드는 뜨는데 눌러도 실행되지 않고, 다음 시도에서
-    또 같은 카드가 새로 뜬다. 중복 요청이 쌓이던 것도 같은 원인이다.
-
-    sha1 은 어느 프로세스에서 돌려도 같은 값을 준다. 비밀을 다루는 자리가
-    아니므로 속도만 보면 된다.
-    """
-    digest = hashlib.sha1(summary.encode("utf-8", "replace")).hexdigest()[:7]
+    """워커마다 같은 입력에 같은 키를 쓰도록 정규 문자열 전체를 해시한다."""
+    digest = hashlib.sha256(summary.encode("utf-8")).hexdigest()
     return "%s:%s:%s" % (session_id[:8], tool_name, digest)
 
 
@@ -593,7 +607,8 @@ def _target_key(tool_input: Dict[str, Any]) -> str:
     if path:
         target = "%s|%s" % (project, path.lstrip("./"))
     else:
-        blob = _code_relevant_text(_text_of(tool_input))
+        text = _text_of(tool_input)
+        blob = _code_relevant_text(text)
         # 경로 토큰을 통째로 쓴다. `live_trading` 같은 정규식 조각만 쓰면
         # 같은 디렉터리의 다른 파일이 한 덩어리로 묶인다.
         tokens = sorted({
@@ -604,7 +619,7 @@ def _target_key(tool_input: Dict[str, Any]) -> str:
             tokens = sorted({m.group(0).lower() for m in _GUARDED_PATH.finditer(blob)})
         target = (
             "%s|%s" % (project, ",".join(tokens))
-            if tokens else "raw|%s" % ((_text_of(tool_input) or "")[:400])
+            if tokens else "raw|%s" % text
         )
     return hashlib.sha1(target.encode("utf-8", "replace")).hexdigest()[:10]
 
@@ -1103,7 +1118,6 @@ async def request_approval(
 
     text = _text_of(tool_input)
     summary = text[:400]
-    work_key = _work_key(session_id, tool_name, summary)
     secret = secret_write_required(tool_name, tool_input)
     if secret:
         op = secret_write_gate.operation(tool_name, tool_input)
@@ -1115,12 +1129,24 @@ async def request_approval(
         summary = secret_write_gate.card_summary(op, project)
         risk_level, tier, gate_source = "critical", TIER_APPROVE, "live_trading"
         work_key = "secret:" + _secret_binding(session_id, tool_name, tool_input)
-    if scheduled_scope is not None:
-        # 요약 400자 절단과 무관하게 명령 전문·프로젝트·예약 조건을 묶는다.
-        binding = json.dumps(scheduled_scope, sort_keys=True, ensure_ascii=False)
-        work_key = "schedule:" + hashlib.sha256(
-            f"{session_id}:{tool_name}:{binding}".encode("utf-8")
-        ).hexdigest()
+    else:
+        payload = _approval_payload(tool_input)
+        if payload is None:
+            return None
+        if scheduled_scope is not None:
+            # 예약 키는 예약 조건을 묶고, 카드 확인값은 도구 입력만 묶는다.
+            binding = json.dumps(scheduled_scope, sort_keys=True, ensure_ascii=False)
+            work_key = "schedule:" + hashlib.sha256(
+                f"{session_id}:{tool_name}:{binding}".encode("utf-8")
+            ).hexdigest()
+            confirmation = hashlib.sha256(payload.encode()).hexdigest()[:12]
+        else:
+            work_key = _work_key(session_id, tool_name, payload)
+            confirmation = work_key.rsplit(":", 1)[1][:12]
+        if len(text) > 400:
+            summary += f"\n… (전체 {len(text)}자 중 앞 400자만 표시, 확인값 {confirmation})"
+        if tool_name in ("patch_remote_file", "write_remote_file"):
+            summary += f"\n변경 내용은 표시되지 않음, 확인값 {confirmation}"
     try:
         if secret and not secret_write_gate.registered_hosts(op):
             return None
@@ -1539,8 +1565,10 @@ async def is_approved(tool_name: str, tool_input: Dict[str, Any], session_id: st
             logger.warning("scheduled_approval_lookup_failed", error=type(exc).__name__)
             return False
 
-    summary = (_text_of(tool_input) or "")[:400]
-    work_key = _work_key(session_id, tool_name, summary)
+    payload = _approval_payload(tool_input)
+    if payload is None:
+        return False
+    work_key = _work_key(session_id, tool_name, payload)
     target_key = _target_key(tool_input)
     goal_ids = await _active_goal_ids(session_id)
     # 넓은 범위를 쓸 수 있는가. critical 이면 goal·session·project가 꺼진다.
@@ -1652,7 +1680,15 @@ async def is_approved(tool_name: str, tool_input: Dict[str, Any], session_id: st
                 if not used:
                     return False
         else:
-            await pool.execute(usage_sql, *usage_args)
+            # 조회 뒤 다른 호출이 먼저 소비하거나 승인이 만료·철회될 수 있다.
+            status = await pool.execute(
+                usage_sql + """ AND decision = 'approved'
+                    AND expires_at > clock_timestamp()
+                    AND COALESCE((approval_scope->>'used')::int, 0) < max_executions""",
+                *usage_args,
+            )
+            if status != "UPDATE 1":
+                return False
         logger.info("approval_used id=%s scope=%s session=%s tool=%s target=%s used=%s/%s",
                     row["id"], row["scope"], session_id, tool_name, target_key,
                     int(row["used"]) + 1, row["max_executions"] or 1)
@@ -1716,6 +1752,16 @@ async def check(tool_name: str, tool_input: Dict[str, Any]) -> Optional[str]:
             "request_id": request_id,
             "message": "스크립트와 대상을 확인하고 대표님 직접 승인을 기다리세요.",
         }, ensure_ascii=False)
+
+    if tool_name == "run_remote_command":
+        command = tool_input.get("command") or ""
+        try:
+            shlex.split(command.strip())
+        except ValueError:
+            return json.dumps({
+                "error": "command_parse_failed", "blocked": True,
+                "message": "명령어 형식을 확인하세요. 따옴표나 이스케이프 문자가 올바르지 않습니다.",
+            }, ensure_ascii=False)
 
     if await is_approved(tool_name, tool_input, session_id, risk_level):
         logger.info("live_trading_gate_approved_pass tool=%s session=%s",

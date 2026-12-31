@@ -283,7 +283,7 @@ async def approved_guard_card(db, tool, inputs, **fields):
     scope = {**PROJECT, "target": live_trading_guard._target_key(inputs),
              "file_fp": live_trading_guard._file_fingerprint(inputs), **fields}
     card = db.card(session=OTHER_SESSION, action=tool, gate="live_trading", scope=scope)
-    key = live_trading_guard._work_key(OTHER_SESSION, tool, live_trading_guard._text_of(inputs))
+    key = live_trading_guard._work_key(OTHER_SESSION, tool, live_trading_guard._approval_payload(inputs))
     db.db.execute("UPDATE agent_permission_requests SET work_key=? WHERE id=?", (key, card))
     assert (await db.decide(card, reason=STRUCTURED))["status"] == "approved"
     return card

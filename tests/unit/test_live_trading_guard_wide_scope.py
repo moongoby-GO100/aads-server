@@ -21,6 +21,7 @@ class FakePool:
 
     async def execute(self, query, *args):
         self.update, self.update_args = query, args
+        return "UPDATE 1"
 
 
 def run_guard(monkeypatch, pool, risk="high"):
