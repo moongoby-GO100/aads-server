@@ -71,7 +71,7 @@ async function setup(role='owner',options={}){
      writes.push({path,method:options.method,payload:JSON.parse(options.body)});
      if(mode==='lost')return {};
      if(mode)throw Object.assign(new Error('확정 대상 변경'),{status:Number(mode)});
-     return {id:'ok'};
+     return options.method==='DELETE'?{deleted:true,id:'miss/1'}:{id:'ok'};
    }
    return path.includes('month-close?')?status:{items};
  },businessId:'b/1',month:'2026-10',today:'2026-12-01',role,email:'a@x',employeeName:'김직원',branch:'본점',
@@ -100,6 +100,45 @@ async function testBreakSuggestions(){
    fields(form).memo.value='시간 확인';
    await submit(form);
    assert.equal(writes[0].payload.break_minutes,scenario.expected);
+ }
+}
+async function testCorrectedAndDuplicate(){
+ reset(); status.blockers.open_records=1;
+ const corrected={...record,start_at:'10:20',end_at:'16:00',worked_minutes:340,break_minutes:0,check_in_at:'2026-10-02T10:20:00+09:00',check_out_at:null};
+ let x=await setup('owner',{records:[corrected],schedules:[{...schedule,start_time:'10:00',end_time:'14:00'}]});
+ button(x.bar,'퇴근 누락 1건').onclick();
+ assert.match(content(x.panel),/퇴근 시각 확인 필요/); assert.match(content(x.panel),/10:20–16:00/);
+ assert.doesNotMatch(content(x.panel),/근무표/);
+ let form=x.panel.querySelector('form');
+ assert.equal(fields(form).end_at.value,'16:00'); assert.equal(fields(form).break_minutes.value,'0');
+ assert(!form.innerHTML.includes('근무표 기준으로'));
+ fields(form).memo.value='시각 확인'; await submit(form);
+ assert.equal(writes[0].payload.end_at,'16:00'); assert.equal(writes[0].payload.break_minutes,0);
+ const missed={...record,id:'miss/1',start_at:'19:14',end_at:'19:14',worked_minutes:0,check_in_at:'2026-10-02T19:14:00+09:00',check_out_at:null};
+ for(const error of ['cancel','409','500','lost','success']){
+   reset(); status.blockers.open_records=1;
+   x=await setup('owner',{records:[record,missed],employeeName:'<김직원>'}); x.day.onclick();
+   assert.match(content(x.panel),/이날 다른 근무 기록이 있어요\. 잘못 찍힌 기록이면 지워 주세요\./);
+   const forms=x.panel.querySelectorAll('form'); assert(forms.every(f=>f.hidden));
+   x.panel.querySelectorAll('button').filter(b=>b.textContent==='시간 수정').at(-1).onclick();
+   assert.equal(forms.at(-1).hidden,false);
+   let question=''; context.confirm=msg=>{question=msg;return error!=='cancel';};
+   mode=['409','500','lost'].includes(error)?error:'';
+   await button(x.panel,'잘못 찍힌 기록 지우기').onclick();
+   assert.match(question,/<김직원>.*2026-10-02.*19:14/s); assert.match(question,/지운 기록은 근무시간에서 빠집니다/);
+   if(error==='cancel')assert.equal(writes.length,0);
+   else {assert.equal(writes[0].path,'/b%2F1/attendance/records/miss%2F1'); assert.equal(writes[0].method,'DELETE');}
+   if(['409','500','lost'].includes(error))assert.match(content(x.panel),/새로 고침/);
+   if(error==='500'||error==='lost'){
+     await button(x.panel,'잘못 찍힌 기록 지우기').onclick(); assert.equal(writes.length,1);
+   }
+   if(error==='success')assert.equal(saved,1);
+ }
+ context.confirm=()=>true;
+ for(const opts of [{status:'confirmed'}, {payroll_locked_employees:[{employee_email:'a@x'}]}, {role:'viewer'}, {readOnly:true}, {legacy:true}]){
+   reset(); if(opts.status)status.status=opts.status; if(opts.payroll_locked_employees)status.payroll_locked_employees=opts.payroll_locked_employees;
+   x=await setup(opts.role||'owner',{records:[{...missed,legacy_source:opts.legacy?'old':null}],readOnly:opts.readOnly}); x.day.onclick();
+   assert(!button(x.panel,'잘못 찍힌 기록 지우기'));
  }
 }
 async function testSheet(){
@@ -362,6 +401,7 @@ async function testSheet(){
  assert.deepEqual(x.panel.querySelectorAll('button').map(b=>b.textContent),['닫기']);
  await testSheet();
  await testBreakSuggestions();
+ await testCorrectedAndDuplicate();
  const html=fs.readFileSync('app/static/apps/obys/admin.html','utf8');
  assert(!html.includes('ObysAttendanceCorrections.mount'));
  assert(html.includes('ObysAttendanceMonthClose.mount'));

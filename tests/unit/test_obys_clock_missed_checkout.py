@@ -123,6 +123,35 @@ def test_state_limits_missed_to_recent_31(client, db):
     assert [r["id"] for r in result["missed_checkouts"]] == [str(i) for i in range(1, 32)]
 
 
+def test_entered_checkout_state_suggestion_and_auto_checkin(client, db):
+    prior = NOW - timedelta(days=1)
+    row = record(prior, start_at=time(10, 20), end_at=time(16), worked_minutes=340, break_minutes=0)
+    db.rows["mine"] = row
+    work = shift(prior.date(), start=time(10), end=time(14))
+    db.shifts.append(work)
+    assert ws._clock_checkout_suggestion(row, work) == ("16:00", 0)
+    result = state(client)
+    assert result["open_record"] is None and result["missed_checkouts"] == []
+    assert result["recent"][0]["id"] == "mine"
+    gps._consent(client)
+    assert gps._punch(client, "check-in", meters=10, trigger="auto_open", branch_id="br-junghwa").status_code == 201
+
+
+def test_entered_checkout_inside_window_and_live_shift(client, db):
+    row = record(NOW - timedelta(hours=1), end_at=time(16), worked_minutes=340)
+    db.rows["mine"] = row
+    assert state(client)["open_record"] is None
+    row.update(end_at=row["start_at"], worked_minutes=0)
+    assert state(client)["open_record"]["id"] == "mine"
+
+
+@pytest.mark.asyncio
+async def test_entered_checkout_still_blocks_month_close():
+    conn = approval_db(start_at=time(10, 20), end_at=time(16), worked_minutes=340, break_minutes=0)
+    result = await month_status(conn, gps.TENANT, BUSINESS, "2026-09")
+    assert result["blockers"]["open_records"] == 1 and not result["can_confirm"]
+
+
 @pytest.mark.parametrize("hour,pending,code", [(5, False, 409), (9, False, 409), (10, False, 201), (5, True, 201)])
 def test_overnight_state_and_auto_checkin(client, db, clock, hour, pending, code):
     clock["value"] = NOW.replace(hour=hour)

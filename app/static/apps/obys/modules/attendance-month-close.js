@@ -18,6 +18,7 @@
   const address = value => String(value||'').trim().toLowerCase();
   const validEmail = value => /^[^\s@*]+@[^\s@*]+$/.test(value) && !value.includes('[masked]');
   const time = value => String(value||'').slice(0,5);
+  const enteredCheckout = row => row.start_at && row.end_at && time(row.start_at)!==time(row.end_at) && Number(row.worked_minutes)>0;
   const absent = row => row.status==='rejected' && row.memo==='결근(대표 확인)';
   const recordStatus = row => absent(row)?'결근':({approved:'확정',pending:'확인 대기',rejected:'반려'}[row.status]||'기록 있음');
   const dayTitle = day => {
@@ -125,6 +126,7 @@
       const locked=restriction(day);
       let state=work?(day>today?'근무 예정':'근무표대로 출근'):'쉬는 날';
       if(rows.some(absent)||schedule?.judgment?.labels?.includes('결근'))state='결근';
+      else if(rows.some(r=>missing(r)&&enteredCheckout(r)))state='퇴근 시각 확인 필요';
       else if(rows.some(missing))state='퇴근 누락';
       else if(pending.length||rows.some(r=>r.status==='pending'))state='확인 대기';
       else if(rows.length)state=recordStatus(rows[0]);
@@ -155,7 +157,7 @@
       header.append(dismiss);
       body.append(header);
       const details=document.createElement('div');
-      details.innerHTML=(plan?`<p>근무표 ${hours(plan)}</p>`:'')+
+      details.innerHTML=(plan&&!rows.some(r=>missing(r)&&enteredCheckout(r))?`<p>근무표 ${hours(plan)}</p>`:'')+
         (locked?`<p>${locked}</p>`:'')+warnings(dayAnomalies(day));
       body.append(details);
       const error=document.createElement('p');
@@ -249,11 +251,11 @@
         edit.append(submit);
         edit.onsubmit=e=>{e.preventDefault();return decide('edit');};
       }
-      function recordForm(parent,row,add=false) {
+      function recordForm(parent,row,add=false,duplicate=false) {
         const missed=!add&&missing(row);
         const form=document.createElement('form');
-        const suggestBreak=missed&&Number(row.break_minutes)===0&&schedule?.kind==='work';
-        const values=missed?{...row,end_at:plan?.end_at||'',break_minutes:suggestBreak?plan.break_minutes:row.break_minutes}:row;
+        const suggestBreak=missed&&!enteredCheckout(row)&&Number(row.break_minutes)===0&&schedule?.kind==='work';
+        const values=missed&&!enteredCheckout(row)?{...row,end_at:plan?.end_at||'',break_minutes:suggestBreak?plan.break_minutes:row.break_minutes}:row;
         const alerts=add?[]:dayAnomalies(day).filter(a=>String(a.record_id)===String(row.id));
         form.innerHTML=warnings(alerts)+timeFields(values,missed)+
           (suggestBreak?'<p>근무표 기준으로 채웠습니다. 실제와 다르면 고치세요.</p>':'')+
@@ -274,20 +276,26 @@
           if(!add)payload.hourly_wage=row.hourly_wage??0;
           return save(add?'/records':'/records/'+encodeURIComponent(row.id),payload,add?'POST':'PUT');
         };
-        if(missed)parent.append(form);
+        if(missed&&!duplicate)parent.append(form);
         else expand(parent,add?'근무 추가':'시간 수정',form);
       }
       for(const row of rows) {
         const missed=missing(row);
-        const record=block('article',`<h3>근무 기록 · ${missed?'퇴근 누락':recordStatus(row)}</h3>
-          <p>${missed?esc(time(row.start_at))+' → 퇴근 누락':hours(row)}</p>`);
+        const entered=missed&&enteredCheckout(row);
+        const duplicate=missed&&rows.some(other=>other!==row&&other.status!=='rejected');
+        const record=block('article',`${duplicate?'<p>이날 다른 근무 기록이 있어요. 잘못 찍힌 기록이면 지워 주세요.</p>':''}<h3>근무 기록 · ${entered?'퇴근 시각 확인 필요':missed?'퇴근 누락':recordStatus(row)}</h3>
+          <p>${missed&&!entered?esc(time(row.start_at))+' → 퇴근 누락':hours(row)}</p>`);
         if(!locked&&row.id&&!row.legacy_source){
-          if(validEmail(employeeEmail))recordForm(record,row);
+          if(validEmail(employeeEmail))recordForm(record,row,false,duplicate);
           else {
             const notice=document.createElement('p');
             notice.textContent='직원 이메일을 확인할 수 없어 기록을 수정할 수 없습니다.';
             record.append(notice);
           }
+          if(missed)record.append(button('잘못 찍힌 기록 지우기',()=>{
+            if(confirm(`${employeeName} · ${day} · 출근 ${time(row.start_at)}\n지운 기록은 근무시간에서 빠집니다.`))
+              return save('/records/'+encodeURIComponent(row.id),{},'DELETE');
+          }));
         }
       }
       if(!locked) {

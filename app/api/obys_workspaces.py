@@ -3631,11 +3631,27 @@ def _clock_end_at(day: date, start: time, end: time) -> datetime:
     return datetime.combine(day, end, tzinfo=_KST)
 
 
+def _clock_has_entered_checkout(record) -> bool:
+    start, end = record.get("start_at"), record.get("end_at")
+    return start is not None and end is not None and start != end and (record.get("worked_minutes") or 0) > 0
+
+
+def _clock_checkout_suggestion(record, schedule):
+    if _clock_has_entered_checkout(record):
+        return record["end_at"].strftime("%H:%M"), record["break_minutes"]
+    work = schedule if schedule and schedule["kind"] == "work" else None
+    return (work["end_time"].strftime("%H:%M") if work else None,
+            work["break_minutes"] if work else record["break_minutes"])
+
+
 def clock_missed_checkout(record, schedule, now: datetime) -> bool:
     check_in = record.get("check_in_at")
     if (record.get("source") != "pwa" or check_in is None or record.get("check_out_at") is not None
             or record.get("status") == "rejected" or record.get("deleted_at") is not None):
         return False
+    # 자동 출근의 과거 열린 기록 차단에서도 이미 정정된 기록은 제외한다.
+    if _clock_has_entered_checkout(record):
+        return True
     now = now.astimezone(_KST)
     elapsed = now - check_in
     if elapsed >= CLOCK_OPEN_WINDOW:
@@ -3708,14 +3724,16 @@ async def attendance_clock_state(
     open_record = None
     missed = []
     for row, view in zip(rows, recent):
+        if _clock_has_entered_checkout(row):
+            continue
         shift = shifts.get(row["work_date"])
         if clock_missed_checkout(row, shift, now):
             if row["id"] not in pending:
-                work = shift if shift and shift["kind"] == "work" else None
+                suggested_end, suggested_break = _clock_checkout_suggestion(row, shift)
                 missed.append({
                     **view,
-                    "suggested_end_at": work["end_time"].strftime("%H:%M") if work else None,
-                    "suggested_break_minutes": work["break_minutes"] if work else row["break_minutes"],
+                    "suggested_end_at": suggested_end,
+                    "suggested_break_minutes": suggested_break,
                 })
         elif (open_record is None and row["source"] == "pwa" and view["open"]
               and row["check_in_at"] >= now - CLOCK_OPEN_WINDOW
