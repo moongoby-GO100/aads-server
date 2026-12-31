@@ -502,6 +502,91 @@ async def test_timeout_after_commit_requeues_once(store, monkeypatch, boundary):
     assert await consume() is None
 
 
+@pytest.mark.parametrize("boundary", ["before_commit", "committed", "acknowledged", "task_done"])
+async def test_caller_cancel_at_claim_boundary_requeues_unreturned_delivery(store, monkeypatch, boundary):
+    store.queue()
+    real_wait = asyncio.wait
+    original_transaction = store.transaction
+    original_execute = store.execute
+    reached = asyncio.Event()
+    depth = 0
+    cleanup = AsyncMock(wraps=relay._cleanup_timed_out_urgent)
+
+    @asynccontextmanager
+    async def transaction():
+        nonlocal depth
+        depth += 1
+        try:
+            async with original_transaction():
+                yield
+        finally:
+            depth -= 1
+        if boundary == "committed" and not depth and not reached.is_set():
+            reached.set()
+            await asyncio.Event().wait()
+
+    async def execute(sql, *args):
+        result = await original_execute(sql, *args)
+        if ((boundary == "before_commit" and "SET status='pending', error='urgent_unconfirmed'" in sql)
+                or (boundary == "acknowledged" and "SET error=NULL" in sql)) and not reached.is_set():
+            reached.set()
+            await asyncio.Event().wait()
+        return result
+
+    async def short_wait(tasks, **kwargs):
+        if boundary == "task_done":
+            await real_wait(tasks, **kwargs)
+            reached.set()
+            await asyncio.Event().wait()
+        return await real_wait(tasks, **kwargs)
+
+    monkeypatch.setattr(store, "transaction", transaction)
+    monkeypatch.setattr(store, "execute", execute)
+    monkeypatch.setattr(relay.asyncio, "wait", short_wait)
+    monkeypatch.setattr(relay, "_cleanup_timed_out_urgent", cleanup)
+    caller = asyncio.create_task(consume())
+    await reached.wait()
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    await asyncio.gather(*relay._running, return_exceptions=True)
+    cleanup.assert_awaited_once()
+    row = store.row()
+    assert (row["status"], row["error"], row["request_message_id"], row["target_execution_id"]) == (
+        "queued", "urgent", None, None,
+    )
+    intents = store.db.execute("SELECT intent FROM chat_messages WHERE execution_id=?", (EXEC,)).fetchall()
+    assert [r[0] for r in intents] == ([] if boundary == "before_commit" else ["interrupt_expired"])
+    monkeypatch.setattr(relay.asyncio, "wait", real_wait)
+    assert (await consume())[0] == RID
+    assert await consume() is None
+    assert store.db.execute("SELECT count(*) FROM chat_messages WHERE execution_id=? AND intent='interrupt_applied'", (EXEC,)).fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("column,value", [("pending_reply", "reply"), ("target_execution_id", SECOND)])
+async def test_caller_cancel_cleanup_preserves_changed_claim(store, monkeypatch, column, value):
+    store.queue()
+    real_wait = asyncio.wait
+    reached = asyncio.Event()
+
+    async def short_wait(tasks, **kwargs):
+        await real_wait(tasks, **kwargs)
+        reached.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(relay.asyncio, "wait", short_wait)
+    caller = asyncio.create_task(consume())
+    await reached.wait()
+    store.db.execute(f"UPDATE session_relay SET {column}=? WHERE id=?", (value, RID))
+    before = dict(store.row())
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    await asyncio.gather(*relay._running, return_exceptions=True)
+    assert dict(store.row()) == before
+    assert store.db.execute("SELECT intent FROM chat_messages WHERE execution_id=?", (EXEC,)).fetchone()[0] == "interrupt_applied"
+
+
 async def test_completed_claim_does_not_requeue(store, monkeypatch):
     store.queue()
     requeue = AsyncMock(wraps=relay._requeue_timed_out_urgent)

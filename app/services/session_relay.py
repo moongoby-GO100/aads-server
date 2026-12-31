@@ -1338,6 +1338,11 @@ async def consume_urgent_relay(
         _running.add(cleanup)
         cleanup.add_done_callback(_running.discard)
         return None
+    except asyncio.CancelledError:
+        cleanup = asyncio.create_task(_cleanup_timed_out_urgent(task, claim, execution_id))
+        _running.add(cleanup)
+        cleanup.add_done_callback(_running.discard)
+        raise
     finally:
         if not task.done():
             task.cancel()
