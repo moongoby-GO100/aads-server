@@ -283,8 +283,9 @@ def test_review_content_deterministic_checks_pass(tmp_path):
     down.write_text("DROP TABLE IF EXISTS sample_tbl;\n")
 
     content = av.review_content([p], release_sha="abcdef123456")
-    assert "DROP NOT NULL, 같은 파일·테이블의 같은 이름 CHECK 교체" in content
-    assert "pg_constraint.contype='c'" in content
+    file_facts = content.split("### 실제 적용 절차")[1].split("### 2. 적용 후 검증 기준")[0]
+    assert "DROP NOT NULL" not in file_facts
+    assert "pg_constraint.contype='c'" not in file_facts
 
     empty_root = tmp_path / "empty_root"
     empty_root.mkdir()
@@ -318,7 +319,7 @@ def test_review_content_down_sql_present_and_absent(tmp_path):
 
     content_with = av.review_content([with_down], release_sha="abcdef123456")
     assert "DROP TABLE IF EXISTS tbl_a;" in content_with
-    assert "적용 후 생긴 행이 삭제되므로 실행 전 해당 표·열 데이터 백업(COPY/pg_dump -t) 필요, CEO 승인 사항" in content_with
+    assert "DROP TABLE 또는 DROP COLUMN으로 데이터가 사라질 수 있다" in content_with
     assert "짝 파일 없음" not in content_with
 
     # 2. down.sql 없는 경우
@@ -466,3 +467,128 @@ def test_archive_guard_objects_include_trigger():
     objects = av.expected_objects([ROOT / 'migrations/20261202_goal_archive_actor_guard.sql'])
     assert [o[0] for o in objects] == ['function', 'function', 'function', 'trigger']
     assert objects[-1] == ('trigger', 'public', 'goals', 'trg_goal_active_archive_guard')
+
+
+def test_review_content_reports_only_actual_sql_facts(tmp_path):
+    p = tmp_path / "facts.sql"
+    p.write_text("""-- REFERENCES fake(id); INSERT INTO fake VALUES (1);
+CREATE TABLE IF NOT EXISTS child (id int REFERENCES tenants(id) ON DELETE CASCADE, note text DEFAULT 'REFERENCES fake INSERT INTO fake');
+""")
+    content = av.review_content([p], release_sha="abcdef123456")
+    assert "REFERENCES tenants — ON DELETE CASCADE" in content
+    assert "REFERENCES fake" not in content.split("```sql")[0]
+    assert "INSERT: fake" not in content
+    file_facts = content.split("### 실제 적용 절차")[1].split("### 2. 적용 후 검증 기준")[0]
+    assert "CHECK 교체:" not in file_facts
+    assert "기본값 변경이 있다" not in file_facts
+    assert "DROP NOT NULL 제약 완화" not in file_facts
+    assert "짝 .verify.sql 없음" in content
+    assert "statement_timeout: SQL에 설정 없음" in content
+    assert content.index("문서 표시용 치환") < content.index("```sql")
+
+
+def test_review_content_check_and_effects_and_timeouts(tmp_path):
+    p = tmp_path / "effects.sql"
+    p.write_text("""SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '60s';
+ALTER TABLE t DROP CONSTRAINT ck, ADD CONSTRAINT ck CHECK (id > 0);
+INSERT INTO t VALUES (1);
+CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+""")
+    p.with_name("effects.verify.sql").write_text("SELECT 1;")
+    content = av.review_content([p], release_sha="abcdef123456")
+    for expected in ("CHECK 교체", "INSERT: t", "트리거: tr", "함수 교체: f", "lock_timeout: '5s'", "statement_timeout: '60s'", "짝 .verify.sql 있음"):
+        assert expected in content
+
+
+def test_review_down_variants(tmp_path):
+    p = tmp_path / "a.sql"
+    p.write_text("SELECT 1;")
+    down = tmp_path / "rollback" / "a.down.sql"
+    down.parent.mkdir()
+    down.write_text("SELECT 1;")
+    content = av.review_content([p])
+    assert "데이터가 사라질 수 있다" not in content
+    down.write_text("ALTER TABLE t DROP COLUMN x;")
+    assert "데이터가 사라질 수 있다" in av.review_content([p])
+    down.unlink()
+    assert "짝 파일 없음" in av.review_content([p])
+
+
+def test_review_limits_match_implementation(tmp_path):
+    import re
+    root = Path(__file__).resolve().parents[2]
+    shell = (root / "scripts/apply_migration.sh").read_text()
+    default = re.search(r'AADS_MIGRATION_LOCK_TIMEOUT="\$\{AADS_MIGRATION_LOCK_TIMEOUT-([^}]+)\}"', shell).group(1)
+    trial = av.trial_sql([])
+    lock = re.search(r"lock_timeout = '([^']+)'", trial).group(1)
+    statement = re.search(r"statement_timeout = '([^']+)'", trial).group(1)
+    p = tmp_path / "a.sql"
+    p.write_text("SELECT 1;")
+    content = av.review_content([p])
+    assert f"기본 lock_timeout은 {default}" in content
+    assert f"lock_timeout {int(lock[:-1])}초, statement_timeout {int(statement[:-1])}초" in content
+
+
+def test_review_real_migrations():
+    root = Path(__file__).resolve().parents[2]
+    paths = [root / "migrations" / name for name in ("20261230_approval_delegations.sql", "20261230_runner_review_evidence.sql")]
+    content = av.review_content(paths, release_sha="abcdef123456")
+    assert "REFERENCES tenants" in content
+    assert "REFERENCES code_reviews" in content
+    assert content.count("SQL lock_timeout: '5s'") == 2
+    assert content.count("SQL statement_timeout: '60s'") == 2
+
+
+def test_review_r2_check_plan_and_defaults(tmp_path):
+    root = Path(__file__).resolve().parents[2]
+    real = root / "migrations/20261205_session_auto_approve_unlimited_count.sql"
+    content = av.review_content([real])
+    assert "CHECK 교체: public.session_auto_approve_policies" in content
+    assert "실행 때 조회하는 동적 교체" in content
+    assert "DROP NOT NULL 제약 완화" in content
+    p = tmp_path / "check.sql"
+    p.write_text("ALTER TABLE t DROP CONSTRAINT ck; ALTER TABLE t ADD CONSTRAINT ck CHECK (id > 0);")
+    assert "CHECK 교체: t: ck" in av.review_content([p])
+    p.write_text("CREATE TABLE IF NOT EXISTS t (id int REFERENCES parent(id) ON DELETE SET DEFAULT);")
+    facts = av._review_sql_facts(p.read_text())
+    assert not facts["default"]
+    assert "ON DELETE SET DEFAULT" in " ".join(facts["effects"])
+    p.write_text("ALTER TABLE t ALTER COLUMN x SET DEFAULT 1;")
+    assert av._review_sql_facts(p.read_text())["default"]
+
+
+def test_review_r2_effects_and_transactions(tmp_path):
+    p = tmp_path / "effects.sql"
+    p.write_text('''CREATE OR REPLACE VIEW v AS SELECT 1;
+CREATE OR REPLACE PROCEDURE proc() LANGUAGE SQL AS $$ SELECT 1 $$;
+CREATE OR REPLACE TRIGGER trg AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+DROP TRIGGER IF EXISTS old ON t; GRANT SELECT ON t TO reader;
+DO $$ BEGIN INSERT INTO "T x" VALUES ('DROP TRIGGER fake'); END $$;
+DO $$ BEGIN PERFORM 1; END $$; COMMIT; -- INSERT INTO ignored
+''')
+    facts = av._review_sql_facts(p.read_text())
+    effects = "\n".join(facts["effects"])
+    for expected in ("뷰 교체: v", "프로시저 교체: proc", "트리거 교체: trg", "트리거 삭제: old", "GRANT", 'INSERT: "T x"', "DO 블록 있음"):
+        assert expected in effects
+    assert "fake" not in effects and "ignored" not in effects
+    assert "파일 내부 트랜잭션 문장: COMMIT" in av.review_content([p])
+    p.write_text("CREATE TABLE IF NOT EXISTS t (id int);")
+    assert "파일 내부 트랜잭션 문장 없음" in av.review_content([p])
+
+
+def test_review_r2_real_files_and_all_recent():
+    root = Path(__file__).resolve().parents[2] / "migrations"
+    guard = av._review_sql_facts((root / "20261202_goal_archive_actor_guard.sql").read_text())
+    assert "함수 교체" in str(guard["effects"])
+    assert "트리거" in str(guard["effects"])
+    followup = av._review_sql_facts((root / "20261203_ceo_instruction_followup.sql").read_text())
+    assert "INSERT: feature_flags" in followup["effects"]
+    approval = av._review_sql_facts((root / "20261230_approval_delegations.sql").read_text())
+    assert sum("REFERENCES tenants" in e for e in approval["effects"]) == 1
+    assert any("REFERENCES tenants" in e and "(4개)" in e for e in approval["effects"])
+    evidence = av._review_sql_facts((root / "20261230_runner_review_evidence.sql").read_text())
+    assert "REFERENCES code_reviews" in str(evidence["effects"])
+    for path in sorted(root.glob("202612*.sql")):
+        if ".verify." not in path.name and "business" not in path.name:
+            assert av.review_content([path])

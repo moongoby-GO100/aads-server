@@ -654,6 +654,92 @@ def source_task_for(paths: list[Path]) -> str | None:
     return None
 
 
+def _review_shape(st: dict) -> str:
+    """Preserve quoted identifier spelling while keeping literals and bodies masked."""
+    token = re.compile(rf"""(?:E'(?:\\.|''|[^'])*'|'(?:''|[^'])*'|({_DOLLAR_TAG}).*?\1|"(?:""|[^"])*")""", re.I | re.S)
+    quoted = [m.group(0) for m in token.finditer(st["text"]) if m.group(0).startswith('"')]
+    identifiers = iter(quoted)
+    return re.sub(r'"(?:""|[^"])*"', lambda m: next(identifiers, m.group(0)), st["shape"])
+
+
+def _review_identifier(raw: str) -> str:
+    return re.sub(r'"(?:""|[^"])*"|[A-Za-z_][A-Za-z0-9_$]*',
+                  lambda m: m.group(0) if m.group(0).startswith('"') else m.group(0).lower(), raw)
+
+
+def _review_sql_facts(sql: str) -> dict:
+    statements = split_statements(sql)
+    plan = _check_plan(statements)
+    settings = {"lock_timeout": [], "statement_timeout": []}
+    effects = []
+    references = {}
+    checks = []
+    default = False
+    not_null = False
+    txn = []
+    ident = _TABLE
+    patterns = [
+        (rf"CREATE OR REPLACE FUNCTION\s+({ident})", "함수 교체"),
+        (rf"CREATE OR REPLACE VIEW\s+({ident})", "뷰 교체"),
+        (rf"CREATE OR REPLACE PROCEDURE\s+({ident})", "프로시저 교체"),
+        (rf"CREATE OR REPLACE TRIGGER\s+({ident})", "트리거 교체"),
+        (rf"CREATE (?:CONSTRAINT )?TRIGGER\s+({ident})", "트리거"),
+        (rf"DROP TRIGGER\s+(?:IF EXISTS\s+)?({ident})", "트리거 삭제"),
+        (rf"INSERT\s+INTO\s+({ident})", "INSERT"),
+    ]
+    for st, (drops, guards, check_do) in zip(statements, plan):
+        shape = _review_shape(st)
+        setting = re.match(r"^SET\s+(?:LOCAL\s+|SESSION\s+)?(LOCK_TIMEOUT|STATEMENT_TIMEOUT)\s*(?:=|TO)\s*(.+)$", st["text"], re.I | re.S)
+        if setting:
+            settings[setting.group(1).lower()].append(setting.group(2).strip())
+        if TXN.match(shape):
+            txn.append(shape)
+        if drops or guards or check_do:
+            for table, names in guards.items():
+                detail = ", ".join(sorted(names)) if names else "제약 이름을 실행 때 조회하는 동적 교체"
+                checks.append(f"{table}: {detail}")
+            if not guards:
+                checks.append("대상 및 제약 이름은 SQL 본문 확인 필요")
+        if re.match(r"^(?:CREATE TABLE|ALTER TABLE)\b", shape):
+            ref_pattern = rf"\bREFERENCES\s+({ident})(?:\s*\([^)]*\))?([^,)]*)"
+            for ref in re.finditer(ref_pattern, shape, re.I):
+                action = re.search(r"\bON DELETE\s+(NO ACTION|RESTRICT|CASCADE|SET NULL|SET DEFAULT)", ref.group(2))
+                action_text = f"ON DELETE {action.group(1)}" if action else "ON DELETE 명시 없음"
+                key = (_review_identifier(ref.group(1)), action_text)
+                references[key] = references.get(key, 0) + 1
+        if re.match(r"^ALTER TABLE\b", shape):
+            default |= bool(re.search(rf"\bALTER\s+COLUMN\s+{_IDENT}\s+(?:SET|DROP)\s+DEFAULT\b", shape, re.I))
+            not_null |= bool(re.search(rf"\bALTER\s+COLUMN\s+{_IDENT}\s+DROP\s+NOT\s+NULL\b", shape, re.I))
+        if shape.startswith("DO "):
+            if not check_do:
+                for body in st["bodies"]:
+                    for part in split_statements(body):
+                        for pattern, label in patterns:
+                            for match in re.finditer(r"\b" + pattern, _review_shape(part), re.I):
+                                effects.append(f"{label}: {_review_identifier(match.group(1))}")
+                        if re.search(r"\bGRANT\b", part["shape"]):
+                            effects.append("GRANT")
+                effects.append("DO 블록 있음 — 문서가 내용을 요약하지 못함, SQL 본문 확인 필요")
+            continue
+        matched = False
+        for pattern, label in patterns:
+            match = re.match(pattern, shape, re.I)
+            if match:
+                effects.append(f"{label}: {_review_identifier(match.group(1))}")
+                matched = True
+                break
+        if shape.startswith("GRANT "):
+            effects.append("GRANT")
+            matched = True
+        if not matched and not TXN.match(shape) and not re.match(r"^(?:SET |COMMENT ON )", shape):
+            kind = re.match(r"^(CREATE(?: UNIQUE)? INDEX|CREATE TABLE|ALTER TABLE|CREATE SEQUENCE|CREATE SCHEMA|CREATE EXTENSION|SELECT|[A-Z]+)", shape)
+            effects.append(f"문장 종류: {kind.group(1) if kind else '판정 불가'}")
+    for (table, action), count in references.items():
+        effects.append(f"외래키 REFERENCES {table} — {action} ({count}개)")
+    return {"settings": settings, "effects": effects, "default": default,
+            "not_null": not_null, "check": checks, "txn": txn}
+
+
 def review_content(paths: list[Path] | Path | str, items: list[dict] | None = None, release_sha: str = "") -> str:
     if isinstance(paths, (str, Path)):
         paths = [Path(paths)]
@@ -669,6 +755,8 @@ def review_content(paths: list[Path] | Path | str, items: list[dict] | None = No
     sha12 = _format_release_sha(release_sha, repo_dir)
     tree_ref = release_sha.strip() if release_sha and release_sha.strip() else "HEAD"
 
+    facts = {p: _review_sql_facts(p.read_text(encoding="utf-8")) for p in paths}
+
     lines = [
         "# 릴리스 마이그레이션 자동 검증 — AI 교차 검토 요청",
         "",
@@ -676,11 +764,9 @@ def review_content(paths: list[Path] | Path | str, items: list[dict] | None = No
         "",
         f"- release_sha: `{release_sha}`",
         f"- manifest_sha256: `{manifest_sha(items)}`",
-        "- 자동 판정: 추가형 변경, 허용된 기본값 변경, DROP NOT NULL, 같은 이름 CHECK 교체는 기존 행을 변경하지 않음",
-        "- 시험 실행: 운영 DB 에서 BEGIN … ROLLBACK 으로 오류 없이 실행됨(적용 안 함)",
-        "- 롤백 영향: API 를 이전 판으로 되돌려도 추가된 표·열·함수는 남는다. 이전 코드는 새 객체를 참조하지 않으므로"
-        " 남아도 동작에 영향이 없어야 한다 — 검토자는 이 전제가 SQL 상 성립하는지 판단하라.",
-        "- 제약 완화 후 저장될 수 있는 값도 이전 API가 처리할 수 있는지 검토한다.",
+        "- 자동 판정: 아래 공통 허용 범위와 차단 조건을 적용한다.",
+        "- 시험 실행: 운영 DB에서 파일 내부 트랜잭션 문장을 제외하고 BEGIN … ROLLBACK으로 실행한다. 실제 잠금을 잡으며 초기 lock_timeout 5초, statement_timeout 120초를 설정한다(SQL 자체 설정이 이를 바꿀 수 있음).",
+        "- 롤백 영향: API를 이전 판으로 되돌려도 적용된 변경은 남는다. 아래 파일별 영향을 검토한다.",
         "- 적용 직전 스키마 전체 백업, 적용 후 객체 존재 재확인을 자동으로 한다.",
         "",
         "검토 기준: 기존 데이터 손실·변경 가능성, 잠금·성능 위험, 롤백 시 잔존 객체의 무해성, 시크릿·개인정보 저장 위험.",
@@ -723,17 +809,57 @@ def review_content(paths: list[Path] | Path | str, items: list[dict] | None = No
     for p in paths:
         lines.append(f"#### `release:{sha12}/migrations/{p.name}`")
         objs = expected_objects([p])
-        lines.extend(_format_expected_objects(objs))
+        if objs:
+            lines.extend(_format_expected_objects(objs))
+        elif not facts[p]["effects"]:
+            lines.extend(_format_expected_objects(objs))
+        lines.append("  - API를 되돌려도 남는 영향:")
+        if facts[p]["effects"]:
+            lines.extend(f"    - {effect}" for effect in facts[p]["effects"])
+        else:
+            lines.append("    - 위 객체 및 SQL의 다른 영향을 검토할 것")
         lines.append("")
 
     lines += [
         "## 조건",
         "",
         "### 1. 자동 적용 조건",
-        "- classify ok: 추가형 변경, 허용된 기본값 변경, DROP NOT NULL, 같은 파일·테이블의 같은 이름 CHECK 교체를 허용함",
-        "- trial ok: BEGIN … ROLLBACK에서 삭제 대상의 pg_constraint.contype='c'를 확인하고 새 CHECK로 기존 행을 검증함. NOT VALID는 차단함",
+        "#### 허용 범위(공통 규칙)",
+        "- classify: 조건부 표·색인·시퀀스·스키마·확장 생성, 열·제약 추가, 일부 기본값 변경과 NOT NULL 완화, 짝이 맞는 CHECK 교체, 함수·프로시저·뷰·트리거 생성 또는 교체, 트리거 삭제, INSERT, 권한 부여와 제한된 DO 등을 허용한다.",
+        "- CONCURRENTLY, NOT VALID/NOT ENFORCED, 기존 데이터 삭제·수정, 표·열 등의 삭제, 이름·형식 변경, 허용되지 않은 ALTER나 목록 밖 문장과 판정 불가는 하나라도 있으면 차단한다. 세부 예외와 DO 판정은 분류 코드에 따른다.",
+        "- 이 공통 범위는 함수·뷰 교체, 트리거 추가와 새 행 INSERT도 허용하므로 파일별 사실 및 SQL을 검토해야 한다.",
+        "- trial ok: 위 시험 실행이 오류 없이 완료되어야 한다.",
         "- review ok: 다른 회사 AI 교차 검토 — 정본 문서 체계의 검토 결과가 모두 pass 이고 타사 pass 1건 이상",
         "- backup ok: 적용 직전 DB 스키마 전체 백업(pg_dump --schema-only)",
+        "",
+        "### 실제 적용 절차",
+        "- deploy.sh가 apply_release_migrations.sh를 호출하고, 그 스크립트가 파일마다 apply_migration.sh를 호출한다. 배포 승인은 별도다.",
+        "- 자동 검증 경로 순서: classify → trial → review → backup → 파일별 precheck → 적용 → postcheck.",
+        "- 적용기는 파일과 schema_migrations 기록을 한 트랜잭션으로 감싸며 여러 파일을 하나로 묶지 않는다. 단, 파일 자체의 COMMIT 등 트랜잭션 문장은 그대로 실행되므로 이 경우 원자성이 보장되지 않는다. 짝 verify.sql이 있으면 적용기 최종 COMMIT 전에 실행한다.",
+        "- 적용기 기본 lock_timeout은 5s이며 AADS_MIGRATION_LOCK_TIMEOUT으로 변경 가능하다. 잠금 획득 대기 상한이지 전체 차단 시간의 상한은 아니다.",
+        "- precheck는 감지한 생성 대상 표·열·색인이 이미 있거나 카탈로그 조회에 실패하면 해당 파일을 적용하지 않고 중단한다. 함수·트리거는 검사하지 않는다. 스크립트가 없으면 경고만 하고 진행한다.",
+        "- 실패 시: 적용 전 단계 실패는 API 전환 전 중단한다. 파일 적용 중 실패도 전환 전 중단하며 앞서 COMMIT된 파일은 남는다(파일 자체 COMMIT도 확인 필요). postcheck 실패는 이미 COMMIT 후이며 배포를 중단하고 API를 전환하지 않는다. down은 별도 승인이다.",
+        "",
+    ]
+    for p in paths:
+        fact = facts[p]
+        verify = p.with_name(p.stem + ".verify.sql")
+        lines.append(f"- {p.name}: " + ("짝 .verify.sql 있음, 최종 COMMIT 전 실행" if verify.is_file() else "짝 .verify.sql 없음, COMMIT 전 정의 검증 없음"))
+        for key in ("lock_timeout", "statement_timeout"):
+            values = fact["settings"][key]
+            detail = ", ".join(values) if values else ("SQL에 설정 없음; 적용기가 상한을 설정하지 않음(서버 설정에 따름)" if key == "statement_timeout" else "SQL에 설정 없음; 적용기 설정 사용")
+            lines.append(f"  - SQL {key}: {detail}")
+        if fact["txn"]:
+            lines.append("  - 파일 내부 트랜잭션 문장: " + ", ".join(fact["txn"]) + "; 적용기의 파일별 원자성에 영향을 줄 수 있다.")
+        else:
+            lines.append("  - 파일 내부 트랜잭션 문장 없음.")
+        if fact["default"]:
+            lines.append("  - 기본값 변경이 있다.")
+        if fact["not_null"]:
+            lines.append("  - DROP NOT NULL 제약 완화가 있다. 이전 API의 값 처리도 검토한다.")
+        if fact["check"]:
+            lines.append("  - CHECK 교체: " + "; ".join(fact["check"]) + ". trial에서 삭제 대상의 pg_constraint.contype='c'를 확인하고 새 CHECK로 기존 행을 검증함. NOT VALID는 차단함.")
+    lines += [
         "",
         "### 2. 적용 후 검증 기준 (postcheck)",
         "적용 후 SQL 이 만든다고 한 표·열·함수·색인·트리거가 실제로 DB 카탈로그에 존재하는지 재확인:",
@@ -742,16 +868,18 @@ def review_content(paths: list[Path] | Path | str, items: list[dict] | None = No
         "- 함수(function): `SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='{sch}' AND p.proname='{name}'` > 0",
         "- 색인(index): `SELECT count(*) FROM pg_indexes WHERE indexname='{name}'` > 0",
         "- 트리거(trigger): pg_trigger·pg_class·pg_namespace에서 스키마·표·트리거 이름과 비내부 객체 여부 확인",
+        "객체 이름의 존재만 확인하며 열 정의·제약·색인 정의는 비교하지 않는다. 색인 확인에는 스키마 조건이 없다.",
         "누락된 객체가 하나라도 있으면 적용 실패로 판정하고 배포를 중단한다.",
         "",
         "## 롤백",
         "",
         "### 1. 1차 롤백 (API 이전 판 복귀)",
         "- API 컨테이너를 이전 판으로 되돌림(추가된 객체는 남김).",
-        "- 이전 코드는 새 객체를 참조하지 않으므로 잔존 객체는 API 동작에 영향을 주지 않는다.",
-        "- 완화된 제약은 API 롤백 뒤에도 남는다. 기존 제약을 복원하려면 현재 행이 해당 제약을 만족하는지 먼저 확인한다.",
+        "- 파일별로 열거한 영향과 다른 적용 결과는 API 복귀 후에도 남으므로 검토한다.",
         "",
         "### 2. 수동 되돌림 (down SQL)",
+        "- 실행은 CEO 승인과 run_migration_down.sh의 --execute 및 AADS_DOWN_APPROVED 승인 ID 조건을 따른다. 거부 조건은 아래 SQL 본문을 따른다.",
+        "- 본문의 release:<sha12>/migrations/는 문서 표시용 치환이다. 실제 파일과 DB 적용 기록은 migrations/로 시작하며 sha256은 원문 기준이다.",
     ]
 
     for p in paths:
@@ -759,8 +887,9 @@ def review_content(paths: list[Path] | Path | str, items: list[dict] | None = No
         down_display = f"release:{sha12}/migrations/rollback/{down_name}"
         lines.append(f"#### `{down_display}`")
         if down_body is not None:
+            if any(re.search(r"\bDROP\s+(?:TABLE|COLUMN)\b", st["shape"]) for st in split_statements(down_body)):
+                lines.append("- DROP TABLE 또는 DROP COLUMN으로 데이터가 사라질 수 있다. 실행 전 데이터 백업을 검토한다.")
             lines += [
-                "- 적용 후 생긴 행이 삭제되므로 실행 전 해당 표·열 데이터 백업(COPY/pg_dump -t) 필요, CEO 승인 사항",
                 "- SQL 본문:",
                 "```sql",
                 _mask_repo_paths(down_body.rstrip(), sha12),
