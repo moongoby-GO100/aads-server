@@ -6604,6 +6604,7 @@ class ToolExecutor:
             _with_worktree_archive_guidance,
             _worktree_instruction_warning,
             _self_verify_section_warning,
+            _runner_host_warning,
         )
         from app.services import runner_repeat_guard
         from app.services.runner_title_dedup import acquire_title_locks
@@ -6623,6 +6624,8 @@ class ToolExecutor:
         warning_fields = {"instruction_warning": warning} if warning else {}
         if self_verify_warning := _self_verify_section_warning(instruction):
             warning_fields["self_verify_warning"] = self_verify_warning
+        if runner_host_warning := _runner_host_warning(instruction):
+            warning_fields["runner_host_warning"] = runner_host_warning
         instruction_hash = hashlib.sha256(f"{project}:{instruction}".encode()).hexdigest()[:16]
         pool = get_pool()
         repeat_enabled = runner_repeat_guard.repeat_guard_enabled()
