@@ -149,10 +149,38 @@ async def _verify_own_password(email: str, password: str) -> bool:
 
 
 async def _reauthenticate(conn: Any, audit: dict[str, Any], password: Any) -> None:
+    """같은 사용자의 실패 횟수 조회부터 실패 감사 커밋까지 같은 세션에서 직렬화한다."""
+    actor_id = audit["actor_user_id"][:120]
+    try:
+        locked = await conn.fetchval(
+            "SELECT pg_try_advisory_lock(hashtextextended('server-secret-reauth:' || $1::text, 0))",
+            actor_id,
+        )
+        if not locked:
+            await record_audit(conn, **audit, outcome="rejected", reason="reauth_in_progress", strict=True)
+            raise HTTPException(429, detail={"code": "reauth_in_progress"}, headers={"Retry-After": "1"})
+        try:
+            await _reauthenticate_locked(conn, audit, password, actor_id)
+        finally:
+            released = await conn.fetchval(
+                "SELECT pg_advisory_unlock(hashtextextended('server-secret-reauth:' || $1::text, 0))",
+                actor_id,
+            )
+            if not released:
+                raise RuntimeError("reauth_unlock_failed")
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(503, detail={"code": "server_secret_store_unavailable"}) from None
+
+
+async def _reauthenticate_locked(
+    conn: Any, audit: dict[str, Any], password: Any, actor_id: str,
+) -> None:
     actor_email = audit["actor_email"]
     actor_user_id = audit["actor_user_id"]
     if not isinstance(password, str) or not password.strip() or len(password) > MAX_PASSWORD_LEN:
-        await record_audit(conn, **audit, outcome="rejected", reason="password_required")
+        await record_audit(conn, **audit, strict=True, outcome="rejected", reason="password_required")
         raise HTTPException(
             status_code=422,
             detail={
@@ -163,8 +191,19 @@ async def _reauthenticate(conn: Any, audit: dict[str, Any], password: Any) -> No
 
     rate_key = f"{actor_email.lower()}|{actor_user_id}"
     retry_after = _check_rate_limit(rate_key)
+    window = _reauth_window_seconds()
+    failures = await conn.fetchval(
+        """
+        SELECT count(*) FROM server_runtime_secret_audit_logs
+         WHERE actor_user_id = $1 AND reason = 'invalid_password'
+           AND created_at > clock_timestamp() - $2::int * interval '1 second'
+        """,
+        actor_id, window,
+    )
+    if failures >= _reauth_max_attempts() and retry_after is None:
+        retry_after = window
     if retry_after is not None:
-        await record_audit(conn, **audit, outcome="rejected", reason="too_many_attempts")
+        await record_audit(conn, **audit, strict=True, outcome="rejected", reason="too_many_attempts")
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail={
@@ -181,7 +220,7 @@ async def _reauthenticate(conn: Any, audit: dict[str, Any], password: Any) -> No
     except Exception:  # noqa: BLE001 — 인증 예외에서 비밀번호가 유출되지 않도록 거부
         password_ok = False
     if not password_ok:
-        await record_audit(conn, **audit, outcome="rejected", reason="invalid_password")
+        await record_audit(conn, **audit, strict=True, outcome="rejected", reason="invalid_password")
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={

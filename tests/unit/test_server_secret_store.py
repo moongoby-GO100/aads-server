@@ -65,6 +65,16 @@ class FakeSecretDB:
         finally:
             self.tx_depth -= 1
 
+    async def fetchval(self, sql: str, *args: Any):
+        # 기존 동시성 시험에서는 DB 잠금과 독립적으로 메모리 제한도 검증한다.
+        if "pg_try_advisory_lock" in sql or "pg_advisory_unlock" in sql:
+            return True
+        if "count(*) FROM server_runtime_secret_audit_logs" in sql and not self.table_missing:
+            assert "reason = 'invalid_password'" in sql and "created_at >" in sql
+            return sum(a["actor_user_id"] == args[0] and a["reason"] == "invalid_password"
+                       for a in self.audits)
+        raise AssertionError(f"unexpected fetchval: {sql}")
+
     async def fetch(self, sql: str, *args: Any):
         if self.table_missing:
             raise RuntimeError('relation "server_runtime_secrets" does not exist')
@@ -971,3 +981,65 @@ async def test_claude_exceptions_fail_closed(staged_db, monkeypatch, caplog, fai
         failure, (503, "server_secret_store_unavailable")
     )
     assert staged_db.secrets == {}
+
+
+async def test_reauth_db_limit_survives_worker_change_and_success(staged_db, monkeypatch):
+    monkeypatch.setenv("SERVER_SECRET_REAUTH_MAX_ATTEMPTS", "2")
+    workers = [{}, {}]
+    async with _claude_client() as client:
+        for worker, password, expected in [
+            (0, "wrong", 403), (1, FAKE_PASSWORD, 422), (1, "wrong", 403), (0, FAKE_PASSWORD, 429),
+        ]:
+            monkeypatch.setattr(api_mod, "_failed_attempts", workers[worker])
+            result = await client.post(CLAUDE_URL, json={"password": password, "api_key": "bad"})
+            assert result.status_code == expected
+    assert [a["reason"] for a in staged_db.audits] == [
+        "invalid_password", "invalid_api_key", "invalid_password", "too_many_attempts",
+    ]
+    assert not staged_db.secrets
+
+
+@pytest.mark.parametrize("failure", ["busy", "count", "audit", "unlock"])
+async def test_reauth_lock_and_fail_closed(staged_db, monkeypatch, failure):
+    fetchval = staged_db.fetchval
+    calls = []
+
+    async def query(sql, *args):
+        assert args[0] == _human_admin()["user_id"]
+        if "pg_try_advisory_lock" in sql:
+            calls.append("lock")
+            return failure != "busy"
+        if "pg_advisory_unlock" in sql:
+            calls.append("unlock")
+            return failure != "unlock"
+        calls.append("count")
+        if failure == "count":
+            raise RuntimeError(FAKE_PASSWORD)
+        return await fetchval(sql, *args)
+
+    async def verify(*args):
+        calls.append("verify")
+        return failure != "audit"
+
+    async def fail_audit(*args):
+        calls.append("audit")
+        raise RuntimeError(FAKE_PASSWORD)
+
+    monkeypatch.setattr(staged_db, "fetchval", query)
+    monkeypatch.setattr(api_mod, "_verify_own_password", verify)
+    if failure == "audit":
+        monkeypatch.setattr(staged_db, "execute", fail_audit)
+    async with _claude_client() as client:
+        result = await client.post(CLAUDE_URL, json={"password": FAKE_PASSWORD, "api_key": FAKE_KEY})
+    assert FAKE_PASSWORD not in result.text and not staged_db.secrets
+    if failure == "busy":
+        assert result.status_code == 429 and result.json()["detail"]["code"] == "reauth_in_progress"
+        assert calls == ["lock"]
+    else:
+        assert result.status_code == 503
+        expected = ["lock", "count"]
+        if failure != "count":
+            expected.append("verify")
+        if failure == "audit":
+            expected.append("audit")
+        assert calls == expected + ["unlock"]
