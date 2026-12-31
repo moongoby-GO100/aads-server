@@ -499,6 +499,45 @@ async def _heartbeat_execution_lease(
     return result != "UPDATE 0"
 
 
+async def _owns_execution_before_model_start(
+    execution_id: Optional[str], owner_epoch: Optional[int],
+    state: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Check the execution fence immediately before starting another model call."""
+    if not execution_id:
+        return True
+    try:
+        async with get_pool().acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT owner_instance, owner_epoch, status, completed_at "
+                "FROM chat_turn_executions WHERE id = $1", uuid.UUID(str(execution_id)),
+            )
+    except Exception as exc:
+        logger.warning("execution_model_ownership_check_failed execution=%s error=%s", str(execution_id)[:8], exc)
+        return True
+    if row is None:
+        logger.warning("execution_model_ownership_check_inconclusive execution=%s reason=missing_row", str(execution_id)[:8])
+        return True
+    owner = row.get("owner_instance")
+    epoch = row.get("owner_epoch")
+    status = row.get("status")
+    fenced = bool(
+        (owner and owner != _EXECUTION_OWNER_INSTANCE)
+        or (owner_epoch is not None and epoch is not None and epoch != owner_epoch)
+        or row.get("completed_at") is not None
+        or (status and status not in ("running", "retrying"))
+    )
+    if fenced:
+        logger.warning("execution_model_start_fenced execution=%s epoch=%s", str(execution_id)[:8], owner_epoch)
+        _model_start_fenced_context.set(True)
+        if state is not None:
+            state["_model_start_fenced"] = True
+        return False
+    if not owner or not status or epoch is None or "completed_at" not in row:
+        logger.warning("execution_model_ownership_check_inconclusive execution=%s reason=missing_fields", str(execution_id)[:8])
+    return True
+
+
 async def _archive_competing_stream_placeholder(
     conn: asyncpg.Connection,
     session_id: uuid.UUID | str,
@@ -624,6 +663,7 @@ def _classify_interruption_reason(reason: str, fallback: str = "unknown") -> str
 from contextvars import ContextVar as _ContextVar  # noqa: E402
 _current_branch_id: _ContextVar[Optional[str]] = _ContextVar("_current_branch_id", default=None)
 _current_execution_id: _ContextVar[Optional[str]] = _ContextVar("_current_execution_id", default=None)
+_model_start_fenced_context: _ContextVar[bool] = _ContextVar("_model_start_fenced_context", default=False)
 _current_execution_owner_epoch: _ContextVar[Optional[int]] = _ContextVar(
     "_current_execution_owner_epoch", default=None,
 )
@@ -2942,11 +2982,16 @@ async def _apply_deferred_interrupts_to_state(
     tools_for_api: Any,
     model_override: Optional[str],
     fast_revision: bool = False,
+    execution_state: Optional[Dict[str, Any]] = None,
 ) -> AsyncGenerator[str, None]:
     """Apply queued CEO interrupts before final save for streams that missed inline checks."""
     from app.services.model_selector import call_stream
 
     for interrupt_pass in range(2):
+        if not await _owns_execution_before_model_start(
+            _current_execution_id.get(), _expected_execution_write_epoch(_current_execution_id.get()), execution_state,
+        ):
+            return
         interrupts = await _collect_queued_interrupts(session_id, limit=INTERRUPT_COLLECT_LIMIT)
 
         if not interrupts:
@@ -3014,6 +3059,10 @@ async def _apply_deferred_interrupts_to_state(
                 from app.core.anthropic_client import call_llm_with_fallback
 
                 _fr_user_id = await _resolve_session_user_id(session_id)
+                if not await _owns_execution_before_model_start(
+                    _current_execution_id.get(), _expected_execution_write_epoch(_current_execution_id.get()), execution_state,
+                ):
+                    return
                 revised_response = await _heartbeat_asyncio.wait_for(
                     call_llm_with_fallback(
                         fast_prompt,
@@ -3054,6 +3103,10 @@ async def _apply_deferred_interrupts_to_state(
         append_started = False
         response = previous_response
         try:
+            if not await _owns_execution_before_model_start(
+                _current_execution_id.get(), _expected_execution_write_epoch(_current_execution_id.get()), execution_state,
+            ):
+                return
             events = call_stream(
                 intent_result=intent_result,
                 system_prompt=system_prompt,
@@ -7822,7 +7875,7 @@ def _bind_streaming_turn_execution(session_id: str, execution_id: str) -> Dict[s
     if not isinstance(state, dict) or state.get("completed"):
         state = _begin_streaming_turn_state(session_id)
     state["execution_id"] = execution_id
-    state["owner_epoch"] = _execution_owner_epochs.get(str(execution_id))
+    state["owner_epoch"] = _expected_execution_write_epoch(execution_id)
     record = _generation_contexts.get(_heartbeat_asyncio.current_task())
     if record is not None:
         record.update(execution_id=str(execution_id), owner_epoch=state["owner_epoch"])
@@ -8212,6 +8265,10 @@ async def with_background_completion(
                 "[여기서부터 이어서 생성]"
             )
 
+        if not await _owns_execution_before_model_start(
+            state.get("execution_id"), state.get("owner_epoch"), state,
+        ):
+            return
         async for event in call_stream(
             intent_result=IntentResult(
                 intent="strategy",
@@ -8231,6 +8288,7 @@ async def with_background_completion(
                 yield event
 
     async def _producer():
+        _model_start_fenced_context.set(False)
         await _mr.ensure_loaded()  # 루프 비차단 선적재(동기 role_* 조회 전)
         nonlocal _client_gone, _client_gone_since, _token_idx
         _my_task = _heartbeat_asyncio.current_task()
@@ -8445,6 +8503,8 @@ async def with_background_completion(
                                 except Exception:
                                     pass
 
+                        if state.get("_model_start_fenced"):
+                            return
                         if _retry_error:
                             raise RuntimeError(_retry_error)
                         if not _retry_completed:
@@ -8544,6 +8604,8 @@ async def with_background_completion(
                                             _fb_tokens_out = _d.get("output_tokens", 0) or 0
                                     except (ArithmeticError, ValueError):
                                         pass
+                            if state.get("_model_start_fenced"):
+                                return
                             if _fb_ok:
                                 _fb_success_item = _fallback_stage_event(
                                     _fb_trace, "fallback_succeeded",
@@ -8645,6 +8707,8 @@ async def with_background_completion(
                 pass
             if _my_task is not None and _active_bg_tasks.get(session_id) is _my_task:
                 _active_bg_tasks.pop(session_id, None)
+            if state.get("_model_start_fenced") or _model_start_fenced_context.get():
+                return
             # 🆕 bg_task 완료 후 대기 중인 trigger_ai_reaction 큐 소비
             if session_id in _ai_reaction_queue and _ai_reaction_queue[session_id]:
                 _next_msg = _ai_reaction_queue[session_id].pop(0)
@@ -10334,6 +10398,10 @@ async def _resume_single_stream(
                         )
                     _resume_prev_attempt_model = _resume_model_attempt
 
+                    if not await _owns_execution_before_model_start(
+                        str(_execution_uuid) if _execution_uuid else None, owner_epoch,
+                    ):
+                        raise ResumeFencedOut("model_start_fenced")
                     _raise_if_fenced_out("between_model_attempts")
                     if _execution_uuid:
                         if attempt == 0 or _resume_contract.user_pinned:
@@ -10658,7 +10726,8 @@ async def _resume_single_stream(
                     str(_refund_err)[:120],
                 )
         state = _streaming_state.get(session_id)
-        if state and str(state.get("execution_id") or "") == str(execution_id or ""):
+        if (state and str(state.get("execution_id") or "") == str(execution_id or "")
+                and state.get("owner_epoch") == owner_epoch):
             _streaming_state.pop(session_id, None)
     except Exception as e:
         # 트레이스백 없이 str(e) 만 남기면 원인 추적이 불가능하다. 2026-09-12 에
@@ -15972,6 +16041,13 @@ async def send_message_stream(
             if not _session_role_key and isinstance(_workspace_settings_prefetched, dict):
                 _session_role_key = str(_workspace_settings_prefetched.get("default_role_key") or "").strip()
 
+        # Context construction can outlive the lease. Do not bind or write a
+        # placeholder until the task-local owner has been checked again.
+        _prefill_state = {}
+        if not await _owns_execution_before_model_start(
+            _execution_id_str, _expected_execution_write_epoch(_execution_id_str), _prefill_state,
+        ):
+            return
         yield f"data: {json.dumps({'type': 'stream_start', 'stream_id': _stream_id, 'execution_id': _execution_id_str, 'html_context_used': _html_context_state.get('html_context_used', False)})}\n\n"
         # 첫 토큰 전 지연 구간에도 DB placeholder를 즉시 남겨 복구/세션복귀 시 버블이 보이도록 한다.
         _prefill_state = _bind_streaming_turn_execution(session_id, _execution_id_str)
@@ -16583,6 +16659,10 @@ async def send_message_stream(
                         cost_usd = 0.0  # F7: 고정값 제거, 실제 토큰 기반 추정
 
                         # AADS-188A: research_stream() 사용 — planning/searching/analyzing 실시간 SSE
+                        if not await _owns_execution_before_model_start(
+                            _execution_id_str, _expected_execution_write_epoch(_execution_id_str), _prefill_state,
+                        ):
+                            return
                         async for ev in await dr_svc.research_stream(content, timeout=600):
                             ev_type = ev.type
                             if ev_type in ("planning", "searching", "analyzing"):
@@ -16763,6 +16843,10 @@ async def send_message_stream(
                     except Exception as _sdk_prompt_err:
                         logger.warning(f"prompt_compiler_sdk_failed: {_sdk_prompt_err}")
 
+                    if not await _owns_execution_before_model_start(
+                        _execution_id_str, _expected_execution_write_epoch(_execution_id_str), _prefill_state,
+                    ):
+                        return
                     mark_prompt_facts()
                     async for sse_line in sdk_svc.execute_stream(
                         prompt=content,
@@ -16818,8 +16902,11 @@ async def send_message_stream(
                             tools_for_api=tools_for_api,
                             model_override=model_override,
                             fast_revision=True,
+                            execution_state=_prefill_state,
                         ):
                             yield _sse_line
+                        if _prefill_state.get("_model_start_fenced"):
+                            return
                         full_response = str(_deferred_state.get("full_response") or "")
                         model_used = _deferred_state.get("model_used") or model_used
                         cost_usd = Decimal(str(_deferred_state.get("cost_usd", cost_usd)))
@@ -17046,6 +17133,10 @@ async def send_message_stream(
             output_tokens = 0
             tools_called: list = []
 
+            if not await _owns_execution_before_model_start(
+                _execution_id_str, _expected_execution_write_epoch(_execution_id_str), _prefill_state,
+            ):
+                return
             mark_prompt_facts()
             async for sse_line in auto_exec.execute_task(
                 task_description="",
@@ -17099,8 +17190,11 @@ async def send_message_stream(
                 tools_for_api=tools_for_api,
                 model_override=model_override,
                 fast_revision=True,
+                execution_state=_prefill_state,
             ):
                 yield _sse_line
+            if _prefill_state.get("_model_start_fenced"):
+                return
             full_response = str(_deferred_state.get("full_response") or "")
             model_used = _deferred_state.get("model_used") or model_used
             cost_usd = Decimal(str(_deferred_state.get("cost_usd", cost_usd)))
@@ -17288,6 +17382,10 @@ async def send_message_stream(
                 _stall_first, _stall_idle = stream_stall_limits(grace=60.0)
                 if _user_pinned:
                     _stall_first = _pinned_first_response_timeout(_timer.prompt_chars, _stall_first)
+                if not await _owns_execution_before_model_start(
+                    _execution_id_str, _expected_execution_write_epoch(_execution_id_str), _prefill_state,
+                ):
+                    return
                 mark_prompt_facts()
                 events = iter_with_stall_timeout(
                     call_stream(
@@ -17755,6 +17853,10 @@ async def send_message_stream(
         for _deferred_interrupt_pass in range(2 + int(_urgent_relay is not None)):
             _deferred_interrupts = []
             if _deferred_interrupt_pass < 2:
+                if not await _owns_execution_before_model_start(
+                    _execution_id_str, _expected_execution_write_epoch(_execution_id_str), _prefill_state,
+                ):
+                    return
                 _deferred_interrupts = await _collect_queued_interrupts(session_id, limit=INTERRUPT_COLLECT_LIMIT)
             if not _deferred_interrupts and not _urgent_relay:
                 break
@@ -17817,6 +17919,10 @@ async def send_message_stream(
 
             _interrupt_response = ""
             _append_started = not _deferred_interrupts
+            if not await _owns_execution_before_model_start(
+                _execution_id_str, _expected_execution_write_epoch(_execution_id_str), _prefill_state,
+            ):
+                return
             events = call_stream(
                 intent_result=intent_result,
                 system_prompt=system_prompt,
@@ -17964,6 +18070,10 @@ async def send_message_stream(
             _retry_messages.append({"role": "user", "content": _validation.retry_prompt})
 
             _retry_response = ""
+            if not await _owns_execution_before_model_start(
+                _execution_id_str, _expected_execution_write_epoch(_execution_id_str), _prefill_state,
+            ):
+                return
             async for event in call_stream(
                 intent_result=intent_result,
                 system_prompt=system_prompt,
@@ -18204,6 +18314,10 @@ async def send_message_stream(
             )
             _critic_retry_response = ""
 
+            if not await _owns_execution_before_model_start(
+                _execution_id_str, _expected_execution_write_epoch(_execution_id_str), _prefill_state,
+            ):
+                return
             async for event in call_stream(
                 intent_result=intent_result,
                 system_prompt=system_prompt,
@@ -18341,6 +18455,10 @@ async def send_message_stream(
                         }
                     )
                     _continue_response = ""
+                    if not await _owns_execution_before_model_start(
+                        _execution_id_str, _expected_execution_write_epoch(_execution_id_str), _prefill_state,
+                    ):
+                        return
                     async for event in call_stream(
                         intent_result=intent_result,
                         system_prompt=system_prompt,
@@ -18717,7 +18835,8 @@ async def send_message_stream(
         try:
             from app.core.interrupt_queue import set_streaming as _clear_streaming
 
-            _clear_streaming(session_id, False)
+            if not locals().get("_prefill_state", {}).get("_model_start_fenced"):
+                _clear_streaming(session_id, False)
         except Exception as _clear_err:
             logger.debug(
                 "set_streaming_clear_failed session=%s error=%s",
