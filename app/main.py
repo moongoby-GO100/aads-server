@@ -38,6 +38,7 @@ from app.api.admin import router as admin_router
 from app.api.admin_managed_keys import router as admin_managed_keys_router
 from app.api.admin_server_secrets import router as admin_server_secrets_router
 from app.api.admin_users import router as admin_users_router
+from app.api.admin_web_push_keys import router as admin_web_push_keys_router
 from app.api.lessons import router as lessons_router
 from app.api.strategy import router as strategy_router
 from app.api.plans import router as plans_router
@@ -4255,6 +4256,7 @@ app.include_router(admin_router, prefix="/api/v1", tags=["admin"])
 app.include_router(admin_managed_keys_router, prefix="/api/v1")
 app.include_router(admin_server_secrets_router, prefix="/api/v1", tags=["admin-server-secrets"])
 app.include_router(admin_users_router, prefix="/api/v1", tags=["admin-users"])
+app.include_router(admin_web_push_keys_router, prefix="/api/v1")
 app.include_router(design_intake.router, prefix="/api/v1")
 app.include_router(design_modifications.router, prefix="/api/v1", tags=["design-modifications"])
 app.include_router(obys_finance.router, prefix="/api/v1", tags=["yeoljeong-finance"])

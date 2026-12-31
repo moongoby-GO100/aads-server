@@ -11,11 +11,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
 
+import asyncpg
 import pytest
 from fastapi import HTTPException
 
 from app.api import notifications as api
+from app.services import obys_notifications as obys
 from app.services import push_notifications as push
+from app.services import web_push_keys as keys
 
 USER = {"user_id": "user", "tenant_id": "00000000-0000-0000-0000-000000000001"}
 ENDPOINT = "https://push.invalid/private-endpoint"
@@ -48,6 +51,7 @@ class Db:
         self.fail_upsert = False
         self.fail_lock = False
         self.operations = []
+        self.key_rows = None
 
     @asynccontextmanager
     async def transaction(self):
@@ -95,6 +99,12 @@ class Db:
         return row
 
     async def fetch(self, sql, *args):
+        if "FROM web_push_vapid_keys" in sql:
+            if self.key_rows is None:
+                raise asyncpg.UndefinedTableError()
+            if isinstance(self.key_rows, Exception):
+                raise self.key_rows
+            return self.key_rows
         return list(self.query(sql, *args))
 
     async def execute(self, sql, *args):
@@ -132,6 +142,7 @@ def env(monkeypatch):
     monkeypatch.setenv("OHVIS_WEB_PUSH_VAPID_PRIVATE_KEY", SECRET + "A")
     db = Db()
     monkeypatch.setattr(push, "get_pool", lambda: db)
+    monkeypatch.setattr(keys, "get_pool", lambda: db)
     monkeypatch.setattr(push, "_schema_ready", True)
     monkeypatch.setattr(push, "_key_column_cache", None, raising=False)
     state = SimpleNamespace(db=db, calls=[], outcomes=[])
@@ -524,3 +535,79 @@ def test_additive_migration():
     assert "DROP COLUMN IF EXISTS VAPID_KEY_ID" in down
     assert "^[0-9A-F]{16}$" in up and "CHECK" in up
     assert "ALTER" not in push.PUSH_TABLE_DDL
+
+
+def key_row(key_id, public, status, *, source="managed", leaked=False):
+    return dict(key_id=key_id, public_key=public, status=status, source=source,
+                is_leaked=leaked, encrypted_private_key="test-cipher" if source == "managed" else None,
+                created_at=None, activated_at=None)
+
+
+async def test_no_current_uses_environment_only(env):
+    env.db.key_rows = [key_row(ID_B, PUBLIC_B, "legacy")]
+    assert [s.key_id for s in await keys.list_signers()] == [ID_A]
+    assert (await api.get_vapid_public_key())["configured"]
+    await save()
+    assert (await send())["sent"] == 1
+    assert env.calls == [(ENDPOINT, SECRET + "A")]
+
+
+async def test_no_current_cannot_restore_leaked_environment(env):
+    env.db.key_rows = [key_row(ID_A, PUBLIC_A, "legacy", source="environment", leaked=True)]
+    assert not await keys.list_signers()
+    assert not (await api.get_vapid_public_key())["configured"]
+
+
+async def test_candidate_and_destroyed_are_not_signers(env):
+    env.db.key_rows = [key_row(ID_A, PUBLIC_A, "current", source="environment"),
+                       key_row(ID_B, PUBLIC_B, "candidate"),
+                       key_row(keys.key_id_for_public_key(UNKNOWN), UNKNOWN, "destroyed")]
+    assert [s.key_id for s in await keys.list_signers()] == [ID_A]
+
+
+@pytest.mark.parametrize("error", [RuntimeError, asyncpg.UndefinedColumnError])
+async def test_store_failure_skips_all_delivery(env, caplog, error):
+    env.db.key_rows = error(SECRET)
+    assert await keys.list_signers() == []
+    assert (await api.get_vapid_public_key())["configured"] is False
+    assert (await send())["sent"] == 0 and not env.calls
+    assert error.__name__ in caplog.text and SECRET not in caplog.text
+
+
+async def test_signer_filter_and_lazy_decryption(env, monkeypatch, caplog):
+    from app.core import credential_vault
+
+    env.db.migrate()
+    env.db.key_rows = [key_row(ID_B, PUBLIC_B, "current")]
+    calls = []
+
+    def decrypt(cipher):
+        calls.append(cipher)
+        raise ValueError(SECRET + cipher)
+
+    monkeypatch.setattr(credential_vault, "decrypt_value", decrypt)
+    signers = await keys.list_signers()
+    assert [(s.key_id, s.status) for s in signers] == [(ID_B, "current"), (ID_A, "legacy")]
+    assert not calls and "test-cipher" not in repr(signers)
+    await save(PUBLIC_B, "/b")
+    await save(PUBLIC_A, "/a")
+    assert not calls
+    assert await send() == {"sent": 1, "failed": 1}
+    assert calls == ["test-cipher"] and env.calls == [(ENDPOINT + "/a", SECRET + "A")]
+    assert env.db.row("/b")["enabled"]
+    assert SECRET not in caplog.text and "test-cipher" not in caplog.text
+    env.db.key_rows.append(key_row(ID_A, PUBLIC_A, "legacy", source="environment", leaked=True))
+    env.calls.clear()
+    assert (await send())["sent"] == 0 and not env.calls
+    assert env.db.row("/a")["enabled"]
+    with pytest.raises(HTTPException) as exc:
+        await save(PUBLIC_A, "/new")
+    assert (exc.value.status_code, exc.value.detail) == (409, {"code": "push_key_mismatch"})
+
+
+async def test_obys_uses_own_config(env, monkeypatch):
+    monkeypatch.setenv("OBYS_WEB_PUSH_VAPID_PUBLIC_KEY", PUBLIC_B)
+    monkeypatch.setenv("OBYS_WEB_PUSH_VAPID_PRIVATE_KEY", SECRET + "B")
+    env.db.key_rows = RuntimeError()
+    assert await keys.list_signers() == []
+    assert obys.configured() and obys.public_key() == PUBLIC_B
