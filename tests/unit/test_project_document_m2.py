@@ -14,10 +14,11 @@ TENANT = "00000000-0000-0000-0000-000000000001"
 
 
 class BriefConnection:
-    def __init__(self, *, scope=None, grant=True, rows=(), fail=False):
+    def __init__(self, *, scope=None, grant=True, rows=(), goals=(), fail=False):
         self.scope = scope
         self.grant = grant
         self.rows = rows
+        self.goals = goals
         self.fail = fail
         self.calls = []
 
@@ -33,7 +34,11 @@ class BriefConnection:
 
     async def fetch(self, sql, *args):
         self.calls.append((sql, args))
-        return self.rows
+        if "FROM goals" in sql:
+            return self.goals
+        if "FROM project_document_heads" in sql:
+            return self.rows
+        raise AssertionError(f"Unexpected fetch query: {sql}")
 
 
 def _scope(**changes):
@@ -53,7 +58,7 @@ def test_approved_brief_uses_only_scoped_approved_revision():
     assert "r.head_id=h.id AND r.tenant_id=h.tenant_id AND r.project_key=h.project_key" in sql
     assert "h.tenant_id=$1::uuid AND h.project_key=$2" in sql
     assert "r.id AS revision_id" in sql
-    assert args == (TENANT, "AADS", 8)
+    assert args == (TENANT, "AADS", 8, [])
 
 
 @pytest.mark.parametrize("scope,grant,rows,fail", [
@@ -76,10 +81,27 @@ def test_session_brief_uses_persisted_scope_and_grant():
     conn = BriefConnection(scope=_scope(), rows=[_row()])
     result = asyncio.run(context_builder._build_approved_document_layer("session-id", conn))
     assert "approved text" in result
-    assert conn.calls[0][1] == ("session-id",)
-    assert "w.tenant_id=s.tenant_id" in conn.calls[0][0]
-    assert conn.calls[1][1][:3] == (TENANT, "AADS", "user-1")
-    assert conn.calls[2][1][:2] == (TENANT, "AADS")
+    scope_sql, scope_args = next((sql, args) for sql, args in conn.calls if "FROM chat_sessions" in sql)
+    assert scope_args == ("session-id",)
+    assert "w.tenant_id=s.tenant_id" in scope_sql
+    grant_sql, grant_args = next((sql, args) for sql, args in conn.calls if "project_document_grants" in sql)
+    assert grant_args[:3] == (TENANT, "AADS", "user-1")
+    assert "tenant_id=$1::uuid AND project_key=$2 AND user_id=$3" in grant_sql
+    doc_sql, doc_args = next((sql, args) for sql, args in conn.calls if "FROM project_document_heads" in sql)
+    assert doc_args[:2] == (TENANT, "AADS")
+    assert "h.tenant_id=$1::uuid AND h.project_key=$2" in doc_sql
+
+
+def test_session_goal_ids_are_passed_to_document_query():
+    goal_id = "00000000-0000-0000-0000-000000000008"
+    conn = BriefConnection(scope=_scope(), rows=[_row()], goals=[{"id": goal_id}])
+    result = asyncio.run(context_builder._build_approved_document_layer("session-id", conn))
+    assert "approved text" in result
+    goal_sql, goal_args = next((sql, args) for sql, args in conn.calls if "FROM goals" in sql)
+    assert "tenant_id=$1::uuid AND owner_session_id=$2::uuid" in goal_sql
+    assert goal_args == (TENANT, "session-id")
+    _, doc_args = next((sql, args) for sql, args in conn.calls if "FROM project_document_heads" in sql)
+    assert doc_args == (TENANT, "AADS", 8, [goal_id])
 
 
 def test_draft_archive_and_secret_content_are_never_promoted():
