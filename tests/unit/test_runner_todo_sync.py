@@ -45,6 +45,7 @@ class Connection:
         self.approval_cards = {}
         self.archived_jobs = []
         self.deploys = []
+        self.runner_events = []
 
     @asynccontextmanager
     async def transaction(self):
@@ -76,6 +77,11 @@ class Connection:
     async def fetchval(self, sql, *args):
         if 'to_regclass' in sql:
             return True
+        if 'FROM pipeline_runner_events' in sql:
+            assert "event_type = 'approval_inherited_same_patch_id'" in sql
+            job_id, approved, final = args
+            return any(event['job_id'] == job_id and event['approved_sha'] == approved
+                       and event['to'] == final and event['patch_id'] for event in self.runner_events)
         assert 'pg_try_advisory_xact_lock' in sql
         self.locked = True
         return True
@@ -626,6 +632,33 @@ async def test_direct_runner_receipt_follows_exact_job(db, receipt_tool, approva
     await sync.sync_runner_todos()
     assert todo['status'] == 'in_progress'
     attempt.update(status='done', phase='push_only_by_directive')
+    await sync.sync_runner_todos()
+    assert todo['status'] == expected
+
+
+@pytest.mark.parametrize(('override', 'expected'), [
+    ({}, 'completed'),
+    ({'job_id': 'runner-ffffffff'}, 'in_progress'),
+    ({'approved_sha': 'c' * 40}, 'in_progress'),
+    ({'to': 'c' * 40}, 'in_progress'),
+    ({'patch_id': ''}, 'in_progress'),
+])
+@run_async
+async def test_direct_approval_survives_rebase_only_with_patch_proof(db, override, expected):
+    row = card()
+    receipt = {'job_id': 'runner-abcdef12', 'commit': 'b' * 40}
+    row['approval_scope'] = {
+        'policy_tool_raw': 'pipeline_runner_approve', 'exec_tool': 'pipeline_runner_approve',
+        'exec_input': {'job_id': receipt['job_id'], 'action': 'approve'}, 'approval_receipt': receipt,
+        'approval_execution': {'direct_allowed': True, 'status': 'done'}}
+    db.jobs = [job('done', job_id=receipt['job_id'], phase='push_only_by_directive', instruction=PUSH_ONLY,
+                   commit_hash=SHA)]
+    await ensure_card(db, SID, [row])
+    await sync.sync_runner_todos()
+    todo = db.todos[0]
+    assert todo['status'] == 'in_progress' and '승인 커밋 불일치' in todo['metadata']['reason']
+    db.runner_events = [{'job_id': receipt['job_id'], 'approved_sha': 'b' * 40, 'to': SHA,
+                         'patch_id': 'd' * 40, **override}]
     await sync.sync_runner_todos()
     assert todo['status'] == expected
 

@@ -628,6 +628,26 @@ async def _legacy_card_outcome(conn, session_id, permission, scope, meta, eviden
     return None
 
 
+async def _approval_covers_commit(conn, job_id, approved, final):
+    """True when the final commit is the approved one, or the runner proved it is the same patch.
+
+    A push rebases onto the latest main, so the SHA changes while the content does not. The runner
+    records that proof as approval_inherited_same_patch_id. Anything without it stays unverified.
+    """
+    approved, final = normalize_full_sha(approved), normalize_full_sha(final)
+    if approved == final:
+        return True
+    if not approved or not final:
+        return False
+    return bool(await conn.fetchval("""
+        SELECT EXISTS (
+            SELECT 1 FROM pipeline_runner_events
+             WHERE job_id = $1 AND event_type = 'approval_inherited_same_patch_id'
+               AND metadata->>'approved_sha' = $2 AND metadata->>'to' = $3
+               AND COALESCE(metadata->>'patch_id', '') <> '')
+    """, job_id, approved, final))
+
+
 async def _direct_card_outcome(conn, session_id, permission, scope, now, *, evidence_end=None):
     receipt = _normalize_metadata(scope.get('approval_receipt'))
     execution = _normalize_metadata(scope.get('approval_execution'))
@@ -669,7 +689,7 @@ async def _direct_card_outcome(conn, session_id, permission, scope, now, *, evid
         outcome = await _job_outcome(conn, session_id, tenant_id, attempt, now, push_only=True, verify_only=verify_only)
         if (outcome[0] == 'completed' and tool == 'pipeline_runner_approve'
                 and attempt['job_id'] == job_id
-                and normalize_full_sha(receipt.get('commit')) != normalize_full_sha(job.get('commit_hash'))):
+                and not await _approval_covers_commit(conn, job_id, receipt.get('commit'), job.get('commit_hash'))):
             return 'in_progress', f'검증 대기 · 작업 {job_id} · 승인 커밋 불일치'
         return outcome
     return None
