@@ -741,7 +741,9 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
             "들어오므로 기다리지 말고 다른 일을 계속하세요. "
             "자기 담당 범위를 벗어나는 판단이 필요할 때 씁니다 — 예를 들어 진입 시점을 "
             "바꾸려 할 때 실매매 담당에게 슬리피지 영향을 묻습니다. "
-            f"한 줄기당 {_SESSION_RELAY_MAX_HOP}회까지만 오갈 수 있습니다."
+            f"한 줄기당 {_SESSION_RELAY_MAX_HOP}회까지만 오갈 수 있습니다. "
+            "긴급 전달은 진행 중인 답변을 끊고 반영될 수 있으니 지금 멈추거나 바로잡아야 할 때만 쓰세요. "
+            "승인 권한이 생기지 않습니다."
         ),
         "input_schema": {
             "type": "object",
@@ -763,6 +765,11 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
                 "context": {
                     "type": "string",
                     "description": "같이 보낼 내용 (선택). 판단에 필요한 수치나 코드 조각.",
+                },
+                "urgent": {"type": "boolean", "default": False, "description": "긴급 전달 요청 여부."},
+                "urgent_reason": {
+                    "type": "string",
+                    "description": "urgent=true일 때 필수. 지금 바로잡아야 하는 이유를 공백 제외 10자 이상 적으세요.",
                 },
                 "session_id": {
                     "type": "string",
