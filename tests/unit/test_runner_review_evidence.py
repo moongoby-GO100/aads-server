@@ -104,6 +104,8 @@ class ProjectionStore:
             );
         """)
         migration = (ROOT / "migrations/20261230_runner_review_evidence.sql").read_text()
+        # SQLite 에는 SET LOCAL 이 없다. 시간 상한 문장만 빼고 표 정의는 그대로 실행한다.
+        migration = re.sub(r"(?m)^SET LOCAL [^\n]*;\n", "", migration)
         migration = re.sub(r" CHECK \([^\n]*~ [^\n]*\)", "", migration)
         migration = migration.replace("DEFAULT clock_timestamp()", "DEFAULT (clock_timestamp())")
         migration = migration.replace("jsonb_typeof", "json_type")

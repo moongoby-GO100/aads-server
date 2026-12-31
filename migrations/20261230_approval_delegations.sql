@@ -1,5 +1,16 @@
--- 추가형 전용 비파괴 멱등 마이그레이션: 민감 권한 한정 사전 위임 원장, 긴급 중지 버전, 멱등 예약/소비 장부 및 감사 로그.
--- 내부 BEGIN/COMMIT 없음(적용기 단일 트랜잭션 사용). 운영 DB 직접 실행 금지(릴리스 승인 경로 전용).
+-- 추가형 전용: 민감 권한 한정 사전 위임의 원장, 위임 내용, 예약·소비 장부, 감사 기록 표 4개와 색인 4개를 만든다. 기존 표의 행과 열은 바꾸지 않는다.
+-- 적용 주체: deploy.sh 가 부르는 scripts/apply_release_migrations.sh 와 scripts/apply_migration.sh. 배포 승인은 별도로 받는다.
+-- 트랜잭션: 적용기가 파일마다 BEGIN … COMMIT 으로 감싸고 schema_migrations 기록도 같은 트랜잭션에 남긴다. 이 파일에는 BEGIN/COMMIT 이 없다.
+-- 적용 전 확인: 적용기가 같은 이름의 표·색인이 이미 있는지 조회하고, 하나라도 있으면 적용하지 않는다.
+-- 실패 시: 문장이 하나라도 실패하면 이 파일 전체와 적용 기록이 취소된다. 앞서 COMMIT 된 다른 파일은 남는다.
+--   배포는 API 전환 전에 멈춘다. 같은 자리에서 재시도하지 않고, 남은 상태를 AADS CTO 세션이 조회해 대표님께 보고한다.
+-- 잠금: 외래키를 만드는 동안 tenants 쓰기가 기다릴 수 있다. 잠금 대기는 5초, 문장 실행은 60초로 제한한다.
+-- 쓰는 주체: API 의 app/services/approval_delegation.py.
+-- 저장 데이터: 테넌트·세션·목표·변경 건의 식별자, 위임을 만들거나 취소한 사용자의 식별자, 한도와 상태.
+--   비밀번호·토큰·키 값과 이메일·이름·전화번호를 담는 전용 열은 없다. secret_change_id 는 비밀값이 아니라 변경 건 번호다.
+--   details(jsonb)와 idempotency_key(text)는 형식을 DB 가 제한하지 않는다. 자동 삭제와 보존 기한은 없다.
+-- 되돌리기: migrations/rollback/20261230_approval_delegations.down.sql. 행이 1건이라도 있으면 거부한다.
+--   API 만 이전 판으로 되돌리면 표는 남는다. 행이 있으면 해당 tenants 행의 삭제를 외래키가 막는다.
 SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '60s';
 
