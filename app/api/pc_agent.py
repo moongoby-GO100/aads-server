@@ -507,6 +507,16 @@ def _is_trusted_internal_request(request: Request) -> bool:
     )
 
 
+_PROXY_FORWARD_HEADERS = ("x-forwarded-for", "x-real-ip", "x-forwarded-proto", "forwarded")
+
+
+def _is_direct_internal_request(request: Request) -> bool:
+    """프록시를 거치지 않은 서버 내부 호출만 참이다."""
+    if any(request.headers.get(header) for header in _PROXY_FORWARD_HEADERS):
+        return False
+    return _is_trusted_internal_request(request)
+
+
 def _peer_owner_user_id(request: Request) -> str:
     if request.headers.get(_PEER_FALLBACK_HEADER, "") != "1":
         return ""
@@ -958,8 +968,7 @@ def _top_level_reconnect_guidance(online_count: int) -> str:
     )
 
 
-def _local_pc_agent_status_payload() -> dict[str, Any]:
-    agents = pc_agent_manager.list_agent_statuses()
+def _local_pc_agent_status_payload(agents: list[dict[str, Any]]) -> dict[str, Any]:
     online_count = sum(1 for agent in agents if agent.get("status") == "online")
     return {
         "status": "online" if online_count else "offline",
@@ -1406,13 +1415,31 @@ async def _latest_known_pc_agents_from_events(
 async def pc_agent_status(request: Request):
     """PC Agent 연결 상태 요약 조회."""
     await _flush_pending_reload_disconnects()
-    local_payload = _local_pc_agent_status_payload()
+    is_internal_call = _is_direct_internal_request(request)
+    is_admin_principal = _requester_is_admin_principal(request)
+    requester_user_id = _resolve_requester_user_id(request)
+    if not requester_user_id and is_internal_call:
+        requester_user_id = _peer_owner_user_id(request)
+    include_all_agents = is_admin_principal or (is_internal_call and not requester_user_id)
+    agents = _filter_agents_by_owner(
+        pc_agent_manager.list_agent_statuses(), requester_user_id, include_all_agents=include_all_agents
+    )
+    local_payload = _local_pc_agent_status_payload(agents)
     peer_payload = await _request_peer_fallback_json(
         request=request,
         method="GET",
         path="/api/v1/pc-agent/status",
+        owner_user_id="" if include_all_agents else requester_user_id,
     )
-    return _merge_pc_agent_list_payload(local_payload, peer_payload)
+    if peer_payload is not None:
+        peer_payload = dict(peer_payload)
+        peer_payload["agents"] = _filter_agents_by_owner(
+            peer_payload.get("agents") or [], requester_user_id, include_all_agents=include_all_agents
+        )
+    result = _merge_pc_agent_list_payload(local_payload, peer_payload)
+    if not is_internal_call:
+        result["status"] = "online" if result["online_count"] else "offline"
+    return result
 
 
 def _filter_agents_by_owner(
@@ -1836,6 +1863,7 @@ async def pc_agent_health(request: Request):
     """PC Agent 서브시스템 상태."""
     await _flush_pending_reload_disconnects()
     _ensure_offline_monitor()
+    is_internal_call = _is_direct_internal_request(request)
     agents = pc_agent_manager.list_agents()
     if not agents:
         peer_payload = await _request_peer_fallback_json(
@@ -1844,7 +1872,11 @@ async def pc_agent_health(request: Request):
             path="/api/v1/pc-agent/health",
         )
         if peer_payload is not None:
+            if not is_internal_call:
+                return {"connected": int(peer_payload.get("connected", 0) or 0)}
             return peer_payload
+    if not is_internal_call:
+        return {"connected": len(agents)}
     return {
         "connected": len(agents),
         "agents": [

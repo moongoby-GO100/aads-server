@@ -578,7 +578,7 @@ async def test_pc_agent_status_uses_peer_fallback_when_local_backend_is_offline(
         ),
     )
 
-    result = await pc_agent.pc_agent_status(_DummyRequest())
+    result = await pc_agent.pc_agent_status(_internal_request())
 
     assert result["backend_source"] == "local+peer"
     assert result["agents"][0]["agent_id"] == "peer-pc"
@@ -609,7 +609,7 @@ async def test_pc_agent_health_uses_peer_fallback_when_local_backend_is_offline(
         ),
     )
 
-    result = await pc_agent.pc_agent_health(_DummyRequest())
+    result = await pc_agent.pc_agent_health(_internal_request())
 
     assert result["connected"] == 1
     assert result["backend_source"] == "peer"
