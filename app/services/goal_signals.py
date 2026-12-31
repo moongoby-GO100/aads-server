@@ -20,9 +20,12 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import time
 from datetime import datetime, timedelta, timezone
+from types import MappingProxyType
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 logger = logging.getLogger(__name__)
@@ -236,10 +239,10 @@ def auto_approval_view(
 
 
 # ── SQL ─────────────────────────────────────────────────────────────────────
-# 활동 시각. $1 = 목표 id 배열(uuid[]), $2 = 지시문 스캔 일수.
+# 활동 시각. $1 = 목표 id 배열(uuid[]).
 # 상관 서브쿼리(목표마다 다섯 번)는 실측 8.8초였다 — 목표 집합에 대해 한 번씩
 # 집계해 붙인다(실측 0.27초, 2026-10-15 목표 69개·러너 작업 3,551건).
-LAST_ACTIVITY_SQL = f"""
+LAST_ACTIVITY_SQL = """
 WITH g AS (SELECT id FROM goals WHERE id = ANY($1::uuid[])),
 ms AS (
     SELECT m.goal_id AS gid,
@@ -257,13 +260,6 @@ dj AS (
     SELECT j.goal_id AS gid, max(GREATEST(j.created_at, j.updated_at, j.completed_at)) AS t
       FROM pipeline_jobs j JOIN g ON g.id = j.goal_id
      GROUP BY 1),
-tj AS (
-    SELECT lower(substring(j.instruction FROM 'GOAL_ID:\\s*({_UUID_RE})')) AS gid,
-           max(GREATEST(j.created_at, j.updated_at, j.completed_at)) AS t
-      FROM pipeline_jobs j
-     WHERE j.created_at > now() - make_interval(days => $2::int)
-       AND j.instruction LIKE '%GOAL_ID:%'
-     GROUP BY 1),
 sl AS (
     SELECT l.goal_id AS gid, max(GREATEST(l.created_at, l.updated_at)) AS t
       FROM goal_task_links l JOIN g ON g.id = l.goal_id
@@ -275,16 +271,90 @@ br AS (
      WHERE a.new_status = 'blocked'
      ORDER BY a.goal_id, a.changed_at DESC)
 SELECT g.id::text AS goal_id,
-       GREATEST(ms.t, lj.t, dj.t, tj.t, sl.t) AS last_activity_at,
+       GREATEST(ms.t, lj.t, dj.t, sl.t) AS last_activity_at,
        NULLIF(btrim(COALESCE(br.note, '')), '') AS block_note
   FROM g
   LEFT JOIN ms ON ms.gid = g.id
   LEFT JOIN lj ON lj.gid = g.id
   LEFT JOIN dj ON dj.gid = g.id
-  LEFT JOIN tj ON tj.gid = g.id::text
   LEFT JOIN sl ON sl.gid = g.id
   LEFT JOIN br ON br.gid = g.id
 """
+
+INSTRUCTION_ACTIVITY_SQL = f"""
+SELECT lower(substring(j.instruction FROM 'GOAL_ID:\\s*({_UUID_RE})')) AS gid,
+       max(GREATEST(j.created_at, j.updated_at, j.completed_at)) AS t
+  FROM pipeline_jobs j
+ WHERE j.created_at > now() - make_interval(days => $1::int)
+   AND j.instruction LIKE '%GOAL_ID:%'
+ GROUP BY 1
+"""
+
+_INSTRUCTION_CACHE_TTL = 60.0
+_INSTRUCTION_RETRY_DELAY = 10.0
+_instruction_cache: dict[int, tuple[float, Mapping[str, datetime]]] = {}
+_instruction_inflight: dict[int, asyncio.Future] = {}
+_instruction_retry_after: dict[int, float] = {}
+
+
+async def _fetch_instruction_activity(
+    conn: Any, scan_days: int, *, fresh: bool,
+) -> Mapping[str, datetime]:
+    async def scan() -> Mapping[str, datetime]:
+        rows = await conn.fetch(INSTRUCTION_ACTIVITY_SQL, scan_days)
+        return MappingProxyType({
+            str(row["gid"]).lower(): row["t"] for row in rows if row["gid"] is not None
+        })
+
+    if fresh:
+        return await scan()
+
+    loop = asyncio.get_running_loop()
+    while True:
+        cached = _instruction_cache.get(scan_days)
+        now = time.monotonic()
+        if cached is not None and (
+            now - cached[0] < _INSTRUCTION_CACHE_TTL
+            or now < _instruction_retry_after.get(scan_days, 0)
+        ):
+            return cached[1]
+        pending = _instruction_inflight.get(scan_days)
+        if pending is not None and pending.get_loop() is loop:
+            if cached is not None:
+                return cached[1]
+            state, value = await asyncio.shield(pending)
+            if state == "cancelled":
+                continue
+            if state == "error":
+                raise RuntimeError(f"Instruction activity refresh failed: {value}")
+            return value
+
+        pending = loop.create_future()
+        _instruction_inflight[scan_days] = pending
+        try:
+            result = await scan()
+            _instruction_cache[scan_days] = (time.monotonic(), result)
+            _instruction_retry_after.pop(scan_days, None)
+            pending.set_result(("ok", result))
+            return result
+        except asyncio.CancelledError:
+            pending.set_result(("cancelled", None))
+            raise
+        except Exception as exc:
+            pending.set_result(("error", type(exc).__name__))
+            if cached is not None:
+                now = time.monotonic()
+                _instruction_retry_after[scan_days] = now + _INSTRUCTION_RETRY_DELAY
+                logger.warning(
+                    "Instruction activity refresh failed: type=%s scan_days=%s age_seconds=%.1f",
+                    type(exc).__name__, scan_days, now - cached[0],
+                )
+                return cached[1]
+            raise
+        finally:
+            if _instruction_inflight.get(scan_days) is pending:
+                del _instruction_inflight[scan_days]
+
 
 # 목표별 최신 게이트 grant. $1 = 목표 id 배열. 이관 되돌림으로 회수된 행은 뺀다.
 LATEST_GATE_GRANT_SQL = f"""
@@ -312,18 +382,25 @@ def has_block_reason(block_note: Any, paused_reason: Any) -> bool:
 
 async def fetch_activity(
     conn: Any, goal_ids: Sequence[str], *, scan_days: int = INSTRUCTION_SCAN_DAYS,
+    fresh: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """{goal_id: {last_activity_at, block_note}}. 실패는 호출자가 다룬다."""
     ids = [str(g) for g in goal_ids if g]
     if not ids:
         return {}
-    rows = await conn.fetch(LAST_ACTIVITY_SQL, ids, int(scan_days))
+    rows = await conn.fetch(LAST_ACTIVITY_SQL, ids)
+    instruction_activity = await _fetch_instruction_activity(conn, int(scan_days), fresh=fresh)
+    requested = {gid.lower() for gid in ids}
     return {
         str(r["goal_id"]): {
-            "last_activity_at": r["last_activity_at"],
+            "last_activity_at": max(
+                (t for t in (r["last_activity_at"], instruction_activity.get(str(r["goal_id"]).lower()))
+                 if t is not None), default=None,
+            ),
             "block_note": r["block_note"],
         }
         for r in rows
+        if str(r["goal_id"]).lower() in requested
     }
 
 

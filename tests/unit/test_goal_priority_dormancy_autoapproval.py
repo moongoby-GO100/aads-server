@@ -65,7 +65,7 @@ def test_activity_sql_ignores_goals_updated_at():
     assert not re.search(r"\bg\.updated_at\b", sql)
     assert "goals.updated_at" not in sql
     # rev2: 지시문 GOAL_ID 줄과 pipeline_jobs.goal_id 둘 다 본다.
-    assert "GOAL_ID:" in sql and "JOIN g ON g.id = j.goal_id" in sql
+    assert "GOAL_ID:" in signals.INSTRUCTION_ACTIVITY_SQL and "JOIN g ON g.id = j.goal_id" in sql
 
 
 def test_no_auto_close_path_in_derivation_modules():
@@ -503,6 +503,8 @@ class _ListConn:
     async def fetch(self, query, *args):
         if "WITH g AS" in query:
             return self.activity
+        if query == signals.INSTRUCTION_ACTIVITY_SQL:
+            return []
         if "FROM goal_auto_approval_grants" in query:
             return self.grants
         return self.rows
