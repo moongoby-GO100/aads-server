@@ -203,6 +203,26 @@ def test_read_only_alone_keeps_existing_done_and_verify_only_takes_precedence():
     assert not _early_read_only_done("TASK_ID: A\nMODE: READ_ONLY\nVERIFY_ONLY:true\n\n## 검증\n- x\n")
 
 
+def _final_no_change_reason(*, vo, detail="", reason="", git_blocked=False) -> str:
+    """run_job 이 error_detail 에 넣을 사유를 정하는 구간을 떼어 내 그대로 실행한다."""
+    src = RUNNER.read_text(encoding="utf-8")
+    anchor = src.index('local no_change_reason="no_changes"')
+    start = src.index('            if [[ "$_vo" == 1 ]]; then\n', anchor)
+    block = src[start:src.index("            db_update ", start)]
+    git_error = "fatal: Unable to create '/r/.git/index.lock': Read-only file system"
+    script = "\n".join([
+        "set -euo pipefail", _extract("verify_only_error_detail"), _extract("runner_no_changes_reason"),
+        "decide() {", 'local no_change_reason="no_changes: 첫 줄" current_model="codex:gpt" _vo="$1" _vo_detail="$2" _vo_reason="$3"',
+        'local output_file="$TMP/out" err_file="$TMP/err"', block, 'printf "%s" "$no_change_reason"', "}",
+        'TMP=$(mktemp -d); trap \'rm -rf "$TMP"\' EXIT',
+        'printf "%s" "$4" > "$TMP/err"; printf "index.lock 읽기 전용" > "$TMP/out"', 'decide "$1" "$2" "$3"',
+    ])
+    r = subprocess.run(["bash", "-c", script, "x", str(vo), detail, reason, git_error if git_blocked else ""],
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    return r.stdout
+
+
 def test_runner_branch_wiring():
     src = RUNNER.read_text(encoding="utf-8")
     assert '! is_verify_only_instruction "$instruction" && is_read_only_instruction "$instruction"' in src
@@ -211,8 +231,8 @@ def test_runner_branch_wiring():
     assert "[Runner Guard] VERIFY_ONLY — 검증 명령 rc=0, 변경 없음으로 정상 종결" in src
     # 미커밋 변경 분기는 VERIFY_ONLY 판정보다 앞에 있어야 한다.
     assert src.index("uncommitted_worktree_changes'") < src.index("local _vo=0")
-    # 일반 작업의 no_changes 사유는 _vo==1 일 때만 덮어쓴다.
-    assert 'if [[ "$_vo" == 1 ]]; then no_change_reason=' in src
+    # 일반 작업의 no_changes 사유에는 VERIFY_ONLY 판정이 섞이지 않는다.
+    assert _final_no_change_reason(vo=0, detail="VO", reason="VO") == "no_changes: 첫 줄"
 
 
 @pytest.fixture
@@ -303,8 +323,16 @@ def test_r4_error_detail_truncated_to_500():
     assert len(_err_detail("no_changes: verify_only_unverified", "x" * 800)) == 500
 
 
-def test_r4_runner_uses_error_detail_function():
-    assert 'verify_only_error_detail "${_vo_detail:-no_changes: verify_only_unverified}" "$_vo_reason"' in RUNNER.read_text(encoding="utf-8")
+@pytest.mark.parametrize(("kwargs", "expected"), [
+    ({"vo": 1, "reason": "not_executed=1"}, "no_changes: verify_only_unverified (not_executed=1)"),
+    ({"vo": 1, "detail": "no_changes: other", "reason": "rc=1"}, "no_changes: other (rc=1)"),
+    # 검증 판정 사유가 있으면 git 오류가 있어도 그 사유를 지킨다.
+    ({"vo": 1, "reason": "not_executed=1", "git_blocked": True}, "no_changes: verify_only_unverified (not_executed=1)"),
+    ({"vo": 1, "git_blocked": True}, "no_changes: verify_only_unverified (git_index_readonly)"),
+    ({"vo": 0, "git_blocked": True}, "no_changes: 첫 줄 (git_index_readonly)"),
+])
+def test_r4_runner_uses_error_detail_function(kwargs, expected):
+    assert _final_no_change_reason(**kwargs) == expected
 
 
 def _r5_fenced(*lines: str) -> str:
