@@ -6467,6 +6467,18 @@ for group in groups:
 ' "$dir" "$base" "$@"
 }
 
+self_verify_completion_notice() {
+    if (( ${SELF_VERIFY_RAN:-0} > 0 )); then
+        if (( ${SELF_VERIFY_BAD:-0} == 0 )); then
+            printf '✅ 러너 자체 검증 통과 (명령 %s건)' "$SELF_VERIFY_RAN"
+        else
+            printf '⚠️ 러너 자체 검증 일부만 실행 (통과 %s건)' "$SELF_VERIFY_RAN"
+        fi
+    else
+        printf '⚠️ 러너 자체 검증 미실행 — %s. AI 검수 통과는 시험 통과가 아닙니다.' "${SELF_VERIFY_SKIP_REASON:-실행 환경 사유}"
+    fi
+}
+
 pre_review_self_verify() {
     local jid="$1" sid="$2" dir="$3" inst="$4" base="${5:-}"
     local kind cmd rc verdict count=0 summary="" out feedback secs lock_wait unsafe_count=0 unsafe_examples="" metadata glob_meta glob_summary line
@@ -6476,8 +6488,9 @@ pre_review_self_verify() {
     SELF_VERIFY_RAN=0
     SELF_VERIFY_BAD=0
     SELF_VERIFY_UNSAFE=0
-    case "${PIPELINE_SELF_VERIFY:-1}" in 0|[Ff][Aa][Ll][Ss][Ee]|[Oo][Ff][Ff]|[Nn][Oo]) SELF_VERIFY_BAD=1; return 0 ;; esac
-    if printf '%s\n' "$inst" | grep -Eq '^[[:space:]]*NO_SELF_VERIFY[[:space:]]*$'; then SELF_VERIFY_BAD=1; return 0; fi
+    SELF_VERIFY_SKIP_REASON="실행 환경 사유"
+    case "${PIPELINE_SELF_VERIFY:-1}" in 0|[Ff][Aa][Ll][Ss][Ee]|[Oo][Ff][Ff]|[Nn][Oo]) SELF_VERIFY_BAD=1; SELF_VERIFY_SKIP_REASON="자체 검증 꺼짐"; return 0 ;; esac
+    if printf '%s\n' "$inst" | grep -Eq '^[[:space:]]*NO_SELF_VERIFY[[:space:]]*$'; then SELF_VERIFY_BAD=1; SELF_VERIFY_SKIP_REASON="자체 검증 꺼짐"; return 0; fi
     secs="${PIPELINE_SELF_VERIFY_TIMEOUT_SEC:-900}"
     [[ "$secs" =~ ^[1-9][0-9]{0,5}$ ]] || secs=900
     lock_wait="${PIPELINE_SELF_VERIFY_LOCK_WAIT_SEC:-180}"
@@ -6833,9 +6846,11 @@ sys.exit(0 if progress and not failed and not any(re.search(r"[FE]", row) for ro
     if (( count == 0 && ! related_attempted )); then
         SELF_VERIFY_BAD=1
         if (( no_section )); then
+            SELF_VERIFY_SKIP_REASON="지시서에 검증 절 없음"
             record_runner_event "$jid" "self_verify_skipped_no_section" || true
             summary+="[Runner self-verify] skipped: 지시서에 '## 검증 명령' 또는 '## 검증' 절 없음 — AI 검수 진행"$'\n'
         else
+            SELF_VERIFY_SKIP_REASON="검증 절에 실행할 수 있는 명령 없음"
             record_runner_event "$jid" "self_verify_skipped_no_cmd" || true
         fi
     fi
@@ -8241,6 +8256,8 @@ runner_prepare_effort() {
 }
 
 run_job() {
+    SELF_VERIFY_PREFIX="" SELF_VERIFY_NOTICE="" SELF_VERIFY_RAN=0 SELF_VERIFY_BAD=0 SELF_VERIFY_UNSAFE=0
+    SELF_VERIFY_SKIP_REASON="실행 환경 사유"
     local effort_previous_model=""
     local job_id="$1" project="$2" instruction="$3" session_id="$4" max_cycles="$5" job_model="${6:-auto}" job_size="${7:-M}" parallel_group="${8:-}"
 
@@ -9966,6 +9983,7 @@ $(printf '%s\n' "$_dirty_status" | head -20)
     fi
 
     post_to_chat "$session_id" "🔔 [Pipeline Runner] 작업 완료 — ${review_badge}
+$(self_verify_completion_notice)
 
 **작업**: ${instruction:0:200}
 **Diff stat / 삭제 심볼**:
