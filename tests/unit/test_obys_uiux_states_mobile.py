@@ -106,20 +106,29 @@ def test_module_views_use_shared_state():
     render = _function(LEDGER_JS.replace("\n  function ", "\n    function "), "function render()")
     assert "applyViewState(root);" in render
     apply = _function(LEDGER_JS.replace("\n  function ", "\n    function "), "function applyViewState(root)")
-    assert "window.obysViewState(slot, state.view, ctx)" in apply
+    for module in (LEDGER_JS, CLOBE_JS):
+        host = _block(module, "function hostViewState()", "\n  }")
+        assert "host.viewState" in host and "window.obysViewState" in host
+        assert "host.viewState = typeof options.viewState" in module
+    assert "const viewState = hostViewState();" in apply
+    assert "viewState(slot, state.view, ctx)" in apply
     for key in ("pendingReview", "periodFiltered", "onRecent", "onUpload", "error:"):
         assert key in apply, key
     assert LEDGER_JS.count("data-ledger-state-slot") >= 4
 
     assert "applyViewSlots(root);" in CLOBE_JS and "applyEmptyState(root);" in CLOBE_JS
-    assert 'window.obysViewState(slot, "clobeReview", { pendingReview: waiting' in CLOBE_JS
-    assert "window.renderState(slot" in CLOBE_JS
+    empty = _block(CLOBE_JS, "function applyEmptyState(root)", "\n  }")
+    assert "const viewState = hostViewState();" in empty
+    assert 'viewState(slot, "clobeReview", { pendingReview: waiting' in empty
+    assert "window.renderState" in _block(CLOBE_JS, "function hostRenderState()", "\n  }")
+    assert "host.renderState = typeof options.renderState" in CLOBE_JS
+    assert "const renderState = hostRenderState();" in empty and "renderState(slot" in empty
     assert 'data-clobe-view-slot="unlinked"' in CLOBE_JS and 'data-clobe-view-slot="never-run"' in CLOBE_JS
     assert 'failureSlotHtml(state.statusError, retryAction, "status")' in CLOBE_JS
     assert 'failureSlotHtml(state.itemsError, "reload-items", "items")' in CLOBE_JS
     # 모듈 수정분이 캐시에 묶이지 않게 버전을 올렸다
     assert 'modules/ledger-details.js?v=20261014-r1"' in HTML
-    assert 'modules/clobe-collection.js?v=20261014-r1"' in HTML
+    assert 'modules/clobe-collection.js?v=20261104-r1"' in HTML
 
 
 def test_no_standalone_no_data_phrases():

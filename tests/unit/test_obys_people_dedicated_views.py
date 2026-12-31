@@ -154,27 +154,29 @@ def test_people_renderer_executes_payroll_and_all_attendance_tabs(tmp_path):
         pytest.skip("node unavailable")
     html = Path("app/static/apps/obys/admin.html").read_text()
     prefixes = ("function escapeHtml(", "function metricHtml(", "function payrollMoneyV41(",
-                "function payrollDisplayV41(", "function attendanceStatusV41(",
+                "function attendanceStatusV41(",
                 "function attendanceReviewV41(", "function attendanceMinutesV41(",
                 "function displayDateV41(", "function attendanceTimeV41(", "function attendanceDisplayV41(", "function liveRow(", "function employmentMatchV41(", "function filteredRows(c)",
                 "function peopleWorkLinksV41(", "function peopleMonthBoundsV41(", "function activeMonthV41(",
                 "function workSchedulePanelV41(", "function payrollLatestMonthV41(", "function payrollMonthRowsV41(",
+                "function payrollResetSelectionV41(", "function payrollSetEmployeeV41(",
                 "function payrollDetailRowV41(", "function payrollPayloadV41(", "function payrollNumV41(",
                 "function payrollDeductionTotalV41(", "function payrollContractIdV41(", "function payrollUnsplitV41(", "function payrollPaymentCheckV41(",
                 "function payrollFlagsV41(", "function payrollSummaryV41(", "function payrollSummaryHtmlV41(",
                 "function payrollBasisHtmlV41(", "function payrollColClassV41(", "function payrollPayoutV41(", "function payrollPayoutBadgeV41(", "function payrollPayoutOpenCountV41(", "function payrollPayoutPanelV41(", "function payrollRowNoteV41(", "function payrollLinkCacheV41(",
                 "function payrollStatusKeyV41(", "function payrollDashV41(", "function payrollWorkTextV41(", "function payrollActionV41(", "function payrollListHtmlV41(")
     helpers = "\n".join(next(line.strip() for line in html.splitlines() if line.strip().startswith(prefix)) for prefix in prefixes)
+    payroll = html[html.index("function payrollPayBreakdownV41("):html.index("function attendanceStatusV41(")]
     renderer = "function renderPeopleV41(c){" + html.split("function renderPeopleV41(c){", 1)[1].split("function renderPageV41(){", 1)[0]
     script = tmp_path / "people-render.cjs"
     script.write_text('''const assert=require('node:assert/strict');
-const state={route:'payroll',peopleMonth:'2026-09',readRole:'member',status:'전체 상태',selected:{},search:''};
+const state={route:'payroll',businessId:'b1',peopleMonth:'2026-09',readRole:'member',status:'전체 상태',selected:{},search:''};
 const configs={payroll:{title:'급여 현황',columns:['직원','총지급액','공제','실수령','상태'],hierarchy:[]},attendance:{title:'근태 현황',columns:['직원','일자','지점','근무시간','상태'],hierarchy:[]}};
 const window={};const element={};const elements={};const document={getElementById:id=>elements[id]||(elements[id]={addEventListener(){}})};
-function bindWorkSchedulesV41(){};
+function bindWorkSchedulesV41(){};function bindAttendanceNextMonthV41(){};
 const page={innerHTML:'',querySelectorAll:()=>[]};
 const kstDateV41=()=>'2026-09-30';function renderPageV41(){};function loadLiveRoute(){};function openDetailV41(){};
-''' + helpers + renderer + '''
+''' + helpers + payroll + renderer + '''
 configs.payroll.data=[liveRow({id:'p1',raw:{payroll_month:'2026-09',gross_pay:3000000,total_deductions:300000,net_pay:2700000,status:'draft'},display:{직원:'직원A'}},configs.payroll)];
 renderPeopleV41(configs.payroll);
 for(const value of ['3,000,000원','300,000원','2,700,000원','초안','id="payrollSummary"','총지급 합계'])assert(page.innerHTML.includes(value),value);

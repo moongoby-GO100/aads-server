@@ -13,18 +13,22 @@ def test_mixed_day_three_views_point_to_manual_absence_record(tmp_path):
         pytest.skip("node 없음")
     html = ADMIN.read_text()
     prefixes = ("function escapeHtml(", "function metricHtml(", "function payrollMoneyV41(",
-                "function payrollDisplayV41(", "function attendanceStatusV41(",
+                "function attendanceStatusV41(",
                 "function attendanceReviewV41(", "function attendanceMinutesV41(",
                 "function displayDateV41(", "function attendanceTimeV41(", "function attendanceDisplayV41(", "function liveRow(", "function filteredRows(c)",
-                "function peopleWorkLinksV41(", "function peopleMonthBoundsV41(", "function employmentMatchV41(",
+                "function peopleWorkLinksV41(", "function peopleMonthBoundsV41(", "function activeMonthV41(", "function employmentMatchV41(",
                 "function workSchedulePanelV41(")
     helpers = "\n".join(next(line.strip() for line in html.splitlines() if line.strip().startswith(p)) for p in prefixes)
+    payroll = html[html.index("function payrollPayBreakdownV41("):html.index("function attendanceStatusV41(")]
     renderer = "function renderPeopleV41(c){" + html.split("function renderPeopleV41(c){", 1)[1].split("function renderPageV41(){", 1)[0]
     script = tmp_path / "mixed.cjs"
     script.write_text('''const assert=require('node:assert/strict');
 const state={route:'attendance',peopleMonth:'2026-10',readRole:'owner',status:'전체 상태',selected:{},search:'',businessId:'b1',peopleTab:'detail',peoplePerson:'k@x.test'};
 const configs={attendance:{title:'근태',columns:['직원','일자','지점','근무시간','상태']}};
-const window={ObysAttendanceCorrections:{mount(){}}};
+const window={ObysAttendanceMonthClose:{mount(host,options){
+ assert.equal(host,page);assert.equal(options.role,'owner');
+ assert.deepEqual(options.records.map(r=>r.id),['r1','m1']);
+}}};
 const elements={};const document={createElement:()=>({}),getElementById:id=>elements[id]||(elements[id]={addEventListener(){}})};
 function bindWorkSchedulesV41(){};function bindManualEmployeePickerV41(){};
 let buttons=[];const page={innerHTML:'',append(){},insertAdjacentHTML(){},querySelectorAll:s=>s==='[data-absence-action]'?buttons:[]};
@@ -32,7 +36,7 @@ const kstDateV41=()=>'2026-10-30';function renderPageV41(){};function openDetail
 const calls=[],toasts=[];let reloads=0;async function loadLiveRoute(){reloads++}
 async function workspaceApi(path,opt){calls.push([path,opt]);}
 function showToast(m){toasts.push(m)};global.confirm=()=>true;
-''' + helpers + renderer + '''
+''' + helpers + payroll + renderer + '''
 const absent={id:'m1',status:'rejected',memo:'결근(대표 확인)',start_at:'09:00:00',end_at:'18:00:00',break_minutes:60,hourly_wage:10000,employee_name:'김직원'};
 const row={employee_key:'k@x.test',employee_email:'k@x.test',employee_name:'김직원',work_date:'2026-10-30',kind:'work',start_time:'09:00:00',end_time:'18:00:00',break_minutes:60,judgment:{status:'결근',labels:['결근']},action_record:absent};
 state.workSchedules={month:{rows:[row],counts:{'결근':1}},today:{rows:[row],counts:{'결근':1}}};
@@ -44,6 +48,7 @@ const btn=h=>[...h.matchAll(/<button[^>]*data-absence-action="([^"]+)"[^>]*data-
  for(const tab of ['detail','today','employees']){
   state.peopleTab=tab;buttons=[];renderPeopleV41(configs.attendance);
   const found=btn(page.innerHTML);
+  if(tab==='detail')assert(/data-day="2026-10-30"[^>]*>.*?<br>결근<\\/button>/.test(page.innerHTML));
   assert(found.length>=1,tab+' 버튼 없음');
   for(const f of found){assert.equal(f.act,'restore-present',tab);assert.equal(f.email,'k@x.test',tab);assert.equal(f.lab,'출근으로 되돌리기',tab)}
   assert(!page.innerHTML.includes('data-record-id'),tab+' 에 record-id 가 남음');

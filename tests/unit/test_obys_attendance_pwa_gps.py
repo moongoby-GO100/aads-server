@@ -595,6 +595,32 @@ def _app_shell(sw: str) -> list[str]:
     return re.findall(r'"([^"]+)"', block)
 
 
+def _assert_no_background_sync(source: str):
+    forbidden = re.search(
+        r"""\baddEventListener\s*\(\s*['"`](?:sync|periodicsync)['"`]"""
+        r"|\bon(?:periodic)?sync\b|\b(?:Periodic)?SyncManager\b|\bperiodicSync\b"
+        r"""|\bregistration\s*(?:\??\.\s*sync\b|\[\s*['"`]sync['"`]\s*\])""",
+        source, re.IGNORECASE,
+    )
+    assert forbidden is None, forbidden.group(0)
+
+
+def test_background_sync_guard_distinguishes_async_callbacks():
+    _assert_no_background_sync('self.addEventListener("push", async event => await notify(event));')
+    for source in (
+        'self.addEventListener("sync", flush)',
+        "self.addEventListener( 'periodicsync', flush)",
+        "self.onsync = flush",
+        "self.onperiodicsync = flush",
+        "new SyncManager()",
+        "self.registration.sync.register('clock')",
+        "registration['sync'].register('clock')",
+        "registration.periodicSync.register('clock')",
+    ):
+        with pytest.raises(AssertionError):
+            _assert_no_background_sync(source)
+
+
 def test_service_worker_caches_only_app_shell():
     sw = (OBYS / "sw.js").read_text(encoding="utf-8")
     shell = _app_shell(sw)
@@ -606,8 +632,9 @@ def test_service_worker_caches_only_app_shell():
     fetch_handler = sw[sw.index('addEventListener("fetch"'):]
     assert fetch_handler.index("if (!APP_SHELL_PATHS.has(url.pathname)) return;") < fetch_handler.index("respondWith")
     assert 'request.method !== "GET"' in fetch_handler
-    for forbidden in ("Authorization", "localStorage", "aads_token", "/api/v1", "indexedDB", "sync"):
+    for forbidden in ("Authorization", "localStorage", "aads_token", "/api/v1", "indexedDB"):
         assert forbidden not in sw.replace("// API·근태·기타 화면은 캐시하지 않는다", ""), forbidden
+    _assert_no_background_sync(sw)
     assert re.search(r'const CACHE_VERSION = "obys-clock-shell-\d{8}-r\d+";', sw)
 
 

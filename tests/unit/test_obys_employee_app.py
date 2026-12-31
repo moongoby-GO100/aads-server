@@ -66,7 +66,7 @@ class TestStaticWiring:
     def test_employee_html_loads_reused_modules_only(self):
         scripts = re.findall(r'<script src="([^"]+)"', EMPLOYEE_HTML)
         names = [Path(src.split("?")[0]).name for src in scripts]
-        assert names == ["company-seal.js", "contract-core.js", "employee-portal.js", "attendance-corrections.js",
+        assert names == ["obys-notify.js", "company-seal.js", "contract-core.js", "employee-portal.js", "attendance-corrections.js",
                          "employee-app.js"]
         assert 'href="/static/apps/obys/modules/employee-portal.css?v=' in EMPLOYEE_HTML
         for el in ('id="employeePortal" class="ep-root hidden"', 'id="emSection"', 'id="emRecovery"', 'id="emAlert"',
