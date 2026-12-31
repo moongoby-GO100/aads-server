@@ -32,8 +32,9 @@ def _funcs(tree: ast.Module, *names):
 def _gate_node(tree: ast.Module) -> ast.If:
     (send,) = _funcs(tree, 'send_message_stream')
     src = CHAT.read_text(encoding='utf-8')
-    hits = [n for n in ast.walk(send) if isinstance(n, ast.If) and MARKER in (ast.get_source_segment(src, n) or '')
-            and 'fact_input_is_human' in ast.unparse(n.test)]
+    hits = [n for n in ast.walk(send) if isinstance(n, ast.If)
+            and 'fact_input_is_human' in ast.unparse(n.test)
+            and MARKER in (ast.get_source_segment(src, n) or '')]
     # 가장 안쪽(가장 작은) If 하나만 — 바깥 If 가 같은 문자열을 포함하는 경우 배제
     hits.sort(key=lambda n: (n.end_lineno - n.lineno))
     assert hits, '추출 예약 판정 분기를 찾지 못했다'

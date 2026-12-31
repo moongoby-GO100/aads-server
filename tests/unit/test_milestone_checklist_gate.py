@@ -42,6 +42,7 @@ class Store:
                        "goal_id": GOAL}]
         self.advanced = []
         self.row_lock = None  # asyncio.Lock — FOR UPDATE 행잠금 흉내 (None 이면 잠금 없는 환경)
+        self.lock_owner = None  # 잠금을 쥔 태스크 — 중첩 transaction(savepoint)은 다시 잠그지 않는다
         self.before_complete = None  # 완료 UPDATE 직전에 끼울 코루틴 (인터리빙 재현)
 
     def transaction(self):
@@ -49,14 +50,18 @@ class Store:
 
         class _Tx:
             async def __aenter__(self):
-                if store.row_lock is not None:
+                task = asyncio.current_task()
+                self.locked_here = store.row_lock is not None and store.lock_owner is not task
+                if self.locked_here:
                     await store.row_lock.acquire()
+                    store.lock_owner = task
                 self.snap = copy.deepcopy((store.ms, store.writes))
 
             async def __aexit__(self, exc_type, *_):
                 if exc_type:
                     store.ms, store.writes = self.snap
-                if store.row_lock is not None:
+                if self.locked_here:
+                    store.lock_owner = None
                     store.row_lock.release()
                 return False
 
