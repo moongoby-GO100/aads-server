@@ -267,7 +267,7 @@ async def attach_signals(conn: Any, candidates: list[Candidate]) -> None:
     ids = [c.goal_id for c in candidates]
     grants = await signals.fetch_latest_gate_grants(conn, ids)
     activity = await signals.fetch_activity(
-        conn, ids, scan_days=signals.GATE_INSTRUCTION_SCAN_DAYS,
+        conn, ids, scan_days=signals.GATE_INSTRUCTION_SCAN_DAYS, fresh=True,
     )
     for c in candidates:
         c.grant = grants.get(c.goal_id)
