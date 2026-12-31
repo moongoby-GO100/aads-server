@@ -22,6 +22,9 @@ TOOL = ROOT / "scripts" / "runner_finalize_pushed_job.py"
 TENANT = "00000000-0000-0000-0000-000000000001"
 JOB = "runner-target01"
 OTHER = "runner-other002"
+CARD = "12345678-1234-1234-1234-123456789abc"
+OWNER = "11111111-1111-1111-1111-111111111111"
+STOP = "TARGET: /root/aads/aads-server\nNO_AUTO_DEPLOY: true (승인 대기)\n"
 GOOD = "TASK_ID: T-1\nTARGET: /root/aads/aads-server\nTITLE: 시험 작업\nPUSH_ONLY:true\nDEPLOY_POLICY:push_only\n본문\n"
 TABLES = {
     "pipeline_jobs": "job_id",
@@ -31,6 +34,10 @@ TABLES = {
 }
 BASE_SCHEMA = """
 CREATE TABLE tenants (id UUID PRIMARY KEY);
+CREATE TABLE agent_permission_requests (
+    id UUID PRIMARY KEY, tenant_id UUID, decision TEXT, action_summary TEXT, expires_at TIMESTAMPTZ,
+    action_type TEXT, decided_at TIMESTAMPTZ, decided_by TEXT);
+CREATE TABLE tenant_memberships (tenant_id UUID, user_id TEXT, role TEXT, status TEXT, deleted_at TIMESTAMPTZ);
 CREATE TABLE pipeline_jobs (
     job_id TEXT PRIMARY KEY, tenant_id UUID, project TEXT, status TEXT, phase TEXT, commit_hash TEXT,
     instruction TEXT, started_at TIMESTAMPTZ, completed_at TIMESTAMPTZ, created_at TIMESTAMPTZ DEFAULT NOW(),
@@ -61,6 +68,22 @@ def test_go100_eligibility_postgres(instruction, allowed):
     spec.loader.exec_module(tool)
     condition = " AND ".join(f"({sql})" for _, sql, _ in tool.CONDITIONS)
     result = _psql(env, f"SELECT ({condition}) FROM (SELECT :'instruction'::text AS instruction) p;",
+                   "-v", f"instruction={instruction}")
+    assert result == ("t" if allowed else "f")
+
+
+@pytest.mark.parametrize("instruction, allowed", [
+    ("NO_AUTO_DEPLOY", True), ("STOP_AT_AWAITING_APPROVAL: true (이유)", True),
+    ("NO_AUTO_DEPLOY: false", False), ("문장 NO_AUTO_DEPLOY", False),
+    ("x\n" * 20 + "NO_AUTO_DEPLOY", False), ("no_auto_deploy", False),
+])
+def test_stop_header_postgres(instruction, allowed):
+    parts = _admin_url()
+    env = _pg_env(parts, parts.path.lstrip("/"))
+    spec = importlib.util.spec_from_file_location("finalizer_stop_sql", TOOL)
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    result = _psql(env, f"SELECT ({tool.DEPLOY_STOP_HEADER_SQL}) FROM (SELECT :'instruction'::text AS instruction) p;",
                    "-v", f"instruction={instruction}")
     assert result == ("t" if allowed else "f")
 
@@ -146,6 +169,18 @@ class World:
         self.sql("INSERT INTO pipeline_runner_events (job_id, project, event_type, status)"
                  f" VALUES ('{job_id}', 'AADS', 'job_terminal', '{status}');")
 
+    def add_card(self, tenant=TENANT, decision="approved", summary=None, action_type="next_step", decided=True,
+                 decided_by=OWNER, card_id=CARD):
+        if summary is None:
+            summary = f"{JOB} {self.sha[:9]} push"
+        self.sql("INSERT INTO tenant_memberships VALUES (:'tenant', :'owner', 'owner', 'active', NULL);",
+                 "-v", f"tenant={TENANT}", "-v", f"owner={OWNER}")
+        self.sql("INSERT INTO agent_permission_requests VALUES (:'id', :'tenant', :'decision', :'summary', NOW() - interval '1 day', :'action_type', CASE WHEN :'decided' = 'yes' THEN NOW() END, CASE WHEN :'decided_by_null' = 'yes' THEN NULL ELSE :'decided_by' END);",
+                 *[f for k, v in dict(id=card_id, tenant=tenant, decision=decision, summary=summary, action_type=action_type,
+                                      decided="yes" if decided else "no", decided_by=decided_by or "",
+                                      decided_by_null="yes" if decided_by is None else "no").items()
+                   for f in ("-v", f"{k}={v}")])
+
     def rows(self, table):
         out = self.sql(f"SELECT COALESCE(json_agg(t ORDER BY t.{TABLES[table]}), '[]') FROM {table} t;")
         return json.loads(out)
@@ -225,6 +260,9 @@ def test_apply_records_once_and_leaves_other_jobs_and_remote_refs(world):
     assert event["metadata"]["approved_sha"] == world.sha
     assert event["metadata"]["verified_remote_main_sha"] == remote_main
     assert event["metadata"]["tool"] == "runner_finalize_pushed_job.py"
+    assert event["metadata"]["finalize_basis"] == "push_only_declaration"
+    assert event["metadata"]["deployed"] is False
+    assert "push_approval_card" not in event["metadata"]
     assert _job(world, OTHER) == other
     assert not _terminal(world, OTHER)
     assert world.refs() == refs
@@ -239,6 +277,177 @@ def test_repeat_call_changes_nothing(world):
         assert out.returncode == 0, out.stderr
         assert "변경 없음" in out.stdout
     assert world.snapshot() == before
+
+
+@pytest.mark.parametrize("declaration", ["NO_AUTO_DEPLOY (대기)", "STOP_AT_AWAITING_APPROVAL: true (대기)"])
+def test_stop_card_finalize_and_repeat(world, declaration):
+    world.add_job(instruction=declaration + "\n")
+    world.add_card(summary=f"{JOB} {world.sha[:9]} push")
+    dry = world.run("--push-approval", CARD)
+    assert dry.returncode == 0, dry.stderr
+    assert "blob same" in dry.stdout and "종결하면 자동 시작될 수 있음" in dry.stdout
+    out = world.run("--push-approval", CARD, "--apply")
+    assert out.returncode == 0, out.stderr
+    event = _terminal(world)[0]
+    assert event["metadata"]["finalize_basis"] == "deploy_stop_declaration"
+    assert event["metadata"]["push_approval_card"] == CARD
+    assert event["metadata"]["deployed"] is False
+    assert world.run("--push-approval", CARD, "--apply").returncode == 0
+    assert len(_terminal(world)) == 1
+
+
+
+@pytest.mark.parametrize("case", ["korean", "two_jobs", "uppercase", "deploy_none", "deploy_excluded"])
+def test_card_title_allowed(world, case):
+    world.add_job(instruction=STOP)
+    summaries = {"korean": f"[다음단계 1] GO100 승인된 시험 커밋 {world.sha[:9]}({JOB}) 1개를 origin/main에 병합·푸시",
+                 "two_jobs": f"{OTHER} 0123456789 및 {JOB} {world.sha[:9]} merge", "uppercase": f"{JOB} {world.sha[:9]} PUSH",
+                 "deploy_none": f"{JOB} {world.sha[:9]} push (빌드·배포 없음)",
+                 "deploy_excluded": f"{JOB} {world.sha[:9]} push(배포 제외)"}
+    world.add_card(summary=summaries[case] + "\r\n본문 비밀")
+    for extra in ((), ("--apply",)):
+        out = world.run("--push-approval", CARD, *extra)
+        assert out.returncode == 0, out.stderr
+        assert f"승인 근거 카드: {CARD}" in out.stdout and "본문 비밀" not in out.stdout
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("body_sha", "제목에 작업 번호와 SHA 가 함께 없음"), ("command", "종류가 next_step 아님"),
+    ("parent_sha", "제목에 작업 번호와 SHA 가 함께 없음"), ("no_verb", "제목에 반영 동사 없음"),
+    ("undecided", "승인되지 않음"), ("job_prefix", "제목에 작업 번호와 SHA 가 함께 없음"),
+    ("sha_mismatch", "제목에 작업 번호와 SHA 가 함께 없음"),
+])
+def test_card_title_rejected(world, case, reason):
+    world.add_job(instruction=STOP)
+    bad_digit = "0" if world.sha[9] != "0" else "1"
+    titles = {"body_sha": f"다른 작업 push\n{world.sha}",
+              "command": f"git show {world.sha}:파일", "parent_sha": f"{OTHER} push\n부모 {world.sha}",
+              "no_verb": f"{JOB} {world.sha[:9]} 확인", "undecided": f"{JOB} push",
+              "job_prefix": f"{JOB}extra push", "sha_mismatch": f"{world.sha[:9]}{bad_digit} push"}
+    world.add_card(summary=titles[case], action_type="run_remote_command" if case == "command" else "next_step",
+                   decided=case != "undecided")
+    out = world.run("--push-approval", CARD, "--apply")
+    assert out.returncode == 3 and reason in out.stderr
+    assert _job(world)["status"] == "approved" and not _terminal(world)
+
+
+@pytest.mark.parametrize("title", ["push 없음", "푸시 보류", "push는 금지", "미push", "병합 없이", "merge 안 함", "push 하지"])
+def test_negative_title_rejected_even_with_positive_verb(world, title):
+    world.add_job(instruction=STOP)
+    world.add_card(summary=f"{JOB} {world.sha[:9]} push 완료, {title}")
+    out = world.run("--push-approval", CARD, "--apply")
+    assert out.returncode == 3 and "제목에 반영 부정 표현 있음" in out.stderr
+    assert _job(world)["status"] == "approved" and not _terminal(world)
+
+
+@pytest.mark.parametrize("reference", ["job", "sha"])
+def test_single_identifier_rejected(world, reference):
+    world.add_job(instruction=STOP)
+    world.add_card(summary=f"{JOB if reference == 'job' else world.sha[:9]} push")
+    out = world.run("--push-approval", CARD, "--apply")
+    assert out.returncode == 3 and "제목에 작업 번호와 SHA 가 함께 없음" in out.stderr
+    assert _job(world)["status"] == "approved" and not _terminal(world)
+
+
+@pytest.mark.parametrize("case", ["policy", "manager", "system", "null", "empty", "nonmember", "other_tenant", "role", "status", "deleted"])
+def test_direct_owner_required(world, case):
+    world.add_job(instruction=STOP)
+    decided_by = {"policy": "policy:" + OWNER, "manager": "manager:" + OWNER,
+                  "system": "system:" + OWNER, "null": None, "empty": "",
+                  "nonmember": "22222222-2222-2222-2222-222222222222"}.get(case, OWNER)
+    world.add_card(decided_by=decided_by)
+    if case in ("policy", "manager", "system"):
+        world.sql("INSERT INTO tenant_memberships VALUES (:'prior_tenant', :'prior_user', 'owner', 'active', NULL);", "-v", f"prior_tenant={TENANT}", "-v", f"prior_user={decided_by}")
+    if case == "other_tenant":
+        world.sql("UPDATE tenant_memberships SET tenant_id = '00000000-0000-0000-0000-000000000002';")
+    elif case == "role":
+        world.sql("UPDATE tenant_memberships SET role = 'member';")
+    elif case == "status":
+        world.sql("UPDATE tenant_memberships SET status = 'inactive';")
+    elif case == "deleted":
+        world.sql("UPDATE tenant_memberships SET deleted_at = NOW();")
+    out = world.run("--push-approval", CARD, "--apply")
+    assert out.returncode == 3 and "대표 직접 승인 아님" in out.stderr
+    assert _job(world)["status"] == "approved" and not _terminal(world)
+
+
+def test_paired_cards_cannot_substitute_for_single_identified_card(world):
+    world.add_job(instruction=STOP)
+    second = "12345678-1234-1234-1234-123456789abd"
+    world.add_card(summary="[다음단계 2] 시험이 전부 통과하면 병합 커밋을 origin/main 에 일반 push 1회")
+    world.add_card(card_id=second, summary=f"[다음단계 1] 승인된 수정 9건을 격리 사본에서 병합하고 지정 시험만 실행 (push 없음)\n{world.sha}")
+    for card in (CARD, second):
+        out = world.run("--push-approval", card, "--apply")
+        assert out.returncode == 3 and "제목에 작업 번호와 SHA 가 함께 없음" in out.stderr
+        assert _job(world)["status"] == "approved" and not _terminal(world)
+    world.sql("UPDATE agent_permission_requests SET action_summary = :'title' WHERE id = :'id';",
+              "-v", f"title=[다음단계 1] GO100 main에 push된 커밋 {world.sha[:9]}({JOB}) 1건을 종결 기록", "-v", f"id={CARD}")
+    assert world.run("--push-approval", CARD, "--apply").returncode == 0
+
+
+def test_missing_or_unrelated_card_then_direct_approval(world):
+    world.add_job(instruction=STOP)
+    out = world.run("--apply")
+    assert out.returncode == 3 and "--push-approval" in out.stderr
+    world.add_card(summary=f"{OTHER} {world.sha[:9]} push")
+    assert world.run("--push-approval", CARD, "--apply").returncode == 3
+    assert _job(world)["status"] == "approved" and not _terminal(world)
+    world.sql("UPDATE agent_permission_requests SET action_summary = :'title' WHERE id = :'id';",
+              "-v", f"title=[다음단계 1] GO100 main에 push된 커밋 {world.sha[:9]}({JOB}) 1건을 종결 기록", "-v", f"id={CARD}")
+    assert world.run("--push-approval", CARD, "--apply").returncode == 0
+
+
+def test_queued_dependents_are_reported(world):
+    world.add_job()
+    world.add_job(job_id=OTHER, status="queued")
+    world.sql("UPDATE pipeline_jobs SET depends_on = :'job' WHERE job_id = :'other';",
+              "-v", f"job={JOB}", "-v", f"other={OTHER}")
+    for extra in ((), ("--apply",)):
+        out = world.run(*extra)
+        assert out.returncode == 0, out.stderr
+        assert OTHER in out.stdout and "종결하면 자동 시작될 수 있음" in out.stdout
+
+
+@pytest.mark.parametrize("case", ["missing", "tenant", "decision", "other", "deploy", "trading"])
+def test_stop_invalid_card_and_conflicts(world, case):
+    suffix = {"deploy": "DEPLOY: true\n", "trading": "GO100_RELEASE_TRADING_UNITS: all\n"}.get(case, "")
+    world.add_job(instruction=STOP + suffix)
+    if case != "missing":
+        world.add_card(tenant="00000000-0000-0000-0000-000000000002" if case == "tenant" else TENANT,
+                       decision="rejected" if case == "decision" else "approved",
+                       summary=(OTHER if case == "other" else JOB) + " push")
+    out = world.run("--push-approval", CARD, "--apply")
+    assert out.returncode == 3, out.stdout + out.stderr
+    assert _job(world)["status"] == "approved" and not _terminal(world)
+
+
+@pytest.mark.parametrize("changed", ["card", "instruction", "title", "kind", "decided_by", "membership"])
+def test_update_rechecks_card_and_instruction(world, changed):
+    world.add_job(instruction=STOP)
+    world.add_card()
+    spec = importlib.util.spec_from_file_location("finalizer_race", TOOL)
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    md5 = world.sql("SELECT md5(instruction) FROM pipeline_jobs WHERE job_id = :'job';", "-v", f"job={JOB}")
+    before = json.loads(world.sql(tool.READ_SQL, "-v", f"job_id={JOB}", "-v", f"sha={world.sha}", "-v", f"push_approval={CARD}"))
+    assert before["push_approval_valid"] is True
+    if changed == "card":
+        world.sql("UPDATE agent_permission_requests SET decision = 'rejected';")
+    elif changed == "title":
+        world.sql("UPDATE agent_permission_requests SET action_summary = '다른 작업 push';")
+    elif changed == "kind":
+        world.sql("UPDATE agent_permission_requests SET action_type = 'run_remote_command';")
+    elif changed == "decided_by":
+        world.sql("UPDATE agent_permission_requests SET decided_by = 'policy:changed';")
+    elif changed == "membership":
+        world.sql("UPDATE tenant_memberships SET status = 'inactive';")
+    else:
+        world.sql("UPDATE pipeline_jobs SET instruction = 'NO_AUTO_DEPLOY: false' WHERE job_id = :'job';", "-v", f"job={JOB}")
+    variables = dict(job_id=JOB, project="AADS", sha=world.sha, instruction_md5=md5,
+                     remote_sha=world.sha, tool=tool.TOOL_NAME, basis="deploy_stop_declaration", push_approval=CARD)
+    output = world.sql(tool.FINALIZE_SQL, *[f for k, v in variables.items() for f in ("-v", f"{k}={v}")])
+    assert output.splitlines()[-1] == "UNCHANGED"
+    assert _job(world)["status"] == "approved" and not _terminal(world)
 
 
 @pytest.mark.parametrize("instruction", [

@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 
 EXIT_OK = 0
@@ -34,6 +35,49 @@ PUSH_ONLY_HEADER_SQL = (
     r"array_to_string((string_to_array(p.instruction, chr(10)))[1:20], chr(10)) ~ "
     r"'(?n)^[[:blank:]]*(PUSH_ONLY[[:blank:]]*:[[:blank:]]*true|DEPLOY_POLICY[[:blank:]]*:[[:blank:]]*push_only)"
     + PUSH_ONLY_VALUE_END_SQL + "'"
+)
+DEPLOY_STOP_HEADER_SQL = (
+    r"array_to_string((string_to_array(p.instruction, chr(10)))[1:20], chr(10)) ~ "
+    r"'(?n)^[[:blank:]]*(NO_AUTO_DEPLOY|STOP_AT_AWAITING_APPROVAL)([[:blank:]]*:[[:blank:]]*true)?"
+    + PUSH_ONLY_VALUE_END_SQL + "'"
+)
+# 첫 줄만 사용한다. 식별자는 문자열로 비교해 정규식 메타문자가 해석되지 않는다.
+CARD_TITLE_SQL = "rtrim(split_part(COALESCE(a.action_summary, ''), chr(10), 1), chr(13))"
+CARD_JOB_SQL = (
+    f"EXISTS (SELECT 1 FROM generate_series(1, length({CARD_TITLE_SQL})) n "
+    f"WHERE substr({CARD_TITLE_SQL}, n, length(p.job_id)) = p.job_id "
+    f"AND (n = 1 OR substr({CARD_TITLE_SQL}, n-1, 1) !~ '[A-Za-z0-9_-]') "
+    f"AND substr({CARD_TITLE_SQL}, n+length(p.job_id), 1) !~ '[A-Za-z0-9_-]')"
+)
+CARD_SHA_SQL = (
+    f"EXISTS (SELECT 1 FROM generate_series(1, length({CARD_TITLE_SQL})) n "
+    f"CROSS JOIN LATERAL (SELECT substring(substr({CARD_TITLE_SQL}, n) from '^[0-9A-Fa-f]+') AS token) t "
+    f"WHERE (n = 1 OR substr({CARD_TITLE_SQL}, n-1, 1) !~ '[0-9A-Fa-f]') "
+    "AND length(t.token) BETWEEN 9 AND 40 AND lower(t.token) = left(:'sha', length(t.token)))"
+)
+CARD_REFERENCE_SQL = f"({CARD_JOB_SQL} AND {CARD_SHA_SQL})"
+CARD_OWNER_SQL = ("a.decided_by IS NOT NULL AND a.decided_by <> '' "
+                  "AND a.decided_by !~ '^(policy|manager|system):' "
+                  "AND EXISTS (SELECT 1 FROM tenant_memberships m WHERE m.tenant_id = a.tenant_id "
+                  "AND m.user_id = a.decided_by AND m.role = 'owner' AND m.status = 'active' "
+                  "AND m.deleted_at IS NULL)")
+CARD_NEGATIVE_SQL = (f"{CARD_TITLE_SQL} ~* "
+                     "'(미(push|푸시|병합|merge)|(push|푸시|병합|merge)(은|는|을|를)?[[:space:]]*(없음|없이|않|안[[:space:]]*함|금지|보류|제외|하지))'")
+CARD_VERB_SQL = f"{CARD_TITLE_SQL} ~* '(push|푸시|병합|merge)'"
+CARD_VALID_SQL = (f"a.decision = 'approved' AND a.decided_at IS NOT NULL "
+                  f"AND {CARD_OWNER_SQL} AND a.action_type = 'next_step' AND {CARD_REFERENCE_SQL} "
+                  f"AND {CARD_VERB_SQL} AND NOT ({CARD_NEGATIVE_SQL})")
+APPROVAL_SQL = (
+    "EXISTS (SELECT 1 FROM agent_permission_requests a WHERE a.id = NULLIF(:'push_approval', '')::uuid "
+    f"AND a.tenant_id = p.tenant_id AND {CARD_VALID_SQL})"
+)
+CARD_INFO_SQL = (
+    "(SELECT json_build_object('decision', a.decision, 'decided', a.decided_at IS NOT NULL, "
+    "'action_type', a.action_type, "
+    f"'owner', {CARD_OWNER_SQL}, 'reference', {CARD_REFERENCE_SQL}, 'verb', {CARD_VERB_SQL}, "
+    f"'negative', {CARD_NEGATIVE_SQL}, "
+    f"'title', {CARD_TITLE_SQL}, 'decided_kst', to_char(a.decided_at AT TIME ZONE 'Asia/Seoul', 'YYYY-MM-DD HH24:MI:SS') "
+    ") FROM agent_permission_requests a WHERE a.id = NULLIF(:'push_approval', '')::uuid AND a.tenant_id = p.tenant_id)"
 )
 DEPLOY_REQUEST_SQL = r"p.instruction !~* '(^|\n)[[:blank:]]*(DEPLOY|BUILD|RESTART)(_ONLY|_REQUIRED)?[[:blank:]]*:[[:blank:]]*(true|yes|on|1)\y'"
 RELEASE_SCOPE_SQL = r"regexp_replace(p.instruction, '(?n)^[[:blank:]]*GO100_RELEASE_TRADING_UNITS: none[[:blank:]]*\r?$', '', 'g') !~* '(^|\n)[[:blank:]]*(GO100_RELEASE_SCOPE|GO100_RELEASE_TRADING_UNITS)[[:blank:]]*:'"
@@ -76,6 +120,9 @@ READ_SQL = (
     "'project', p.project, 'status', p.status, 'phase', p.phase, 'commit_hash', p.commit_hash, "
     "'instruction', COALESCE(p.instruction, ''), 'instruction_md5', md5(COALESCE(p.instruction, '')), "
     + "".join(f"'{key}', COALESCE(({sql}), false), " for key, sql, _ in CONDITIONS)
+    + f"'deploy_stop', COALESCE(({DEPLOY_STOP_HEADER_SQL}), false), 'push_approval_valid', {APPROVAL_SQL}, 'approval_card', {CARD_INFO_SQL}, "
+    + "'queued_dependents', COALESCE((SELECT json_agg(d.job_id ORDER BY d.job_id) FROM pipeline_jobs d "
+    "WHERE d.status = 'queued' AND d.depends_on = p.job_id), '[]'::json), "
     + f"'terminal_events', {_TERMINAL_COUNT_SQL}, "
     "'handover_done', EXISTS(SELECT 1 FROM project_handover_entries h "
     "WHERE h.tenant_id = p.tenant_id AND h.entry_key = 'runner:' || p.job_id "
@@ -97,7 +144,9 @@ WITH target AS (
        AND p.status = 'approved' AND p.commit_hash = :'sha'
        AND md5(p.instruction) = :'instruction_md5'
 """
-    + "".join(f"       AND {sql}\n" for _, sql, _ in CONDITIONS)
+    + "".join(f"       AND {sql}\n" for _, sql, _ in CONDITIONS[1:])
+    + f"       AND ((:'basis' = 'push_only_declaration' AND ({PUSH_ONLY_HEADER_SQL}) AND :'push_approval' = '')\n"
+    + f"         OR (:'basis' = 'deploy_stop_declaration' AND NOT ({PUSH_ONLY_HEADER_SQL}) AND ({DEPLOY_STOP_HEADER_SQL}) AND {APPROVAL_SQL}))\n"
     + f"       AND {_TERMINAL_COUNT_SQL} = 0\n"
     + """ RETURNING p.*
 ), event AS (
@@ -108,7 +157,10 @@ WITH target AS (
            jsonb_build_object('reason', 'deploy_forbidden_by_instruction',
                               'approved_sha', :'sha'::text,
                               'verified_remote_main_sha', :'remote_sha'::text,
-                              'tool', :'tool'::text)
+                              'tool', :'tool'::text,
+                              'finalize_basis', :'basis'::text, 'deployed', false)
+             || CASE WHEN :'basis' = 'deploy_stop_declaration'
+                     THEN jsonb_build_object('push_approval_card', :'push_approval'::text) ELSE '{}'::jsonb END
       FROM target
     RETURNING id
 )
@@ -160,6 +212,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     for name in ("--project", "--job-id", "--approved-sha", "--repo"):
         parser.add_argument(name, required=True, action=_Once)
     parser.add_argument("--apply", action="store_true", help="실제로 기록한다 (기본은 점검만)")
+    parser.add_argument("--push-approval", action=_Once, help="main 반영 승인 카드 UUID")
     args = parser.parse_args(argv)
     if args.project not in PROJECTS:
         raise Refused(EXIT_ARGS, f"인자 오류: --project 는 {', '.join(PROJECTS)} 중 하나")
@@ -169,6 +222,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         raise Refused(EXIT_ARGS, "인자 오류: --job-id 는 작업 ID 1개 (영숫자, _, -)")
     if not re.fullmatch(r"[0-9a-f]{40}", args.approved_sha):
         raise Refused(EXIT_ARGS, "인자 오류: --approved-sha 는 소문자 16진수 40자리")
+    if args.push_approval is not None and not re.fullmatch(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}", args.push_approval):
+        raise Refused(EXIT_ARGS, "인자 오류: --push-approval 은 전체 UUID")
     if not args.repo or not os.path.isdir(args.repo):
         raise Refused(EXIT_ARGS, "인자 오류: --repo 는 존재하는 디렉터리")
     return args
@@ -290,7 +345,8 @@ def verify_remote_contains(repo: str, sha: str, project: str, instruction: str) 
 
 
 def read_job(args: argparse.Namespace) -> dict:
-    line = _last_line(run_psql(READ_SQL, {"job_id": args.job_id}))
+    line = _last_line(run_psql(READ_SQL, {"job_id": args.job_id, "sha": args.approved_sha,
+                                          "push_approval": args.push_approval or ""}))
     if not line:
         raise Refused(EXIT_STATE, "작업 행이 없음")
     try:
@@ -305,6 +361,8 @@ def classify(job: dict, args: argparse.Namespace) -> str:
         raise Refused(EXIT_STATE, "project 불일치")
     if job["commit_hash"] != args.approved_sha:
         raise Refused(EXIT_STATE, "commit_hash 가 승인 SHA 와 다름")
+    if job["push_only"] and args.push_approval:
+        raise Refused(EXIT_ARGS, "인자 오류: push 전용 선언에는 --push-approval 을 지정할 수 없음")
     if job["status"] == "done" and job["phase"] == FINAL_PHASE:
         if job["terminal_events"] != 1:
             raise Refused(EXIT_TERMINAL_EVENTS,
@@ -312,7 +370,29 @@ def classify(job: dict, args: argparse.Namespace) -> str:
         return "finalized"
     if job["status"] != "approved":
         raise Refused(EXIT_STATE, f"status 가 approved 가 아님 (status={job['status']}, phase={job['phase']})")
-    for key, _, reason in CONDITIONS:
+    if not job["push_only"]:
+        if not job["deploy_stop"]:
+            raise Refused(EXIT_STATE, CONDITIONS[0][2])
+        if not args.push_approval:
+            raise Refused(EXIT_STATE, "main 반영 승인 카드(--push-approval)가 필요함")
+        if not job["push_approval_valid"]:
+            card = job.get("approval_card")
+            if not card:
+                reason = "카드 없음 또는 다른 테넌트"
+            elif card.get("decision") != "approved" or not card.get("decided"):
+                reason = "승인되지 않음"
+            elif not card.get("owner"):
+                reason = "대표 직접 승인 아님"
+            elif card.get("action_type") != "next_step":
+                reason = "종류가 next_step 아님"
+            elif not card.get("reference"):
+                reason = "제목에 작업 번호와 SHA 가 함께 없음"
+            elif not card.get("verb"):
+                reason = "제목에 반영 동사 없음"
+            else:
+                reason = "제목에 반영 부정 표현 있음"
+            raise Refused(EXIT_STATE, f"main 반영 승인 카드: {reason}")
+    for key, _, reason in CONDITIONS[1:]:
         if job[key] is not True:
             raise Refused(EXIT_STATE, reason)
     if job["terminal_events"] != 0:
@@ -361,21 +441,65 @@ def _handover_failed(reason: str) -> Refused:
     return Refused(EXIT_HANDOVER, f"작업은 done 으로 기록됨, 핸드오버 실패({reason}) — 같은 명령을 다시 실행하라")
 
 
+def blob_report(repo: str, sha: str, remote_sha: str) -> str:
+    """첫 부모와 비교한 경로의 승인 시점 및 원격 main blob 을 비교한다."""
+    try:
+        return _blob_report(repo, sha, remote_sha)
+    except (Refused, UnicodeError):
+        return "blob 비교 불가"
+
+
+def _blob_report(repo: str, sha: str, remote_sha: str) -> str:
+    parents = _git(repo, "rev-list", "--parents", "-n", "1", sha)
+    if parents.returncode != 0 or not parents.stdout.strip():
+        return "blob 비교 불가"
+    fields = parents.stdout.split()
+    if len(fields) > 1:
+        changed = _git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "--no-renames", fields[1], sha)
+    else:
+        changed = _git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "--no-renames", "--root", sha)
+    if changed.returncode != 0:
+        return "blob 비교 불가"
+    same, differs = 0, []
+    for path in filter(None, changed.stdout.split("\0")):
+        entries = []
+        for revision in (sha, remote_sha):
+            result = _git(repo, "--literal-pathspecs", "ls-tree", "-z", revision, "--", path)
+            if result.returncode != 0:
+                return "blob 비교 불가"
+            header = result.stdout.split("\t", 1)[0].split() if result.stdout else []
+            entries.append(tuple(header[1:]) if len(header) == 3 else None)
+        if entries[0] == entries[1]:
+            same += 1
+        else:
+            differs.append(path)
+    return f"blob same {same}개, differs {json.dumps(differs, ensure_ascii=False)}"
+
+
 def finalize(args: argparse.Namespace) -> str:
     job = read_job(args)
     state = classify(job, args)
     remote_sha = verify_remote_contains(args.repo, args.approved_sha, args.project, job["instruction"])
+    info = (f"\n{blob_report(args.repo, args.approved_sha, remote_sha)}"
+            f"\n후속 queued 작업: {json.dumps(job['queued_dependents'], ensure_ascii=False)} — 종결하면 자동 시작될 수 있음")
+
+    if not job["push_only"] and args.push_approval and job.get("approval_card"):
+        card = job["approval_card"]
+        title = "".join(" " if unicodedata.category(c).startswith("C") else c for c in card["title"])[:160]
+        info += f"\n승인 근거 카드: {args.push_approval} {card['decided_kst']} KST {title}"
 
     if not args.apply:
         if state == "finalized":
             missing = "있음" if job["handover_done"] else "없음(--apply 로 보충)"
-            return f"DRY-RUN 이미 종료된 작업: job={args.job_id} 핸드오버={missing}"
-        return f"DRY-RUN 종료 가능: job={args.job_id} remote_main={remote_sha} (--apply 로 기록)"
+            return f"DRY-RUN 이미 종료된 작업: job={args.job_id} 핸드오버={missing}" + info
+        return f"DRY-RUN 종료 가능: job={args.job_id} remote_main={remote_sha} (--apply 로 기록)" + info
 
     if state == "approved":
         marker = _last_line(run_psql(FINALIZE_SQL, {
             "job_id": args.job_id, "project": args.project, "sha": args.approved_sha,
             "instruction_md5": job["instruction_md5"], "remote_sha": remote_sha, "tool": TOOL_NAME,
+            "basis": "push_only_declaration" if job["push_only"] else "deploy_stop_declaration",
+            "push_approval": args.push_approval or "",
         }))
         if marker == "UNCHANGED":
             # 잠금을 기다리는 사이 다른 호출이 끝냈거나 상태가 바뀌었다. 다시 읽어 판정한다.
@@ -388,11 +512,11 @@ def finalize(args: argparse.Namespace) -> str:
 
     if state == "finalized":
         if job["handover_done"]:
-            return f"OK 변경 없음: job={args.job_id} 는 이미 종료·핸드오버 완료"
+            return f"OK 변경 없음: job={args.job_id} 는 이미 종료·핸드오버 완료" + info
         write_handover(args)
-        return f"OK 핸드오버 보충: job={args.job_id}"
+        return f"OK 핸드오버 보충: job={args.job_id}" + info
     write_handover(args)
-    return f"OK 종료 기록: job={args.job_id} done/{FINAL_PHASE} remote_main={remote_sha}"
+    return f"OK 종료 기록: job={args.job_id} done/{FINAL_PHASE} remote_main={remote_sha}" + info
 
 
 def main(argv: list[str] | None = None) -> int:

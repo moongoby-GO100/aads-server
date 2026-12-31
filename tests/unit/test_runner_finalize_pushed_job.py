@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 TOOL = ROOT / "scripts" / "runner_finalize_pushed_job.py"
 RUNNER = (ROOT / "scripts" / "pipeline-runner.sh").read_text(encoding="utf-8")
 JOB = "runner-target01"
+CARD = "12345678-1234-1234-1234-123456789abc"
 GOOD = "TARGET: /root/aads/aads-server\nPUSH_ONLY:true\nDEPLOY_POLICY:push_only\n본문\n"
 
 _spec = importlib.util.spec_from_file_location("runner_finalize_pushed_job", TOOL)
@@ -89,7 +90,9 @@ class FakeDB:
     def run_psql(self, sql, variables):
         if sql == tool.READ_SQL:
             flags = {key: _evaluate(cond, self.job["instruction"]) for key, cond, _ in tool.CONDITIONS}
-            return json.dumps({**self.job, **flags, "instruction_md5": "x"}) + "\n"
+            return json.dumps({"deploy_stop": _evaluate(tool.DEPLOY_STOP_HEADER_SQL, self.job["instruction"]),
+                               "push_approval_valid": bool(variables["push_approval"]), "queued_dependents": [],
+                               **self.job, **flags, "instruction_md5": "x"}) + "\n"
         assert sql == tool.FINALIZE_SQL
         self.writes += 1
         self.job.update(status="done", phase=tool.FINAL_PHASE, terminal_events=1)
@@ -222,6 +225,79 @@ def test_go100_none_declarations(declaration, allowed):
 
 def test_go100_none_still_needs_push_only():
     assert not _evaluate(tool.PUSH_ONLY_HEADER_SQL, "GO100_RELEASE_TRADING_UNITS: none\n")
+
+
+@pytest.mark.parametrize("declaration", ["NO_AUTO_DEPLOY", "STOP_AT_AWAITING_APPROVAL"])
+@pytest.mark.parametrize("suffix", ["", ": true", " (사유)", ": true (사유)"])
+def test_stop_declaration_accepted(repos, monkeypatch, declaration, suffix):
+    db = FakeDB(repos["sha"], declaration + suffix + "\n")
+    _install(monkeypatch, db)
+    assert tool.main(_argv(repos, "--push-approval", CARD, "--apply")) == tool.EXIT_OK
+    assert db.writes == 1
+
+
+@pytest.mark.parametrize("instruction", ["NO_AUTO_DEPLOY: false", "문장 NO_AUTO_DEPLOY",
+                                         "x\n" * 20 + "NO_AUTO_DEPLOY", "no_auto_deploy",
+                                         "STOP_AT_AWAITING_APPROVAL: true extra"])
+def test_invalid_stop_declaration(repos, monkeypatch, instruction):
+    db = FakeDB(repos["sha"], instruction)
+    _install(monkeypatch, db)
+    assert tool.main(_argv(repos, "--push-approval", CARD, "--apply")) == tool.EXIT_STATE
+    assert db.writes == 0
+
+
+def test_stop_card_requirements(repos, monkeypatch, capsys):
+    db = FakeDB(repos["sha"], "NO_AUTO_DEPLOY\n", push_approval_valid=False)
+    _install(monkeypatch, db)
+    assert tool.main(_argv(repos)) == tool.EXIT_STATE
+    assert "main 반영 승인 카드(--push-approval)가 필요함" in capsys.readouterr().err
+    assert tool.main(_argv(repos, "--push-approval", CARD)) == tool.EXIT_STATE
+    assert db.writes == 0
+    db.job["instruction"] = GOOD
+    assert tool.main(_argv(repos, "--push-approval", CARD)) == tool.EXIT_ARGS
+    assert tool.main(_argv(repos, "--push-approval", "invalid")) == tool.EXIT_ARGS
+
+
+@pytest.mark.parametrize("conflict", ["DEPLOY: true", "GO100_RELEASE_TRADING_UNITS: all"])
+def test_stop_with_conflict_is_refused(repos, monkeypatch, conflict):
+    db = FakeDB(repos["sha"], "NO_AUTO_DEPLOY\n" + conflict)
+    _install(monkeypatch, db)
+    assert tool.main(_argv(repos, "--push-approval", CARD, "--apply")) == tool.EXIT_STATE
+    assert db.writes == 0
+
+
+def test_blob_report_and_dependents(repos, monkeypatch, capsys):
+    monkeypatch.setattr(tool, "blob_report", lambda *args: 'blob same 1개, differs ["changed", "deleted"]')
+    db = FakeDB(repos["sha"], queued_dependents=["runner-next"])
+    _install(monkeypatch, db)
+    for extra in ([], ["--apply"]):
+        assert tool.main(_argv(repos, *extra)) == tool.EXIT_OK
+        output = capsys.readouterr().out
+        assert 'same 1개' in output and 'changed' in output and 'deleted' in output
+        assert 'runner-next' in output and '종결하면 자동 시작될 수 있음' in output
+
+
+def test_blob_comparison_with_renames_and_deletions(repos, monkeypatch):
+    replies = {
+        ("rev-list", "--parents", "-n", "1", "a"): "a parent\n",
+        ("diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "--no-renames", "parent", "a"): "same\0old\0new\0changed\0",
+    }
+    trees = {("a", "same"): "100644 blob 1\tsame\0", ("b", "same"): "100755 blob 1\tsame\0",
+             ("a", "new"): "100644 blob 2\tnew\0", ("b", "new"): "100644 blob 2\tnew\0",
+             ("a", "changed"): "100644 blob 3\tchanged\0", ("b", "changed"): "100644 blob 4\tchanged\0"}
+    def fake_git(repo, *args):
+        output = trees.get((args[3], args[5]), "") if args[0] == "--literal-pathspecs" else replies[args]
+        return subprocess.CompletedProcess(args, 0, stdout=output)
+    monkeypatch.setattr(tool, "_git", fake_git)
+    assert tool.blob_report(str(repos["work"]), "a", "b") == 'blob same 3개, differs ["changed"]'
+
+
+def test_blob_lookup_failure_is_advisory(repos, monkeypatch, capsys):
+    db = FakeDB(repos["sha"])
+    _install(monkeypatch, db)
+    monkeypatch.setattr(tool, "_blob_report", lambda *args: (_ for _ in ()).throw(tool.Refused(tool.EXIT_REPO, "failed")))
+    assert tool.main(_argv(repos)) == tool.EXIT_OK
+    assert "blob 비교 불가" in capsys.readouterr().out
 
 
 # ── 원격 확인 ────────────────────────────────────────────────────────────
@@ -416,12 +492,15 @@ def test_script_has_no_git_push_call():
         if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "_git":
             if isinstance(node.args[1], ast.Constant):
                 subcommands.add(node.args[1].value)
+                if node.args[1].value == "--literal-pathspecs":
+                    assert isinstance(node.args[2], ast.Constant) and node.args[2].value == "ls-tree"
             else:
                 assert ast.unparse(node.args[1]) == "*present"
                 subcommands.add("cat-file")
         if isinstance(node, ast.Constant):
             assert node.value not in ("push", "send-pack")
-    assert subcommands == {"remote", "ls-remote", "cat-file", "fetch", "merge-base"}
+    assert subcommands == {"remote", "ls-remote", "cat-file", "fetch", "merge-base",
+                           "rev-list", "diff-tree", "--literal-pathspecs"}
 
 
 def test_apply_runs_no_push_and_leaves_remote_refs(repos, monkeypatch):
@@ -438,3 +517,34 @@ def test_apply_runs_no_push_and_leaves_remote_refs(repos, monkeypatch):
     monkeypatch.setattr(tool.subprocess, "run", real_run)
     assert seen and all(cmd[0] == "git" and "push" not in cmd for cmd in seen)
     assert _git(repos["bare"], "for-each-ref") == refs
+
+
+@pytest.mark.parametrize("card,reason", [
+    (None, "카드 없음 또는 다른 테넌트"),
+    ({"decision": "rejected", "decided": True}, "승인되지 않음"),
+    ({"decision": "approved", "decided": False}, "승인되지 않음"),
+    ({"decision": "approved", "decided": True, "owner": False}, "대표 직접 승인 아님"),
+    ({"decision": "approved", "decided": True, "owner": True, "action_type": "run_remote_command"}, "종류가 next_step 아님"),
+    ({"decision": "approved", "decided": True, "owner": True, "action_type": "next_step", "reference": False}, "제목에 작업 번호와 SHA 가 함께 없음"),
+    ({"decision": "approved", "decided": True, "owner": True, "action_type": "next_step", "reference": True, "verb": False}, "제목에 반영 동사 없음"),
+    ({"decision": "approved", "decided": True, "owner": True, "action_type": "next_step", "reference": True, "verb": True, "negative": True}, "제목에 반영 부정 표현 있음"),
+])
+def test_card_refusal_reason(repos, monkeypatch, capsys, card, reason):
+    db = FakeDB(repos["sha"], "NO_AUTO_DEPLOY\n", push_approval_valid=False, approval_card=card)
+    _install(monkeypatch, db)
+    assert tool.main(_argv(repos, "--push-approval", CARD)) == tool.EXIT_STATE
+    assert reason in capsys.readouterr().err
+    assert db.writes == 0
+
+
+def test_card_report_sanitizes_and_limits_title(repos, monkeypatch, capsys):
+    card = {"title": "승인\t" + "x" * 200, "decided_kst": "2026-12-31 12:00:00"}
+    db = FakeDB(repos["sha"], "NO_AUTO_DEPLOY\n", approval_card=card)
+    _install(monkeypatch, db)
+    assert tool.main(_argv(repos, "--push-approval", CARD)) == tool.EXIT_OK
+    line = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("승인 근거 카드:"))
+    assert line == f"승인 근거 카드: {CARD} 2026-12-31 12:00:00 KST 승인 " + "x" * 157
+
+
+def test_approval_sql_shared_for_read_and_update():
+    assert tool.APPROVAL_SQL in tool.READ_SQL and tool.APPROVAL_SQL in tool.FINALIZE_SQL
