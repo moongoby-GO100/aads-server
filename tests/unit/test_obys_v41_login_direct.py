@@ -72,7 +72,9 @@ def test_session_expiry_and_logout_go_to_login_html():
     admin = (OBYS / "admin.html").read_text(encoding="utf-8")
     assert re.search(r"function clearAuthAndOpenLogin\(\).*?location\.replace\(\"/static/apps/obys/login\.html\"\)", admin)
     clock = (OBYS / "clock.html").read_text(encoding="utf-8")
-    assert 'window.location.replace("/static/apps/obys/login.html")' in clock
+    assert 'window.location.replace(loginUrl())' in clock
+    assert '"/static/apps/obys/login.html?redirect="' in clock
+    assert 'encodeURIComponent("/static/apps/obys/clock.html" +' in clock
     assert "login.html" in (OBYS / "modules/attendance-corrections.js").read_text(encoding="utf-8")
     assert "employee.html" in admin  # 직원이 admin.html 에 들어오면 직원 새 화면으로
 

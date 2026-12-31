@@ -678,7 +678,9 @@ def test_clock_screen_reads_location_once_and_never_queues_offline():
     assert "attendance/${action}" in html  # check-in / check-out
     assert "attendance/consent" in html
     # 오프라인이면 기록하지 않고 재시도 안내만 한다.
-    assert "지금 기록할 수 없음" in html and "오프라인 기록은 저장하지 않습니다" in html
+    assert "인터넷 연결이 끊겨 기록하지 못했어요" in html and "다시 시도" in html
+    assert "if (!navigator.onLine) throw" in html
+    assert "다시 시도하면 기록만 조회해요" in html
     # 직원 화면에 관리자 설정(지점 좌표·반경 저장)이 없다.
     assert "/geofence" not in html and "attendance/locations" not in html
 

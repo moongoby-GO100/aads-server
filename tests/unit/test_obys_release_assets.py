@@ -111,6 +111,9 @@ def test_the_real_shell_has_module_refs_and_a_stampable_service_worker(tmp_path)
     for name in ("index.html", "signup.html", "clock.html", "sw.js"):
         (d / name).write_bytes((ROOT / "app/static/apps/obys" / name).read_bytes())
     report = tool.stamp_tree(d, SHA)
+    clock = (d / "clock.html").read_text(encoding="utf-8")
+    for module in ("clock-records", "attendance-auto-checkin", "app-install-ping", "obys-notify"):
+        assert f'modules/{module}.js?v={SHA}"' in clock
     refs = ("store-assistant-v2.css", "ledger-details.css", "clobe-collection.css", "data-overview.css",
             "employee-portal.css", "app-config.js", "company-seal.js", "contract-core.js",
             "attendance-corrections.js", "employee-portal.js", "app-install-ping.js", "ledger-details.js",

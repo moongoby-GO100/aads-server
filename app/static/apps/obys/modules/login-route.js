@@ -8,8 +8,9 @@
   var LOGIN_PATH = "/static/apps/obys/login.html";
   var EMPLOYEE_ROLES = ["employee", "employee_pending", "employee_rejected"];
 
-  // 로그인 뒤 돌아갈 주소는 언니냉면 조리법 경로만 허용한다(index.html safeRecipeRedirectPath 와 같은 규칙).
+  // 출퇴근 화면은 공백 정리나 쿼리 허용 없이 두 주소만 받는다.
   function safeRedirectPath(value) {
+    if (value === "/static/apps/obys/clock.html" || value === "/static/apps/obys/clock.html#attendanceCorrections") return value;
     var path = String(value == null ? "" : value).trim();
     return /^\/unni-naengmyeon\/recipes(?:[?#]|$)/.test(path) && !/[\\\r\n]/.test(path) ? path : "";
   }

@@ -25,9 +25,12 @@ def test_inline_scripts_and_correction_mount(filename):
     import re
 
     html = (ROOT / "app/static/apps/obys" / filename).read_text()
-    version = "20261223-r1" if filename == "clock.html" else "20261105-r1"
-    assert f"modules/attendance-corrections.js?v={version}" in html
-    assert ("ObysAttendanceCorrections.mount" if filename == "clock.html" else "ObysAttendanceMonthClose.mount") in html
+    if filename == "clock.html":
+        assert "modules/clock-records.js?v=20261231-r1" in html
+        assert "ObysClockRecords.mount" in html and "attendance-corrections.js" not in html
+    else:
+        assert "modules/attendance-corrections.js?v=20261105-r1" in html
+        assert "ObysAttendanceMonthClose.mount" in html
     scripts = re.findall(r"<script>([\s\S]*?)</script>", html)
     assert scripts
     for script in scripts:
@@ -41,7 +44,9 @@ def test_clock_error_banner_links_to_application_section():
     html = (ROOT / "app/static/apps/obys/clock.html").read_text()
     banner = html.split('<section id="errorView"', 1)[1].split('</section>', 1)[0]
     assert 'id="retryBtn"' in banner
-    assert 'href="#attendanceCorrections">정정·신규 근무 신청하기</a>' in banner
+    assert 'href="#attendanceCorrections">내 기록에서 고치기</a>' in banner
     assert '<section id="attendanceCorrections"' in html
     show_error = html.split('function showError', 1)[1].split('function clearError', 1)[0]
-    assert 'show("attendanceCorrections", true)' in show_error
+    assert 'show("errorRecords", Boolean(state.businessId))' in show_error
+    assert 'show("attendanceCorrections", history)' in html
+    assert 'window.location.hash === recordsHash' in html

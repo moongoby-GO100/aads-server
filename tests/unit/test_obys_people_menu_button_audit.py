@@ -79,9 +79,10 @@ async function fetch() { calls++; await new Promise(r => setTimeout(r, 15)); if 
 def test_session_expiry_and_form_failure_restore_controls():
     assert 'if (response.status === 401 && hasServerAuth()) handleExpiredServerSession();' in HTML
     clock = (ROOT / 'app/static/apps/obys/clock.html').read_text()
-    expired = clock.split("if (response.status === 401) {", 1)[1].split("if (!response.ok)", 1)[0]
-    assert expired.index("localStorage.removeItem(key)") < expired.index('window.location.replace("/static/apps/obys/login.html")')
-    assert 'status: 401' in expired
+    expired = clock.split("if (response.status === 401 && business === state.businessId) {", 1)[1].split("if (!response.ok)", 1)[0]
+    redirect = expired.index('window.location.replace(loginUrl())')
+    assert expired.index("localStorage.removeItem(key)") < redirect
+    assert expired.index("Max-Age=0") < redirect < expired.index("status: 401")
     for marker in ('els.contractForm.addEventListener("submit", event => {', 'els.payrollForm?.addEventListener("submit", event => {'):
         handler = HTML.split(marker)[1].split('\n      });\n')[0]
         assert 'withPeopleForm(event.currentTarget, async () => {' in handler
