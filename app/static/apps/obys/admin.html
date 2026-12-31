@@ -50,6 +50,42 @@
     .people-screen .calendar-day{min-height:64px;min-width:0;padding:0;display:flex;flex-direction:column;gap:4px}
     .people-screen .calendar-day-open{flex:1 1 auto;min-height:44px;min-width:0;width:100%;padding:4px}
     .people-screen .calendar-day-act{min-height:44px;min-width:0;width:100%;padding:2px 4px;font-size:12px;white-space:normal;overflow-wrap:anywhere}
+    .people-screen .calendar-grid button[data-day]{min-width:0;white-space:normal;overflow-wrap:anywhere;padding:4px}
+    .people-screen .calendar-grid button[data-day] small{display:block}
+    html:has(.attendance-sheet[open]){overflow:hidden}
+    .attendance-sheet{width:min(520px,calc(100% - 32px));max-width:520px;max-height:88dvh;margin:auto;padding:0;border:0;border-radius:20px;background:white;color:#16253d;box-shadow:0 16px 60px #12223c40;font-size:16px;line-height:1.5;overflow-wrap:anywhere;overscroll-behavior:contain}
+    .attendance-sheet::backdrop{background:rgb(14 29 50 / 48%)}
+    .attendance-sheet[open]{display:block;overflow-y:auto;overflow-x:hidden}
+    .attendance-sheet .sheet-body{padding:20px;min-width:0}
+    .attendance-sheet header,.attendance-sheet .sheet-compare,.attendance-sheet .sheet-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+    .attendance-sheet header{grid-template-columns:minmax(0,1fr) auto;align-items:start}
+    .attendance-sheet h2,.attendance-sheet h3,.attendance-sheet p{margin:0 0 8px;font-size:16px}
+    .attendance-sheet h2{font-size:20px;line-height:1.4}
+    .attendance-sheet .sheet-state{color:#1756ad;font-weight:700}
+    .attendance-sheet .sheet-block{border-top:1px solid #dce3ed;margin-top:16px;padding-top:16px}
+    .attendance-sheet .sheet-compare p{padding:10px;background:#f3f6fa;border-radius:10px}
+    .attendance-sheet .sheet-compare p:last-child{background:#eaf3ff;color:#164e9e}
+    .attendance-sheet label{display:flex;flex-direction:column;gap:5px;min-width:0;font-size:16px;margin:8px 0}
+    .attendance-sheet input,.attendance-sheet textarea,.attendance-sheet button{box-sizing:border-box;min-height:44px;min-width:0;max-width:100%;font:inherit;line-height:1.35;border:1px solid #cbd5e1;border-radius:9px;padding:8px 10px;background:#fff;color:inherit}
+    .attendance-sheet input,.attendance-sheet textarea{width:100%}
+    .attendance-sheet button{font-weight:600;white-space:normal;cursor:pointer}
+    .attendance-sheet button.primary{background:#195bb4;border-color:#195bb4;color:#fff}
+    .attendance-sheet button:disabled{opacity:.55;cursor:wait}
+    .attendance-sheet .sheet-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+    .attendance-sheet .sheet-actions button{flex:1 1 auto}
+    .attendance-sheet [role=alert]:not(:empty){background:#fff1ee;color:#a32620;padding:10px;border-radius:8px;margin-top:12px}
+    .attendance-sheet [hidden],.people-screen [data-absence-action][hidden],.people-screen #attendanceManual button[hidden]{display:none}
+    @media(max-width:600px){
+      .attendance-sheet{width:100%;margin:auto auto 0;max-width:100%;max-height:92dvh;border-radius:20px 20px 0 0}
+      .attendance-sheet .sheet-body{padding:18px 16px calc(18px + env(safe-area-inset-bottom))}
+      .attendance-sheet .sheet-fields{grid-template-columns:repeat(auto-fit,minmax(min(100%,140px),1fr))}
+      .people-screen .calendar-grid{padding:6px;gap:3px}
+      .people-screen .calendar-grid button[data-day]{font-size:12px;padding:2px}
+    }
+    @media(max-width:600px) and (prefers-reduced-motion:no-preference){
+      .attendance-sheet[open]{animation:attendance-rise .18s ease-out}
+      @keyframes attendance-rise{from{transform:translateY(100%)}}
+    }
     .people-screen .roster-cell{min-width:44px}
     .people-screen .contract-basis{white-space:pre-wrap;overflow-wrap:anywhere}
     .cf-top,.cf-card{border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;background:#fff}
@@ -517,7 +553,7 @@
         const schedules=scheduleRows.filter(row=>inScope(row,row.employee_key));
         const calendar=window.ObysAttendanceMonthClose;
         if(!calendar)throw new Error("근태 달력을 불러오지 못했습니다.");
-        await calendar.mount(host,{api:workspaceApi,businessId,month,role,today:kstDateV41(),records,schedules,email,current,readOnly:true,
+        await calendar.mount(host,{api:workspaceApi,businessId,month,role,today:kstDateV41(),records,schedules,email,current,readOnly:true,employeeName:item.name,
           statementWork:item.row?payrollWorkTextV41(item.row):""});
       }catch(error){
         if(!current())return;
@@ -1107,7 +1143,35 @@
       if(!payroll&&tab==="detail"&&window.ObysAttendanceMonthClose){
         const bid=state.businessId, token={};page.obysAttendanceToken=token;
         const email=raw(personalAll[0]||{}).employee_email||scheduleRows.find(s=>s.employee_key===selected)?.employee_email||approvedPeople.find(e=>approvedKey(e)===selected)?.email;
-        window.ObysAttendanceMonthClose.mount(page,{api:workspaceApi,businessId:bid,month,role:state.readRole,today:kstDateV41(),allRecords:all.map(raw),records:personalAll.map(r=>({...raw(r),id:r.__live?.id})),schedules:scheduleRows.filter(s=>s.employee_key===selected),email,selectedDay:state.attendanceSelectedDay,onNavigate:(day,employeeEmail)=>{const row=all.find(r=>raw(r).employee_email===employeeEmail),schedule=scheduleRows.find(s=>s.employee_email===employeeEmail),employee=approvedPeople.find(e=>(e.email||e.employee_email)===employeeEmail);const key=row?identity(row):schedule?.employee_key||(employee?approvedKey(employee):null);if(key){state.peoplePerson=key;state.attendanceSelectedDay=day;renderPageV41()}else showToast("직원 목록을 새로 고침한 후 신청 날짜를 확인하세요.")},onSaved:()=>loadLiveRoute(),current:()=>state.businessId===bid&&page.obysAttendanceToken===token&&state.route==="attendance"&&(state.peopleTab||"today")==="detail"});
+        const employee=approvedPeople.find(e=>approvedKey(e)===selected);
+        const schedule=scheduleRows.find(s=>s.employee_key===selected), personRecord=raw(personalAll[0]||{});
+        window.ObysAttendanceMonthClose.mount(page,{
+          api:workspaceApi,businessId:bid,month,role:state.readRole,today:kstDateV41(),
+          allRecords:all.map(r=>({...raw(r),id:r.__live?.id,employeeKey:identity(r)})),
+          records:personalAll.map(r=>({...raw(r),id:r.__live?.id})),
+          schedules:scheduleRows.filter(s=>s.employee_key===selected),
+          employeeKey:selected,
+          email:schedule?.employee_email||(!personalAll.length&&(employee?.email||employee?.employee_email))||email,
+          resolveEmployee:async()=>{
+            const cache=payrollLinkCacheV41();
+            const result=await window.ObysPayrollAdmin.resolvePayrollEmployee({
+              employeeKey:selected,employees:approvedPeople,businessName:cache.name,sha256:cache.sha
+            });
+            return result.employee;
+          },
+          employeeName:employee?.name||employee?.employee_name||schedule?.employee_name||personRecord.employee_name,
+          branch:employee?.branch||schedule?.branch||personRecord.branch||"",
+          selectedDay:state.attendanceSelectedDay,onOpened:()=>{state.attendanceSelectedDay=null},
+          onNavigate:(day,employeeEmail,employeeKey)=>{
+            const matches=value=>String(value||"").trim().toLowerCase()===employeeEmail.toLowerCase();
+            const row=all.find(r=>matches(raw(r).employee_email)),plan=scheduleRows.find(s=>matches(s.employee_email));
+            const staff=approvedPeople.find(e=>matches(e.email||e.employee_email));
+            const key=employeeKey||(row?identity(row):plan?.employee_key||(staff?approvedKey(staff):null));
+            if(key){state.peoplePerson=key;state.attendanceSelectedDay=day;renderPageV41()}
+            else showToast("직원 목록을 새로 고침한 후 신청 날짜를 확인하세요.")
+          },
+          onSaved:()=>{state.peoplePerson=selected;return loadLiveRoute()},
+          current:()=>state.businessId===bid&&page.obysAttendanceToken===token&&state.route==="attendance"&&(state.peopleTab||"today")==="detail"});
       }
       document.getElementById("payrollBranch")?.addEventListener("change",e=>{state.peopleBranch=e.target.value;if(payroll)payrollResetSelectionV41();renderPageV41()});document.getElementById("peopleMonth").onchange=e=>{if(state.route==="attendance"&&(state.peopleTab||"today")==="schedule"){scheduleNavigateV41(state.scheduleView||"week",e.target.value+(state.scheduleView==="month"?"":"-01"));return}if(state.route==="payroll"){state.payrollMonth=e.target.value;state.payrollMonthSelected=true;payrollResetSelectionV41()}else{state.peopleMonth=e.target.value;state.peopleMonthSelected=true}state.payrollDetailKey="";state.recordOffset=0;loadLiveRoute()};
       document.getElementById("peopleSearch").innerHTML='<option value="">전체 직원</option>'+names.map(id=>`<option value="${esc(id)}" ${state.peopleFilterRoute===state.route&&state.peopleFilterKey===id?"selected":""}>${esc(label(id))}</option>`).join("");document.getElementById("peopleSearch").onchange=e=>{state.search="";state.peopleFilterKey=e.target.value;state.peopleFilterRoute=state.route;if(e.target.value)state.peoplePerson=e.target.value;if(payroll){state.payrollFilterEmployeeId="";state.peopleEmployeeEmail="";payrollResetSelectionV41()}renderPageV41()};

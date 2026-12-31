@@ -139,7 +139,7 @@ class FakeConnection:
                 if "AND lower(employee_email)=$3" in sql and row["employee_email"].lower() != args[2]:
                     return None
                 if "FOR UPDATE" in sql:
-                    return {"employee_email": row["employee_email"], "work_date": row["work_date"]}
+                    return {key: row.get(key) for key in ("employee_email", "work_date", "check_in_at", "check_out_at")}
                 return db._project(row)
             return None
         if "SET deleted_at=now()" in sql:
@@ -150,7 +150,7 @@ class FakeConnection:
             return {"id": args[0], "employee_email": row["employee_email"], "work_date": row["work_date"]}
         if sql.lstrip().startswith("UPDATE yeoljeong_attendance_records SET"):
             (record_id, business_id, email, masked, name, branch, work_date, start_at, end_at,
-             break_minutes, worked, wage, status, memo, night) = args
+             break_minutes, worked, wage, status, memo, night, checkout) = args
             row = db.rows.get(record_id)
             if not row or row["business_id"] != business_id or row["deleted_at"] is not None:
                 return None
@@ -160,7 +160,7 @@ class FakeConnection:
                         "employee_name": name, "branch": branch, "work_date": work_date,
                         "start_at": start_at, "end_at": end_at, "break_minutes": break_minutes,
                         "worked_minutes": worked, "hourly_wage": wage, "status": status,
-                        "memo": memo, "night_minutes": night, "updated_at": now})
+                        "memo": memo, "night_minutes": night, "check_out_at": checkout, "updated_at": now})
             return db._project(row)
         raise AssertionError(f"unexpected SQL: {sql}")
 

@@ -3095,7 +3095,7 @@ async def update_attendance_record(
                                     tenant=tenant, employee_emails=(values["employee_email"],))
             # 직원·근무일이 바뀔 수 있어 변경 전 주도 다시 집계해야 한다.
             previous = await connection.fetchrow(
-                """SELECT employee_email,work_date FROM yeoljeong_attendance_records
+                """SELECT employee_email,work_date,check_in_at,check_out_at FROM yeoljeong_attendance_records
                     WHERE id=$1 AND business_id=$2 AND deleted_at IS NULL FOR UPDATE""",
                 record_id, business_id,
             )
@@ -3103,24 +3103,31 @@ async def update_attendance_record(
                 raise HTTPException(status_code=404, detail="현재 사업자의 근태를 찾을 수 없습니다")
             await assert_month_open(connection, business_id, previous["work_date"],
                                     tenant=tenant, employee_emails=(previous["employee_email"],))
+            checkout = previous["check_out_at"]
+            if previous["check_in_at"] is not None and checkout is None:
+                now = _clock_now()
+                finish = _clock_end_at(values["work_date"], values["start_at"], values["end_at"])
+                if values["work_date"] < now.date() or finish <= now:
+                    checkout = finish
             row = await connection.fetchrow(
                 f"""UPDATE yeoljeong_attendance_records SET
                       employee_email=$3, employee_email_masked=$4, employee_name=$5, branch=$6,
                       work_date=$7, start_at=$8, end_at=$9, break_minutes=$10,
                       worked_minutes=$11, hourly_wage=$12, status=$13, memo=$14,
-                      night_minutes=$15, updated_at=now()
+                      night_minutes=$15, check_out_at=$16, updated_at=now()
                     WHERE id=$1 AND business_id=$2 AND deleted_at IS NULL
                     RETURNING {ATTENDANCE_COLUMNS}""",
                 record_id, business_id, values["employee_email"], values["employee_email_masked"],
                 values["employee_name"], values["branch"], values["work_date"],
                 values["start_at"], values["end_at"], values["break_minutes"],
                 values["worked_minutes"], values["hourly_wage"], values["status"], values["memo"],
-                values["night_minutes"],
+                values["night_minutes"], checkout,
             )
             if row is None:
                 raise HTTPException(status_code=404, detail="현재 사업자의 근태를 찾을 수 없습니다")
             await _attendance_audit(connection, business_id, current_user, "attendance.update",
-                                    record_id, dict(row))
+                                    record_id, {**dict(row), "check_out_at_before": previous["check_out_at"],
+                                                "check_out_at_after": checkout})
             targets = {(values["employee_email"], attendance_week_start(values["work_date"])):
                        values["work_date"]}
             targets.setdefault((previous["employee_email"], attendance_week_start(previous["work_date"])),
