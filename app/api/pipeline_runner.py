@@ -1547,6 +1547,32 @@ def _worktree_instruction_warning(instruction: str, *, project: str, job_id: str
     return None
 
 
+_SELF_VERIFY_HEADER_RE = re.compile(r"^#{2,3}[ \t]*검증(?:[ \t]*명령)?(?:[ \t]*\(.*\))?[ \t]*$")
+_SELF_VERIFY_PLAIN_HEADER_RE = re.compile(r"^검증[ \t]*명령(?:[ \t]*\([^\n]*\))?[ \t]*:?[ \t]*$")
+_SELF_VERIFY_COMMAND_RE = re.compile(
+    r"(?<![\w./-])(?:bash scripts/run_unit_tests\.sh|scripts/run_unit_tests\.sh|pytest|"
+    r"python(?:3)? -m pytest|npx vitest run|npm test|npm run test|(?:npx )?tsc|ruff check)(?=\s|$|`)"
+)
+
+
+def _self_verify_section_warning(instruction: str) -> dict[str, str] | None:
+    """Report test commands that the runner cannot see without its section header."""
+    has_command = False
+    for line in instruction.splitlines():
+        if (line.strip() == "NO_SELF_VERIFY" or _SELF_VERIFY_HEADER_RE.match(line)
+                or _SELF_VERIFY_PLAIN_HEADER_RE.fullmatch(line)):
+            return None
+        if _SELF_VERIFY_COMMAND_RE.search(line):
+            has_command = True
+    if not has_command:
+        return None
+    return {
+        "code": "runner.self_verify_section_missing",
+        "message": "검증 절이 없어 러너가 시험을 실행하지 않습니다. "
+                   "## 검증 명령 제목 아래에 백틱으로 감싼 명령을 한 줄에 하나씩 최대 3개 작성하세요.",
+    }
+
+
 def _with_worktree_archive_guidance(instruction: str, warning: dict[str, str] | None) -> str:
     prefix = _WORKTREE_ARCHIVE_GUIDANCE + "\n"
     if warning and not instruction.startswith(prefix):
@@ -1566,6 +1592,7 @@ class JobSubmitResponse(BaseModel):
     work_item_binding: Optional[dict] = Field(
         None, description="목표에 연결된 제출의 업무 카드 연결 결과(bound/source/reason/candidates)")
     instruction_warning: Optional[dict[str, str]] = None
+    self_verify_warning: Optional[dict[str, str]] = None
     chat_direct_overlaps: Optional[list[dict]] = None
 
     @model_serializer(mode="wrap")
@@ -1573,7 +1600,7 @@ class JobSubmitResponse(BaseModel):
         # 데코레이터를 건드리지 않고 기존 응답 shape 를 유지한다: 경고가 없으면 키 자체를 뺀다.
         data = handler(self)
         for key in ("job_id", "canonical_gate", "work_item_binding", "reused", "blocked", "reason",
-                    "evidence_job_ids", "instruction_warning", "chat_direct_overlaps"):
+                    "evidence_job_ids", "instruction_warning", "self_verify_warning", "chat_direct_overlaps"):
             if data.get(key) is None:
                 data.pop(key, None)
         return data
@@ -2845,6 +2872,7 @@ async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
     if not mockup_gate["allowed"]:
         raise _mockup_denial(mockup_gate)
     instruction_warning = _worktree_instruction_warning(req.instruction, project=req.project, job_id=job_id)
+    self_verify_warning = _self_verify_section_warning(req.instruction)
     instruction_hash = _compute_instruction_hash(req.project, req.instruction)
     write_scope = _parse_write_scope(req.instruction)
     target_files = set(write_scope.write)
@@ -2879,7 +2907,7 @@ async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
                 ):
                     if card and outcome.get("reused") and outcome.get("job_id"):
                         await record_receipt(conn, card, job_id=outcome["job_id"], submission_status="reused")
-                    return JobSubmitResponse(**outcome, instruction_warning=instruction_warning)
+                    return JobSubmitResponse(**outcome, instruction_warning=instruction_warning, self_verify_warning=self_verify_warning)
                 from app.services.goal_failure_retry import check_resubmit_cap, record_resubmit_override
                 _, override_reason = await check_resubmit_cap(conn, tenant_id, req.instruction)
                 try:
@@ -2903,7 +2931,7 @@ async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
                         return JobSubmitResponse(
                             job_id=existing["job_id"], status=existing["status"], reused=True,
                             message="진행 중인 기존 러너 작업을 사용합니다.",
-                            instruction_warning=instruction_warning,
+                            instruction_warning=instruction_warning, self_verify_warning=self_verify_warning,
                         )
                     detail = await _record_dedup_blocked(
                         conn,
@@ -2918,7 +2946,7 @@ async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
                         job_id=job_id,
                         status="dedup_blocked",
                         message=f"{detail}. 기존 작업을 계속 진행합니다.",
-                        instruction_warning=instruction_warning,
+                        instruction_warning=instruction_warning, self_verify_warning=self_verify_warning,
                     )
                 # Step 1b: 다른 세션이 같은 제목으로 진행 중인 작업이 있으면 차단 (지시서 해시가 달라도).
                 # 후보 조회만 한다 — 잠금은 위에서 이미 잡았다.
@@ -2946,7 +2974,7 @@ async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
                     )
                     await _store_runner_effort(conn, job_id, req.reasoning_effort, session_id, req.instruction, tenant_id)
                     return JobSubmitResponse(job_id=job_id, status="dedup_blocked", message=detail,
-                                             instruction_warning=instruction_warning)
+                                             instruction_warning=instruction_warning, self_verify_warning=self_verify_warning)
                 # Step 2: 동일 hash + error + 2시간 내 → 기존 작업 queued로 리셋하여 재시도
                 # Keep each keyed attempt's result available to the repeat guard.
                 failed = None if _retain_repeat_attempt(req.instruction) else await conn.fetchrow(
@@ -2991,7 +3019,7 @@ async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
                         job_id=failed["job_id"],
                         status="retrying",
                         message=f"이전 실패 작업을 재시도합니다: {failed['job_id']}",
-                        instruction_warning=instruction_warning,
+                        instruction_warning=instruction_warning, self_verify_warning=self_verify_warning,
                         chat_direct_overlaps=chat_direct_overlaps or None,
                     )
                 locked = await check_project_lock(conn, req.project, parallel_group=req.parallel_group, tenant_id=tenant_id)
@@ -3032,7 +3060,7 @@ async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
                             job_id=job_id,
                             status="blocked_dependency",
                             message=detail,
-                            instruction_warning=instruction_warning,
+                            instruction_warning=instruction_warning, self_verify_warning=self_verify_warning,
                         )
                     # P1-B: 의존 작업이 이미 실패 상태이면 즉시 거부
                     if dep_row["status"] in _TERMINAL_BLOCKING_STATUSES:
@@ -3050,7 +3078,7 @@ async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
                             job_id=job_id,
                             status="blocked_dependency",
                             message=detail,
-                            instruction_warning=instruction_warning,
+                            instruction_warning=instruction_warning, self_verify_warning=self_verify_warning,
                         )
                     child_order = await _resolve_milestone_order(
                         conn,
@@ -3231,7 +3259,7 @@ async def submit_runner_job(req: JobSubmitRequest, context: TenantContext):
         )
     gate = merge_spec_warning(gate, spec_warning)
     return JobSubmitResponse(job_id=job_id, status="queued", message=msg, canonical_gate=gate,
-                             work_item_binding=work_item_binding, instruction_warning=instruction_warning,
+                             work_item_binding=work_item_binding, instruction_warning=instruction_warning, self_verify_warning=self_verify_warning,
                              chat_direct_overlaps=chat_direct_overlaps or None)
 
 
@@ -5910,9 +5938,12 @@ async def submit_batch(
         if combined:
             result["canonical_gate"] = combined
 
+    self_verify_warnings = {item.key: _self_verify_section_warning(item.instruction) for item in req.jobs}
     for result in results:
         if warning := instruction_warnings[result["key"]]:
             result["instruction_warning"] = warning
+        if warning := self_verify_warnings[result["key"]]:
+            result["self_verify_warning"] = warning
 
     submitted_count = sum(not result.get("skipped") for result in results) if repeat_enabled else len(results)
     return {
