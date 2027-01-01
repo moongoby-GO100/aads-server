@@ -12,8 +12,8 @@ from openpyxl import load_workbook
 
 os.environ.setdefault("JWT_SECRET_KEY", "test-only-secret-key-that-is-at-least-32-bytes-long")
 
-from app.api import obys_finance as api  # noqa: E402
-from app.services import obys_payroll_bulk_transfer as transfer  # noqa: E402
+from app.api import obys_finance as api
+from app.services import obys_payroll_bulk_transfer as transfer
 
 TENANT = "dc31d5aa-e924-47be-876f-befda3f683d0"
 OTHER_TENANT = "16d2bed6-1247-4638-8827-df41584b5cd0"
@@ -127,14 +127,34 @@ def storage(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("business_id", "template", "headers", "filename", "account"),
+    ("business_id", "template", "headers", "filename", "expected_row", "amount_column", "instructions"),
     [
-        ("biz-mia", "shinhan", ("이체금액", "예금주명", "메모"), "미아_202611_신한", FAKE_ACCOUNT),
-        ("biz-junghwa", "ibk", ("입금액", "예금주", "CMS코드"), "중화_202611_기업", "000000004201"),
-        ("biz-sungshin", "ibk", ("입금액", "예금주", "CMS코드"), "성신_202611_기업", "000000004201"),
+        (
+            "biz-mia", "shinhan",
+            ("입금은행", "입금계좌", "고객관리성명", "입금액", "출금통장표시", "입금통장표시", "입금인코드"),
+            "미아_202611_신한",
+            ("088", FAKE_ACCOUNT, "=가짜 예금주", 120000, "확정11월급여", "미아11월급여", None),
+            "D", ("신한", "필드지정", "계좌확인", "계약 예금주", "G열은 빈칸"),
+        ),
+        (
+            "biz-junghwa", "ibk",
+            ("입금은행", "입금계좌번호", "이체금액", "받는사람", "받는분통장표시", "내통장표시", "CMS코드"),
+            "중화_202611_기업",
+            ("088", "000000004201", 120000, "=가짜 예금주", "중화11월급여", "확정11월급여", None),
+            "C", ("IBK PC파일열기 마법사", "E~G 선택열은 미확인"),
+        ),
+        (
+            "biz-sungshin", "ibk",
+            ("입금은행", "입금계좌번호", "이체금액", "받는사람", "받는분통장표시", "내통장표시", "CMS코드"),
+            "성신_202611_기업",
+            ("088", "000000004201", 120000, "=가짜 예금주", "성신11월급여", "확정11월급여", None),
+            "C", ("IBK PC파일열기 마법사", "E~G 선택열은 미확인"),
+        ),
     ],
 )
-def test_workbook_and_audit(storage, business_id, template, headers, filename, account):
+def test_workbook_and_audit(
+    storage, business_id, template, headers, filename, expected_row, amount_column, instructions,
+):
     params = {"business_id": business_id, "month": MONTH}
     with client(user()) as http:
         preview = http.get(PATH + "/preview", params=params).json()
@@ -149,22 +169,29 @@ def test_workbook_and_audit(storage, business_id, template, headers, filename, a
     )
     book = load_workbook(BytesIO(response.content))
     sheet, notes = book.worksheets
-    assert [cell.value for cell in sheet[1]] == [
-        "입금은행", "입금계좌번호", headers[0], headers[1], "받는분통장표시", "내통장표시", headers[2],
-    ]
-    assert [(sheet[key].value, sheet[key].number_format, sheet[key].data_type) for key in ("A2", "B2")] == [
-        ("088", "@", "s"), (account, "@", "s"),
-    ]
-    assert sheet["C2"].value == preview["total_amount"] == 120000
-    assert sheet["C2"].data_type == "n" and sheet["C2"].number_format == "0"
-    assert sheet["D2"].value == "=가짜 예금주" and sheet["D2"].data_type == "s"
-    assert sheet["E2"].value == filename.split("_")[0] + "11월급여"
-    assert sheet["F2"].value == "확정11월급여"
-    assert sheet["G2"].value is None
+    assert sheet.title == "대량이체"
+    assert list(sheet.values) == [headers, expected_row]
+    assert sheet[f"{amount_column}2"].value == preview["total_amount"] == 120000
+    for cell in sheet[2]:
+        if cell.column_letter == amount_column:
+            assert cell.data_type == "n" and cell.number_format == "0"
+        elif cell.column_letter != "G":
+            assert cell.data_type == "s" and cell.number_format == "@"
     assert notes.title == "확인사항" and notes["A1"].value == transfer.SAMPLE_WARNING
+    assert preview["warning"].startswith(transfer.SAMPLE_WARNING)
+    for message in (preview["warning"], str(list(notes.values))):
+        for letter, header in zip("ABCDEFG", headers, strict=True):
+            assert f"{letter} {header}" in message
+        for phrase in (
+            *instructions, "대량이체 시트", "헤더 제외", "2행~마지막 데이터 행(2행)",
+            "최신 양식 미검증", "예금주·금액·건수·합계", "다르면 중단",
+        ):
+            assert phrase in message
+        assert "실명조회" not in message and "가짜 예금주" not in message
+        assert FAKE_ACCOUNT not in message and "000000004201" not in message
+    assert dict(notes.values)["포함 건수"] == preview["count"] == 1
     assert dict(notes.values)["합계 금액"] == preview["total_amount"]
     assert dict(notes.values)["생성 시각(KST)"].endswith("+09:00")
-    assert "000000004201" not in str(list(notes.values)) and FAKE_ACCOUNT not in str(list(notes.values))
     assert len(storage) == 1
     entry = storage[0]
     assert entry["action"] == "payroll.bulk_transfer.export" and entry["business_id"] == business_id
@@ -226,20 +253,66 @@ def test_business_and_role_isolation(storage, monkeypatch, suffix):
     assert storage == []
 
 
-def test_memo_overrides_and_invalid_parameters(storage):
+@pytest.mark.parametrize(
+    ("business_id", "amount_column", "holder_column", "memo_columns"),
+    [
+        ("biz-mia", "D", "C", ("=123456789", "1234567")),
+        ("biz-junghwa", "C", "D", ("1234567", "=123456789")),
+        ("biz-sungshin", "C", "D", ("1234567", "=123456789")),
+    ],
+)
+def test_memo_overrides_and_invalid_parameters(
+    storage, business_id, amount_column, holder_column, memo_columns,
+):
     with client(user()) as http:
-        params = {"business_id": "biz-mia", "month": MONTH}
+        params = {"business_id": business_id, "month": MONTH}
+        preview = http.get(PATH + "/preview", params={**params, "include_draft": "true"}).json()
         response = http.get(PATH, params={
             **params, "include_draft": "true", "recipient_memo": "123456789", "sender_memo": "=1234567890",
         })
         assert http.get(PATH, params={**params, "business_id": "biz-other"}).status_code == 422
         assert http.get(PATH, params={**params, "month": "2026-13"}).status_code == 422
     assert response.status_code == 200
-    sheet = load_workbook(BytesIO(response.content)).worksheets[0]
-    assert sheet["E2"].value == "1234567"
-    assert sheet["F2"].value == "=123456789" and sheet["F2"].data_type == "s"
-    assert sum(cell.value for cell in sheet["C"][1:]) == 200000
+    sheet, notes = load_workbook(BytesIO(response.content)).worksheets
+    assert sheet.max_row == 3
+    assert [cell.value for cell in sheet[amount_column][1:]] == [120000, 80000]
+    assert sum(cell.value for cell in sheet[amount_column][1:]) == preview["total_amount"] == 200000
+    assert dict(notes.values)["합계 금액"] == 200000
+    assert dict(notes.values)["포함 건수"] == preview["count"] == 2
+    assert dict(notes.values)["초안 포함"] == "예 (검토용)"
+    for message in (preview["warning"], str(list(notes.values))):
+        assert "2행~마지막 데이터 행(3행)" in message
+        assert "초안 포함 파일은 검토용" in message
+        assert "000000004202" not in message
+    assert sheet["A3"].value == "003" and sheet["B3"].value == "000000004202"
+    assert sheet[f"{holder_column}3"].value == "가짜 예금주"
+    for row in (2, 3):
+        assert (sheet[f"E{row}"].value, sheet[f"F{row}"].value) == memo_columns
+        for letter in ("A", "B", holder_column, "E", "F"):
+            assert sheet[f"{letter}{row}"].data_type == "s"
+            assert sheet[f"{letter}{row}"].number_format == "@"
+        assert sheet[f"G{row}"].value is None
+        assert sheet[f"{amount_column}{row}"].data_type == "n"
+        assert sheet[f"{amount_column}{row}"].number_format == "0"
     assert len(storage) == 1 and storage[0]["details"]["include_draft"] is True
+
+
+@pytest.mark.parametrize("business_id", sorted(BUSINESSES))
+def test_empty_transfer_has_no_import_range(storage, business_id):
+    params = {"business_id": business_id, "month": "2026-12"}
+    with client(user()) as http:
+        preview = http.get(PATH + "/preview", params=params).json()
+        response = http.get(PATH, params=params)
+    assert response.status_code == 200
+    sheet, notes = load_workbook(BytesIO(response.content)).worksheets
+    assert sheet.max_row == 1 and sheet.max_column == 7
+    assert preview["count"] == dict(notes.values)["포함 건수"] == 0
+    assert preview["total_amount"] == dict(notes.values)["합계 금액"] == 0
+    assert preview["verified"] is False
+    for message in (preview["warning"], str(list(notes.values))):
+        assert "대량이체 시트 대상 없음" in message
+        assert "2행~" not in message
+    assert len(storage) == 1 and storage[0]["details"]["count"] == 0
 
 
 def test_audit_failure_blocks_download(storage, monkeypatch):

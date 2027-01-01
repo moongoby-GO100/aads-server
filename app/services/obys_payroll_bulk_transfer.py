@@ -34,34 +34,41 @@ BANK_CODES = {
 
 SAMPLE_WARNING = "은행 샘플 양식과 열 순서 대조 전입니다. 업로드 전 미리보기에서 금액·예금주를 확인하세요"
 
-# 양식 열 순서는 은행 기업뱅킹 화면의 '엑셀샘플'과 대조 필요(대표 업로드 샘플로 확정 예정)
+# 2027-01-01 KST 조회한 구버전 공개 안내 기준. 최신 샘플 및 실제 수용 여부는 미검증.
 TEMPLATES = {
     "ibk": {
+        # https://kiup.ibk.co.kr/IBK/uib/ecb/html/common/fileopen_gide.html
+        # PC파일열기 1~2단계 엑셀 예시 대체텍스트는 A~D만 안내한다. E~G는 기존 선택열이다.
         "bank_name": "기업은행",
         "filename_bank": "기업",
         "verified": False,
+        "instructions": "IBK PC파일열기 마법사에서 열을 확인하세요. E~G 선택열은 미확인입니다.",
         "columns": (
             ("입금은행", "bank_code", "@"),
             ("입금계좌번호", "account_digits", "@"),
-            ("입금액", "amount", "0"),
-            ("예금주", "account_holder", "@"),
+            ("이체금액", "amount", "0"),
+            ("받는사람", "account_holder", "@"),
             ("받는분통장표시", "recipient_memo", "@"),
             ("내통장표시", "sender_memo", "@"),
             ("CMS코드", "blank", "@"),
         ),
     },
     "shinhan": {
+        # https://img.shinhan.com/cib/ko/data/biz_idx_061013.pdf 3쪽 ①~③, 4쪽
+        # https://img.shinhan.com/cib/ko/data/bizbank_total.pdf 자금이체 파일변환 '지정된 필드 순' 및 표
+        # 임의 필드지정 예시와 구분해 기본 순서를 적용한다. 고객관리성명은 계약 예금주다.
         "bank_name": "신한은행",
         "filename_bank": "신한",
         "verified": False,
+        "instructions": "신한 필드지정 후 계좌확인을 하세요. 고객관리성명은 계약 예금주이며 G열은 빈칸입니다.",
         "columns": (
             ("입금은행", "bank_code", "@"),
-            ("입금계좌번호", "account_number", "@"),
-            ("이체금액", "amount", "0"),
-            ("예금주명", "account_holder", "@"),
-            ("받는분통장표시", "recipient_memo", "@"),
-            ("내통장표시", "sender_memo", "@"),
-            ("메모", "blank", "@"),
+            ("입금계좌", "account_number", "@"),
+            ("고객관리성명", "account_holder", "@"),
+            ("입금액", "amount", "0"),
+            ("출금통장표시", "sender_memo", "@"),
+            ("입금통장표시", "recipient_memo", "@"),
+            ("입금인코드", "blank", "@"),
         ),
     },
 }
@@ -105,8 +112,31 @@ class BulkTransfer:
     def total_amount(self) -> int:
         return sum(row.amount for row in self.included)
 
+    def _guidance(self) -> list[tuple[str, str]]:
+        template = TEMPLATES[self.template]
+        columns = " · ".join(
+            f"{letter} {header}"
+            for letter, (header, _, _) in zip("ABCDEFG", template["columns"], strict=True)
+        )
+        data_range = (
+            f"헤더 제외 2행~마지막 데이터 행({len(self.included) + 1}행)"
+            if self.included else "대상 없음"
+        )
+        guidance = [
+            ("열 순서", columns),
+            ("가져올 범위", f"대량이체 시트 {data_range}"),
+            ("은행 안내", template["instructions"]),
+            ("업로드 전 확인", "최신 양식 미검증. 예금주·금액·건수·합계를 대조하고 다르면 중단하세요."),
+        ]
+        if self.include_draft:
+            guidance.append(("초안 경고", "초안 포함 파일은 검토용입니다. 이체에 사용하지 마세요."))
+        return guidance
+
     def preview(self) -> dict:
         template = TEMPLATES[self.template]
+        warning = ""
+        if not template["verified"]:
+            warning = " ".join([SAMPLE_WARNING, *(message for _, message in self._guidance())])
         return {
             "business_id": self.business_id,
             "month": self.month,
@@ -114,7 +144,7 @@ class BulkTransfer:
             "template": self.template,
             "template_bank": template["bank_name"],
             "verified": template["verified"],
-            "warning": "" if template["verified"] else SAMPLE_WARNING,
+            "warning": warning,
             "count": len(self.included),
             "total_amount": self.total_amount,
             "included": [
@@ -267,7 +297,7 @@ def workbook(
         *((item["employee_name"], item["reason"]) for item in result.excluded),
     ]
     if not template["verified"]:
-        note_rows.insert(0, (SAMPLE_WARNING,))
+        note_rows[:0] = [(SAMPLE_WARNING,), *result._guidance()]
     for values in note_rows:
         _append_cells(notes, values, ["General"] * len(values))
     data = BytesIO()
