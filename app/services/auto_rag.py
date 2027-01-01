@@ -7,7 +7,10 @@ Top-5 관련 과거 컨텍스트를 Layer 4.5로 자동 주입.
 """
 from __future__ import annotations
 
+import asyncio
 import math
+import time
+from collections import OrderedDict
 import os
 from datetime import date, datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -23,6 +26,17 @@ _AUTO_RAG_ENABLED = os.getenv("AUTO_RAG_ENABLED", "true").lower() == "true"
 _RAG_TOP_K = int(os.getenv("AUTO_RAG_TOP_K", "5"))
 _RAG_TOKEN_BUDGET = int(os.getenv("AUTO_RAG_TOKEN_BUDGET", "2000"))
 _CROSS_SESSION_WEIGHT = float(os.getenv("AUTO_RAG_CROSS_SESSION_WEIGHT", "0.85"))
+
+# Message-search limits are process-local and intentionally not configurable.
+_MESSAGE_INDEX_TIMEOUT_MS = 1500
+_MESSAGE_RECENT_TIMEOUT_MS = 3000
+_MESSAGE_RECENT_LIMIT = 3000
+_MESSAGE_CACHE_TTL = 600
+_MESSAGE_CACHE_MAX = 200
+_MESSAGE_CONCURRENCY = 2
+_MESSAGE_WAIT_SECONDS = 5
+_MESSAGE_SEARCH_SEMAPHORE = asyncio.Semaphore(_MESSAGE_CONCURRENCY)
+_MESSAGE_SCOPE_CACHE = OrderedDict()
 
 # CEO 통합지시 워크스페이스 — 전 프로젝트 시맨틱 검색 대상
 # 통합지시 검색 범위는 `project_config` 가 정본이다 — 사본을 만들지 마라.
@@ -568,79 +582,100 @@ async def _search_chat_messages(query_emb: Optional[list], session_id: str, proj
     값이 난수라 어떤 질문과도 적당히 비슷하게 나오기 때문이다.
     백필은 `scripts/backfill_chat_embeddings.py` 가 채운다.
     """
-    if query_emb is None:
-        return []
+    started = time.monotonic()
+    scope = "orchestrator" if _is_ceo_orchestrator(project) else ("project" if project else "workspace")
+    scope_value = (tuple(_CEO_ORCHESTRATOR_PROJECTS) if scope == "orchestrator"
+                   else project.upper() if project else session_id)
+    cache_key = (scope, scope_value)
+    stage = "skipped"
+    output = []
+    acquired = False
     try:
+        if query_emb is None:
+            return output
+        try:
+            await asyncio.wait_for(_MESSAGE_SEARCH_SEMAPHORE.acquire(), _MESSAGE_WAIT_SECONDS)
+            acquired = True
+        except asyncio.TimeoutError:
+            return output
+
         from app.core.db_pool import get_pool
 
         pool = get_pool()
-        orchestrator = _is_ceo_orchestrator(project)
-        async with pool.acquire() as conn:
-            if orchestrator:
-                rows = await conn.fetch(
-                    """
-                    SELECT m.id, m.role, m.content, m.created_at,
-                           m.session_id::text AS session_id,
-                           s.title AS session_name,
-                           1 - (m.embedding <=> $1::vector) AS similarity
-                    FROM chat_messages m
-                    JOIN chat_sessions s ON s.id = m.session_id
-                    JOIN chat_workspaces w ON w.id = s.workspace_id
-                    WHERE m.embedding IS NOT NULL
-                      AND m.embedding_ver = 2
-                      AND w.project_key = ANY($3::text[])
-                    ORDER BY m.embedding <=> $1::vector
-                    LIMIT $2
-                    """,
-                    str(query_emb), _RAG_TOP_K * 2, _CEO_ORCHESTRATOR_PROJECTS,
-                )
-            elif project:
-                rows = await conn.fetch(
-                    """
-                    SELECT m.id, m.role, m.content, m.created_at,
-                           m.session_id::text AS session_id,
-                           s.title AS session_name,
-                           1 - (m.embedding <=> $1::vector) AS similarity
-                    FROM chat_messages m
-                    JOIN chat_sessions s ON s.id = m.session_id
-                    JOIN chat_workspaces w ON w.id = s.workspace_id
-                    WHERE m.embedding IS NOT NULL
-                      AND m.embedding_ver = 2
-                      AND w.project_key = $3
-                    ORDER BY m.embedding <=> $1::vector
-                    LIMIT $2
-                    """,
-                    str(query_emb), _RAG_TOP_K * 2, project.upper(),
-                )
-            else:
-                # 프로젝트 미지정 시: 동일 워크스페이스 내 세션으로 제한 (전역 검색 → 세션 오염 방지)
-                rows = await conn.fetch(
-                    """
-                    SELECT m.id, m.role, m.content, m.created_at,
-                           m.session_id::text AS session_id,
-                           s.title AS session_name,
-                           1 - (m.embedding <=> $1::vector) AS similarity
-                    FROM chat_messages m
-                    JOIN chat_sessions s ON s.id = m.session_id
-                    WHERE m.embedding IS NOT NULL
-                      AND m.embedding_ver = 2
-                      AND s.workspace_id = (
-                          SELECT workspace_id FROM chat_sessions WHERE id = $3::uuid
-                      )
-                    ORDER BY m.embedding <=> $1::vector
-                    LIMIT $2
-                    """,
-                    str(query_emb), _RAG_TOP_K * 2, session_id,
-                )
+        joins = "JOIN chat_sessions s ON s.id = m.session_id"
+        if scope != "workspace":
+            joins += " JOIN chat_workspaces w ON w.id = s.workspace_id"
+        condition = {
+            "orchestrator": "m.embedding_ver = 2 AND w.project_key = ANY($3::text[])",
+            "project": "m.embedding_ver = 2 AND w.project_key = $3",
+            "workspace": "m.embedding_ver = 2 AND "
+                         "s.workspace_id = (SELECT workspace_id FROM chat_sessions WHERE id = $3::uuid)",
+        }[scope]
+        argument = list(scope_value) if scope == "orchestrator" else scope_value
+        fields = "m.id, m.role, m.content, m.created_at, m.session_id::text AS session_id, s.title AS session_name"
+        where = f"m.embedding IS NOT NULL AND {condition}"
+        index_sql = f"""
+            SELECT {fields}, 1 - (m.embedding <=> $1::vector) AS similarity
+            FROM chat_messages m {joins} WHERE {where}
+            ORDER BY m.embedding <=> $1::vector LIMIT $2
+        """
+        recent_sql = f"""
+            WITH recent AS MATERIALIZED (
+                SELECT {fields}, m.embedding
+                FROM chat_messages m {joins} WHERE {where}
+                ORDER BY m.created_at DESC NULLS LAST, m.id DESC
+                LIMIT {_MESSAGE_RECENT_LIMIT}
+            )
+            SELECT id, role, content, created_at, session_id, session_name,
+                   1 - (embedding <=> $1::vector) AS similarity
+            FROM recent ORDER BY embedding <=> $1::vector LIMIT $2
+        """
 
-        output = []
+        async def search(sql, timeout, index=False):
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute(f"SET LOCAL statement_timeout = '{timeout}ms'")
+                    if index:
+                        await conn.execute("SET LOCAL hnsw.iterative_scan = 'relaxed_order'")
+                        await conn.execute("SET LOCAL enable_sort = off")
+                    return await conn.fetch(sql, str(query_emb), _RAG_TOP_K * 2, argument)
+
+        now = time.monotonic()
+        expiry = _MESSAGE_SCOPE_CACHE.get(cache_key, 0)
+        if expiry <= now:
+            _MESSAGE_SCOPE_CACHE.pop(cache_key, None)
+        rows = []
+        needs_recent = expiry > now
+        if not needs_recent:
+            stage = "index"
+            try:
+                rows = list(await search(index_sql, _MESSAGE_INDEX_TIMEOUT_MS, True))
+                needs_recent = len(rows) < _RAG_TOP_K * 2
+            except Exception as exc:
+                logger.warning("auto_rag_messages_search_failed", error_type=type(exc).__name__)
+                needs_recent = True
+            if needs_recent:
+                _MESSAGE_SCOPE_CACHE[cache_key] = time.monotonic() + _MESSAGE_CACHE_TTL
+                _MESSAGE_SCOPE_CACHE.move_to_end(cache_key)
+                while len(_MESSAGE_SCOPE_CACHE) > _MESSAGE_CACHE_MAX:
+                    _MESSAGE_SCOPE_CACHE.popitem(last=False)
+        if needs_recent:
+            stage = "both" if stage == "index" else "recent"
+            try:
+                recent_rows = await search(recent_sql, _MESSAGE_RECENT_TIMEOUT_MS)
+                merged = {str(r["id"]): r for r in rows}
+                for r in recent_rows:
+                    key = str(r["id"])
+                    if key not in merged or (r["similarity"] or 0) > (merged[key]["similarity"] or 0):
+                        merged[key] = r
+                rows = sorted(merged.values(), key=lambda r: r["similarity"] or 0, reverse=True)[:_RAG_TOP_K * 2]
+            except Exception as exc:
+                logger.warning("auto_rag_messages_search_failed", error_type=type(exc).__name__)
+
         for r in rows:
             sim = float(r["similarity"]) if r["similarity"] else 0
             if sim < 0.3:
                 continue
-
-            is_current = r["session_id"] == session_id
-            origin = "same_session" if is_current else "cross_session"
             session_name = r["session_name"] or ""
             ts = ""
             if r["created_at"]:
@@ -648,21 +683,23 @@ async def _search_chat_messages(query_emb: Optional[list], session_id: str, proj
                     ts = r["created_at"].strftime("%m/%d")
                 except (AttributeError, TypeError):
                     ts = str(r["created_at"])[:10]
-
             output.append({
                 "source": f"대화({session_name[:20]})" if session_name else "대화",
                 "text": (r["content"] or "")[:200],
                 "similarity": sim,
                 "timestamp": ts,
-                "origin": origin,
+                "origin": "same_session" if r["session_id"] == session_id else "cross_session",
                 "msg_id": str(r["id"]),
             })
-
         return output
-
-    except Exception as e:
-        logger.debug("auto_rag_messages_search_error", error=str(e))
-        return []
+    except Exception as exc:
+        logger.warning("auto_rag_messages_search_failed", error_type=type(exc).__name__)
+        return output
+    finally:
+        if acquired:
+            _MESSAGE_SEARCH_SEMAPHORE.release()
+        logger.info("auto_rag_messages_search", scope=scope, project=project,
+                    stage=stage, count=len(output), elapsed_ms=round((time.monotonic() - started) * 1000))
 
 
 async def _detect_reask(query_emb: Optional[list], session_id: str) -> bool:
