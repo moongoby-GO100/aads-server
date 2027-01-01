@@ -7,6 +7,8 @@ from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 
+from app.services.obys_attendance_checkout import checkout_evidence_sql, checkout_missing
+
 
 def bounds(month):
     if not re.fullmatch(r'[0-9]{4}-(0[1-9]|1[0-2])', month):
@@ -78,12 +80,20 @@ async def month_status(conn, tenant, business_id, month, *, employee_scope=None)
                                            'employee_name': (row['employee_name'] or '').strip() or email,
                                            'status': row['status']})
     counts = await conn.fetchrow(
-        "SELECT count(*) AS records, count(*) FILTER (WHERE check_in_at IS NOT NULL AND check_out_at IS NULL "
-        "AND status<>'rejected') AS open_records, count(*) FILTER (WHERE status NOT IN ('approved','rejected') "
+        "SELECT count(*) AS records, array_agg(jsonb_build_object("
+        "'id', a.id, 'business_id', a.business_id, 'employee_email', a.employee_email, "
+        "'work_date', a.work_date, 'start_at', a.start_at, 'end_at', a.end_at, 'break_minutes', a.break_minutes, "
+        "'status', a.status, 'updated_at', a.updated_at, 'worked_minutes', a.worked_minutes, "
+        f"'check_in_at', a.check_in_at, 'checkout_evidence', {checkout_evidence_sql('$5')})) "
+        "FILTER (WHERE check_in_at IS NOT NULL AND check_out_at IS NULL AND status<>'rejected') AS open_rows, "
+        "count(*) FILTER (WHERE status NOT IN ('approved','rejected') "
         "AND COALESCE(lower(btrim(employee_email)),'')<>ALL($4::text[])) "
-        'AS unapproved_records FROM yeoljeong_attendance_records WHERE business_id=$1 '
-        'AND work_date >= $2 AND work_date < $3 AND deleted_at IS NULL', business_id, first, nxt, list(locked_employees))
-    blockers = {key: int(counts[key]) for key in ('open_records', 'unapproved_records')}
+        'AS unapproved_records FROM yeoljeong_attendance_records a WHERE business_id=$1 '
+        'AND work_date >= $2 AND work_date < $3 AND deleted_at IS NULL',
+        business_id, first, nxt, list(locked_employees), tenant)
+    open_rows = (json.loads(row) if isinstance(row, str) else row for row in counts['open_rows'] or ())
+    blockers = {'open_records': sum(checkout_missing(row) for row in open_rows),
+                'unapproved_records': int(counts['unapproved_records'])}
     blockers['pending_requests'] = int(pending)
     active = next((dict(r) for r in history if r['status'] == 'confirmed'), None)
     reason = ('이미 확정된 달입니다' if active else

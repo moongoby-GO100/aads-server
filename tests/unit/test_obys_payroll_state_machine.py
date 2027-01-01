@@ -339,8 +339,8 @@ def sign_contract(**overrides):
 def fake_attendance(monkeypatch, rows):
     seen = []
 
-    def fake(business_id, employee_email, month):
-        seen.append((business_id, employee_email, month))
+    def fake(business_id, employee_email, month, tenant):
+        seen.append((business_id, employee_email, month, tenant))
         return rows
 
     monkeypatch.setattr(svc, "_payroll_attendance_rows", fake)
@@ -359,7 +359,7 @@ def test_confirmed_attendance_becomes_hourly_payroll_draft_with_matching_amount(
     seen = fake_attendance(monkeypatch, [attendance(5, 480), attendance(7, 240), attendance(9, 360, status="rejected")])
     draft = svc.payroll_draft_from_attendance({"employee_email": EMPLOYEE["email"], "payroll_month": MONTH}, ADMIN)
 
-    assert seen == [("biz-mia", EMPLOYEE["email"], MONTH)]
+    assert seen == [("biz-mia", EMPLOYEE["email"], MONTH, TENANT)]
     assert draft["status"] == "draft"
     assert draft["gross_pay"] == 12 * 11000
     # 4대보험 근로자 명세는 법정 공제가 자동 산정된다(소득세는 입력 대기).

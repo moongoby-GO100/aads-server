@@ -28,12 +28,11 @@ class DayConnection(FakeConnection):
         return await super().fetchval(sql, *args)
 
     async def fetchrow(self, sql, *args):
-        if "AS open_records" in sql:
+        if "AS open_rows" in sql:
             assert "check_in_at IS NOT NULL AND check_out_at IS NULL" in sql
             rows = [row for row in self.db.rows.values() if args[1] <= row["work_date"] < args[2]]
             return dict(records=len(rows), unapproved_records=len(rows),
-                        open_records=sum(row["check_in_at"] is not None and row["check_out_at"] is None
-                                         for row in rows))
+                        open_rows=[row for row in rows if row["check_in_at"] is not None and row["check_out_at"] is None])
         if sql.lstrip().startswith("UPDATE yeoljeong_attendance_records"):
             assert "check_out_at=$16" in sql
             assert "check_in_at=" not in sql and "_lat=" not in sql and "_lng=" not in sql
