@@ -55,10 +55,13 @@ def test_scope_class_only_for_attendance_route():
 
 def _render(route: str, tmp_path: Path, html: str | None = None) -> str:
     HTML = html if html is not None else globals()["HTML"]
+    payroll = HTML[HTML.index("function payrollPayBreakdownV41("):HTML.index("function attendanceStatusV41(")]
     renderer = "function renderPeopleV41(c){" + HTML.split("function renderPeopleV41(c){", 1)[1].split("function renderPageV41(){", 1)[0]
-    page_fn = "function renderPageV41(){page.className=" + HTML.split("function renderPageV41(){page.className=", 1)[1].split(";", 1)[0] + ";}"
+    start = HTML.index("function renderPageV41(){")
+    page_fn = HTML[start:HTML.index("if(!state.workspaceReady", start)] + "}"
+    page_fn = "let attendanceNextMonthV41=null;\n" + page_fn
     lines = {l.strip() for l in HTML.splitlines()}
-    prefixes = ("function escapeHtml(", "function metricHtml(", "function payrollMoneyV41(", "function payrollDisplayV41(", "function attendanceStatusV41(",
+    prefixes = ("function escapeHtml(", "function metricHtml(", "function payrollMoneyV41(", "function attendanceStatusV41(",
                 "function attendanceReviewV41(", "function attendanceMinutesV41(", "function displayDateV41(", "function attendanceTimeV41(", "function attendanceDisplayV41(",
                 "function liveRow(", "function employmentMatchV41(", "function filteredRows(c)", "function peopleWorkLinksV41(", "function peopleMonthBoundsV41(",
                 "function activeMonthV41(", "function workSchedulePanelV41(", "function payrollLatestMonthV41(", "function payrollMonthRowsV41(",
@@ -78,7 +81,7 @@ const el={{}};const document={{getElementById:id=>el[id]||(el[id]={{addEventList
 const page={{innerHTML:'',className:'',insertAdjacentHTML(p,h){{page.innerHTML+=h}},append(){{}},querySelectorAll:()=>[]}};
 const kstDateV41=()=>'2026-11-11';const window={{ObysPayrollAdmin:{{mount(){{return Promise.resolve()}}}},ObysAttendanceCorrections:{{mount(){{}}}}}};const workspaceApi=async()=>({{}});const financeApiV41=async()=>({{employees:[]}});const BIZDOC_API_V41='/x';
 function bindWorkSchedulesV41(){{}};function loadLiveRoute(){{}};function openDetailV41(){{}};function showToast(){{}};
-""" + "\n".join(pre) + "\n" + renderer + "\n" + page_fn + f"""
+""" + "\n".join(pre) + "\n" + payroll + renderer + "\n" + page_fn + f"""
 const c=configs.{route};
 c.data=[liveRow({{id:'a1',raw:{{work_date:'2026-11-10',worked_minutes:480,status:'approved',payroll_month:'2026-11',gross_pay:1000,net_pay:900}},display:{{직원:'홍길동',지점:'본점'}}}},c)];
 renderPageV41();state.workspaceReady=true;renderPeopleV41(c);
@@ -109,10 +112,81 @@ def test_payroll_render_unchanged(tmp_path):
     assert "attendance-screen" not in out["cls"] and "payroll-screen" in out["cls"]
     assert "attendance-screen" not in out["html"]
     h = out["html"]
-    # 변경 전(7ce586ff, origin/main) admin.html 로 같은 하네스를 돌려 얻은 급여 렌더 원본 — 한 글자도 바뀌면 안 된다
+    # 2e8dbebc의 급여 화면 기준값. 근태 화면 변경 시 급여의 클래스와 전체 HTML을 비교한다.
     assert out["cls"] == PAYROLL_BASELINE_CLS
     assert h == PAYROLL_BASELINE_HTML
 
 
 PAYROLL_BASELINE_CLS = 'page people-screen payroll-screen'
-PAYROLL_BASELINE_HTML = '<div class="hero"><div><h1>급여</h1><p>월별 지급·공제·명세를 확인합니다.</p></div><a class="btn" style="display:flex;min-height:44px;align-items:center" href="/static/apps/obys/clock.html">출퇴근 하기</a></div><div class="source-status" hidden><b></b><span>1건</span><button class="btn" id="peopleRetry">다시 조회</button></div><div class="toolbar payroll-toolbar"><button type="button" class="btn" id="payrollMonthPrev">◀ 이전 달</button><label>급여월<input class="field" type="month" id="peopleMonth" value="2026-11"></label><button type="button" class="btn" id="payrollMonthNext">다음 달 ▶</button><label>직원 검색<select class="field" id="peopleSearch"><option value="">전체 직원</option></select></label><label>지점<select class="field" id="payrollBranch"><option value="">전체 지점</option><option value="지점 미등록" >지점 미등록</option></select></label></div><section class="section" id="payrollSummary" aria-label="2026-11 급여 합계"><div class="metrics"><article class="metric "><small>총지급 합계</small><strong>1,000원</strong><span>2026-11 · 1건</span></article><article class="metric "><small>공제 합계</small><strong>0원</strong><span>항목별 공제 반영</span></article><article class="metric "><small>실수령 합계</small><strong>900원</strong><span>총지급 − 공제 − 보류 · 차액 미처리 0건</span></article><article class="metric "><small>지급 대기 금액</small><strong>0원</strong><span>확정 0건 · 아직 지급 완료 전</span></article><article class="metric warn"><small>확정 대기</small><strong>1건</strong><span>확정 0건 · 계약 미연결 1건</span></article><article class="metric "><small>신고 미처리</small><strong>0건</strong><span>신고 미처리 명세 없음</span></article><article class="metric "><small>보류 금액</small><strong>0원</strong><span>0건 · 누적 보류 잔액 0원(0명) · 지급 예정, 공제 아님</span></article></div></section><section class="section"><div class="section-head"><h2>직원별 급여</h2></div><nav class="work-tabs payroll-tabs" id="payrollTabs" aria-label="급여 상태"><button type="button" class="work-tab " data-payroll-tab="none" aria-pressed="false">명세 없음 0</button><button type="button" class="work-tab " data-payroll-tab="draft" aria-pressed="false">초안 1</button><button type="button" class="work-tab " data-payroll-tab="confirmed" aria-pressed="false">확정 0</button><button type="button" class="work-tab " data-payroll-tab="paid" aria-pressed="false">지급 완료 0</button><button type="button" class="work-tab active" data-payroll-tab="all" aria-pressed="true">전체 1</button></nav><div class="table-wrap payroll-list"><table><thead><tr><th>직원</th><th class="c-branch">지점</th><th class="c-work num">근무시간</th><th class="c-gross num">총지급</th><th class="c-net num">실수령</th><th class="center">상태</th><th class="center">다음 할 일</th></tr></thead><tbody><tr data-status="draft" data-row-person="record:a1"><td class="c-name"><button type="button" class="btn" data-person="record:a1">홍길동</button></td><td class="c-branch">지점 미등록</td><td class="c-work num">-</td><td class="c-gross num">1,000원</td><td class="c-net num">900원</td><td class="c-state center"><span class="badge warn" data-status-badge="draft">확정 전</span> <small class="badge warn" data-flag="no-contract">계약 미연결</small> <small data-link="unmatched">직원 미연결</small></td><td class="c-act center"><button type="button" class="btn primary" data-person="record:a1" data-action="confirm">검토·확정</button></td></tr></tbody></table></div><p><button type="button" class="btn" id="payrollNewStatement">새 급여명세 직접 작성</button></p></section><section class="section" id="payrollEditor"></section>'
+PAYROLL_BASELINE_HTML = (
+    '<div class="hero">'
+    '<div><h1>급여</h1><p>월별 지급·공제·명세를 확인합니다.</p></div><a class="btn" style="display:flex;min-height:44px;align-items:center" href="/static/apps/obys/clock.html">출퇴근 하기</a></div>'
+    '<div class="source-status" hidden><b></b><span>1건</span>'
+    '<button class="btn" id="peopleRetry">다시 조회</button></div>'
+    '<div class="toolbar payroll-toolbar">'
+    '<button type="button" class="btn" id="payrollMonthPrev">◀ 이전 달</button>'
+    '<label>급여월<input class="field" type="month" id="peopleMonth" value="2026-11"></label>'
+    '<button type="button" class="btn" id="payrollMonthNext">다음 달 ▶</button>'
+    '<label>직원 검색<select class="field" id="peopleSearch"><option value="">전체 직원</option></select></label>'
+    '<label>지점<select class="field" id="payrollBranch"><option value="">전체 지점</option><option value="지점 미등록" >지점 미등록</option></select></label></div>'
+    '<section class="section" id="payrollSummary" aria-label="2026-11 급여 합계">'
+    '<div class="metrics">'
+    '<article class="metric "><small>인원</small><strong>1명</strong><span>초안 1 · 확정 0 · 지급 0</span></article>'
+    '<article class="metric "><small>총지급 합계</small><strong>1,000원</strong><span>2026-11 · 1건</span></article>'
+    '<article class="metric warn"><small>공제 합계</small><strong>-</strong><span>공제 정보 없음 1건</span></article>'
+    '<article class="metric "><small>실수령 합계</small><strong>900원</strong><span>총지급 − 공제 − 보류 · 차액 미처리 0건</span></article>'
+    '<article class="metric "><small>지급 대기 금액</small><strong>0원</strong><span>확정 0건 · 아직 지급 완료 전</span></article>'
+    '<article class="metric warn"><small>확정 대기</small><strong>1건</strong><span>확정 0건 · 계약 미연결 1건</span></article>'
+    '<article class="metric "><small>신고 미처리</small><strong>0건</strong><span>신고 미처리 명세 없음</span></article>'
+    '<article class="metric "><small>보류 금액</small><strong>0원</strong><span>0건 · 누적 보류 잔액 0원(0명) · 지급 예정, 공제 아님</span></article></div></section>'
+    '<div class="payroll-bank-info"><span>은행 수집 최종 성공 · 기록 없음</span>'
+    '<button class="btn" type="button" id="payrollBankRefresh">다시 조회</button></div>'
+    '<div class="payroll-workspace">\n          '
+    '<div class="payroll-list-pane">'
+    '<section class="section">'
+    '<div class="section-head"><h2>직원별 급여</h2></div>'
+    '<div class="toolbar">'
+    '<button type="button" class="btn" id="payrollBulkTransfer">대량이체 파일</button><span class="payroll-bulk-mobile">'
+    '<label class="payroll-bulk-check"><input type="checkbox" data-payroll-bulk-all disabled>확정 건 전체 선택</label></span>'
+    '<button type="button" class="btn primary" data-payroll-bulk-pay disabled>선택 지급완료 처리 (0건 · 실수령 합계 0원)</button></div>'
+    '<div role="status" data-payroll-bulk-result></div>'
+    '<nav class="work-tabs payroll-tabs" id="payrollTabs" aria-label="급여 상태">'
+    '<button type="button" class="work-tab " data-payroll-tab="none" aria-pressed="false">명세 없음 0</button>'
+    '<button type="button" class="work-tab " data-payroll-tab="draft" aria-pressed="false">초안 1</button>'
+    '<button type="button" class="work-tab " data-payroll-tab="confirmed" aria-pressed="false">확정 0</button>'
+    '<button type="button" class="work-tab " data-payroll-tab="paid" aria-pressed="false">지급 완료 0</button>'
+    '<button type="button" class="work-tab active" data-payroll-tab="all" aria-pressed="true">전체 1</button></nav>'
+    '<div class="table-wrap payroll-list"><table>'
+    '<thead>'
+    '<tr>'
+    '<th scope="col">'
+    '<label class="payroll-bulk-check"><input type="checkbox" data-payroll-bulk-all disabled>확정 건 전체 선택</label></th>'
+    '<th>직원</th>'
+    '<th class="c-branch">지점</th>'
+    '<th class="c-work num">근무시간</th>'
+    '<th class="c-base num">기본급</th>'
+    '<th class="c-allowance num">수당</th>'
+    '<th class="c-gross num">총지급</th>'
+    '<th class="c-deduction num">공제</th>'
+    '<th class="c-net num">실수령</th>'
+    '<th class="center">상태</th>'
+    '<th class="center">다음 할 일</th></tr></thead>'
+    '<tbody>'
+    '<tr data-status="draft" data-row-person="record:a1">'
+    '<td class="c-bulk center"></td>'
+    '<td class="c-name">'
+    '<button type="button" class="btn" data-person="record:a1">홍길동</button></td>'
+    '<td class="c-branch">지점 미등록</td>'
+    '<td class="c-work num">-</td>'
+    '<td class="c-base num" data-pay-label="기본급 ">-</td>'
+    '<td class="c-allowance num" data-pay-label="수당 ">-</td>'
+    '<td class="c-gross num">1,000원</td>'
+    '<td class="c-deduction num">-</td>'
+    '<td class="c-net num">900원</td>'
+    '<td class="c-state center"><span class="badge warn" data-status-badge="draft">확정 전</span> <small class="badge warn" data-flag="no-contract">계약 미연결</small> <small data-link="unmatched">직원 미연결</small></td>'
+    '<td class="c-act center">'
+    '<button type="button" class="btn" style="min-height:44px" data-person="record:a1" data-action="calendar">근태</button>'
+    '<button type="button" class="btn primary" style="min-height:44px" data-person="record:a1" data-action="confirm">확정</button></td></tr></tbody></table></div><p>'
+    '<button type="button" class="btn" id="payrollNewStatement">새 급여명세 직접 작성</button></p></section></div>\n          '
+    '<aside id="payrollDetail" class="payroll-detail" aria-label="직원별 급여 상세">\n            <p class="empty">직원을 선택하면 명세와 근태를 볼 수 있습니다.</p>\n          </aside></div>'
+)

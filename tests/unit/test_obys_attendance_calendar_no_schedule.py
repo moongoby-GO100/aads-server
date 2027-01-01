@@ -11,16 +11,13 @@ import subprocess
 import pytest
 
 ADMIN = pathlib.Path(__file__).resolve().parents[2] / "app/static/apps/obys/admin.html"
-START = '${esc(schedule?.judgment?.status||'
-END = ':"일정없음"))}'
 
 
-def _cell_expression() -> str:
+def _calendar_code() -> str:
     html = ADMIN.read_text(encoding="utf-8")
-    calendar = html.index('class="btn calendar-day-open"')
-    start = html.index(START, calendar)
-    end = html.index(END, start) + len(END)
-    return html[start + 2:end - 1]  # ${ ... } 안쪽
+    records = html.index("const workDayV41=")
+    days = html.index("const calendarDays=Array.from(")
+    return html[records:html.index("const inMonth=", records)] + html[days:html.index("body=personSelect+", days)]
 
 
 def _render(record, schedule=None) -> str:
@@ -29,14 +26,19 @@ def _render(record, schedule=None) -> str:
     script = (
         "const esc=v=>String(v);const raw=row=>row.__live?.raw||{};"
         "const attendanceTimeV41=v=>String(v||'').slice(0,5);"
-        f"const r={json.dumps(record)};const schedule={json.dumps(schedule)};"
-        f"process.stdout.write(String({_cell_expression()}));"
+        "const month='2026-11',first=new Date(month+'-01T12:00:00Z'),count=30,selected='staff';"
+        "const todayKst='2026-12-01',displayDateV41=d=>d,absenceBtnV41=()=>'';"
+        f"const personalAll={json.dumps([record] if record else [])},personal=personalAll;"
+        f"const schedule={json.dumps(schedule)};"
+        "const scheduleRows=schedule?[{...schedule,employee_key:selected,work_date:month+'-01'}]:[];"
+        + _calendar_code()
+        + r'process.stdout.write(calendarDays.match(/data-day="2026-11-01"[^>]*>.*?<br>([^<]+)<\/button>/)[1]);'
     )
     return subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True, timeout=20).stdout
 
 
 def _rec(status="approved", judgment="일정없음", memo=None):
-    return {"__live": {"raw": {"start_at": "10:00:00", "end_at": "22:00:00", "status": status,
+    return {"__live": {"raw": {"work_date": "2026-11-01", "start_at": "10:00:00", "end_at": "22:00:00", "status": status,
                                 "memo": memo, "judgment": {"status": judgment}}}}
 
 

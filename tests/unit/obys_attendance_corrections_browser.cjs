@@ -98,7 +98,8 @@ fs.mkdirSync(evidence,{recursive:true});
  // Source wiring is checked in addition to executing the actual renderer/handlers above.
  const clock=fs.readFileSync(path.join(root,'app/static/apps/obys/clock.html'),'utf8');
  const admin=fs.readFileSync(path.join(root,'app/static/apps/obys/admin.html'),'utf8');
- for(const source of [clock,admin]) {assert.match(source,/attendance-corrections.js/);assert.match(source,source===admin?/ObysAttendanceMonthClose.mount/:/ObysAttendanceCorrections.mount/);}
+ assert.match(clock,/clock-records\.js/);assert.match(clock,/ObysClockRecords\.mount/);
+ assert.match(admin,/attendance-corrections\.js/);assert.match(admin,/ObysAttendanceMonthClose\.mount/);
  console.log(JSON.stringify({result:'PASS',checks,fixture:true,widths:[1920,390],evidence}));
  }finally {await browser.close();}
 })().catch(error=>{console.error(error);process.exitCode=1});

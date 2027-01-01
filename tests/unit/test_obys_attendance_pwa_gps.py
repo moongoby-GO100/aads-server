@@ -63,6 +63,8 @@ def _columns(sql: str) -> list[str]:
 class FakeDB:
     def __init__(self):
         self.rows: dict[str, dict] = {}
+        self.shifts: list[dict] = []
+        self.corrections: list[dict] = []
         self.branches: dict[str, dict] = {}
         self.audit: list[dict] = []
         self.locks: list[str] = []
@@ -111,14 +113,37 @@ class FakeConnection:
             return []
         if "FROM yeoljeong_branches" in sql:
             return self._branches(args[0])
+        if "FROM yeoljeong_work_schedules" in sql:
+            business_id, email, days, today = args
+            assert "lower(employee_email)=$2" in sql and "deleted_at IS NULL" in sql
+            shifts = sorted((s for s in self.db.shifts if s["business_id"] == business_id
+                             and s["employee_email"].lower() == email and not s.get("deleted_at")),
+                            key=lambda s: s["work_date"])
+            future = next((s for s in shifts if today and s["work_date"] > today and s["kind"] == "work"), None)
+            fields = ("kind", "work_date", "start_time", "end_time", "break_minutes", "branch")
+            return [{key: s[key] for key in fields} for s in shifts if s["work_date"] in days or s is future]
+        if "FROM obys_attendance_corrections" in sql:
+            business_id, email, tenant, ids = args
+            assert "lower(employee_email)=$2" in sql and "status='pending'" in sql and "tenant_id=$3" in sql
+            return [{"record_id": c["record_id"]} for c in self.db.corrections
+                    if c["business_id"] == business_id and c["employee_email"].lower() == email
+                    and c["tenant_id"] == str(tenant) and c["status"] == "pending" and c["record_id"] in ids]
         assert "FROM yeoljeong_attendance_records" in sql
         cols = _columns(sql)
         rows = [r for r in self.db.rows.values() if r["business_id"] == args[0] and r["deleted_at"] is None]
-        if "employee_email=$2" in sql:
+        if "lower(employee_email)=$2" in sql:
+            rows = [r for r in rows if r["employee_email"].lower() == args[1]]
+        elif "employee_email=$2" in sql:
             rows = [r for r in rows if r["employee_email"] == args[1]]
+        if "work_date=$3 OR" in sql:
+            rows = [r for r in rows if r["work_date"] == args[2]
+                    or (r["check_in_at"] is not None and r["check_out_at"] is None)]
         if "source='pwa'" in sql:
             rows = [r for r in rows if r["source"] == "pwa"]
-        return [{c: r.get(c) for c in cols} for r in sorted(rows, key=lambda r: r["work_date"], reverse=True)]
+        rows.sort(key=lambda r: (r["work_date"], r["start_at"]), reverse=True)
+        if "LIMIT 31" in sql:
+            rows = rows[:31]
+        return [{c: r.get(c) for c in cols} for r in rows]
 
     async def fetchval(self, sql, business_id, email, *dates):
         if "FROM obys_attendance_month_closes" in sql:
@@ -140,6 +165,8 @@ class FakeConnection:
     async def fetchrow(self, sql, *args):
         db = self.db
         head = sql.lstrip()
+        if sql == api.ABSENCE_EMPLOYEE_ROSTER_SQL:
+            return None
         if "FROM yeoljeong_audit_logs" in sql:
             business_id, actor, actions = args
             hits = [a for a in db.audit if a["business_id"] == business_id and a["actor"] == actor
@@ -595,6 +622,32 @@ def _app_shell(sw: str) -> list[str]:
     return re.findall(r'"([^"]+)"', block)
 
 
+def _assert_no_background_sync(source: str):
+    forbidden = re.search(
+        r"""\baddEventListener\s*\(\s*['"`](?:sync|periodicsync)['"`]"""
+        r"|\bon(?:periodic)?sync\b|\b(?:Periodic)?SyncManager\b|\bperiodicSync\b"
+        r"""|\bregistration\s*(?:\??\.\s*sync\b|\[\s*['"`]sync['"`]\s*\])""",
+        source, re.IGNORECASE,
+    )
+    assert forbidden is None, forbidden.group(0)
+
+
+def test_background_sync_guard_distinguishes_async_callbacks():
+    _assert_no_background_sync('self.addEventListener("push", async event => await notify(event));')
+    for source in (
+        'self.addEventListener("sync", flush)',
+        "self.addEventListener( 'periodicsync', flush)",
+        "self.onsync = flush",
+        "self.onperiodicsync = flush",
+        "new SyncManager()",
+        "self.registration.sync.register('clock')",
+        "registration['sync'].register('clock')",
+        "registration.periodicSync.register('clock')",
+    ):
+        with pytest.raises(AssertionError):
+            _assert_no_background_sync(source)
+
+
 def test_service_worker_caches_only_app_shell():
     sw = (OBYS / "sw.js").read_text(encoding="utf-8")
     shell = _app_shell(sw)
@@ -606,8 +659,9 @@ def test_service_worker_caches_only_app_shell():
     fetch_handler = sw[sw.index('addEventListener("fetch"'):]
     assert fetch_handler.index("if (!APP_SHELL_PATHS.has(url.pathname)) return;") < fetch_handler.index("respondWith")
     assert 'request.method !== "GET"' in fetch_handler
-    for forbidden in ("Authorization", "localStorage", "aads_token", "/api/v1", "indexedDB", "sync"):
+    for forbidden in ("Authorization", "localStorage", "aads_token", "/api/v1", "indexedDB"):
         assert forbidden not in sw.replace("// API·근태·기타 화면은 캐시하지 않는다", ""), forbidden
+    _assert_no_background_sync(sw)
     assert re.search(r'const CACHE_VERSION = "obys-clock-shell-\d{8}-r\d+";', sw)
 
 
@@ -624,7 +678,9 @@ def test_clock_screen_reads_location_once_and_never_queues_offline():
     assert "attendance/${action}" in html  # check-in / check-out
     assert "attendance/consent" in html
     # 오프라인이면 기록하지 않고 재시도 안내만 한다.
-    assert "지금 기록할 수 없음" in html and "오프라인 기록은 저장하지 않습니다" in html
+    assert "인터넷 연결이 끊겨 기록하지 못했어요" in html and "다시 시도" in html
+    assert "if (!navigator.onLine) throw" in html
+    assert "다시 시도하면 기록만 조회해요" in html
     # 직원 화면에 관리자 설정(지점 좌표·반경 저장)이 없다.
     assert "/geofence" not in html and "attendance/locations" not in html
 

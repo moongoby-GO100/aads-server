@@ -183,12 +183,16 @@ def checkin_api(geofence_api):
     from datetime import datetime, time
     from zoneinfo import ZoneInfo
 
+    from app.api import obys_workspaces as api
+
     _, db, consent, scope = geofence_api
     branches = db.fetch.return_value
     history = []
 
     async def fetch(sql, *args):
-        return branches if sql == "branch-read" else history
+        if sql == "branch-read":
+            return branches
+        return history if "FROM yeoljeong_attendance_records" in sql else []
 
     @asynccontextmanager
     async def transaction():
@@ -206,6 +210,8 @@ def checkin_api(geofence_api):
         _clock_now=lambda: datetime(2026, 11, 30, 9, tzinfo=ZoneInfo("Asia/Seoul")), time=time,
         run_in_threadpool=AsyncMock(return_value=True), finance_svc=SimpleNamespace(attendance_employee_allowed=None),
         _clock_lock=AsyncMock(), _clock_judge=AsyncMock(return_value=(branches[0], "consented", verdict)),
+        _clock_context=api._clock_context, _clock_pending_past=api._clock_pending_past,
+        clock_missed_checkout=api.clock_missed_checkout,
         assert_month_open=AsyncMock(),
         _attendance_audit=AsyncMock(), ATTENDANCE_CLOCK_COLUMNS="test-columns",
         _clock_response=lambda business, row, verdict: {"record": row},
@@ -261,13 +267,15 @@ def test_auto_server_rejects_withdrawn_consent(checkin_api):
     db.fetchrow.assert_not_awaited()
 
 
-@pytest.mark.parametrize("record", [
-    {"work_date": "2026-11-30", "check_in_at": "today", "check_out_at": "done"},
-    {"work_date": "2026-11-29", "check_in_at": "yesterday", "check_out_at": None},
-])
-def test_auto_server_rejects_completed_today_or_existing_open(checkin_api, record):
-    client, db, _, _, history = checkin_api
-    history.append(record)
+@pytest.mark.parametrize("hours_ago,closed", [(2, True), (10, False)])
+def test_auto_server_rejects_completed_today_or_existing_open(checkin_api, hours_ago, closed):
+    from datetime import timedelta
+
+    client, db, _, scope, history = checkin_api
+    now = scope["_clock_now"]()
+    check_in = now - timedelta(hours=hours_ago)
+    history.append({"id": "existing", "source": "pwa", "work_date": check_in.date(),
+                    "check_in_at": check_in, "check_out_at": now if closed else None})
     assert client.post("/biz/attendance/check-in", json=_auto_body()).status_code == 409
     db.fetchrow.assert_not_awaited()
 
@@ -340,11 +348,11 @@ def test_clock_auto_result_restores_buttons_and_withdrawal_disables_setting(auto
 const fs=require('fs'),vm=require('vm'),assert=require('assert');
 const elements=new Map(),calls=[];
 function el(id){ if(!elements.has(id)) elements.set(id,{id,hidden:true,disabled:false,value:'',
-  textContent:'',innerHTML:'',classList:{toggle(){}},addEventListener(n,f){this[n]=f;},
+  textContent:'',innerHTML:'',style:{setProperty(){}},classList:{toggle(){}},addEventListener(n,f){this[n]=f;},
   remove(){elements.delete(id);},after(){},setAttribute(){},appendChild(){},prepend(node){elements.set(node.id,node);}});
   return elements.get(id); }
 const document={cookie:'',getElementById:el,body:el('body'),querySelector:()=>el('main'),
-  createTextNode:text=>({textContent:text}),createElement:()=>({style:{},setAttribute(){},appendChild(){},
+  createTextNode:text=>({textContent:text}),createElement:()=>({style:{},setAttribute(){},appendChild(){},querySelector:()=>({}),
     remove(){elements.delete(this.id);}})};
 const data=new Map([['aads_token','token'],['obys_auto_checkin:biz','1']]);
 const autoFails=process.argv[3]==='1';
@@ -360,25 +368,26 @@ const fetch=async(path,opts)=>{calls.push(path);let out;
     if(autoFails)return {ok:false,status:500,json:async()=>({detail:'서버 오류'})};
     opened=true;out={business:{id:'biz'},record};
   }
-  else if(path.endsWith('/consent')){agreed=JSON.parse(opts.body).agree;out={};}
+  else if(path.endsWith('/consent')){agreed=JSON.parse(opts.body).agree;out={consent:{agreed}};}
   else throw Error(path);
   return {ok:true,status:200,json:async()=>out};
 };
 const navigator={onLine:true,userAgent:'test',permissions:{query:async()=>({state:'granted'})},
   geolocation:{getCurrentPosition(ok){positions++;ok({coords:{latitude:37,longitude:127,accuracy:10}});}}};
 const window={document,localStorage:storage,navigator,location:{},addEventListener(){},
-  ObysAttendanceCorrections:{mount(){}}};
+  scrollTo(){}};
 const context={window,document,navigator,localStorage:storage,fetch,Date,Promise,Error,console,
   AbortController,encodeURIComponent,decodeURIComponent,setTimeout,clearTimeout,
   setInterval:()=>1,clearInterval(){},matchMedia:()=>({matches:true}),confirm:()=>true};
 vm.createContext(context);
 vm.runInContext(fs.readFileSync(process.argv[1],'utf8'),context);
+vm.runInContext(fs.readFileSync(require('path').join(require('path').dirname(process.argv[1]),'clock-records.js'),'utf8'),context);
 const html=fs.readFileSync(process.argv[2],'utf8');
 vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1],context);
 (async()=>{
   for(let i=0;i<30;i++)await new Promise(r=>setImmediate(r));
   assert.equal(positions,1);assert.equal(calls.filter(p=>p.endsWith('/check-in')).length,1);
-  assert.equal(el('clockBtn').textContent,autoFails?'출근':'퇴근');
+  assert.equal(el('clockBtn').textContent,autoFails?'출근하기':'퇴근하기');
   assert.equal(el('clockBtn').disabled,false);assert.equal(el('manualClockBtn').disabled,false);
   assert(elements.has(autoFails?'autoCheckinError':'autoCheckinResult'));
   await el('refreshBtn').click();assert.equal(positions,1);

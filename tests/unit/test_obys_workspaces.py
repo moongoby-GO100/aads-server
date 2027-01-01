@@ -381,7 +381,11 @@ def test_v41_employees_page_invites_and_reviews_join_requests():
     # 로그인하면 V4.1 로 넘어가므로 직원 초대·가입 승인이 V4.1 직원 현황에 있어야 한다 (2026-10-01).
     v41 = Path("app/static/apps/obys/admin.html").read_text(encoding="utf-8")
 
-    assert 'if(state.route==="employees")renderEmployeeOnboardingV41();' in v41
+    render = v41.split("function renderPageV41(){", 1)[1].split("\n    }", 1)[0]
+    assert 'if(state.route==="employees"){renderEmployeeOnboardingV41();' in render
+    onboarding = v41.split("function renderEmployeeOnboardingV41(){", 1)[1].split("function loadPwResetRequestsV41", 1)[0]
+    assert "createInviteV41(event.target)" in onboarding
+    assert "loadInviteTargetsV41()" in onboarding and "loadJoinRequestsV41()" in onboarding
     assert 'financeApiV41("/employees/invites",{method:"POST"' in v41
     assert 'financeApiV41("/employees/join-requests")' in v41
     assert "/employees/join-requests/${encodeURIComponent(requestId)}`,{method:\"PATCH\"" in v41

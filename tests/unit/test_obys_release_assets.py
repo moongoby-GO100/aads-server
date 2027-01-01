@@ -111,12 +111,16 @@ def test_the_real_shell_has_module_refs_and_a_stampable_service_worker(tmp_path)
     for name in ("index.html", "signup.html", "clock.html", "sw.js"):
         (d / name).write_bytes((ROOT / "app/static/apps/obys" / name).read_bytes())
     report = tool.stamp_tree(d, SHA)
-    # 13 = 기존 10 + 직원 포털(employee-portal.css·employee-portal.js, ACCT-OBYS-EMPLOYEE-PORTAL-MOCKUP-V1)
-    #      + 계약서 도장(company-seal.js, ACCT-OBYS-CONTRACT-COMPANY-SEAL-DESIGN-20261015)
-    assert report["sw"] == 1 and report["html"]["index.html"] == 13
+    clock = (d / "clock.html").read_text(encoding="utf-8")
+    for module in ("clock-records", "attendance-auto-checkin", "app-install-ping", "obys-notify"):
+        assert f'modules/{module}.js?v={SHA}"' in clock
+    refs = ("store-assistant-v2.css", "ledger-details.css", "clobe-collection.css", "data-overview.css",
+            "employee-portal.css", "app-config.js", "company-seal.js", "contract-core.js",
+            "attendance-corrections.js", "employee-portal.js", "app-install-ping.js", "ledger-details.js",
+            "clobe-collection.js", "data-overview.js", "account-recovery.js", "store-assistant-v2.js")
+    assert report["sw"] == 1 and report["html"]["index.html"] == len(refs)
     text = (d / "index.html").read_text(encoding="utf-8")
-    for ref in ("app-config.js", "store-assistant-v2.js", "store-assistant-v2.css", "account-recovery.js",
-                "employee-portal.js", "employee-portal.css", "company-seal.js"):
+    for ref in refs:
         assert f"/static/apps/obys/modules/{ref}?v={SHA}" in text
 
 

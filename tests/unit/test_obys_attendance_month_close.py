@@ -232,6 +232,7 @@ async def test_closed_month_writes_rejected(db, monkeypatch, operation):
     original_fetchrow = db.fetchrow
     async def fetchrow(sql, *args):
         if sql.startswith(('SELECT employee_email,work_date FROM yeoljeong_attendance_records',
+                           'SELECT employee_email,work_date,check_in_at,check_out_at FROM yeoljeong_attendance_records',
                            'SELECT employee_email,work_date FROM yeoljeong_work_schedules')):
             return {'employee_email': 'me@x.test', 'work_date': date(2025, 1, 5)}
         return await original_fetchrow(sql, *args)

@@ -134,11 +134,13 @@ class Connection:
 
 @pytest.mark.asyncio
 async def test_preview_response_is_backward_compatible_and_adds_form_keys(monkeypatch):
-    monkeypatch.setattr(api, "_require_attendance_admin", lambda u: None)
+    tenant = "d1695f15-6b68-4929-bc8d-646827363ff9"
+    owner = {"tenant_id": tenant, "current_membership": {"tenant_id": tenant, "status": "active", "role": "owner"}}
     monkeypatch.setattr(api, "_schedule_business", AsyncMock())
-    monkeypatch.setattr(api.upload_svc, "_tenant", lambda u: "tenant-a")
     monkeypatch.setattr(api.upload_svc, "_connect", AsyncMock(return_value=Connection(REAL["김민우"])))
-    result = await api._contract_schedules("biz-a", api.ContractSchedulesIn(date_from="2026-11-01", date_to="2026-11-30"), {})
+    monkeypatch.setattr(api.finance_svc, "_db_url", lambda: "")
+    monkeypatch.setattr(api.finance_svc, "_read_file_rows", lambda name: [])
+    result = await api._contract_schedules("biz-a", api.ContractSchedulesIn(date_from="2026-11-01", date_to="2026-11-30"), owner)
     employee = result["employees"][0]
     for key in ("employee_email", "employee_name", "contract_type", "pattern", "basis", "created", "updated",
                 "skipped", "unparseable", "schedules", "reason"):
@@ -231,7 +233,8 @@ def _functions():
 
     start = html.index("    function contractSuggestV41(")
     end = html.index("    function openRosterEditorV41(")
-    return "\n".join([one("function escapeHtml("), one("function peopleMonthBoundsV41("), html[start:end]])
+    return "\n".join([one("function escapeHtml("), one("function activeMonthV41("),
+                      one("function peopleMonthBoundsV41("), html[start:end]])
 
 
 def _run(tmp_path, body, employees=None):

@@ -88,7 +88,14 @@ def test_click_saves_business_id_with_clock_key():
 
 
 def test_module_cache_version_bumped():
-    assert "/static/apps/obys/modules/employee-app.js?v=20261130-r1" in HTML
+    parser = _Elements()
+    parser.feed(HTML)
+    scripts = [attrs["src"] for tag, attrs, _ in parser.found
+               if tag == "script" and attrs.get("src", "").split("?")[0] == "/static/apps/obys/modules/employee-app.js"]
+    assert len(scripts) == 1
+    version = re.fullmatch(r"/static/apps/obys/modules/employee-app\.js\?v=([0-9]{8})-r([0-9]+)", scripts[0])
+    assert version, scripts[0]
+    assert tuple(map(int, version.groups())) >= (20261130, 1)
 
 
 NODE_SCRIPT = r"""

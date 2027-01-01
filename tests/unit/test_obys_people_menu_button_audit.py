@@ -79,7 +79,10 @@ async function fetch() { calls++; await new Promise(r => setTimeout(r, 15)); if 
 def test_session_expiry_and_form_failure_restore_controls():
     assert 'if (response.status === 401 && hasServerAuth()) handleExpiredServerSession();' in HTML
     clock = (ROOT / 'app/static/apps/obys/clock.html').read_text()
-    assert 'window.location.replace("/static/apps/obys/index.html#login")' in clock
+    expired = clock.split("if (response.status === 401 && business === state.businessId) {", 1)[1].split("if (!response.ok)", 1)[0]
+    redirect = expired.index('window.location.replace(loginUrl())')
+    assert expired.index("localStorage.removeItem(key)") < redirect
+    assert expired.index("Max-Age=0") < redirect < expired.index("status: 401")
     for marker in ('els.contractForm.addEventListener("submit", event => {', 'els.payrollForm?.addEventListener("submit", event => {'):
         handler = HTML.split(marker)[1].split('\n      });\n')[0]
         assert 'withPeopleForm(event.currentTarget, async () => {' in handler
@@ -206,9 +209,11 @@ form.wage.value='';applyRegularSalaryPreset(true);assert.equal(form.wage.value,'
 @NEEDS_NODE
 def test_v41_people_filters_and_server_payroll_amounts(tmp_path):
     admin = (ROOT / 'app/static/apps/obys/admin.html').read_text()
-    names = ['payrollMoneyV41', 'payrollDisplayV41', 'attendanceMetricsV41', 'filteredRows']
+    names = ['payrollMoneyV41', 'payrollPayloadV41', 'payrollDashV41', 'attendanceMetricsV41',
+             'employmentMatchV41', 'filteredRows']
     functions = '\n'.join(next(line.strip() for line in reversed(admin.splitlines())
                               if line.strip().startswith(f'function {name}(')) for name in names)
+    functions += '\n' + admin[admin.index('function payrollPayBreakdownV41('):admin.index('function attendanceStatusV41(')]
     script = tmp_path / 'people-v41.cjs'
     script.write_text('''const assert=require('node:assert/strict');
 const state={route:'payroll',peopleMonth:'2026-10',payrollMonth:'2026-10',peopleEmployee:'직원 가',peopleBranch:'매장 가',selected:{},status:'전체 상태',search:''};

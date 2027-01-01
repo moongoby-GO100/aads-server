@@ -82,23 +82,27 @@ def test_detail_tab_select_switches_calendar_rows(tmp_path):
     _need_node()
     html = ADMIN.read_text()
     helpers = _lines(html, ("function escapeHtml(", "function metricHtml(", "function payrollMoneyV41(",
-        "function payrollDisplayV41(", "function attendanceStatusV41(", "function attendanceReviewV41(",
+        "function attendanceStatusV41(", "function attendanceReviewV41(",
         "function attendanceMinutesV41(", "function displayDateV41(", "function attendanceTimeV41(", "function attendanceDisplayV41(", "function liveRow(",
         "function filteredRows(c)", "function peopleWorkLinksV41(", "function peopleMonthBoundsV41(",
-        "function scheduleMonthRangeV41(", "function scheduleCountV41(", "function workSchedulePanelV41(", "function employmentMatchV41(", "function captureScheduleDraftV41(", "function restoreScheduleDraftV41("))
+        "function activeMonthV41(", "function scheduleMonthRangeV41(", "function scheduleCountV41(", "function workSchedulePanelV41(", "function employmentMatchV41(", "function captureScheduleDraftV41(", "function restoreScheduleDraftV41("))
+    payroll = html[html.index("function payrollPayBreakdownV41("):html.index("function attendanceStatusV41(")]
     renderer = "function renderPeopleV41(c){" + html.split("function renderPeopleV41(c){", 1)[1].split("function renderPageV41(){", 1)[0]
     body = r'''const assert=require('node:assert/strict');
 const state={route:'attendance',peopleMonth:'2026-10',readRole:'owner',status:'전체 상태',selected:{},search:'',businessId:'b1',peopleTab:'detail'};
 const configs={payroll:{title:'급여',columns:['직원','총지급액','공제','실수령','상태']},attendance:{title:'근태',columns:['직원','일자','지점','근무시간','상태']}};
 const handlers={};const elements={};
 const workspaceApi=async()=>({});
-const window={ObysAttendanceCorrections:{mount(host,options){assert.equal(options.manager,true);assert.equal(options.businessId,'b1')}}};
+const window={ObysAttendanceMonthClose:{mount(host,options){
+ assert.equal(host,page);assert.equal(options.role,'owner');assert.equal(options.businessId,'b1');
+ assert.equal(options.month,'2026-10');assert.equal(options.current(),true);
+}}};
 const document={createElement:()=>({}),getElementById:id=>elements[id]||(elements[id]={dataset:{},addEventListener:(t,f)=>{handlers[id+':'+t]=f}})};
 function bindWorkSchedulesV41(){};function bindManualEmployeePickerV41(){};
 const page={innerHTML:'',append(){},insertAdjacentHTML(){},querySelectorAll:()=>[]};
 let rerenders=0;const kstDateV41=()=>'2026-10-30';function renderPageV41(){rerenders++};function openDetailV41(){};function previewContractSchedulesV41(){};
 async function loadLiveRoute(){};
-''' + helpers + renderer + r'''
+''' + helpers + payroll + renderer + r'''
 const rec=(id,key,name,branch,d)=>liveRow({id,employee_key:key,raw:{id,employee_name:name,employee_email:'[MASKED]',work_date:d,start_at:'09:00:00',end_at:'18:00:00',status:'approved',branch},display:{직원:name,지점:branch,일자:d}},configs.attendance);
 configs.attendance.data=[rec('a1','KEY-A','김가','본점','2026-10-01'),rec('a2','KEY-A','김가','본점','2026-10-02'),rec('b1','KEY-B','이나','강남점','2026-10-05')];
 const sch=(key,name,email,d,extra={})=>({employee_key:key,employee_email:email,employee_name:name,branch:'강남점',work_date:d,kind:'work',start_time:'09:00:00',end_time:'18:00:00',break_minutes:60,judgment:{status:'정상'},...extra});
@@ -112,7 +116,7 @@ state.peopleTab='detail';renderPeopleV41(configs.attendance);
 let h=page.innerHTML;
 assert(h.includes('직원 선택'));assert(h.includes('id="peoplePersonSelect"'));
 for(const opt of ['김가 · 본점','이나 · 강남점','박다 · 강남점'])assert(h.includes(opt),opt);
-assert(h.includes('김가 · 2026-10 출근 달력'));assert(h.includes('data-person')===false||true);
+assert(h.includes('김가 · 2026-10 출근 달력'));assert(h.includes('<option value="KEY-A" selected>'));
 assert(typeof handlers['peoplePersonSelect:change']==='function');
 // 선택 변경 -> state 갱신 + 재렌더 호출 -> 달력이 선택 직원 행으로 전환
 handlers['peoplePersonSelect:change']({target:{value:'KEY-C'}});
@@ -156,7 +160,7 @@ assert.equal(scheduleCountV41('2026-10-31','2026-10-01',[0],1).cells,0);
 def test_month_mode_posts_single_bulk_payload_and_blocks_over_1000(tmp_path):
     _need_node()
     html = ADMIN.read_text()
-    helpers = _lines(html, ("function peopleMonthBoundsV41(", "function scheduleMonthRangeV41(",
+    helpers = _lines(html, ("function peopleMonthBoundsV41(", "function activeMonthV41(", "function scheduleMonthRangeV41(",
                             "function scheduleCountV41(", "function captureScheduleDraftV41(", "function restoreScheduleDraftV41(",
                             "function scheduleNavigateV41(", "function scheduleShiftV41(", "function bindWorkSchedulesV41("))
     body = r'''const assert=require('node:assert/strict');

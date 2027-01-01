@@ -19,7 +19,7 @@ const source = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 const scenario = process.argv[2], elements = new Map(), handlers = {}, calls = [];
 const el = id => {
   if (!elements.has(id)) elements.set(id, {hidden:true, disabled:false, value:'', textContent:'',
-    innerHTML:'', remove(){}, classList:{toggle(){}}, addEventListener(name, fn){this[name] = fn;}});
+    innerHTML:'', remove(){}, style:{setProperty(){}},setAttribute(){},replaceChildren(){}, classList:{toggle(){}}, addEventListener(name, fn){this[name] = fn;}});
   return elements.get(id);
 };
 const storage = new Map([['aads_token','fixture-token']]);
@@ -43,21 +43,22 @@ const fetch = async (path, options) => {
   await new Promise(resolve=>{releasePost=resolve});
   return response({record:{status:'pending'}});
 };
-const context = {console,Date,Promise,Error,encodeURIComponent,decodeURIComponent,AbortController,
+const context = {Option:class {},console,Date,Promise,Error,encodeURIComponent,decodeURIComponent,AbortController,
   setTimeout,clearTimeout,setInterval:()=>1,clearInterval(){},localStorage,fetch,
   document:{cookie:'',getElementById:el},matchMedia:()=>({matches:true}),confirm:()=>true,
   navigator:{onLine:true,userAgent:'fixture',geolocation:{getCurrentPosition(){geoReads++;throw Error('unexpected location request')}}},
-  window:{ObysAttendanceCorrections:{mount(){}},location:{replace(){}},addEventListener:(name,fn)=>{handlers[name]=fn}}};
+  window:{scrollTo(){},location:{replace(){}},addEventListener:(name,fn)=>{handlers[name]=fn}}};
+vm.runInNewContext(fs.readFileSync(require('path').join(require('path').dirname(process.argv[1]),'modules/clock-records.js'),'utf8'),context);
 vm.runInNewContext(source, context);
 const flush = async()=>{for(let i=0;i<12;i++)await new Promise(resolve=>setImmediate(resolve));};
 (async()=>{
   await flush();
   assert.equal(el('manualClockBtn').hidden,false);
-  assert.ok(html.includes('관리자 확인 후 확정'));
+  assert.ok(html.includes('사장님이 확인하면 확정돼요'));
   if(scenario==='stale_state'){
     holdState=true;
     el('refreshBtn').click();
-    el('businessSelect').change({target:{value:'b2'}});
+    el('businessSelect').change({target:{value:'b2',selectedOptions:[{textContent:'b2'}]}});
     await flush();
     assert.equal(pendingStates.length,2);
     pendingStates[1]();await flush();
@@ -79,7 +80,7 @@ const flush = async()=>{for(let i=0;i<12;i++)await new Promise(resolve=>setImmed
     assert.equal(body.location_consent,false);
     assert.equal('latitude' in body,false);
     assert.equal(geoReads,0);
-    assert.equal(el('clockBtn').textContent,'퇴근');
+    assert.equal(el('clockBtn').textContent,'퇴근하기');
     if(scenario==='lost_response'){
       assert.equal(el('errorView').hidden,false);
       await el('retryBtn').click();await flush();
