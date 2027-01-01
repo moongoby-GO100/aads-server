@@ -993,10 +993,24 @@ async def _phase3_alert_auto_acknowledge(conn):
                 logger.warning("db_pool_high_usage",
                                used=stats["used"], max=stats["max_size"],
                                pct=stats["usage_pct"])
-                await conn.execute("""
-                    INSERT INTO alert_history (server, category, message, severity)
-                    VALUES ('68', 'db_pool_high', $1, 'warning')
-                """, f"DB 커넥션 풀 사용률 {stats['usage_pct']}% ({stats['used']}/{stats['max_size']})")
+                message = f"DB 커넥션 풀 사용률 {stats['usage_pct']}% ({stats['used']}/{stats['max_size']})"
+                existing = await conn.fetchrow("""
+                    SELECT id FROM alert_history
+                    WHERE category = 'db_pool_high' AND acknowledged = false
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                """)
+                if existing:
+                    await conn.execute("""
+                        UPDATE alert_history
+                        SET message = $1
+                        WHERE id = $2 AND category = 'db_pool_high' AND acknowledged = false
+                    """, message, existing["id"])
+                else:
+                    await conn.execute("""
+                        INSERT INTO alert_history (server, category, message, severity, title)
+                        VALUES ('68', 'db_pool_high', $1, 'warning', $2)
+                    """, message, "DB 연결 풀 사용률 높음")
             elif stats.get("available") and stats["usage_pct"] < 70:
                 await conn.execute("""
                     UPDATE alert_history
@@ -1004,7 +1018,7 @@ async def _phase3_alert_auto_acknowledge(conn):
                     WHERE category = 'db_pool_high' AND acknowledged = false
                 """)
         except Exception as _pe:
-            logger.debug("pool_check_error", error=str(_pe))
+            logger.warning("pool_check_error", error_type=type(_pe).__name__)
 
     except Exception as e:
         logger.debug("alert_auto_ack_error", error=str(e))
