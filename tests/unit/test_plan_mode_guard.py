@@ -298,8 +298,9 @@ def test_guard_runs_first_in_execute():
 
     src = inspect.getsource(ToolExecutor.execute)
     guard_at = src.find("plan_mode_guard.check(")
-    for later in ("assert_no_untrusted_page_data", "_sideeffect_duplicate(", "_lt_check(", "_dir_check(",
-                  "resolve_bound_tenant_id("):
+    for later in ("assert_no_untrusted_page_data", "_sideeffect_duplicate(",
+                  "live_trading_guard.classify_execution_tier(", "live_trading_guard.check(",
+                  "_dir_check(", "resolve_bound_tenant_id("):
         at = src.find(later)
         assert at > 0, later
         assert 0 < guard_at < at, f"계획만 게이트가 {later} 보다 먼저 와야 한다"
