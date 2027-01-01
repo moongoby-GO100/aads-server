@@ -1,4 +1,5 @@
 """월 확정·해제, 쓰기 fence, 수정 반영 승인 회귀."""
+import asyncio
 import inspect
 import json
 from contextlib import asynccontextmanager
@@ -19,6 +20,7 @@ class DB:
         self.history = []
         self.pending = 0
         self.open = 0
+        self.open_rows = []
         self.payroll = []
         self.records = [{'id': 'r1', 'employee_email': 'me@x.test', 'work_date': date(2025, 1, 5), 'status': 'pending'}]
         self.queries = []
@@ -47,7 +49,7 @@ class DB:
     async def fetchrow(self, sql, *args):
         self.queries.append((sql, args))
         if 'AS unapproved_records' in sql:
-            return dict(records=len(self.records), open_records=self.open,
+            return dict(records=len(self.records), open_rows=self.open_rows or [{'check_in_at': '09:00'}] * self.open,
                         unapproved_records=sum(r['status'] not in ('approved', 'rejected')
                                                and r['employee_email'] not in args[3] for r in self.records))
         if 'FROM obys_attendance_month_closes' in sql:
@@ -214,6 +216,153 @@ def test_payroll_unconfirmed_blocks(monkeypatch):
         _draft()
     monkeypatch.setattr(finance, '_payroll_month_confirmed', lambda *args: True)
     assert _draft()['gross_pay'] == 10000
+
+
+@pytest.fixture
+def corrected_row():
+    from tests.unit.test_obys_payroll_draft_pending_requests import EMPLOYEE
+
+    row = {'id': 'r1', 'business_id': EMPLOYEE['business_id'], 'employee_email': EMPLOYEE['email'].lower(),
+           'work_date': '2026-11-05', 'start_at': '10:20:00', 'end_at': '16:00:00', 'break_minutes': 0,
+           'check_in_at': '2026-11-05T01:20:00+00:00', 'check_out_at': None, 'worked_minutes': 340,
+           'status': 'pending', 'updated_at': '2026-11-06T00:00:00+00:00'}
+    original = dict(row, end_at='10:20:00', worked_minutes=0, deleted_at=None,
+                    check_in_at='2026-11-05 10:20:00+09:00')
+    applied = {key: row[key] for key in ('work_date', 'start_at', 'end_at', 'break_minutes')}
+    row['checkout_evidence'] = {'kind': 'correction', 'status': 'approved', 'version': 2, 'decided_by': 'admin@x.test',
+                                'decided_at': row['updated_at'], 'business_id': row['business_id'], 'record_id': row['id'],
+                                'employee_email': EMPLOYEE['email'], 'original': original, 'applied': applied}
+    return row
+
+
+@pytest.mark.parametrize('individual', [False, True])
+def test_corrected_checkout_month_and_payroll(corrected_row, monkeypatch, individual):
+    from app.services import obys_payroll_estimate as estimate
+    from app.services import yeoljeong_finance_service as finance
+    from tests.unit.test_obys_payroll_draft_pending_requests import _draft, _install
+
+    db = DB()
+    row = corrected_row
+    db.records = [row]
+    db.open_rows = [json.dumps(row)]
+    state = asyncio.run(svc.month_status(db, 'tenant', row['business_id'], '2026-11'))
+    assert state['blockers'] == {'open_records': 0, 'unapproved_records': 1, 'pending_requests': 0}
+    assert state['can_confirm'] and row['status'] == 'pending'
+    sql, args = db.queries[-1]
+    assert 'c.tenant_id=$5::uuid' in sql and args[4] == 'tenant'
+    assert 'c.business_id=a.business_id' in sql and 'c.record_id=a.id' in sql
+    assert 'ORDER BY c.decided_at DESC NULLS LAST, c.id DESC LIMIT 1' in sql
+    assert "log.action IN ('attendance.month_confirm_approve', 'attendance.update')" in sql
+    assert 'log.created_at=a.updated_at' in sql and 'log.resource_id=a.id' in sql
+    assert "log.details @> jsonb_build_object(" in sql and "'status', 'approved'" in sql
+
+    work = estimate.project_work([row], [{'work_date': row['work_date'], 'kind': 'work'}], now=datetime.now(estimate.KST))
+    assert (work['work_days'], work['work_minutes'], work['minutes_to_date']) == (1, 340, 340)
+    assert work['notes'] == ['승인 전 근태 1건 포함']
+    _install(monkeypatch, [])
+    import asyncpg
+
+    class AttendanceConnection:
+        async def fetch(self, sql, *args):
+            assert 'c.tenant_id=$5::uuid' in sql and args[4] == 'fixture'
+            assert 'c.business_id=a.business_id' in sql and 'c.record_id=a.id' in sql
+            assert 'lower(btrim(c.employee_email))=lower(btrim(a.employee_email))' in sql
+            return [dict(row, checkout_evidence=json.dumps(row['checkout_evidence']))]
+
+        close = AsyncMock()
+
+    async def fetch_attendance(*args):
+        with monkeypatch.context() as scope:
+            scope.setattr(asyncpg, 'connect', AsyncMock(return_value=AttendanceConnection()))
+            return await finance._db_fetch_payroll_attendance(
+                args[0], args[1], date(2026, 11, 1), date(2026, 12, 1), args[3])
+
+    monkeypatch.setattr(finance, '_payroll_attendance_rows', lambda *args: asyncio.run(fetch_attendance(*args)))
+    with pytest.raises(HTTPException, match='확정되지 않은 근태'):
+        _draft()
+    if individual:
+        from tests.unit.test_obys_attendance_api import USER, FakeAttendanceDB, FakeConnection
+
+        # 근무 종료 전 개별 승인에서는 원본 퇴근 타각이 NULL로 남는다.
+        store = FakeAttendanceDB()
+        payload = ws.AttendanceRecordIn(
+            employee_name='직원', employee_email=row['employee_email'], work_date=row['work_date'],
+            start_at='10:20', end_at='16:00', break_minutes=0, status='approved')
+        store.rows[row['id']] = dict(row, **ws._attendance_values(row['business_id'], payload),
+                                     created_at=datetime.fromisoformat(row['updated_at']), deleted_at=None)
+        monkeypatch.setattr(ws, '_clock_now', lambda: datetime(2026, 11, 5, 15, tzinfo=ws._KST))
+        monkeypatch.setattr(ws, '_business', AsyncMock(return_value={'name': '사업장'}))
+        monkeypatch.setattr(ws.upload_svc, '_connect', AsyncMock(return_value=FakeConnection(store)))
+        asyncio.run(ws.update_attendance_record(row['business_id'], row['id'], payload, USER))
+        business, actor, action, record_id, details = store.audit[-1]
+        assert (business, actor, action, record_id) == (row['business_id'], USER['email'], 'attendance.update', row['id'])
+        audit = json.loads(details)
+        assert audit['check_out_at_before'] is audit['check_out_at_after'] is None
+        row.update(status=audit['status'], updated_at=audit['updated_at'])
+    else:
+        row.update(status='approved', updated_at='2026-12-01T00:00:00+00:00')
+        audit = row
+    # 가상 DB에서 실제 감사 내용과 현재 근태가 일치할 때만 SQL의 EXISTS 결과를 반영한다.
+    row['checkout_evidence']['attendance_approved'] = all(
+        audit[key] == row[key] for key in ('status', 'work_date', 'start_at', 'end_at', 'break_minutes', 'worked_minutes'))
+    db.open_rows = [json.dumps(row)]
+    state = asyncio.run(svc.month_status(db, 'tenant', row['business_id'], '2026-11'))
+    assert state['blockers'] == {'open_records': 0, 'unapproved_records': 0, 'pending_requests': 0}
+    assert state['can_confirm']
+    approved = estimate.project_work([row], [], now=datetime.now(estimate.KST))
+    assert (approved['work_days'], approved['work_minutes'], approved['minutes_to_date']) == (1, 340, 340)
+    draft = _draft()
+    assert draft['attendance_basis']['record_ids'] == ['r1']
+    assert draft['attendance_basis']['approved_minutes'] == work['work_minutes']
+    assert draft['gross_pay'] == 56667 and row['check_out_at'] is None
+    assert finance._payroll_list_reasons({'wage_type': 'hourly'}, [row], True, 0) == []
+    absent = dict(row, status='rejected', memo='결근(대표 확인)')
+    assert finance._payroll_worked_rows([row, absent]) == []
+    assert estimate.project_work(finance._payroll_without_absent_days([row, absent]), [],
+                                 now=datetime.now(estimate.KST))['work_minutes'] == 0
+    monkeypatch.setattr(finance, '_read_hr', lambda table, user: [
+        {'payroll_month': '2026-11', 'employee_email': row['employee_email'], 'business_id': row['business_id'], 'status': 'paid'}
+    ] if table == 'payroll_statements' else [])
+    with pytest.raises(HTTPException, match='이미 확정된 급여명세'):
+        _draft()
+
+
+@pytest.mark.parametrize('changes', [
+    {'status': 'pending'}, {'status': 'rejected'}, {'status': 'withdrawn'}, {'kind': 'new_entry'},
+    {'decided_by': ''}, {'decided_at': None}, {'version': 1}, {'version': 3}, {'record_id': 'other'},
+    {'business_id': 'other'}, {'employee_email': 'other@example.test'}, {'applied': None},
+    {'applied': {'work_date': '2026-11-04'}}, {'applied': {'end_at': '17:00:00'}},
+    {'original': {'check_in_at': '2026-11-05T01:21:00+00:00'}}, {'original': {'check_out_at': '16:00'}},
+    {'row': {'updated_at': '2026-11-07T00:00:00+00:00'}}, {'row': {'worked_minutes': 341}},
+    {'attendance_approved': True, 'row': {'updated_at': '2026-11-07T00:00:00+00:00', 'worked_minutes': 341}},
+    {'attendance_approved': True, 'row': {'updated_at': '2026-11-07T00:00:00+00:00', 'end_at': '17:00:00'}},
+    {'attendance_approved': True, 'row': {'updated_at': '2026-11-04T00:00:00+00:00'}},
+    {'row': {'checkout_evidence': None}}, {'row': {'checkout_evidence': 'invalid'}},
+])
+def test_invalid_checkout_stays_blocked(db, corrected_row, changes, monkeypatch):
+    from app.services import obys_payroll_estimate as estimate
+    from app.services import yeoljeong_finance_service as finance
+    from tests.unit.test_obys_payroll_draft_pending_requests import _draft, _install
+
+    row = corrected_row
+    evidence = row['checkout_evidence']
+    for key, value in changes.items():
+        if key == 'row':
+            row.update(value)
+        elif isinstance(value, dict):
+            evidence[key].update(value)
+        else:
+            evidence[key] = value
+    row['status'] = 'approved'
+    db.records = db.open_rows = [row]
+    state = asyncio.run(svc.month_status(db, 'tenant', row['business_id'], '2026-11'))
+    assert state['blockers']['open_records'] == 1 and not state['can_confirm']
+    work = estimate.project_work([row], [], now=datetime.now(estimate.KST))
+    assert work['work_minutes'] == 0 and work['notes'] == ['퇴근 확인 필요 1건']
+    _install(monkeypatch, [])
+    monkeypatch.setattr(finance, '_payroll_attendance_rows', lambda *args: [row])
+    with pytest.raises(HTTPException, match='퇴근 확인'):
+        _draft()
 
 
 def test_payroll_unreadable_month_store(monkeypatch):

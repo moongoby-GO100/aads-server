@@ -195,11 +195,11 @@ class ApprovalDB(CorrectionDB):
                 self.record.update(check_out_at=args[8], memo=args[9])
 
     async def fetchrow(self, sql, *args):
-        if "AS open_records" in sql:
+        if "AS open_rows" in sql:
             assert "check_in_at IS NOT NULL AND check_out_at IS NULL" in sql
             row = self.record
             opened = row["check_in_at"] is not None and row["check_out_at"] is None
-            return {"records": 1, "open_records": int(opened), "unapproved_records": 1}
+            return {"records": 1, "open_rows": [row] if opened else None, "unapproved_records": 1}
         result = await super().fetchrow(sql, *args)
         if sql.startswith("UPDATE obys_attendance_corrections"):
             self.request = result

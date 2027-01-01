@@ -5,6 +5,7 @@ from calendar import monthrange
 from datetime import datetime
 from typing import Any
 
+from app.services.obys_attendance_checkout import checkout_missing
 from app.services.obys_attendance_default import (
     KST,
     default_present_applies,
@@ -37,8 +38,7 @@ def project_work(attendance, schedules, *, now: datetime, last_work_date=None):
         status = str(row.get("status") or "").strip().lower()
         if status not in ("approved", "pending") or (last_work_date and day > last_work_date):
             continue
-        # 관리자 수기·추정 승인 기록에는 타각 시각이 없다. 출근만 찍힌 기록만 퇴근 누락이다(초안 규칙과 같다).
-        if row.get("check_in_at") and not row.get("check_out_at"):
+        if checkout_missing(row):
             missing += 1
             continue
         minutes = int(row.get("worked_minutes") or 0)

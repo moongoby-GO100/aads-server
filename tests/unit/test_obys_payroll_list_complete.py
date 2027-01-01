@@ -233,7 +233,7 @@ def test_db_absence_memo_excludes_same_day_pending(monkeypatch):
             columns = query.split("SELECT ", 1)[1].split(" FROM", 1)[0].split(", ")
             assert "memo" in columns
             assert "deleted_at IS NULL" in query
-            assert args == ("biz-a", date(2026, 11, 1), date(2026, 11, 30))
+            assert args == ("biz-a", date(2026, 11, 1), date(2026, 11, 30), USER["tenant_id"])
             return [{key: row.get(key) for key in columns} for row in records]
         async def close(self):
             closed.append(True)

@@ -10802,17 +10802,22 @@ def list_payroll(user: dict[str, Any], payroll_month: str = "", include_history:
     return sorted((_payroll_with_totals(row) for row in rows), key=lambda row: row.get("updated_at", ""), reverse=True)
 
 
-async def _db_payroll_list_attendance(business_id: str, month: str) -> list[dict[str, Any]]:
+async def _db_payroll_list_attendance(business_id: str, month: str, tenant: str) -> list[dict[str, Any]]:
     """목록 대상 합집합용 사업장·월 근태. 쓰기 경로의 개인별 조회는 유지한다."""
     import asyncpg
+
+    from app.services.obys_attendance_checkout import checkout_evidence_sql
 
     first, last = _month_bounds(month)
     conn = await asyncpg.connect(_db_url(), timeout=5)
     try:
         rows = await conn.fetch(
-            "SELECT employee_email, employee_name, branch, work_date, status, memo, worked_minutes, check_in_at, check_out_at "
-            "FROM yeoljeong_attendance_records WHERE business_id=$1 AND work_date >= $2 AND work_date <= $3 "
-            "AND deleted_at IS NULL", business_id, first, last,
+            "SELECT employee_email, employee_name, branch, work_date, status, memo, worked_minutes, check_in_at, check_out_at, "
+            "id, business_id, start_at, end_at, break_minutes, updated_at, "
+            f"CASE WHEN check_in_at IS NOT NULL AND check_out_at IS NULL THEN {checkout_evidence_sql('$4')} "
+            "END AS checkout_evidence "
+            "FROM yeoljeong_attendance_records a WHERE business_id=$1 AND work_date >= $2 AND work_date <= $3 "
+            "AND deleted_at IS NULL", business_id, first, last, tenant,
         )
         return [dict(row) for row in rows]
     finally:
@@ -10828,13 +10833,18 @@ def _payroll_without_absent_days(attendance):
 
 def _payroll_worked_rows(attendance, default_rows=()):
     """초안과 목록이 공유하는 실근무 판정. 기본 출근 행은 기존 생성 규칙을 따른다."""
+    from app.services.obys_attendance_checkout import checkout_missing
+
     return [row for row in _payroll_without_absent_days(attendance)
             if str(row.get("status") or "").strip().lower() == "approved"
+            and not checkout_missing(row)
             and int(row.get("worked_minutes") or 0) > 0] + [
                 row for row in default_rows if int(row.get("worked_minutes") or 0) > 0]
 
 
 def _payroll_list_reasons(terms, attendance, month_confirmed, pending_count, default_rows=()):
+    from app.services.obys_attendance_checkout import checkout_missing
+
     attendance = _payroll_without_absent_days(attendance)
     reasons = []
     if not terms:
@@ -10848,7 +10858,7 @@ def _payroll_list_reasons(terms, attendance, month_confirmed, pending_count, def
         if not month_confirmed:
             reasons.append("근태 월 확정 전")
         unconfirmed = sum(str(r.get("status") or "").strip().lower() not in {"approved", "rejected"}
-                          or bool(r.get("check_in_at") and not r.get("check_out_at") and r.get("status") != "rejected")
+                          or checkout_missing(r)
                           for r in attendance)
         if unconfirmed:
             reasons.append(f"미확정 근태 {unconfirmed}건")
@@ -10926,7 +10936,7 @@ def payroll_list_people(user: dict[str, Any], business_id: str, payroll_month: s
     from app.services.obys_payroll_estimate import estimate_payroll, estimate_summary, project_work
 
     previous_month = (first - timedelta(days=1)).isoformat()[:7]
-    attendance = _run_db(_db_payroll_list_attendance(business_id, month)) if _db_available() else None
+    attendance = _run_db(_db_payroll_list_attendance(business_id, month, tenant)) if _db_available() else None
     if not isinstance(attendance, list):
         raise HTTPException(503, "급여 목록 근태 저장소를 읽을 수 없습니다")
     inputs = _run_db(_db_payroll_list_inputs(tenant, business_id, month, previous_month))
@@ -12732,16 +12742,22 @@ def _delete_payroll_unlocked(statement_id: str, user: dict[str, Any]) -> None:
     _delete_hr_record("payroll_statements", statement_id, user)
 
 
-async def _db_fetch_payroll_attendance(business_id: str, employee_email: str, first_day: date, next_first_day: date) -> list[dict[str, Any]]:
+async def _db_fetch_payroll_attendance(business_id: str, employee_email: str, first_day: date,
+                                       next_first_day: date, tenant: str) -> list[dict[str, Any]]:
     import asyncpg
+
+    from app.services.obys_attendance_checkout import checkout_evidence_sql
 
     conn = await asyncpg.connect(_db_url(), timeout=5)
     try:
         rows = await conn.fetch(
-            "SELECT id, work_date, worked_minutes, hourly_wage, status, memo, check_in_at, check_out_at FROM yeoljeong_attendance_records "
+            "SELECT id, work_date, worked_minutes, hourly_wage, status, memo, check_in_at, check_out_at, "
+            "business_id, employee_email, start_at, end_at, break_minutes, updated_at, "
+            f"CASE WHEN check_in_at IS NOT NULL AND check_out_at IS NULL THEN {checkout_evidence_sql('$5')} "
+            "END AS checkout_evidence FROM yeoljeong_attendance_records a "
             "WHERE business_id = $1 AND employee_email = $2 AND work_date >= $3 AND work_date < $4 AND deleted_at IS NULL "
             "ORDER BY work_date, start_at",
-            business_id, employee_email, first_day, next_first_day,
+            business_id, employee_email, first_day, next_first_day, tenant,
         )
         return [dict(row) for row in rows]
     finally:
@@ -12856,11 +12872,12 @@ def _payroll_default_present_rows(business_id: str, employee_email: str, month: 
             and default_present.default_present_applies(schedule, now, last_work_date)]
 
 
-def _payroll_attendance_rows(business_id: str, employee_email: str, month: str) -> list[dict[str, Any]]:
+def _payroll_attendance_rows(business_id: str, employee_email: str, month: str, tenant: str) -> list[dict[str, Any]]:
     year, mon = int(month[:4]), int(month[5:7])
     first_day = date(year, mon, 1)
     next_first_day = date(year + (mon == 12), mon % 12 + 1, 1)
-    rows = _run_db(_db_fetch_payroll_attendance(business_id, employee_email, first_day, next_first_day)) if _db_available() else None
+    rows = (_run_db(_db_fetch_payroll_attendance(business_id, employee_email, first_day, next_first_day, tenant))
+            if _db_available() else None)
     if not isinstance(rows, list):
         raise HTTPException(status_code=503, detail="근태 저장소를 읽을 수 없어 급여 초안을 만들 수 없습니다")
     return rows
@@ -12962,7 +12979,9 @@ def payroll_draft_from_contract(payload: dict[str, Any], user: dict[str, Any]) -
 
 def payroll_draft_from_attendance(payload: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
     """확정(approved) 근태로 시급·일급제 급여 초안을 만든다. 미확정 근태가 남아 있거나 확정 근태가 없으면 거부한다."""
-    _tenant_id(user)
+    from app.services.obys_attendance_checkout import checkout_missing
+
+    tenant = _tenant_id(user)
     if not _is_admin(user):
         raise HTTPException(status_code=403, detail="급여 초안 생성 권한이 없습니다")
     month = _normalize_payroll_month({"payroll_month": payload.get("payroll_month")})
@@ -12995,7 +13014,7 @@ def payroll_draft_from_attendance(payload: dict[str, Any], user: dict[str, Any])
     if rate <= 0:
         raise HTTPException(status_code=409, detail="계약서에 단가가 없어 급여 초안을 만들 수 없습니다")
 
-    if not _payroll_month_confirmed(_tenant_id(user), business_id, month):
+    if not _payroll_month_confirmed(tenant, business_id, month):
         raise HTTPException(409, f'{month} 근태가 확정되지 않았습니다. 근태현황에서 월 확정 후 급여 초안을 만드십시오')
 
     pending = _payroll_pending_request_counts(business_id, email, month)
@@ -13007,13 +13026,12 @@ def payroll_draft_from_attendance(payload: dict[str, Any], user: dict[str, Any])
                    "급여 초안을 만들 수 없습니다. 근태현황에서 반영 또는 반려하십시오",
         )
 
-    attendance = [row for row in _payroll_attendance_rows(business_id, email, month)
+    attendance = [row for row in _payroll_attendance_rows(business_id, email, month, tenant)
                   if employee_work_date_allowed(employee, row.get("work_date", ""))]
     # 대표가 결근으로 지정한 날은 그날의 모든 기록을 급여에서 뺀다.
     attendance_all = attendance
     attendance = _payroll_without_absent_days(attendance)
-    incomplete = [row for row in attendance if row.get("check_in_at") and not row.get("check_out_at")
-                  and str(row.get("status") or "").strip().lower() != "rejected"]
+    incomplete = [row for row in attendance if checkout_missing(row)]
     if incomplete:
         raise HTTPException(status_code=409, detail=f"퇴근 확인이 필요한 근태 {len(incomplete)}건이 남아 있어 급여 초안을 만들 수 없습니다")
     unconfirmed = [row for row in attendance if str(row.get("status") or "").strip().lower() not in {"approved", "rejected"}]
@@ -13214,7 +13232,7 @@ def employee_work_pattern_gaps(request_id: str, month: str, user: dict[str, Any]
         lower, upper = (max(lower, bound), upper) if clip == "lower" else (lower, min(upper, bound))
     scheduled = [(lower + timedelta(days=i)).isoformat() for i in range(max((upper - lower).days + 1, 0))
                  if (lower + timedelta(days=i)).weekday() in weekdays]
-    attended = {str(row.get("work_date"))[:10] for row in _payroll_attendance_rows(business_id, email, target)
+    attended = {str(row.get("work_date"))[:10] for row in _payroll_attendance_rows(business_id, email, target, _tenant_id(user))
                 if row.get("check_in_at") and str(row.get("status") or "").strip().lower() != "rejected"}
     result["scheduled_days"] = scheduled
     result["missing_days"] = [day for day in scheduled if day not in attended]
