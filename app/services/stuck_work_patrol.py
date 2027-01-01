@@ -87,8 +87,9 @@ class _Notice:
 # requested_by 는 next_step 의 세션 키다. 다른 종류의 카드는 메시지나 브라우저
 # 업무에도 출처가 남는다. 같은 테넌트에서 확인된 세션만 실행 근거에 사용한다.
 _APPROVALS = r"""
-WITH cards AS (
-    SELECT a.*,
+WITH cards AS MATERIALIZED (
+    SELECT a.id, a.tenant_id, a.approval_scope, a.action_summary, a.decided_at,
+           a.created_at, a.expires_at, a.action_type, a.decision, a.updated_at, a.work_key,
            COALESCE(s.id, m.session_id, bs.id) AS origin_session,
            left(a.id::text, 8) AS short_id
       FROM agent_permission_requests a
@@ -101,49 +102,71 @@ WITH cards AS (
      WHERE a.expires_at > $1::timestamptz AND a.created_at <= $1::timestamptz
        AND (a.decision = 'pending' OR (a.decision = 'approved' AND a.decided_at <= $1::timestamptz
             AND (a.action_type = 'next_step' OR a.expires_at <= $1::timestamptz + interval '2 hours')))
+), newer AS MATERIALIZED (
+    SELECT n.id, n.created_at, n.tenant_id, n.action_type, n.work_key,
+           n.approval_scope->'target'->>'kind' AS kind,
+           n.approval_scope->'target'->>'id' AS target_id
+      FROM agent_permission_requests n
+     WHERE n.created_at > (SELECT min(created_at) FROM cards) AND n.created_at <= $1::timestamptz
+), replacement AS (
+    -- 두 조건이 같은 재발급을 찾아도 카드당 최신 한 건만 남긴다.
+    SELECT DISTINCT ON (card_id) card_id, id FROM (
+        SELECT a.id AS card_id, n.id, n.created_at
+          FROM cards a JOIN newer n ON n.tenant_id = a.tenant_id AND n.action_type = a.action_type
+           AND n.created_at > a.created_at AND n.work_key = NULLIF(a.work_key, '')
+        UNION ALL
+        SELECT a.id AS card_id, n.id, n.created_at
+          FROM cards a JOIN newer n ON n.tenant_id = a.tenant_id AND n.action_type = a.action_type
+           AND n.created_at > a.created_at AND n.kind = a.approval_scope->'target'->>'kind'
+           AND n.kind IN ('proposal_key', 'document', 'runner_retry')
+           AND n.target_id = NULLIF(a.approval_scope->'target'->>'id', '')
+    ) matches ORDER BY card_id, created_at DESC, id DESC
+), eligible AS MATERIALIZED (
+    SELECT a.* FROM cards a LEFT JOIN replacement ON replacement.card_id = a.id
+     WHERE a.decision = 'approved' AND replacement.id IS NULL AND a.origin_session IS NOT NULL
+), recent_jobs AS MATERIALIZED (
+    -- 가장 이른 결정 시각은 안전한 하한일 뿐이며 카드별 시각 조건은 아래에서 다시 적용한다.
+    SELECT tenant_id, chat_session_id, created_at, started_at, job_id, instruction
+      FROM pipeline_jobs
+     WHERE GREATEST(created_at, started_at) > (SELECT min(decided_at) FROM eligible)
+), recent_deploys AS MATERIALIZED (
+    SELECT d.created_at, d.phase_started_at, d.runner_job_id, d.release_title,
+           d.release_summary, d.request_payload, d.chat_session_id,
+           j.tenant_id AS job_tenant, j.chat_session_id AS job_session
+      FROM deploy_runs d
+      LEFT JOIN pipeline_jobs j ON j.job_id = d.runner_job_id AND j.project = d.project
+     WHERE GREATEST(d.created_at, d.phase_started_at) > (SELECT min(decided_at) FROM eligible)
+), executed AS (
+    SELECT a.id FROM eligible a CROSS JOIN recent_jobs j
+     WHERE j.tenant_id = a.tenant_id AND j.chat_session_id = a.origin_session::text
+       AND GREATEST(j.created_at, j.started_at) > a.decided_at
+       AND concat_ws(' ', j.job_id, j.instruction) ~* ('\m' || a.short_id || '\M')
+    UNION
+    SELECT a.id FROM eligible a CROSS JOIN directive_drafts d
+     WHERE d.tenant_id = a.tenant_id AND d.session_id = a.origin_session
+       AND d.status IN ('draft', 'approved', 'sent') AND d.updated_at > a.decided_at
+       AND concat_ws(' ', d.title, d.content) ~* ('\m' || a.short_id || '\M')
+    UNION
+    SELECT a.id FROM eligible a CROSS JOIN project_document_revisions r
+     WHERE r.tenant_id = a.tenant_id AND r.source_session_id = a.origin_session
+       AND r.created_at > a.decided_at
+       AND concat_ws(' ', r.source_task_id, r.source_path, r.change_summary, r.content)
+           ~* ('\m' || a.short_id || '\M')
+    UNION
+    SELECT a.id FROM eligible a CROSS JOIN recent_deploys d
+     WHERE COALESCE(d.chat_session_id::text, d.job_session) = a.origin_session::text
+       AND (d.job_tenant IS NULL OR d.job_tenant = a.tenant_id)
+       AND GREATEST(d.created_at, d.phase_started_at) > a.decided_at
+       AND concat_ws(' ', d.runner_job_id, d.release_title, d.release_summary, d.request_payload)
+           ~* ('\m' || a.short_id || '\M')
 )
 SELECT a.id::text AS item_id, a.tenant_id, a.origin_session::text AS session_id,
        a.approval_scope->>'project' AS project, a.action_summary AS title,
        COALESCE(a.decided_at, a.created_at) AS stalled_at, a.expires_at, a.action_type,
        a.decision AS evidence_status, a.updated_at AS evidence_updated_at,
-       replacement.id::text AS replacement_id,
-       CASE WHEN a.decision = 'approved' AND replacement.id IS NULL THEN (EXISTS (
-           SELECT 1 FROM pipeline_jobs j
-            WHERE j.tenant_id = a.tenant_id AND j.chat_session_id = a.origin_session::text
-              AND GREATEST(j.created_at, j.started_at) > a.decided_at
-              AND concat_ws(' ', j.job_id, j.instruction) ~* ('\m' || a.short_id || '\M')
-       ) OR EXISTS (
-           SELECT 1 FROM directive_drafts d
-            WHERE d.tenant_id = a.tenant_id AND d.session_id = a.origin_session
-              AND d.status IN ('draft', 'approved', 'sent')
-              AND d.updated_at > a.decided_at
-              AND concat_ws(' ', d.title, d.content) ~* ('\m' || a.short_id || '\M')
-       ) OR EXISTS (
-           SELECT 1 FROM project_document_revisions r
-            WHERE r.tenant_id = a.tenant_id AND r.source_session_id = a.origin_session
-              AND r.created_at > a.decided_at
-              AND concat_ws(' ', r.source_task_id, r.source_path, r.change_summary, r.content)
-                  ~* ('\m' || a.short_id || '\M')
-       ) OR EXISTS (
-           SELECT 1 FROM deploy_runs d
-           LEFT JOIN pipeline_jobs j ON j.job_id = d.runner_job_id AND j.project = d.project
-            WHERE COALESCE(d.chat_session_id::text, j.chat_session_id) = a.origin_session::text
-              AND (j.tenant_id IS NULL OR j.tenant_id = a.tenant_id)
-              AND GREATEST(d.created_at, d.phase_started_at) > a.decided_at
-              AND concat_ws(' ', d.runner_job_id, d.release_title, d.release_summary, d.request_payload)
-                  ~* ('\m' || a.short_id || '\M')
-       )) ELSE false END AS executed
-  FROM cards a
-  LEFT JOIN LATERAL (
-      SELECT n.id FROM agent_permission_requests n
-       WHERE n.tenant_id = a.tenant_id AND n.action_type = a.action_type
-         AND n.created_at > a.created_at AND n.created_at <= $1::timestamptz
-         AND (n.work_key = NULLIF(a.work_key, '')
-              OR (a.approval_scope->'target'->>'kind' IN ('proposal_key', 'document', 'runner_retry')
-                  AND n.approval_scope->'target'->>'kind' = a.approval_scope->'target'->>'kind'
-                  AND n.approval_scope->'target'->>'id' = NULLIF(a.approval_scope->'target'->>'id', '')))
-       ORDER BY n.created_at DESC, n.id DESC LIMIT 1
-  ) replacement ON true
+       replacement.id::text AS replacement_id, executed.id IS NOT NULL AS executed
+  FROM cards a LEFT JOIN replacement ON replacement.card_id = a.id
+  LEFT JOIN executed ON executed.id = a.id
 """
 
 _DOCUMENTS = """

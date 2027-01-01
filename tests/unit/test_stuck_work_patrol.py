@@ -784,7 +784,7 @@ def test_scan_queries_scope_evidence_and_core_time_windows():
     assert "GREATEST(j.created_at, j.started_at) > a.decided_at" in patrol._APPROVALS
     assert "j.tenant_id = a.tenant_id AND j.chat_session_id = a.origin_session::text" in patrol._APPROVALS
     assert "d.tenant_id = a.tenant_id AND d.session_id = a.origin_session" in patrol._APPROVALS
-    assert "COALESCE(d.chat_session_id::text, j.chat_session_id) = a.origin_session::text" in patrol._APPROVALS
+    assert "COALESCE(d.chat_session_id::text, d.job_session) = a.origin_session::text" in patrol._APPROVALS
     assert "r.id = h.latest_revision_id" in patrol._DOCUMENTS
     assert "v.tenant_id = h.tenant_id" in patrol._DOCUMENTS
     assert "j.status = 'error'" in patrol._RUNNER_JOBS
@@ -798,6 +798,124 @@ def test_scan_queries_scope_evidence_and_core_time_windows():
     assert "t.status IN ('pending', 'in_progress')" in patrol._TODOS
     assert "interval '120 minutes'" in patrol._TODOS
 
+
+
+def test_approval_query_batches_evidence_and_keeps_scope_and_boundaries():
+    sql = patrol._APPROVALS
+    assert "WITH cards AS MATERIALIZED" in sql
+    assert "newer AS MATERIALIZED" in sql and "eligible AS MATERIALIZED" in sql
+    assert "SELECT DISTINCT ON (card_id) card_id, id" in sql
+    assert "ORDER BY card_id, created_at DESC, id DESC" in sql
+    assert sql.count("FROM agent_permission_requests") == 2
+    assert sql.count("FROM pipeline_jobs") == 1
+    assert sql.count("JOIN pipeline_jobs") == 1
+    assert "LEFT JOIN pipeline_jobs j ON j.job_id = d.runner_job_id AND j.project = d.project" in sql
+    assert sql.count("(SELECT min(decided_at) FROM eligible)") == 2
+    assert "LATERAL" not in sql and "EXISTS (" not in sql
+    assert sql.count("~* ('\\m' || a.short_id || '\\M')") == 4
+    assert "r.tenant_id = a.tenant_id AND r.source_session_id = a.origin_session" in sql
+    assert "(d.job_tenant IS NULL OR d.job_tenant = a.tenant_id)" in sql
+    assert "a.expires_at > $1::timestamptz AND a.created_at <= $1::timestamptz" in sql
+    assert "n.created_at > a.created_at" in sql and "n.created_at <= $1::timestamptz" in sql
+
+
+@pytest.fixture
+def approval_scan_db():
+    # SQLite에서 실행하되 PostgreSQL 고유 문법만 동등한 표현으로 바꾼다.
+    query = patrol._APPROVALS
+    query = query.replace("a.requested_by ~* '^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'",
+                          "regexp('^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$', a.requested_by)")
+    query = query.replace("$1::timestamptz + interval '2 hours'", "datetime(:now, '+2 hours')")
+    query = query.replace("$1::timestamptz", ":now").replace("::text", "").replace("::uuid", "")
+    query = query.replace("left(a.id, 8)", "substr(a.id, 1, 8)")
+    query = query.replace("SELECT DISTINCT ON (card_id) card_id, id FROM (",
+                          "SELECT card_id, id FROM (SELECT *, row_number() OVER "
+                          "(PARTITION BY card_id ORDER BY created_at DESC, id DESC) AS rn FROM (")
+    query = query.replace(") matches ORDER BY card_id, created_at DESC, id DESC",
+                          ") matches) ranked WHERE rn = 1")
+    query = re.sub(r"concat_ws\(' ', (.*?)\)\s*~\* \('\\m' \|\| a.short_id \|\| '\\M'\)",
+                   r"word_match(a.short_id, concat_ws(' ', \1))", query, flags=re.S)
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.row_factory = sqlite3.Row
+        db.create_function("regexp", 2, lambda pattern, value: bool(value and re.search(pattern, value, re.I)))
+        db.create_function("word_match", 2, lambda word, value: bool(re.search(
+            r"(?<!\w)" + re.escape(word) + r"(?!\w)", value, re.I)))
+        db.create_function("concat_ws", -1, lambda sep, *args: sep.join(str(v) for v in args if v is not None))
+        db.create_function("greatest", -1, lambda *args: max((v for v in args if v is not None), default=None))
+        db.executescript("""
+            CREATE TABLE agent_permission_requests (id, tenant_id, approval_scope, action_summary, decided_at,
+                created_at, expires_at, action_type, decision, updated_at, work_key, requested_by,
+                source_message_id, task_id);
+            CREATE TABLE chat_sessions (id, tenant_id);
+            CREATE TABLE chat_messages (id, tenant_id, session_id);
+            CREATE TABLE browser_tasks (id, tenant_id, session_id);
+            CREATE TABLE pipeline_jobs (tenant_id, chat_session_id, created_at, started_at, job_id, instruction, project);
+            CREATE TABLE directive_drafts (tenant_id, session_id, status, updated_at, title, content);
+            CREATE TABLE project_document_revisions (tenant_id, source_session_id, created_at,
+                source_task_id, source_path, change_summary, content);
+            CREATE TABLE deploy_runs (created_at, phase_started_at, runner_job_id, release_title,
+                release_summary, request_payload, chat_session_id, project);
+        """)
+        yield db, query
+
+
+def test_approval_query_replacement_and_evidence_are_unique_and_scoped(approval_scan_db):
+    db, query = approval_scan_db
+    now = "2026-12-04 03:00:00"
+    old, decided, later, future = "2026-12-01 00:00:00", "2026-12-02 00:00:00", "2026-12-03 00:00:00", "2026-12-05 00:00:00"
+    sid = SESSION
+    db.execute("INSERT INTO chat_sessions VALUES (?, 't')", (sid,))
+    scope = json.dumps({"target": {"kind": "document", "id": "doc"}})
+    def card(id, created, *, tenant="t", key="key", decision="approved", expires=future, session=sid):
+        db.execute("INSERT INTO agent_permission_requests VALUES (?, ?, ?, 'title', ?, ?, ?, 'next_step', ?, ?, ?, ?, NULL, NULL)",
+                   (id, tenant, scope, decided, created, expires, decision, created, key, session))
+
+    assert db.execute(query, {"now": now}).fetchall() == []
+    card("aaaaaaaa-0000-0000-0000-000000000001", old)
+    # One replacement matches both keys, and tied creation times use the greatest id.
+    card("bbbbbbbb-0000-0000-0000-000000000001", later)
+    card("cccccccc-0000-0000-0000-000000000001", later)
+    card("dddddddd-0000-0000-0000-000000000001", later, tenant="other")
+    card("eeeeeeee-0000-0000-0000-000000000001", future)
+    card("ffffffff-0000-0000-0000-000000000001", old, key="", expires=now)
+    db.executemany("INSERT INTO pipeline_jobs VALUES (?, ?, ?, NULL, ?, ?, 'P')", [
+        ("t", sid, later, "job1", "CCCCCCCC"), ("t", sid, later, "job2", "cccccccc"),
+        ("other", sid, later, "wrong-tenant", "bbbbbbbb"),
+        ("t", str(UUID(int=21)), later, "wrong-session", "bbbbbbbb"),
+        ("t", sid, decided, "boundary", "bbbbbbbb"),
+        ("t", sid, later, "word-boundary", "xbbbbbbbbx"),
+    ])
+    db.execute("INSERT INTO directive_drafts VALUES ('t', ?, 'draft', ?, 'CCCCCCCC', '')", (sid, later))
+    rows = {row["item_id"]: row for row in db.execute(query, {"now": now})}
+    assert len(rows) == 4
+    assert rows["aaaaaaaa-0000-0000-0000-000000000001"]["replacement_id"] == "cccccccc-0000-0000-0000-000000000001"
+    assert not rows["bbbbbbbb-0000-0000-0000-000000000001"]["executed"]
+    assert rows["cccccccc-0000-0000-0000-000000000001"]["executed"]
+    assert len(db.execute(query, {"now": now}).fetchall()) == len(rows)
+
+
+def test_approval_query_each_evidence_source_and_time_boundary(approval_scan_db):
+    db, query = approval_scan_db
+    now = "2026-12-04 03:00:00"
+    decided = "2026-12-02 00:00:00"
+    later = "2026-12-03 00:00:00"
+    db.execute("INSERT INTO chat_sessions VALUES (?, 't')", (SESSION,))
+    ids = [f"{n:08x}-0000-0000-0000-000000000001" for n in range(1, 7)]
+    for card_id in ids:
+        db.execute("INSERT INTO agent_permission_requests VALUES (?, 't', '{}', 'title', ?, "
+                   "'2026-12-01 00:00:00', '2026-12-05 00:00:00', 'next_step', "
+                   "'approved', ?, NULL, ?, NULL, NULL)", (card_id, decided, decided, SESSION))
+    db.execute("INSERT INTO pipeline_jobs VALUES ('t', ?, ?, NULL, 'job', ?, 'P')", (SESSION, later, ids[0][:8]))
+    db.execute("INSERT INTO directive_drafts VALUES ('t', ?, 'sent', ?, ?, '')", (SESSION, later, ids[1][:8]))
+    db.execute("INSERT INTO project_document_revisions VALUES ('t', ?, ?, ?, '', '', '')", (SESSION, later, ids[2][:8]))
+    # The linked runner predates the decision but must still resolve the deployment's session.
+    db.execute("INSERT INTO pipeline_jobs VALUES ('t', ?, ?, NULL, 'old-job', '', 'P')", (SESSION, decided))
+    db.execute("INSERT INTO deploy_runs VALUES (?, NULL, 'old-job', ?, '', '', NULL, 'P')", (later, ids[3][:8]))
+    db.execute("INSERT INTO project_document_revisions VALUES ('t', ?, ?, ?, '', '', '')", (SESSION, decided, ids[4][:8]))
+    db.execute("INSERT INTO directive_drafts VALUES ('other', ?, 'draft', ?, ?, '')", (SESSION, later, ids[5][:8]))
+    rows = db.execute(query, {"now": now}).fetchall()
+    assert len(rows) == len(ids)
+    assert {row["item_id"] for row in rows if row["executed"]} == set(ids[:4])
 
 def test_scan_queries_bound_freshness_and_exclude_superseded_blocked_deploys():
     assert re.search(r"GREATEST\(d\.phase_started_at, d\.updated_at\)\s+BETWEEN \$1::timestamptz - interval '24 hours'",
